@@ -121,6 +121,29 @@ python engine/cfdi.py lote/ --ia --tenant GHA180912Q34
 
 El detalle está en [docs/lector-ia.md](docs/lector-ia.md).
 
+## Simulador de auditoría
+
+25 facturas de prueba con la respuesta correcta escrita a mano: 4 limpias y 21
+con un defecto deliberado. Sirve para saber si el auditor detecta lo que debe y
+si no inventa hallazgos donde no los hay.
+
+```bash
+python engine/simulador.py
+python engine/simulador.py --json simulacion.json
+```
+
+| Se espera | Casos | Qué cubre |
+|---|---|---|
+| LISTO sin hallazgos | 4 | Controles: servicio, honorarios con retenciones, exento, nota de crédito |
+| EXCEPCION | 21 | Integridad, vigencia, IVA, tasa, total, moneda, OC, pagos, REP, categorización |
+| Aviso a responsable | 26 | Proveedor, compras y tesorería, fiscalista |
+
+- **La verdad está escrita a mano**, no calculada con el mismo código que se prueba.
+- **Un hallazgo de más reprueba** igual que uno de menos.
+- **Cada hallazgo genera un aviso** al causante correcto, con lo esperado, lo encontrado y la acción.
+
+El detalle está en [docs/simulador.md](docs/simulador.md).
+
 ## Base de datos
 
 PostgreSQL 17 en contenedor, con aislamiento por empresa a nivel de motor, no de aplicación.
@@ -236,6 +259,7 @@ docs/
   parser-cfdi.md                Decisiones del parser y lo que todavía no cubre
   ingesta-documentos.md         PDF, Excel y CSV: qué se lee y qué se rechaza
   lector-ia.md                  Facturas escaneadas: modelo de visión y sus puertas
+  simulador.md                  Facturas de prueba con defectos conocidos y avisos
 db/
   aplicar.py                    Aplica migraciones pendientes, una sola vez
   migraciones/                  Esquema, RLS, empresas, rol de aplicación, importaciones

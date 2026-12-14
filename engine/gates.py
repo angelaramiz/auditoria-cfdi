@@ -80,11 +80,11 @@ def _vigencia(factura: Factura) -> list[Hallazgo]:
     return []
 
 
-def _preflight(factura: Factura, cuenta: str | None) -> list[Hallazgo]:
+def _preflight(factura: Factura, cuenta: str | None, hay_conceptos: bool = True) -> list[Hallazgo]:
     out: list[Hallazgo] = []
     if not factura.rfc_receptor:
         out.append(Hallazgo("PRE_RECEPTOR", "BLOQUEO", "Falta el RFC del receptor.", "RFC", "vacío", "interno"))
-    if not cuenta:
+    if not cuenta and hay_conceptos:
         out.append(Hallazgo("PRE_CUENTA", "BLOQUEO", "Sin cuenta contable asignada.", "cuenta", "ninguna", "fiscalista"))
     return out
 
@@ -105,10 +105,16 @@ def auditar(factura: Factura, ctx: Contexto, tipo_gasto: str = "servicios") -> A
             conciliacion += validar_rep(rep, ctx)
     gates.append(_gate("G4", "Conciliación y complementos", conciliacion))
 
-    cuenta, hallazgo_cat = clasificar(factura)
+    # Sin conceptos no hay nada que clasificar. Reclamar regla contable y cuenta
+    # ahí sería ruido encima del bloqueo real (FISCAL_SIN_CONCEPTOS) y mandaría
+    # al fiscalista una tarea que no puede resolver.
+    if factura.conceptos:
+        cuenta, hallazgo_cat = clasificar(factura)
+    else:
+        cuenta, hallazgo_cat = None, None
     gates.append(_gate("G5", "Categorización", [hallazgo_cat] if hallazgo_cat else []))
 
-    gates.append(_gate("G6", "Pre-flight", _preflight(factura, cuenta)))
+    gates.append(_gate("G6", "Pre-flight", _preflight(factura, cuenta, bool(factura.conceptos))))
 
     estado = "LISTO" if all(g.estado == "PASA" for g in gates) else "EXCEPCION"
     return Auditoria(factura.uuid, estado, cuenta, factura.total, gates)
