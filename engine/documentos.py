@@ -18,6 +18,7 @@ import re
 from datetime import date
 from decimal import Decimal
 
+from dinero import q
 from dominio import Factura, Hallazgo, d
 from parser_cfdi import RE_RFC, RE_UUID, MetaCFDI, ResultadoCFDI, parsear
 from pdf import extraer_campos, texto_de_pdf, xml_incrustado
@@ -169,7 +170,7 @@ def _armar(
     if iva is None:
         implicado = total - subtotal + iva_retenido + isr_retenido - ieps
         if subtotal > 0 and implicado > 0:
-            iva = implicado.quantize(d("0.01"))
+            iva = q(implicado)
             supuestos.append("IVA derivado del total")
             hallazgos.append(
                 Hallazgo(

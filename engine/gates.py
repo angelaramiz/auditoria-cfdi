@@ -9,6 +9,7 @@ from decimal import Decimal
 from categorizacion import clasificar
 from complementos import validar_rep
 from conciliacion import conciliar
+from configuracion import Setup
 from dominio import Contexto, Factura, Hallazgo
 from motor_fiscal import calcular
 
@@ -89,8 +90,19 @@ def _preflight(factura: Factura, cuenta: str | None, hay_conceptos: bool = True)
     return out
 
 
-def auditar(factura: Factura, ctx: Contexto, tipo_gasto: str = "servicios") -> Auditoria:
-    """Corre la cadena completa. Determinista, sin IA."""
+def auditar(
+    factura: Factura,
+    ctx: Contexto,
+    tipo_gasto: str = "servicios",
+    setup: Setup | None = None,
+) -> Auditoria:
+    """Corre la cadena completa. Determinista, sin IA.
+
+    ``setup`` se construye una vez al arrancar y trae la política de moneda,
+    tipos de cambio, tipos de gasto y tolerancias. Si se omite, se usa el Setup
+    por omisión.
+    """
+    setup = Setup() if setup is None else setup
     gates: list[Gate] = []
 
     gates.append(_gate("G1", "Integridad", _integridad(factura)))
@@ -99,7 +111,7 @@ def auditar(factura: Factura, ctx: Contexto, tipo_gasto: str = "servicios") -> A
     _, fiscales = calcular(factura)
     gates.append(_gate("G3", "Cuadre aritmético", fiscales))
 
-    conciliacion = conciliar(factura, ctx, tipo_gasto)
+    conciliacion = conciliar(factura, ctx, tipo_gasto, setup)
     for rep in ctx.complementos:
         if any(docto.uuid == factura.uuid for docto in rep.doctos):
             conciliacion += validar_rep(rep, ctx)

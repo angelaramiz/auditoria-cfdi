@@ -10,14 +10,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
 
-CENTAVO = Decimal("0.01")
-
-
-def d(valor) -> Decimal:
-    """Convierte a Decimal pasando por texto, nunca por float."""
-    if isinstance(valor, Decimal):
-        return valor
-    return Decimal(str(valor))
+from dinero import CERO, CENTAVO, d, q
 
 
 @dataclass
@@ -42,17 +35,17 @@ class Concepto:
 
     @property
     def importe(self) -> Decimal:
-        return (self.cantidad * self.valor_unitario - self.descuento).quantize(CENTAVO)
+        return q(self.cantidad * self.valor_unitario - self.descuento)
 
     @property
     def iva(self) -> Decimal:
         if self.iva_exento:
-            return Decimal("0.00")
-        return (self.importe * self.tasa_iva).quantize(CENTAVO)
+            return CERO
+        return q(self.importe * self.tasa_iva)
 
     @property
     def ieps(self) -> Decimal:
-        return (self.importe * self.tasa_ieps).quantize(CENTAVO)
+        return q(self.importe * self.tasa_ieps)
 
 
 @dataclass
@@ -112,6 +105,8 @@ class Cotizacion:
     rfc_proveedor: str
     monto: Decimal
     aprobada: bool = True
+    moneda: str = "MXN"
+    tipo_cambio: Decimal = field(default_factory=lambda: d("1"))
 
 
 @dataclass
@@ -120,6 +115,8 @@ class Pago:
     monto: Decimal
     fecha: date
     referencia: str = ""
+    moneda: str = "MXN"
+    tipo_cambio: Decimal = field(default_factory=lambda: d("1"))
 
 
 @dataclass

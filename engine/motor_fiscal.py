@@ -7,21 +7,14 @@ lenguaje, el producto deja de ser auditable.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import Decimal
 
-from dominio import CENTAVO, Factura, Hallazgo, d
+from dinero import CENTAVO, m, q
+from dominio import Factura, Hallazgo, d
 
 TASAS_VALIDAS = {Decimal("0"), Decimal("0.08"), Decimal("0.16")}
 TOLERANCIA = Decimal("0.01")
 FORMAS_PAGO_VALIDAS = {f"{i:02d}" for i in range(1, 100)}
-
-
-def q(valor: Decimal) -> Decimal:
-    return valor.quantize(CENTAVO, rounding=ROUND_HALF_UP)
-
-
-def m(valor: Decimal) -> str:
-    return f"${valor:,.2f}"
 
 
 @dataclass

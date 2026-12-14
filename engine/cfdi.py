@@ -3,6 +3,7 @@
     python cfdi.py fixtures_cfdi
     python cfdi.py descarga_sat.zip --tenant GHA180912Q34
     python cfdi.py lote/ --auditar
+    python cfdi.py lote/ --auditar --setup setup.json
     python cfdi.py lote/ --json
     python cfdi.py lote/ --ia --auditar
 
@@ -22,6 +23,7 @@ from collections import Counter
 from datetime import date
 
 from cargador import cargar
+from configuracion import Setup, cargar_setup
 from dominio import Cotizacion, Pago, d
 from esquemas import estado as estado_esquemas
 from gates import auditar
@@ -46,6 +48,8 @@ def _aplicar_datos(ctx, datos: dict):
             rfc_proveedor=fila.get("rfc_proveedor", ""),
             monto=d(fila["monto"]),
             aprobada=bool(fila.get("aprobada", True)),
+            moneda=fila.get("moneda", "MXN"),
+            tipo_cambio=d(fila.get("tipo_cambio", "1")),
         )
     for fila in datos.get("pagos", []):
         ctx.pagos.append(
@@ -54,6 +58,8 @@ def _aplicar_datos(ctx, datos: dict):
                 monto=d(fila["monto"]),
                 fecha=date.fromisoformat(fila["fecha"]),
                 referencia=fila.get("referencia", ""),
+                moneda=fila.get("moneda", "MXN"),
+                tipo_cambio=d(fila.get("tipo_cambio", "1")),
             )
         )
     return ctx
@@ -62,7 +68,7 @@ def _aplicar_datos(ctx, datos: dict):
 FUENTES = {"xml": "XML", "pdf": "PDF", "excel": "XLSX", "csv": "CSV"}
 
 
-def _tabla(lote, con_auditoria: bool, contexto) -> dict[str, object]:
+def _tabla(lote, con_auditoria: bool, contexto, setup: Setup | None = None) -> dict[str, object]:
     auditorias = {}
     print(f"{'ARCHIVO':<30}{'FUENTE':<7}{'ESTADO':<12}{'TIPO':<6}{'UUID':<10}{'EMISOR':<24}{'TOTAL':>13}")
     print("-" * 102)
@@ -93,7 +99,7 @@ def _tabla(lote, con_auditoria: bool, contexto) -> dict[str, object]:
 
         if con_auditoria and factura and factura.uuid and not resultado.descartado:
             if resultado.estado in ("ACEPTADO", "OBSERVADO"):
-                auditorias[factura.uuid] = auditar(factura, contexto)
+                auditorias[factura.uuid] = auditar(factura, contexto, setup=setup)
             else:
                 omitidas += 1
 
@@ -222,7 +228,7 @@ def _json(lote, auditorias: dict) -> None:
     print(json.dumps(salida, ensure_ascii=False, indent=2))
 
 
-CON_VALOR = ("--tenant", "--datos", "--guardar")
+CON_VALOR = ("--tenant", "--datos", "--guardar", "--setup")
 
 
 def _argumentos(argv: list[str]) -> tuple[list[str], dict[str, str]]:
@@ -259,6 +265,12 @@ def main(argv: list[str]) -> int:
     if "--datos" in opciones:
         datos = _datos(opciones["--datos"])
 
+    try:
+        setup = cargar_setup(opciones["--setup"]) if "--setup" in opciones else Setup()
+    except (OSError, ValueError) as exc:
+        print(f"SETUP INVALIDO: {exc}")
+        return 2
+
     lote = cargar(
         ruta,
         tenant_rfc=tenant,
@@ -271,7 +283,7 @@ def main(argv: list[str]) -> int:
     auditorias = {}
     if "--json" in argv:
         auditorias = {
-            r.factura.uuid: auditar(r.factura, contexto)
+            r.factura.uuid: auditar(r.factura, contexto, setup=setup)
             for r in lote.resultados
             if r.factura and r.factura.uuid and not r.descartado
             and r.estado in ("ACEPTADO", "OBSERVADO")
@@ -281,7 +293,7 @@ def main(argv: list[str]) -> int:
 
     print(f"LOTE  {lote.origen}")
     print()
-    auditorias = _tabla(lote, "--auditar" in argv, contexto)
+    auditorias = _tabla(lote, "--auditar" in argv, contexto, setup)
     _hallazgos(lote)
     if auditorias:
         _auditoria(lote, auditorias)

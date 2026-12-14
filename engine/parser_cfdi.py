@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal, InvalidOperation
 
+from dinero import q
 from dominio import (
     ComplementoPago,
     Concepto,
@@ -202,11 +203,38 @@ def _complementos_de_pago(root, ns: str, uuid_rep: str, lector: _Lector,
         moneda = _texto(primero, "MonedaP") or "MXN"
         tipo_cambio = _num(_texto(primero, "TipoCambioP"), "1") or d("1")
 
+        # El modelo consolida los pagos de un REP en un solo complemento. Eso
+        # es exacto solo si todos los nodos Pago comparten moneda y tipo de
+        # cambio; si no, se bloquea en lugar de sumar peras con manzanas.
+        combinaciones = {
+            ((_texto(pago, "MonedaP") or "MXN").upper(),
+             _num(_texto(pago, "TipoCambioP"), "1") or d("1"))
+            for pago in nodos_pago
+        }
+        if len(combinaciones) > 1:
+            lector.aviso(
+                "XML_REP_MULTIPAGO_MIXTO",
+                "El complemento trae varios pagos con distinta moneda o tipo de cambio; no se pueden consolidar con exactitud.",
+                "un solo pago o pagos con la misma moneda y tipo de cambio",
+                ", ".join(f"{m} {tc}" for m, tc in sorted(combinaciones)),
+                "proveedor",
+                "revisar el XML original y emitir un REP por pago",
+                "BLOQUEO",
+            )
+
         totales = _hijo(nodo, ns_pago, "Totales")
         if totales is not None and _texto(totales, "MontoTotalPagos"):
             monto = _num(_texto(totales, "MontoTotalPagos"))
         else:
-            monto = sum((_num(_texto(pago, "Monto")) for pago in nodos_pago), d("0"))
+            # MontoTotalPagos es en pesos. Si falta el nodo Totales, se suma el
+            # Monto de cada Pago convirtiéndolo a MXN (MonedaP puede ser divisa).
+            monto = d("0")
+            for pago in nodos_pago:
+                moneda_pago = (_texto(pago, "MonedaP") or "MXN").upper()
+                tc_pago = _num(_texto(pago, "TipoCambioP"), "1") or d("1")
+                importe = _num(_texto(pago, "Monto"))
+                monto += importe if moneda_pago == "MXN" or tc_pago <= 0 else importe * tc_pago
+            monto = q(monto)
 
         doctos: list[DoctoRelacionado] = []
         for pago in nodos_pago:
@@ -552,8 +580,8 @@ def parsear(
                 "revisar antes de contabilizar",
             )
 
-        esperado = (cantidad * valor_unitario).quantize(d("0.01"))
-        alternativa = (esperado - descuento).quantize(d("0.01"))
+        esperado = q(cantidad * valor_unitario)
+        alternativa = q(esperado - descuento)
         if importe_declarado and abs(importe_declarado - esperado) > TOLERANCIA \
                 and abs(importe_declarado - alternativa) > TOLERANCIA:
             lector.aviso(

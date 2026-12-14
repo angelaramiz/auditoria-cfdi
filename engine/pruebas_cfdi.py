@@ -169,6 +169,20 @@ def test_complemento_de_pago() -> None:
     revisar(factura.forma_pago == "99", "sin FormaPago, PPD equivale a por definir")
 
 
+def test_rep_multipago_moneda_mixta() -> None:
+    print("REP con dos pagos en monedas distintas")
+    texto = leer("08_rep_pago.xml").decode("utf-8")
+    inicio = texto.index("<pago20:Pago ")
+    fin = texto.index("</pago20:Pago>") + len("</pago20:Pago>")
+    primero = texto[inicio:fin]
+    segundo = primero.replace('MonedaP="MXN"', 'MonedaP="USD"').replace('TipoCambioP="1"', 'TipoCambioP="18.50"')
+    mixto = (texto[:fin] + "\n      " + segundo + texto[fin:]).encode("utf-8")
+    r = parsear(mixto, "rep_mixto.xml")
+    codigos = [h.codigo for h in r.hallazgos]
+    revisar("XML_REP_MULTIPAGO_MIXTO" in codigos, "varios pagos con distinta moneda o tipo de cambio bloquean")
+    revisar(r.estado == "BLOQUEADO", "el REP con pagos mixtos queda bloqueado, no se consolida a ciegas")
+
+
 def test_rep_saldo_mal() -> None:
     print("Lote con complemento mal calculado")
     ctx = cargar(FIXTURES, tenant_rfc=TENANT).contexto()
@@ -336,6 +350,7 @@ if __name__ == "__main__":
     test_nota_credito()
     test_sin_timbre()
     test_complemento_de_pago()
+    test_rep_multipago_moneda_mixta()
     test_rep_saldo_mal()
     test_receptor_ajeno()
     test_archivo_peligroso()

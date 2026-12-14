@@ -7,8 +7,8 @@ también el contrato para un agente real (function calling).
 
 from __future__ import annotations
 
-from decimal import Decimal
-
+from configuracion import Setup
+from dinero import CERO, sumar
 from dominio import Contexto, Factura, Hallazgo
 from gates import Auditoria, auditar
 from motor_fiscal import m
@@ -24,6 +24,20 @@ EXPLICACIONES = {
     "REP_FALTANTE": "Factura a crédito con pago registrado y sin complemento. Sin ese documento el gasto no se puede deducir.",
     "CONC_SIN_OC": "No existe cotización u orden de compra. Alguien compró sin autorización o falta subir el documento.",
     "CONC_DIFERENCIA_OC": "Lo facturado no coincide con lo cotizado. Hay que decidir si se autoriza la diferencia o se pide corrección.",
+    "CONC_TOLERANCIA": "La diferencia contra la orden de compra cabe en la tolerancia configurada, pero requiere revisión antes de contabilizar.",
+    "CONC_SOBREPAGO": "Los pagos registrados suman más que el total de la factura. Suele ser un pago duplicado o mal aplicado.",
+    "CONC_PUE_SIN_PAGO": "La factura es PUE y no tiene pago registrado en el periodo.",
+    "CONC_PUE_PAGO_PARCIAL": "La factura es PUE pero el pago registrado es menor al total.",
+    "CONC_PAGO_NO_COINCIDE": "Lo que tesorería registró como pagado no coincide con lo que declaran los complementos de pago.",
+    "CONC_MONEDA_INVALIDA": "La moneda o el tipo de cambio no permiten una conversión exacta con la configuración actual.",
+    "CONC_TIPO_CAMBIO_DISTINTO": "El documento declara un tipo de cambio distinto al configurado en Setup.",
+    "CONC_TIPO_GASTO_NO_CONFIGURADO": "El tipo de gasto no tiene tolerancia configurada en Setup.",
+    "REP_CADENA_SALDOS": "El saldo anterior de una parcialidad no coincide con el saldo insoluto de la parcialidad previa.",
+    "REP_PARCIALIDAD": "Las parcialidades del complemento de pago están duplicadas o fuera de secuencia.",
+    "REP_MONTO_TOTAL": "El monto total del complemento de pago no coincide con la suma de sus pagos convertidos a pesos.",
+    "REP_MONEDA_DR": "La moneda del documento relacionado en el REP no coincide con la moneda de la factura.",
+    "REP_EQUIVALENCIA": "El complemento de pago trae una equivalencia distinta de 1 entre monedas iguales.",
+    "REP_TIPO_CAMBIO": "El tipo de cambio del complemento de pago no es válido.",
     "VIG_ESTATUS": "La factura está cancelada en el SAT. No se puede contabilizar ni deducir.",
     "CAT_SIN_REGLA": "Nadie ha definido a qué cuenta va este tipo de gasto. Requiere criterio humano la primera vez.",
 }
@@ -32,9 +46,15 @@ EXPLICACIONES = {
 class Herramientas:
     """Caja de herramientas determinista. La IA solo puede llamar esto."""
 
-    def __init__(self, ctx: Contexto, auditorias: dict[str, Auditoria] | None = None):
+    def __init__(
+        self,
+        ctx: Contexto,
+        auditorias: dict[str, Auditoria] | None = None,
+        setup: Setup | None = None,
+    ):
         self.ctx = ctx
         self.auditorias = auditorias or {}
+        self.setup = Setup() if setup is None else setup
 
     # --- utilidades -------------------------------------------------
     def _factura(self, uuid: str) -> Factura:
@@ -47,7 +67,7 @@ class Herramientas:
 
     def _auditoria(self, factura: Factura) -> Auditoria:
         if factura.uuid not in self.auditorias:
-            self.auditorias[factura.uuid] = auditar(factura, self.ctx)
+            self.auditorias[factura.uuid] = auditar(factura, self.ctx, setup=self.setup)
         return self.auditorias[factura.uuid]
 
     # --- herramientas -----------------------------------------------
@@ -106,19 +126,19 @@ class Herramientas:
 
     def saldo_factura(self, uuid: str) -> dict:
         f = self._factura(uuid)
-        pagado = Decimal("0")
-        saldo = None
-        parcialidades = 0
-
-        for rep in self.ctx.complementos:
-            for docto in rep.doctos:
-                if docto.uuid == f.uuid:
-                    pagado += docto.imp_pagado
-                    saldo = docto.saldo_insoluto
-                    parcialidades = max(parcialidades, docto.num_parcialidad)
-
         if f.metodo_pago == "PUE":
             return {"uuid": f.uuid, "metodo": "PUE", "nota": "Pago de contado, no lleva complemento."}
+
+        doctos = [
+            docto
+            for rep in self.ctx.complementos
+            for docto in rep.doctos
+            if docto.uuid == f.uuid
+        ]
+        doctos.sort(key=lambda docto: docto.num_parcialidad)
+        pagado = sumar(*(docto.imp_pagado for docto in doctos)) if doctos else CERO
+        saldo = doctos[-1].saldo_insoluto if doctos else None
+        parcialidades = max((docto.num_parcialidad for docto in doctos), default=0)
 
         return {
             "uuid": f.uuid,

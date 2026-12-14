@@ -260,14 +260,17 @@ docs/
   ingesta-documentos.md         PDF, Excel y CSV: qué se lee y qué se rechaza
   lector-ia.md                  Facturas escaneadas: modelo de visión y sus puertas
   simulador.md                  Facturas de prueba con defectos conocidos y avisos
+  conciliacion.md               Fórmulas exactas, Setup y límites de la conciliación
 db/
   aplicar.py                    Aplica migraciones pendientes, una sola vez
   migraciones/                  Esquema, RLS, empresas, rol de aplicación, importaciones
 engine/
   dominio.py                    Modelo de datos. Decimal, nunca float
+  dinero.py                     Aritmética exacta: centavos enteros, half-up, fracciones
+  configuracion.py              Setup inmutable: moneda base, tipos de cambio, tolerancias
   motor_fiscal.py               Recálculo de subtotal, IVA, IEPS y total
-  complementos.py               Validación de REP
-  conciliacion.py               Cruce de tres vías
+  complementos.py               Validación de REP y cadena de saldos entre parcialidades
+  conciliacion.py               Cruce de tres vías con fórmulas exactas y evidencia numérica
   categorizacion.py             Reglas contables
   gates.py                      Las 6 puertas encadenadas
   parser_cfdi.py                XML del SAT a dominio, con hallazgos
@@ -287,6 +290,7 @@ engine/
   servidor.py                   API HTTP, solo librería estándar
   main.py                       Demo por consola
   pruebas.py                    Pruebas del motor
+  pruebas_conciliacion.py       Pruebas de conciliación exacta, Setup y casos aleatorios
   pruebas_cfdi.py               Pruebas del parser
   pruebas_documentos.py         Pruebas de Excel, CSV y PDF
   pruebas_ingesta.py            Pruebas de parser más base de datos

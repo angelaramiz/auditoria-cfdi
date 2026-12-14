@@ -1,0 +1,13 @@
+{
+  "moneda_base": "MXN",
+  "fuente_tipos_cambio": "documento",
+  "tipos_cambio": {
+    "USD": "18.50",
+    "EUR": "20.00"
+  },
+  "tolerancias": {
+    "servicios": { "puntos_base": 0, "centavos_fijos": "0.00" },
+    "materiales": { "puntos_base": 200 },
+    "flete": { "puntos_base": 300 }
+  }
+}

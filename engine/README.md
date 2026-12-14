@@ -9,8 +9,10 @@ Prototipo ejecutable del flujo descrito en el plan. No es una maqueta de pantall
 Sin dependencias, Python 3.10 o superior.
 
 ```bash
-python main.py      # auditoría del lote y demo del agente
-python pruebas.py   # pruebas de las reglas fiscales
+python main.py                    # auditoría del lote y demo del agente
+python pruebas.py                 # pruebas de las reglas fiscales
+python pruebas_conciliacion.py    # conciliación exacta, Setup y casos aleatorios
+python cfdi.py lote/ --auditar --setup setup.json
 ```
 
 ## Qué demuestra
@@ -28,9 +30,11 @@ python pruebas.py   # pruebas de las reglas fiscales
 
 ```
 dominio.py         Modelo de datos. Todo Decimal, nada de float.
+dinero.py          Centavos enteros, ROUND_HALF_UP, fracciones exactas.
+configuracion.py   Setup inmutable: moneda base, tipos de cambio, tolerancias.
 motor_fiscal.py    Recálculo de subtotal, IVA, IEPS, retenciones y total.
-complementos.py    Validación de REP: padre, saldo, parcialidad, sobrepago.
-conciliacion.py    Cruce de tres vías con tolerancias por tipo de gasto.
+complementos.py    Validación de REP y cadena de saldos entre parcialidades.
+conciliacion.py    Cruce de tres vías con fórmulas exactas y evidencia numérica.
 categorizacion.py  Reglas primero. Sin regla, va al fiscalista.
 gates.py           Las 6 puertas encadenadas. Sin pasar, no avanza.
 tabular.py         Lector de .xlsx y CSV, sin dependencias.
@@ -42,6 +46,7 @@ agente.py          Bucle pregunta, herramienta, respuesta.
 datos_demo.py      Seis facturas de ejemplo.
 main.py            Demo completa.
 pruebas.py         Pruebas de las reglas fiscales.
+pruebas_conciliacion.py  Conciliación exacta, Setup y propiedades aleatorias.
 ```
 
 ## Dónde entra la IA (y dónde no)
