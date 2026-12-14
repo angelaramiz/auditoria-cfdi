@@ -1,0 +1,144 @@
+"""Modelo de dominio del motor de auditoría de CFDI.
+
+Regla del proyecto: aquí no hay IA. Solo datos y aritmética exacta.
+Todo importe es Decimal, nunca float.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import date
+from decimal import Decimal
+
+CENTAVO = Decimal("0.01")
+
+
+def d(valor) -> Decimal:
+    """Convierte a Decimal pasando por texto, nunca por float."""
+    if isinstance(valor, Decimal):
+        return valor
+    return Decimal(str(valor))
+
+
+@dataclass
+class Impuesto:
+    tipo: str            # IVA, IEPS, ISR
+    naturaleza: str      # traslado, retencion
+    tasa: Decimal
+    base: Decimal
+    importe: Decimal
+
+
+@dataclass
+class Concepto:
+    clave_prod_serv: str
+    descripcion: str
+    cantidad: Decimal
+    valor_unitario: Decimal
+    descuento: Decimal = field(default_factory=lambda: d("0"))
+    tasa_iva: Decimal = field(default_factory=lambda: d("0.16"))
+    iva_exento: bool = False
+    tasa_ieps: Decimal = field(default_factory=lambda: d("0"))
+
+    @property
+    def importe(self) -> Decimal:
+        return (self.cantidad * self.valor_unitario - self.descuento).quantize(CENTAVO)
+
+    @property
+    def iva(self) -> Decimal:
+        if self.iva_exento:
+            return Decimal("0.00")
+        return (self.importe * self.tasa_iva).quantize(CENTAVO)
+
+    @property
+    def ieps(self) -> Decimal:
+        return (self.importe * self.tasa_ieps).quantize(CENTAVO)
+
+
+@dataclass
+class Factura:
+    uuid: str
+    rfc_emisor: str
+    nombre_emisor: str
+    rfc_receptor: str
+    fecha: date
+    sub_total: Decimal
+    descuento: Decimal
+    total: Decimal
+    iva_trasladado: Decimal
+    iva_retenido: Decimal = field(default_factory=lambda: d("0"))
+    isr_retenido: Decimal = field(default_factory=lambda: d("0"))
+    ieps: Decimal = field(default_factory=lambda: d("0"))
+    moneda: str = "MXN"
+    tipo_cambio: Decimal = field(default_factory=lambda: d("1"))
+    metodo_pago: str = "PUE"
+    forma_pago: str = "03"
+    tipo: str = "I"
+    estatus_sat: str = "vigente"
+    uuid_relacionado: str | None = None
+    conceptos: list[Concepto] = field(default_factory=list)
+
+
+@dataclass
+class DoctoRelacionado:
+    uuid: str
+    moneda_dr: str
+    equivalencia_dr: Decimal
+    num_parcialidad: int
+    imp_pagado: Decimal
+    saldo_anterior: Decimal
+    saldo_insoluto: Decimal
+
+
+@dataclass
+class ComplementoPago:
+    uuid: str
+    rfc_emisor: str
+    rfc_receptor: str
+    fecha_pago: date
+    forma_pago: str
+    moneda: str
+    tipo_cambio: Decimal
+    monto_total_pagos: Decimal
+    doctos: list[DoctoRelacionado] = field(default_factory=list)
+
+
+@dataclass
+class Cotizacion:
+    folio: str
+    rfc_proveedor: str
+    monto: Decimal
+    aprobada: bool = True
+
+
+@dataclass
+class Pago:
+    uuid_factura: str
+    monto: Decimal
+    fecha: date
+    referencia: str = ""
+
+
+@dataclass
+class Hallazgo:
+    codigo: str
+    gravedad: str        # BLOQUEO, ALERTA, INFO
+    mensaje: str
+    esperado: str = "-"
+    encontrado: str = "-"
+    causante: str = "proveedor"   # proveedor, interno, fiscalista, sistema
+    accion: str = ""
+
+    def linea(self) -> str:
+        return f"[{self.gravedad}] {self.codigo}: {self.mensaje} (esperado {self.esperado}, encontrado {self.encontrado})"
+
+
+@dataclass
+class Contexto:
+    """Todo lo que la factura necesita para auditarse, ya reunido."""
+    facturas_por_uuid: dict[str, Factura] = field(default_factory=dict)
+    complementos: list[ComplementoPago] = field(default_factory=list)
+    cotizaciones: dict[str, Cotizacion] = field(default_factory=dict)
+    pagos: list[Pago] = field(default_factory=list)
+    pagos_previos: dict[str, int] = field(default_factory=dict)
+    catalogo_cuentas: dict[str, str] = field(default_factory=dict)

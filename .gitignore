@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Entornos y secretos
+.env
+.env.*
+*.pem
+*.key
+*.cer
+*.pfx
+secrets/
+vault/
+!docs/**/*.md
+
+# Datos de clientes
+data/
+facturas/
+xml/
+*.sqlite
+*.db
+
+# Editores y sistema
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Artefactos
+dist/
+build/
+*.zip
