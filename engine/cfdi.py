@@ -4,9 +4,14 @@
     python cfdi.py descarga_sat.zip --tenant GHA180912Q34
     python cfdi.py lote/ --auditar
     python cfdi.py lote/ --json
+    python cfdi.py lote/ --ia --auditar
 
 Sin `--auditar` solo se lee y se valida el XML. Con `--auditar` se corre la
 cadena de seis puertas sobre lo que sí se pudo leer.
+
+`--ia` permite leer con un modelo de visión las facturas que ningún parser
+puede leer: PDF escaneado y fotos. Está apagado por omisión porque manda el
+documento a un proveedor externo; el XML y el PDF con texto nunca salen.
 """
 
 from __future__ import annotations
@@ -259,6 +264,7 @@ def main(argv: list[str]) -> int:
         tenant_rfc=tenant,
         estatus_por_uuid=datos.get("estatus"),
         validar_esquema="--sin-xsd" not in argv,
+        usar_ia="--ia" in argv,
     )
     contexto = _aplicar_datos(lote.contexto(), datos)
 

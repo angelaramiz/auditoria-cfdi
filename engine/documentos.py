@@ -37,7 +37,12 @@ ESTATUS_TEXTO = {
     "no encontrada": "no encontrada",
     "no encontrado": "no encontrada",
 }
-FUENTE_LEGIBLE = {"excel": "una hoja de cálculo", "csv": "un CSV", "pdf": "un PDF"}
+FUENTE_LEGIBLE = {
+    "excel": "una hoja de cálculo",
+    "csv": "un CSV",
+    "pdf": "un PDF",
+    "ocr": "una lectura por OCR (modelo de visión)",
+}
 
 
 def _decimal(campos: dict[str, str], clave: str) -> Decimal | None:
@@ -396,3 +401,32 @@ def leer(nombre: str, contenido: bytes, clase: str, tenant_rfc: str | None = Non
             "El documento no se pudo interpretar.", f"{type(error).__name__}: {error}",
             "revisar el archivo o convertirlo a XML", clase,
         )]
+
+
+# --- piezas reutilizables por otros lectores (OCR) -----------------------
+def armar(
+    nombre: str,
+    campos: dict[str, str],
+    sha: str,
+    procedencia: str,
+    tenant_rfc: str | None = None,
+) -> ResultadoCFDI:
+    """Arma una factura desde campos sueltos.
+
+    Público para que un lector externo, como el de visión, produzca el mismo
+    resultado que el camino de PDF: mismas validaciones y mismos hallazgos.
+    """
+    return _armar(nombre, campos, sha, procedencia, tenant_rfc)
+
+
+def rechazo(
+    nombre: str,
+    sha: str,
+    codigo: str,
+    mensaje: str,
+    encontrado: str,
+    accion: str,
+    origen: str = "xml",
+) -> ResultadoCFDI:
+    """Documento que no se pudo leer, con el motivo a la vista."""
+    return _rechazo(nombre, sha, codigo, mensaje, encontrado, accion, origen)

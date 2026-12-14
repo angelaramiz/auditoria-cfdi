@@ -13,8 +13,8 @@ import zipfile
 from dataclasses import dataclass, field
 from decimal import Decimal
 
-from documentos import leer as leer_documento
 from dominio import Contexto, Hallazgo
+from lector import leer as leer_documento
 from parser_cfdi import MAXIMO_XML, ResultadoCFDI, parsear
 
 MAXIMO_ARCHIVOS = 5000
@@ -24,6 +24,7 @@ MAXIMO_DOCUMENTO = 60 * 1024 * 1024  # 60 MB por PDF u hoja de cálculo
 EXT_XML = {".xml"}
 EXT_PDF = {".pdf"}
 EXT_HOJA = {".xlsx", ".xlsm", ".csv", ".tsv"}
+EXT_IMAGEN = {".jpg", ".jpeg", ".png", ".webp"}
 EXT_NO_SOPORTADA = {".xls"}
 EXT_AUXILIAR = {".json", ".md", ".yml", ".yaml", ".ini", ".log", ".toml"}
 
@@ -80,6 +81,9 @@ def _clase(nombre: str, datos: bytes) -> str:
     if datos[:5] == b"%PDF-":
         return "pdf"
 
+    if _es_imagen(datos):
+        return "imagen"
+
     if datos[:2] == b"PK":
         try:
             with zipfile.ZipFile(io.BytesIO(datos)) as paquete:
@@ -97,6 +101,15 @@ def _clase(nombre: str, datos: bytes) -> str:
     return "desconocido"
 
 
+def _es_imagen(datos: bytes) -> bool:
+    """Una foto de factura llega como JPG, PNG o WEBP, y se lee con modelo."""
+    if datos[:3] == b"\xff\xd8\xff":
+        return True
+    if datos[:8] == b"\x89PNG\r\n\x1a\n":
+        return True
+    return datos[:4] == b"RIFF" and datos[8:12] == b"WEBP"
+
+
 def _parece_documento(cabecera: bytes) -> bool:
     """Mira los primeros bytes para no descartar un archivo con nombre engañoso."""
     inicio = cabecera.lstrip(b"\xef\xbb\xbf \r\n\t")
@@ -106,6 +119,7 @@ def _parece_documento(cabecera: bytes) -> bool:
         or inicio.startswith(b"<?xml")
         or b"<cfdi:Comprobante" in inicio
         or b"<Comprobante" in inicio
+        or _es_imagen(cabecera)
     )
 
 
@@ -125,10 +139,10 @@ def _entradas(ruta: str, omitidos: list[str]):
                 if extension in EXT_NO_SOPORTADA:
                     omitidos.append(f"{relativa}: Excel 97-2003 no soportado, guardar como .xlsx")
                     continue
-                if extension not in EXT_XML | EXT_PDF | EXT_HOJA:
+                if extension not in EXT_XML | EXT_PDF | EXT_HOJA | EXT_IMAGEN:
                     with open(completa, "rb") as manejador:
                         if not _parece_documento(manejador.read(512)):
-                            omitidos.append(f"{relativa}: no es XML, PDF ni hoja de cálculo")
+                            omitidos.append(f"{relativa}: no es XML, PDF, hoja de cálculo ni imagen")
                             continue
 
                 limite = MAXIMO_XML if extension in EXT_XML else MAXIMO_DOCUMENTO
@@ -164,10 +178,10 @@ def _entradas(ruta: str, omitidos: list[str]):
                 if extension in EXT_NO_SOPORTADA:
                     omitidos.append(f"{nombre}: Excel 97-2003 no soportado, guardar como .xlsx")
                     continue
-                if extension not in EXT_XML | EXT_PDF | EXT_HOJA:
+                if extension not in EXT_XML | EXT_PDF | EXT_HOJA | EXT_IMAGEN:
                     with paquete.open(info) as manejador:
                         if not _parece_documento(manejador.read(512)):
-                            omitidos.append(f"{nombre}: no es XML, PDF ni hoja de cálculo")
+                            omitidos.append(f"{nombre}: no es XML, PDF, hoja de cálculo ni imagen")
                             continue
                 limite = MAXIMO_XML if extension in EXT_XML else MAXIMO_DOCUMENTO
                 if info.file_size > limite:
@@ -309,7 +323,7 @@ def _depurar(resultados: list[ResultadoCFDI]) -> None:
                 )
             continue
 
-        prioridad = {"pdf": 0, "excel": 1, "csv": 2}
+        prioridad = {"pdf": 0, "excel": 1, "csv": 2, "ocr": 3}
         grupo.sort(key=lambda r: (prioridad.get(r.meta.origen, 9), r.nombre))
         vigente = grupo[0]
         for otro in grupo[1:]:
@@ -339,7 +353,15 @@ def cargar(
     tenant_rfc: str | None = None,
     estatus_por_uuid: dict[str, str] | None = None,
     validar_esquema: bool = True,
+    usar_ia: bool = False,
 ) -> Lote:
+    """Carga un lote.
+
+    `usar_ia` está apagado por omisión a propósito: mandar una factura a un
+    proveedor externo es una decisión del usuario, no un efecto de cargar una
+    carpeta. Con la bandera encendida, sólo los PDF escaneados y las imágenes
+    llegan al modelo; el XML y el PDF con texto nunca.
+    """
     lote = Lote(origen=ruta)
     for nombre, contenido in _entradas(ruta, lote.omitidos):
         clase = _clase(nombre, contenido)
@@ -353,8 +375,10 @@ def cargar(
                     validar_esquema=validar_esquema,
                 )
             )
-        elif clase in ("pdf", "excel", "csv"):
-            lote.resultados.extend(leer_documento(nombre, contenido, clase, tenant_rfc))
+        elif clase in ("pdf", "excel", "csv", "imagen"):
+            lote.resultados.extend(
+                leer_documento(nombre, contenido, clase, tenant_rfc, permitir_ia=usar_ia)
+            )
         else:
             lote.omitidos.append(f"{nombre}: formato no reconocido")
             continue

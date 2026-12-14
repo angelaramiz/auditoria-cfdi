@@ -91,6 +91,36 @@ Tres reglas que no se negocian:
 
 El detalle, los alias de columnas y los límites están en [docs/ingesta-documentos.md](docs/ingesta-documentos.md).
 
+## Facturas escaneadas (modelo de visión)
+
+Un PDF sin capa de texto o una foto no se pueden parsear. Con `--ia` se leen
+con un modelo de visión del catálogo de OpenCode Go: el PDF completo con
+`gpt-6-luna` y la imagen con `hy4-flash`.
+
+```bash
+$env:OPENCODE_API_KEY = "..."          # o guarda la llave en la bóveda
+python engine/cfdi.py lote/ --ia --tenant GHA180912Q34
+```
+
+| Documento | Quién lo lee | Costo por página |
+|---|---|---|
+| XML | Parser, con timbre | $0 |
+| PDF con XML adjunto | Parser, con timbre | $0 |
+| PDF con capa de texto | Extractor determinista | $0 |
+| PDF escaneado | `gpt-6-luna` | ~$0.0003 |
+| Foto o imagen | `hy4-flash` | ~$0.0002 |
+
+- **La IA es la última opción, no la primera.** Sale apagada por omisión: mandar
+  una factura a un proveedor externo es decisión de quien la usa.
+- **Nunca se manda lo que ya se puede leer.** Si hay XML o texto, el modelo no
+  se despierta. Hay una prueba que falla si eso pasa.
+- **La aritmética manda sobre el modelo.** Si subtotal e impuestos no dan el
+  total, hay bloqueo aunque el modelo se vea seguro.
+- **El OCR sirve para encontrar el XML.** El UUID leído permite buscarlo en el
+  PAC; cuando llega el XML, la lectura queda descartada como copia.
+
+El detalle está en [docs/lector-ia.md](docs/lector-ia.md).
+
 ## Base de datos
 
 PostgreSQL 17 en contenedor, con aislamiento por empresa a nivel de motor, no de aplicación.
@@ -205,6 +235,7 @@ docs/
   harness-fiscal.md             Contrato del agente, política de error y evals
   parser-cfdi.md                Decisiones del parser y lo que todavía no cubre
   ingesta-documentos.md         PDF, Excel y CSV: qué se lee y qué se rechaza
+  lector-ia.md                  Facturas escaneadas: modelo de visión y sus puertas
 db/
   aplicar.py                    Aplica migraciones pendientes, una sola vez
   migraciones/                  Esquema, RLS, empresas, rol de aplicación, importaciones
