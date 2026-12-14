@@ -38,6 +38,9 @@ class Totales:
 
 def calcular(factura: Factura) -> tuple[Totales, list[Hallazgo]]:
     """Recalcula todo desde los conceptos. No confía en el total declarado."""
+    if not factura.conceptos and factura.procedencia != "xml":
+        return _desde_cabecera(factura)
+
     hallazgos: list[Hallazgo] = []
 
     subtotal = Decimal("0")
@@ -117,6 +120,76 @@ def calcular(factura: Factura) -> tuple[Totales, list[Hallazgo]]:
     return calculado, hallazgos
 
 
+def _desde_cabecera(factura: Factura) -> tuple[Totales, list[Hallazgo]]:
+    """Cuadre de cabecera para documentos sin conceptos (PDF, Excel, CSV).
+
+    No inventa líneas. Comprueba que subtotal menos descuento más impuestos dé
+    el total, y que el IVA implícito sea una tasa legal. Es menos de lo que se
+    hace con un XML, y se dice tal cual: por eso queda una alerta.
+    """
+    hallazgos: list[Hallazgo] = []
+    subtotal = q(factura.sub_total)
+    descuento = q(factura.descuento)
+    iva = q(factura.iva_trasladado)
+    ieps = q(factura.ieps)
+    base = subtotal - descuento
+    total = base + iva + ieps - q(factura.iva_retenido) - q(factura.isr_retenido)
+
+    calculado = Totales(
+        subtotal=subtotal,
+        descuento=descuento,
+        base_gravada=q(base),
+        iva_trasladado=iva,
+        ieps=ieps,
+        iva_retenido=q(factura.iva_retenido),
+        isr_retenido=q(factura.isr_retenido),
+        total=q(total),
+    )
+
+    if subtotal <= 0:
+        hallazgos.append(
+            Hallazgo(
+                "FISCAL_SIN_SUBTOTAL", "BLOQUEO",
+                "El documento no trae subtotal: no hay contra qué verificar el total.",
+                "subtotal mayor que 0", m(subtotal), "proveedor",
+                "pedir el XML o una copia legible",
+            )
+        )
+    else:
+        if abs(q(total) - q(factura.total)) > TOLERANCIA:
+            hallazgos.append(
+                Hallazgo(
+                    "FISCAL_TOTAL", "BLOQUEO",
+                    "El total no cuadra con subtotal más impuestos menos retenciones.",
+                    m(total), m(factura.total), "proveedor",
+                    "solicitar sustitución o corregir la captura",
+                )
+            )
+        if iva != 0 and base > 0:
+            tasa = iva / base
+            if all(abs(tasa - valida) > Decimal("0.005") for valida in TASAS_VALIDAS):
+                hallazgos.append(
+                    Hallazgo(
+                        "FISCAL_IVA_TASA", "BLOQUEO",
+                        "El IVA no corresponde a 16%, 8%, 0% ni exento sobre el subtotal.",
+                        "16%, 8% o 0%", f"{tasa:.2%}", "proveedor",
+                        "revisar el desglose de impuestos en el XML",
+                    )
+                )
+
+    hallazgos.append(
+        Hallazgo(
+            "FISCAL_SIN_DESGLOSE", "ALERTA",
+            "Sin conceptos: solo se verificó la cabecera (subtotal, IVA y total).",
+            "detalle por concepto", "sin desglose", "proveedor",
+            "pedir el XML para auditar conceptos e impuestos",
+        )
+    )
+
+    hallazgos.extend(_coherencia(factura))
+    return calculado, hallazgos
+
+
 def _coherencia(factura: Factura) -> list[Hallazgo]:
     """Reglas de negocio que no son aritmética pura."""
     out: list[Hallazgo] = []
@@ -133,7 +206,7 @@ def _coherencia(factura: Factura) -> list[Hallazgo]:
             )
         )
 
-    if factura.forma_pago == "99" and factura.metodo_pago != "PPD":
+    if factura.forma_pago == "99" and factura.metodo_pago != "PPD" and factura.procedencia == "xml":
         out.append(
             Hallazgo(
                 "FISCAL_FORMA_PAGO_99",

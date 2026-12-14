@@ -78,6 +78,8 @@ class Factura:
     uuid_relacionado: str | None = None
     conceptos: list[Concepto] = field(default_factory=list)
     hash_xml: str = ""
+    procedencia: str = "xml"     # xml, excel, csv, pdf: de dónde salieron los datos
+    confianza: str = "alta"      # alta, media, baja: qué tanto se pudo verificar
 
 
 @dataclass

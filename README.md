@@ -21,6 +21,7 @@ Prototipo funcional del núcleo. Corre y pasa sus pruebas, todavía con datos de
 | Esquema PostgreSQL con RLS por empresa | Hecho, aislamiento verificado |
 | Repositorio de datos | Hecho: facturas, conceptos, complementos e importaciones |
 | Parser CFDI real | Hecho: 4.0 con XSD oficial, 3.3 en lectura |
+| Entrada de PDF, Excel y CSV | Hecho: cabecera sin timbre, el XML manda |
 | Conector SAT / PAC | Pendiente |
 | Bóveda de secretos | Pendiente |
 | Aprobación y envío de requerimientos | Pendiente |
@@ -57,14 +58,38 @@ python engine/cfdi.py engine/fixtures_cfdi --tenant GHA180912Q34 --guardar <uuid
 Salida de ejemplo:
 
 ```
-ARCHIVO                           ESTADO      TIPO  UUID      EMISOR                            TOTAL
-01_pue_correcta.xml               ACEPTADO    I     11111111  NUBE DIGITAL SA DE CV         $1,160.00
-02_iva_tasa_invalida.xml          ACEPTADO    I     22222222  NUBE DIGITAL SA DE CV         $1,150.00
-05_usd_sin_tipo_cambio.xml        BLOQUEADO   I     55555555  CLOUD SERVICES LLC            $1,160.00
-11_entidad_externa.xml            RECHAZADO   -     -         (sin emisor legible)                  -
+ARCHIVO                       FUENTE ESTADO      TIPO  UUID      EMISOR                    TOTAL
+01_pue_correcta.xml           XML    ACEPTADO    I     11111111  NUBE DIGITAL SA DE CV  $1,160.00
+02_iva_tasa_invalida.xml      XML    ACEPTADO    I     22222222  NUBE DIGITAL SA DE CV  $1,150.00
+05_usd_sin_tipo_cambio.xml    XML    BLOQUEADO   I     55555555  CLOUD SERVICES LLC     $1,160.00
+11_entidad_externa.xml        XML    RECHAZADO   -     -         (sin emisor legible)           -
 ```
 
 El detalle de cada decisión, y lo que el parser todavía no cubre, está en [docs/parser-cfdi.md](docs/parser-cfdi.md).
+
+## Excel, PDF y CSV
+
+No siempre hay XML a mano. El mismo comando acepta una hoja de cálculo, un PDF
+impreso o un CSV, y dice con claridad qué pudo verificar y qué no.
+
+```bash
+python engine/cfdi.py ejemplos --tenant GHA180912Q34 --auditar --datos ejemplos/datos.json
+```
+
+| Entra | Se obtiene |
+|---|---|
+| XML | Todo: timbre, conceptos, impuestos, complementos |
+| PDF con XML adjunto | Todo, se audita el XML |
+| PDF de texto | Cabecera: UUID, RFC, fecha, subtotal, IVA, total |
+| XLSX o CSV | Una factura por fila, con columnas reconocidas por alias |
+
+Tres reglas que no se negocian:
+
+- **El XML manda.** Si el mismo UUID llega en XML y en Excel, se audita el XML y la copia queda marcada como descartada. Si los totales no coinciden, es bloqueo.
+- **No se inventan conceptos.** Con un PDF solo se verifica la cabecera: subtotal más impuestos menos retenciones debe dar el total, y el IVA implícito debe ser una tasa legal.
+- **Un escaneo se rechaza.** Sin capa de texto no se adivinan dígitos; se pide el XML o un OCR.
+
+El detalle, los alias de columnas y los límites están en [docs/ingesta-documentos.md](docs/ingesta-documentos.md).
 
 ## Base de datos
 
@@ -179,6 +204,7 @@ docs/
   plan-auditoria-facturas.md    Plan completo: arquitectura, fases, riesgos, costos
   harness-fiscal.md             Contrato del agente, política de error y evals
   parser-cfdi.md                Decisiones del parser y lo que todavía no cubre
+  ingesta-documentos.md         PDF, Excel y CSV: qué se lee y qué se rechaza
 db/
   aplicar.py                    Aplica migraciones pendientes, una sola vez
   migraciones/                  Esquema, RLS, empresas, rol de aplicación, importaciones
@@ -191,6 +217,10 @@ engine/
   gates.py                      Las 6 puertas encadenadas
   parser_cfdi.py                XML del SAT a dominio, con hallazgos
   esquemas.py                   Descarga y validación de los XSD oficiales
+  tabular.py                    Lector de .xlsx y CSV sin dependencias
+  pdf.py                        Texto y XML incrustado de un PDF
+  documentos.py                 Documento a factura, con procedencia y confianza
+  muestras.py                   Genera un .xlsx y un .pdf de ejemplo
   cargador.py                   Lotes: carpeta, ZIP, duplicados, sustituciones
   ingesta.py                    Lote parseado a PostgreSQL, con rastro
   cfdi.py                       Consola para revisar un lote
@@ -203,11 +233,13 @@ engine/
   main.py                       Demo por consola
   pruebas.py                    Pruebas del motor
   pruebas_cfdi.py               Pruebas del parser
+  pruebas_documentos.py         Pruebas de Excel, CSV y PDF
   pruebas_ingesta.py            Pruebas de parser más base de datos
   evals.py                      Evals del harness
   pruebas_db.py                 Pruebas de aislamiento entre empresas
   fixtures_cfdi/                16 XML de casos reales
   fixtures_datos.json           OC y pagos para el lote de prueba
+ejemplos/                       Lote mixto: xlsx, pdf, csv y xml
 Containerfile                   Imagen OCI, compatible Podman y Docker
 compose.yaml                    Motor y base de datos
 ```

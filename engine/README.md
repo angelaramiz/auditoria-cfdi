@@ -33,6 +33,10 @@ complementos.py    Validación de REP: padre, saldo, parcialidad, sobrepago.
 conciliacion.py    Cruce de tres vías con tolerancias por tipo de gasto.
 categorizacion.py  Reglas primero. Sin regla, va al fiscalista.
 gates.py           Las 6 puertas encadenadas. Sin pasar, no avanza.
+tabular.py         Lector de .xlsx y CSV, sin dependencias.
+pdf.py             Texto y XML incrustado de un PDF.
+documentos.py      PDF, Excel o CSV a factura, con procedencia y confianza.
+muestras.py        Genera un .xlsx y un .pdf de ejemplo.
 herramientas.py    Superficie que la IA puede llamar. Nada más.
 agente.py          Bucle pregunta, herramienta, respuesta.
 datos_demo.py      Seis facturas de ejemplo.

@@ -54,10 +54,13 @@ def _aplicar_datos(ctx, datos: dict):
     return ctx
 
 
+FUENTES = {"xml": "XML", "pdf": "PDF", "excel": "XLSX", "csv": "CSV"}
+
+
 def _tabla(lote, con_auditoria: bool, contexto) -> dict[str, object]:
     auditorias = {}
-    print(f"{'ARCHIVO':<34}{'ESTADO':<12}{'TIPO':<6}{'UUID':<10}{'EMISOR':<26}{'TOTAL':>13}")
-    print("-" * 101)
+    print(f"{'ARCHIVO':<30}{'FUENTE':<7}{'ESTADO':<12}{'TIPO':<6}{'UUID':<10}{'EMISOR':<24}{'TOTAL':>13}")
+    print("-" * 102)
 
     omitidas = 0
     for resultado in lote.resultados:
@@ -77,9 +80,10 @@ def _tabla(lote, con_auditoria: bool, contexto) -> dict[str, object]:
 
         estado = "DESCARTADO" if resultado.descartado else resultado.estado
         tipo = resultado.meta.tipo or "-"
+        fuente = FUENTES.get(resultado.meta.origen, resultado.meta.origen or "-")
         print(
-            f"{_recortar(resultado.nombre, 33):<34}{estado:<12}{tipo:<6}"
-            f"{(uuid[:8] if uuid else '-'):<10}{_recortar(emisor, 25):<26}{total:>13}"
+            f"{_recortar(resultado.nombre, 29):<30}{fuente:<7}{estado:<12}{tipo:<6}"
+            f"{(uuid[:8] if uuid else '-'):<10}{_recortar(emisor, 23):<24}{total:>13}"
         )
 
         if con_auditoria and factura and factura.uuid and not resultado.descartado:
@@ -174,6 +178,8 @@ def _json(lote, auditorias: dict) -> None:
                     "tipo": r.meta.tipo,
                     "timbrado": r.meta.timbrado,
                     "complementos": r.meta.complementos,
+                    "origen": r.meta.origen,
+                    "confianza": r.meta.confianza,
                 },
                 "xsd": None
                 if r.esquema is None
@@ -289,7 +295,7 @@ def main(argv: list[str]) -> int:
         )
 
     if not lote.resultados:
-        print("\nNo se encontró ningún XML para revisar.")
+        print("\nNo se encontró ningún documento para revisar (XML, PDF, Excel o CSV).")
         return 2
 
     return 0 if lote.contar("RECHAZADO") == 0 and lote.contar("BLOQUEADO") == 0 else 1

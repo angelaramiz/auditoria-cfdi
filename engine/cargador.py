@@ -7,15 +7,25 @@ correo. Este módulo los separa antes de que lleguen al motor.
 
 from __future__ import annotations
 
+import io
 import os
 import zipfile
 from dataclasses import dataclass, field
+from decimal import Decimal
 
+from documentos import leer as leer_documento
 from dominio import Contexto, Hallazgo
 from parser_cfdi import MAXIMO_XML, ResultadoCFDI, parsear
 
 MAXIMO_ARCHIVOS = 5000
 MAXIMO_LOTE = 500 * 1024 * 1024  # 500 MB descomprimidos por lote
+MAXIMO_DOCUMENTO = 60 * 1024 * 1024  # 60 MB por PDF u hoja de cálculo
+
+EXT_XML = {".xml"}
+EXT_PDF = {".pdf"}
+EXT_HOJA = {".xlsx", ".xlsm", ".csv", ".tsv"}
+EXT_NO_SOPORTADA = {".xls"}
+EXT_AUXILIAR = {".json", ".md", ".yml", ".yaml", ".ini", ".log", ".toml"}
 
 
 @dataclass
@@ -57,8 +67,46 @@ class Lote:
 
 
 # --- lectura de entradas ------------------------------------------------
-def _es_xml(nombre: str) -> bool:
-    return nombre.lower().endswith(".xml")
+def _extension(nombre: str) -> str:
+    return os.path.splitext(nombre)[1].lower()
+
+
+def _clase(nombre: str, datos: bytes) -> str:
+    """Decide qué es un archivo por su contenido, no por su nombre.
+
+    Un XML renombrado a .txt sigue siendo XML, y un .xlsx es un ZIP: si se
+    confiara solo en la extensión, el lote de un cliente se rompe en silencio.
+    """
+    if datos[:5] == b"%PDF-":
+        return "pdf"
+
+    if datos[:2] == b"PK":
+        try:
+            with zipfile.ZipFile(io.BytesIO(datos)) as paquete:
+                if "xl/workbook.xml" in paquete.namelist():
+                    return "excel"
+        except zipfile.BadZipFile:
+            pass
+
+    inicio = datos.lstrip(b"\xef\xbb\xbf \r\n\t")[:400]
+    if inicio.startswith(b"<?xml") or b"<cfdi:Comprobante" in inicio or b"<Comprobante" in inicio:
+        return "xml"
+
+    if _extension(nombre) in (".csv", ".tsv"):
+        return "csv"
+    return "desconocido"
+
+
+def _parece_documento(cabecera: bytes) -> bool:
+    """Mira los primeros bytes para no descartar un archivo con nombre engañoso."""
+    inicio = cabecera.lstrip(b"\xef\xbb\xbf \r\n\t")
+    return (
+        inicio.startswith(b"%PDF-")
+        or inicio.startswith(b"PK")
+        or inicio.startswith(b"<?xml")
+        or b"<cfdi:Comprobante" in inicio
+        or b"<Comprobante" in inicio
+    )
 
 
 def _entradas(ruta: str, omitidos: list[str]):
@@ -70,10 +118,21 @@ def _entradas(ruta: str, omitidos: list[str]):
             for archivo in sorted(archivos):
                 completa = os.path.join(raiz, archivo)
                 relativa = os.path.relpath(completa, ruta)
-                if not _es_xml(archivo):
-                    omitidos.append(f"{relativa}: no es XML")
+                extension = _extension(archivo)
+
+                if extension in EXT_AUXILIAR or archivo.startswith("."):
                     continue
-                if os.path.getsize(completa) > MAXIMO_XML:
+                if extension in EXT_NO_SOPORTADA:
+                    omitidos.append(f"{relativa}: Excel 97-2003 no soportado, guardar como .xlsx")
+                    continue
+                if extension not in EXT_XML | EXT_PDF | EXT_HOJA:
+                    with open(completa, "rb") as manejador:
+                        if not _parece_documento(manejador.read(512)):
+                            omitidos.append(f"{relativa}: no es XML, PDF ni hoja de cálculo")
+                            continue
+
+                limite = MAXIMO_XML if extension in EXT_XML else MAXIMO_DOCUMENTO
+                if os.path.getsize(completa) > limite:
                     omitidos.append(f"{relativa}: supera el tamaño máximo")
                     continue
                 if total > MAXIMO_LOTE:
@@ -99,10 +158,19 @@ def _entradas(ruta: str, omitidos: list[str]):
                 if nombre.startswith(("/", "\\")) or ".." in partes:
                     omitidos.append(f"{nombre}: ruta fuera del paquete, se ignora")
                     continue
-                if not _es_xml(nombre):
-                    omitidos.append(f"{nombre}: no es XML")
+                extension = _extension(nombre)
+                if extension in EXT_AUXILIAR:
                     continue
-                if info.file_size > MAXIMO_XML:
+                if extension in EXT_NO_SOPORTADA:
+                    omitidos.append(f"{nombre}: Excel 97-2003 no soportado, guardar como .xlsx")
+                    continue
+                if extension not in EXT_XML | EXT_PDF | EXT_HOJA:
+                    with paquete.open(info) as manejador:
+                        if not _parece_documento(manejador.read(512)):
+                            omitidos.append(f"{nombre}: no es XML, PDF ni hoja de cálculo")
+                            continue
+                limite = MAXIMO_XML if extension in EXT_XML else MAXIMO_DOCUMENTO
+                if info.file_size > limite:
                     omitidos.append(f"{nombre}: supera el tamaño máximo")
                     continue
                 if len(omitidos) > MAXIMO_ARCHIVOS * 2:
@@ -120,59 +188,146 @@ def _entradas(ruta: str, omitidos: list[str]):
 
 
 # --- duplicados y sustituciones ----------------------------------------
-def _depurar(resultados: list[ResultadoCFDI]) -> None:
-    """Marca duplicados y sustituciones. El original manda, salvo timbre nuevo.
+def _confirmar_con_xml(resultados: list[ResultadoCFDI]) -> None:
+    """Si el mismo UUID viene en XML y en PDF/Excel, manda el XML.
 
-    Un mismo UUID con dos archivos distintos es el caso normal de una
-    sustitución: el proveedor cancela y reemite. Se queda el timbre más
-    reciente; el anterior se marca para que quede rastro, no se borra.
+    El documento se conserva como rastro, no se audita dos veces. Y si los dos
+    totales no coinciden, eso sí es un hallazgo: alguien capturó mal, o el PDF
+    es de otra versión de la factura.
     """
+    xml_por_uuid: dict[str, ResultadoCFDI] = {}
+    for resultado in resultados:
+        factura = resultado.factura
+        if not factura or not factura.uuid or resultado.descartado:
+            continue
+        if resultado.meta.origen != "xml":
+            continue
+        actual = xml_por_uuid.get(factura.uuid)
+        if actual is None or (resultado.meta.fecha_timbrado or "") > (actual.meta.fecha_timbrado or ""):
+            xml_por_uuid[factura.uuid] = resultado
+
+    for resultado in resultados:
+        factura = resultado.factura
+        if not factura or not factura.uuid or resultado.descartado:
+            continue
+        if resultado.meta.origen == "xml":
+            continue
+        referencia = xml_por_uuid.get(factura.uuid)
+        if referencia is None:
+            continue
+
+        resultado.descartado = f"confirmado por {referencia.nombre}"
+        diferencia = abs(factura.total - referencia.factura.total)
+        if diferencia > Decimal("0.01"):
+            resultado.hallazgos.append(
+                Hallazgo(
+                    "DOC_TOTAL_DISTINTO_XML", "BLOQUEO",
+                    "El documento y su XML no coinciden en el total.",
+                    f"${referencia.factura.total:,.2f}",
+                    f"${factura.total:,.2f}",
+                    "interno",
+                    "corregir la captura o confirmar qué versión está vigente",
+                )
+            )
+        else:
+            resultado.hallazgos.append(
+                Hallazgo(
+                    "DOC_CONFIRMADO_POR_XML", "INFO",
+                    f"El documento coincide con {referencia.nombre}; se audita el XML.",
+                    "XML", "coincide", "sistema", "",
+                )
+            )
+
+
+def _depurar(resultados: list[ResultadoCFDI]) -> None:
+    """Deja un registro por UUID y conserva el rastro de los demás.
+
+    Orden de autoridad: XML timbrado, luego PDF, luego Excel, luego CSV. Un
+    mismo UUID con dos XML distintos es una sustitución: se queda el timbre más
+    reciente. Nada se borra; se marca como descartado para que el fiscalista
+    vea qué llegó y qué se usó.
+    """
+    _confirmar_con_xml(resultados)
+
     por_uuid: dict[str, list[ResultadoCFDI]] = {}
     for resultado in resultados:
-        if resultado.factura is None or not resultado.factura.uuid:
+        if resultado.factura is None or not resultado.factura.uuid or resultado.descartado:
             continue
         por_uuid.setdefault(resultado.factura.uuid, []).append(resultado)
 
-    for uuid, grupo in por_uuid.items():
+    for _, grupo in por_uuid.items():
         if len(grupo) < 2:
             continue
 
-        hashes = {r.sha256 for r in grupo}
-        if len(hashes) == 1:
-            for repetido in grupo[1:]:
-                repetido.descartado = "duplicado exacto"
-                repetido.hallazgos.append(
+        xmls = [r for r in grupo if r.meta.origen == "xml"]
+        if xmls:
+            xmls.sort(
+                key=lambda r: (r.meta.fecha_timbrado or "", r.factura.fecha.isoformat()),
+                reverse=True,
+            )
+            vigente = xmls[0]
+            for anterior in xmls[1:]:
+                identico = anterior.sha256 == vigente.sha256
+                distinto = abs(anterior.factura.total - vigente.factura.total) > 0 or (
+                    anterior.factura.rfc_emisor != vigente.factura.rfc_emisor
+                )
+                if identico:
+                    codigo, gravedad = "XML_DUPLICADO", "ALERTA"
+                elif distinto:
+                    codigo, gravedad = "XML_DUPLICADO_DISTINTO", "BLOQUEO"
+                else:
+                    codigo, gravedad = "XML_SUSTITUCION", "ALERTA"
+
+                anterior.descartado = "duplicado exacto" if identico else f"superado por {vigente.nombre}"
+                anterior.hallazgos.append(
                     Hallazgo(
-                        "XML_DUPLICADO",
-                        "ALERTA",
-                        "El archivo es idéntico a otro del lote; se cuenta una sola vez.",
-                        "un archivo por UUID",
-                        f"{len(grupo)} copias",
-                        "sistema",
-                        "ninguna, se descarta la copia",
+                        codigo,
+                        gravedad,
+                        (
+                            "El archivo es idéntico a otro del lote; se cuenta una sola vez."
+                            if identico
+                            else "El UUID ya viene con otro contenido; se conserva el timbre más reciente."
+                        ),
+                        "un registro por UUID",
+                        f"{anterior.nombre} por ${anterior.factura.total:,.2f}",
+                        "sistema" if identico else "proveedor",
+                        "ninguna, se descarta la copia" if identico
+                        else "confirmar que la sustitución esté relacionada y cancelada la anterior",
+                    )
+                )
+            for documento in grupo:
+                if documento.meta.origen == "xml":
+                    continue
+                documento.descartado = f"mismo CFDI que {vigente.nombre}"
+                documento.hallazgos.append(
+                    Hallazgo(
+                        "DOC_DUPLICADO_XML", "INFO",
+                        "El documento repite un CFDI que ya vino en XML; se audita el XML.",
+                        "un registro por UUID", f"{documento.nombre} ({documento.meta.origen})",
+                        "sistema", "",
                     )
                 )
             continue
 
-        grupo.sort(key=lambda r: (r.meta.fecha_timbrado or "", r.factura.fecha.isoformat()), reverse=True)
+        prioridad = {"pdf": 0, "excel": 1, "csv": 2}
+        grupo.sort(key=lambda r: (prioridad.get(r.meta.origen, 9), r.nombre))
         vigente = grupo[0]
-        for anterior in grupo[1:]:
-            anterior.descartado = f"superado por {vigente.nombre}"
-            distinto = abs(anterior.factura.total - vigente.factura.total) > 0 or (
-                anterior.factura.rfc_emisor != vigente.factura.rfc_emisor
-            )
-            anterior.hallazgos.append(
+        for otro in grupo[1:]:
+            otro.descartado = f"mismo comprobante que {vigente.nombre}"
+            diferencia = abs(otro.factura.total - vigente.factura.total)
+            otro.hallazgos.append(
                 Hallazgo(
-                    "XML_SUSTITUCION" if not distinto else "XML_DUPLICADO_DISTINTO",
-                    "ALERTA" if not distinto else "BLOQUEO",
+                    "DOC_TOTAL_DISTINTO" if diferencia > Decimal("0.01") else "DOC_DUPLICADO",
+                    "BLOQUEO" if diferencia > Decimal("0.01") else "INFO",
                     (
-                        f"El UUID ya viene en {vigente.nombre} con otro contenido. "
-                        "Se conserva el timbre más reciente."
+                        "Dos copias del mismo UUID traen totales distintos: una está mal capturada."
+                        if diferencia > Decimal("0.01")
+                        else "El mismo UUID ya viene en otro formato; se conserva uno para no contarlo dos veces."
                     ),
-                    f"timbre más reciente ({vigente.nombre})",
-                    f"{anterior.nombre} por ${anterior.factura.total:,.2f}",
-                    "proveedor",
-                    "confirmar que la sustitución esté relacionada y cancelada la anterior",
+                    f"${vigente.factura.total:,.2f}",
+                    f"${otro.factura.total:,.2f}",
+                    "interno",
+                    "confirmar cuál copia es la buena",
                 )
             )
 
@@ -187,15 +342,23 @@ def cargar(
 ) -> Lote:
     lote = Lote(origen=ruta)
     for nombre, contenido in _entradas(ruta, lote.omitidos):
-        lote.resultados.append(
-            parsear(
-                contenido,
-                nombre=nombre,
-                tenant_rfc=tenant_rfc,
-                estatus_por_uuid=estatus_por_uuid,
-                validar_esquema=validar_esquema,
+        clase = _clase(nombre, contenido)
+        if clase == "xml":
+            lote.resultados.append(
+                parsear(
+                    contenido,
+                    nombre=nombre,
+                    tenant_rfc=tenant_rfc,
+                    estatus_por_uuid=estatus_por_uuid,
+                    validar_esquema=validar_esquema,
+                )
             )
-        )
+        elif clase in ("pdf", "excel", "csv"):
+            lote.resultados.extend(leer_documento(nombre, contenido, clase, tenant_rfc))
+        else:
+            lote.omitidos.append(f"{nombre}: formato no reconocido")
+            continue
+
         if len(lote.resultados) >= MAXIMO_ARCHIVOS:
             lote.omitidos.append(f"lote truncado en {MAXIMO_ARCHIVOS} archivos")
             break

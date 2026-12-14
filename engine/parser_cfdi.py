@@ -64,6 +64,8 @@ class MetaCFDI:
     complementos: list[str] = field(default_factory=list)
     relacionados: list[str] = field(default_factory=list)
     pagos: int = 0
+    origen: str = "xml"          # xml, pdf, excel, csv
+    confianza: str = "alta"      # alta, media, baja
 
     @property
     def descripcion_tipo(self) -> str:
