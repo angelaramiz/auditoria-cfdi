@@ -1,0 +1,343 @@
+"""Pruebas del parser de CFDI y de la carga de lotes.
+
+Cada caso es un archivo real que llega por correo o por la descarga del SAT.
+Corre con: python pruebas_cfdi.py
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import zipfile
+from decimal import Decimal
+
+sys.stdout.reconfigure(encoding="utf-8")
+
+from cargador import cargar
+from dominio import Contexto, d
+from esquemas import estado as estado_esquemas
+from gates import auditar
+from motor_fiscal import calcular
+from parser_cfdi import parsear
+
+AQUI = os.path.dirname(os.path.abspath(__file__))
+FIXTURES = os.path.join(AQUI, "fixtures_cfdi")
+DATOS = os.path.join(AQUI, "fixtures_datos.json")
+TENANT = "GHA180912Q34"
+
+fallos: list[str] = []
+
+
+def revisar(condicion: bool, mensaje: str) -> None:
+    if condicion:
+        print(f"  ok    {mensaje}")
+    else:
+        print(f"  FALLA {mensaje}")
+        fallos.append(mensaje)
+
+
+def leer(nombre: str) -> bytes:
+    with open(os.path.join(FIXTURES, nombre), "rb") as archivo:
+        return archivo.read()
+
+
+def codigos(resultado) -> list[str]:
+    return [h.codigo for h in resultado.hallazgos]
+
+
+def test_factura_valida() -> None:
+    print("CFDI válido de contado")
+    r = parsear(leer("01_pue_correcta.xml"), "01.xml")
+
+    revisar(r.estado == "ACEPTADO", "sin hallazgos de importación")
+    revisar(r.factura.uuid == "11111111-1111-1111-1111-111111111111", "toma el UUID del timbre, no del comprobante")
+    revisar(r.factura.total == d("1160.00"), "total 1160")
+    revisar(r.factura.iva_trasladado == d("160.00"), "IVA trasladado 160")
+    revisar(len(r.factura.conceptos) == 1, "un concepto")
+    revisar(r.factura.conceptos[0].cantidad == d("8"), "cantidad 8")
+    revisar(r.factura.conceptos[0].tasa_iva == d("0.16"), "tasa 16% leída del XML")
+    revisar(r.factura.forma_pago == "03", "forma de pago 03")
+    revisar(r.meta.timbrado and r.meta.fecha_timbrado.startswith("2026-11-20"), "fecha de timbrado registrada")
+    revisar(r.factura.hash_xml == r.sha256, "guarda la huella del XML")
+
+    totales, hallazgos = calcular(r.factura)
+    revisar(not hallazgos, "el motor recalcula y no encuentra diferencias")
+    revisar(totales.total == r.factura.total, "el total calculado iguala al declarado")
+
+
+def test_esquema_oficial() -> None:
+    print("Validación contra el XSD del SAT")
+    disponibles = estado_esquemas()
+    if not all(valor == "ok" for valor in disponibles.values()):
+        revisar(False, "faltan esquemas: corre python esquemas.py")
+        return
+
+    r = parsear(leer("01_pue_correcta.xml"), "01.xml")
+    revisar(r.esquema is not None and r.esquema.nucleo_valido is True, "el CFDI correcto cumple el esquema")
+    revisar("TimbreFiscalDigital" in r.esquema.complementos, "el timbre se valida por separado")
+
+    r2 = parsear(leer("02_iva_tasa_invalida.xml"), "02.xml")
+    revisar(
+        r2.esquema is not None and r2.esquema.nucleo_valido is True,
+        "el XSD no detecta una tasa de IVA de 15%: eso es regla de negocio",
+    )
+
+    r13 = parsear(leer("13_sin_conceptos.xml"), "13.xml")
+    revisar(r13.esquema.valido is False, "el XSD sí detecta que falta el nodo Conceptos")
+    revisar("XML_XSD" in codigos(r13), "el error de esquema se reporta como bloqueo")
+
+
+def test_tasa_invalida() -> None:
+    print("Tasa de IVA fuera de catálogo")
+    r = parsear(leer("02_iva_tasa_invalida.xml"), "02.xml")
+    revisar(r.estado == "ACEPTADO", "el archivo está bien formado y se importa")
+
+    _, hallazgos = calcular(r.factura)
+    revisar(any(h.codigo == "FISCAL_TASA_INVALIDA" for h in hallazgos), "el motor marca la tasa de 15%")
+
+
+def test_exento() -> None:
+    print("Concepto exento")
+    r = parsear(leer("03_exento.xml"), "03.xml")
+    concepto = r.factura.conceptos[0]
+    revisar(concepto.iva_exento is True, "marca el concepto como exento")
+    revisar(concepto.tasa_iva == Decimal("0"), "tasa cero")
+    _, hallazgos = calcular(r.factura)
+    revisar(not hallazgos, "exento no genera IVA ni diferencias")
+
+
+def test_retenciones() -> None:
+    print("Retenciones de honorarios")
+    r = parsear(leer("04_retenciones_honorarios.xml"), "04.xml")
+    revisar(r.factura.iva_retenido == d("1066.67"), "lee la retención de IVA")
+    revisar(r.factura.isr_retenido == d("1000.00"), "lee la retención de ISR")
+    revisar(r.factura.total == d("9533.33"), "total con retenciones")
+
+    totales, hallazgos = calcular(r.factura)
+    revisar(not hallazgos, "el recálculo cuadra con retenciones")
+    revisar(totales.total == d("9533.33"), "el motor llega al mismo total")
+
+
+def test_tipo_cambio() -> None:
+    print("Moneda extranjera sin tipo de cambio")
+    r = parsear(leer("05_usd_sin_tipo_cambio.xml"), "05.xml")
+    revisar("XML_TIPO_CAMBIO" in codigos(r), "bloquea en la importación")
+    revisar(r.estado == "BLOQUEADO", "el archivo queda bloqueado")
+
+
+def test_nota_credito() -> None:
+    print("Nota de crédito sin documento de origen")
+    r = parsear(leer("06_nota_credito_sin_relacion.xml"), "06.xml")
+    revisar(r.factura.tipo == "E", "lee el tipo egreso")
+    revisar(r.factura.uuid_relacionado is None, "no inventa un UUID relacionado")
+
+    revision = auditar(r.factura, Contexto())
+    revisar(
+        any(h.codigo == "FISCAL_NOTA_SIN_ORIGEN" for h in revision.hallazgos),
+        "el motor pide el CFDI relacionado",
+    )
+    revisar(
+        not any(h.codigo == "CONC_SIN_OC" for h in revision.hallazgos),
+        "una nota de crédito no exige orden de compra",
+    )
+
+
+def test_sin_timbre() -> None:
+    print("CFDI sin timbre")
+    r = parsear(leer("07_sin_timbre.xml"), "07.xml")
+    revisar("XML_SIN_TIMBRE" in codigos(r), "detecta que no está timbrado")
+    revisar(r.factura.uuid == "", "no inventa UUID")
+    revisar(r.estado == "BLOQUEADO", "queda bloqueado para contabilizar")
+
+
+def test_complemento_de_pago() -> None:
+    print("Complemento de pago")
+    r = parsear(leer("08_rep_pago.xml"), "08.xml")
+    revisar(r.factura is None, "un CFDI de pago no se trata como factura de gasto")
+    revisar(len(r.complementos) == 1, "lee un complemento")
+
+    rep = r.complementos[0]
+    revisar(rep.uuid == "88888888-8888-8888-8888-888888888888", "UUID del complemento")
+    revisar(rep.monto_total_pagos == d("10000.00"), "toma el monto de Totales")
+    revisar(len(rep.doctos) == 1, "un documento relacionado")
+    revisar(rep.doctos[0].uuid.startswith("99999999"), "apunta a la factura PPD")
+    revisar(rep.doctos[0].saldo_insoluto == d("13200.00"), "saldo insoluto declarado")
+
+    factura = parsear(leer("09_ppd_factura.xml"), "09.xml").factura
+    revisar(factura.metodo_pago == "PPD", "la factura padre es PPD")
+    revisar(factura.forma_pago == "99", "sin FormaPago, PPD equivale a por definir")
+
+
+def test_rep_saldo_mal() -> None:
+    print("Lote con complemento mal calculado")
+    ctx = cargar(FIXTURES, tenant_rfc=TENANT).contexto()
+    factura = ctx.facturas_por_uuid["cccccccc-cccc-cccc-cccc-cccccccccccc"]
+    revision = auditar(factura, ctx)
+
+    revisar(revision.estado == "EXCEPCION", "la factura no pasa")
+    revisar(
+        any(h.codigo == "REP_SALDO_INSOLUTO" for h in revision.hallazgos),
+        "detecta el saldo insoluto mal calculado en el XML",
+    )
+
+
+def test_receptor_ajeno() -> None:
+    print("Factura a nombre de otra empresa")
+    con_tenant = parsear(leer("10_otro_receptor.xml"), "10.xml", tenant_rfc=TENANT)
+    revisar("XML_RECEPTOR_AJENO" in codigos(con_tenant), "bloquea si el receptor no es la empresa")
+
+    sin_tenant = parsear(leer("10_otro_receptor.xml"), "10.xml")
+    revisar("XML_RECEPTOR_AJENO" not in codigos(sin_tenant), "sin RFC de la empresa no lo puede saber")
+
+
+def test_archivo_peligroso() -> None:
+    print("XML con entidad externa")
+    r = parsear(leer("11_entidad_externa.xml"), "11.xml")
+    revisar(r.estado == "RECHAZADO", "rechaza el archivo")
+    revisar("XML_ENTIDAD_PROHIBIDA" in codigos(r), "reporta la entidad externa")
+    revisar(r.factura is None, "no interpreta el contenido de la entidad")
+
+
+def test_archivo_roto() -> None:
+    print("XML mal formado")
+    r = parsear(leer("12_mal_formado.xml"), "12.xml")
+    revisar(r.estado == "RECHAZADO", "rechaza el archivo sin lanzar excepción")
+    revisar("XML_MAL_FORMADO" in codigos(r), "explica por qué")
+
+    r_vacio = parsear(b"", "vacio.xml")
+    revisar(r_vacio.estado == "RECHAZADO", "un archivo vacío también se reporta")
+
+    r_peso = parsear(b"<a>" + b"x" * (21 * 1024 * 1024) + b"</a>", "grande.xml")
+    revisar("XML_DEMASIADO_GRANDE" in codigos(r_peso), "corta los archivos de más de 20 MB")
+
+
+def test_sin_conceptos() -> None:
+    print("Factura sin conceptos")
+    r = parsear(leer("13_sin_conceptos.xml"), "13.xml")
+    revisar(r.estado == "BLOQUEADO", "queda bloqueada")
+
+    totales, hallazgos = calcular(r.factura)
+    revisar(any(h.codigo == "FISCAL_SIN_CONCEPTOS" for h in hallazgos), "el motor no puede recalcular")
+
+
+def test_lote_completo() -> None:
+    print("Lote completo")
+    lote = cargar(FIXTURES, tenant_rfc=TENANT)
+    resumen = lote.resumen
+
+    revisar(resumen["archivos"] == 15, f"lee los 15 archivos (leyó {resumen['archivos']})")
+    revisar(resumen["rechazados"] == 2, "dos archivos ilegibles")
+    revisar(resumen["bloqueados"] == 4, f"cuatro bloqueados (fueron {resumen['bloqueados']})")
+
+    ctx = lote.contexto()
+    revisar(
+        len(ctx.facturas_por_uuid) == 10,
+        f"diez facturas con UUID al contexto; la sin timbre no tiene identidad (fueron {len(ctx.facturas_por_uuid)})",
+    )
+    revisar(len(ctx.complementos) == 2, "dos complementos de pago al contexto")
+
+
+def test_duplicados() -> None:
+    print("Duplicados y sustituciones")
+    with tempfile.TemporaryDirectory() as carpeta:
+        original = leer("01_pue_correcta.xml")
+        with open(os.path.join(carpeta, "a.xml"), "wb") as archivo:
+            archivo.write(original)
+        with open(os.path.join(carpeta, "b.xml"), "wb") as archivo:
+            archivo.write(original)
+
+        lote = cargar(carpeta)
+        revisar(lote.resumen["archivos"] == 2, "lee los dos archivos")
+        revisar(lote.resumen["descartados"] == 1, "descarta la copia exacta")
+        revisar(len(lote.contexto().facturas_por_uuid) == 1, "toma una sola vez la factura")
+
+    with tempfile.TemporaryDirectory() as carpeta:
+        original = leer("01_pue_correcta.xml").decode("utf-8")
+        cambiada = (
+            original.replace('Total="1160.00"', 'Total="999.00"')
+            .replace('FechaTimbrado="2026-11-20T10:16:00"', 'FechaTimbrado="2026-11-27T10:16:00"')
+        )
+        with open(os.path.join(carpeta, "vieja.xml"), "w", encoding="utf-8") as archivo:
+            archivo.write(original)
+        with open(os.path.join(carpeta, "nueva.xml"), "w", encoding="utf-8") as archivo:
+            archivo.write(cambiada)
+
+        lote = cargar(carpeta)
+        vigente = [r for r in lote.resultados if not r.descartado]
+        revisar(len(vigente) == 1, "queda una sola versión vigente")
+        revisar(vigente[0].factura.total == d("999.00"), "conserva el timbre más reciente")
+        revisar(
+            any("XML_DUPLICADO_DISTINTO" in codigos(r) for r in lote.resultados),
+            "avisa que el mismo UUID llega con otro contenido",
+        )
+
+
+def test_zip() -> None:
+    print("Lote en ZIP")
+    with tempfile.TemporaryDirectory() as carpeta:
+        destino = os.path.join(carpeta, "lote.zip")
+        with zipfile.ZipFile(destino, "w") as paquete:
+            for nombre in ("01_pue_correcta.xml", "02_iva_tasa_invalida.xml"):
+                paquete.writestr(nombre, leer(nombre))
+            paquete.writestr("../fuera.xml", leer("01_pue_correcta.xml"))
+            paquete.writestr("notas.txt", "no es un cfdi")
+
+        lote = cargar(destino)
+        revisar(lote.resumen["archivos"] == 2, "lee solo los XML del paquete")
+        revisar(len(lote.omitidos) == 2, "reporta lo que ignoró")
+        revisar(
+            any("fuera del paquete" in motivo for motivo in lote.omitidos),
+            "rechaza la ruta que intenta salir del ZIP",
+        )
+
+
+def test_auditoria_completa() -> None:
+    print("Auditoría del lote con OC y pagos")
+    import json
+
+    from cfdi import _aplicar_datos
+
+    with open(DATOS, encoding="utf-8") as archivo:
+        datos = json.load(archivo)
+
+    lote = cargar(FIXTURES, tenant_rfc=TENANT)
+    ctx = _aplicar_datos(lote.contexto(), datos)
+
+    listas = {
+        uuid: auditar(factura, ctx).estado
+        for uuid, factura in ctx.facturas_por_uuid.items()
+        if uuid[0] in "123469ac"
+    }
+    revisar(listas.get("11111111-1111-1111-1111-111111111111") == "LISTO", "la factura correcta pasa")
+    revisar(listas.get("44444444-4444-4444-4444-444444444444") == "LISTO", "honorarios con retenciones pasa")
+    revisar(listas.get("99999999-9999-9999-9999-999999999999") == "LISTO", "PPD con complemento correcto pasa")
+    revisar(listas.get("cccccccc-cccc-cccc-cccc-cccccccccccc") == "EXCEPCION", "PPD con saldo mal, excepción")
+
+
+if __name__ == "__main__":
+    print("Pruebas del parser de CFDI\n")
+    test_factura_valida()
+    test_esquema_oficial()
+    test_tasa_invalida()
+    test_exento()
+    test_retenciones()
+    test_tipo_cambio()
+    test_nota_credito()
+    test_sin_timbre()
+    test_complemento_de_pago()
+    test_rep_saldo_mal()
+    test_receptor_ajeno()
+    test_archivo_peligroso()
+    test_archivo_roto()
+    test_sin_conceptos()
+    test_lote_completo()
+    test_duplicados()
+    test_zip()
+    test_auditoria_completa()
+
+    print()
+    if fallos:
+        print(f"{len(fallos)} prueba(s) fallaron")
+        raise SystemExit(1)
+    print("Todas las pruebas del parser pasaron")

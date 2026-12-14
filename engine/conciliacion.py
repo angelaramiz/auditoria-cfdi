@@ -17,6 +17,9 @@ TOLERANCIAS = {
 
 def conciliar(factura: Factura, ctx: Contexto, tipo_gasto: str = "servicios") -> list[Hallazgo]:
     out: list[Hallazgo] = []
+    # Una nota de crédito o un traslado no se compran: no se les exige OC.
+    if factura.tipo != "I":
+        return out
     cotizacion = ctx.cotizaciones.get(factura.uuid)
 
     if cotizacion is None:

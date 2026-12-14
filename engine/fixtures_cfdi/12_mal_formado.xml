@@ -1,0 +1,3 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<cfdi:Comprobante xmlns:cfdi="http://www.sat.gob.mx/cfd/4" Version="4.0" Fecha="2026-11-28T10:00:00" FormaPago="03"
+  <cfdi:Emisor Rfc="NDI150203K21" Nombre="NUBE DIGITAL SA DE CV"

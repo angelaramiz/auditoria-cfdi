@@ -36,3 +36,6 @@ Thumbs.db
 dist/
 build/
 *.zip
+
+# Esquemas oficiales del SAT: se descargan con engine/esquemas.py
+engine/esquemas/

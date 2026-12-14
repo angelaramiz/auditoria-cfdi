@@ -77,6 +77,7 @@ class Factura:
     estatus_sat: str = "vigente"
     uuid_relacionado: str | None = None
     conceptos: list[Concepto] = field(default_factory=list)
+    hash_xml: str = ""
 
 
 @dataclass

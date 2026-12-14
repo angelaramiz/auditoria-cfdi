@@ -19,8 +19,8 @@ Prototipo funcional del núcleo. Corre y pasa sus pruebas, todavía con datos de
 | Herramientas y bucle de agente | Hecho, con planificador de reglas |
 | Harness fiscal con evals | Hecho, 15/15 |
 | Esquema PostgreSQL con RLS por empresa | Hecho, aislamiento verificado |
-| Repositorio de datos | Parcial: empresas y facturas |
-| Parser CFDI real | Pendiente |
+| Repositorio de datos | Hecho: facturas, conceptos, complementos e importaciones |
+| Parser CFDI real | Hecho: 4.0 con XSD oficial, 3.3 en lectura |
 | Conector SAT / PAC | Pendiente |
 | Bóveda de secretos | Pendiente |
 | Aprobación y envío de requerimientos | Pendiente |
@@ -33,7 +33,38 @@ python main.py      # auditoría de un lote de ejemplo y demo del agente
 python pruebas.py   # pruebas de las reglas fiscales
 ```
 
-Sin dependencias externas. Python 3.10 o superior.
+Sin dependencias externas para el motor. Python 3.10 o superior.
+
+## Facturas reales
+
+El parser lee CFDI 4.0 y lo valida contra los XSD oficiales del SAT.
+
+```bash
+# 1. esquemas oficiales, una sola vez (necesita lxml)
+python engine/esquemas.py
+
+# 2. revisar un lote: carpeta, XML suelto o ZIP de la descarga masiva
+python engine/cfdi.py engine/fixtures_cfdi --tenant GHA180912Q34
+
+# 3. con auditoría completa y los datos que no vienen en el XML (OC y pagos)
+python engine/cfdi.py engine/fixtures_cfdi --tenant GHA180912Q34 \
+    --auditar --datos engine/fixtures_datos.json
+
+# 4. guardar el lote en la base
+python engine/cfdi.py engine/fixtures_cfdi --tenant GHA180912Q34 --guardar <uuid-empresa>
+```
+
+Salida de ejemplo:
+
+```
+ARCHIVO                           ESTADO      TIPO  UUID      EMISOR                            TOTAL
+01_pue_correcta.xml               ACEPTADO    I     11111111  NUBE DIGITAL SA DE CV         $1,160.00
+02_iva_tasa_invalida.xml          ACEPTADO    I     22222222  NUBE DIGITAL SA DE CV         $1,150.00
+05_usd_sin_tipo_cambio.xml        BLOQUEADO   I     55555555  CLOUD SERVICES LLC            $1,160.00
+11_entidad_externa.xml            RECHAZADO   -     -         (sin emisor legible)                  -
+```
+
+El detalle de cada decisión, y lo que el parser todavía no cubre, está en [docs/parser-cfdi.md](docs/parser-cfdi.md).
 
 ## Base de datos
 
@@ -79,6 +110,8 @@ python engine/servidor.py     # escucha en el puerto 8080
 | GET | `/herramientas` | Catálogo que puede llamar el agente |
 | POST | `/auditar` | `{"uuid": "..."}` audita una factura |
 | POST | `/agente` | `{"pregunta": "..."}` pregunta en lenguaje natural |
+
+La API todavía sirve el lote de ejemplo en memoria. Leer de la base es el siguiente paso del servidor; el parser y la ingesta ya escriben ahí.
 
 ```bash
 curl -s localhost:8080/salud
@@ -145,9 +178,10 @@ La imagen corre como usuario sin privilegios, con sistema de archivos de solo le
 docs/
   plan-auditoria-facturas.md    Plan completo: arquitectura, fases, riesgos, costos
   harness-fiscal.md             Contrato del agente, política de error y evals
+  parser-cfdi.md                Decisiones del parser y lo que todavía no cubre
 db/
   aplicar.py                    Aplica migraciones pendientes, una sola vez
-  migraciones/                  Esquema, RLS, empresas y rol de aplicación
+  migraciones/                  Esquema, RLS, empresas, rol de aplicación, importaciones
 engine/
   dominio.py                    Modelo de datos. Decimal, nunca float
   motor_fiscal.py               Recálculo de subtotal, IVA, IEPS y total
@@ -155,6 +189,11 @@ engine/
   conciliacion.py               Cruce de tres vías
   categorizacion.py             Reglas contables
   gates.py                      Las 6 puertas encadenadas
+  parser_cfdi.py                XML del SAT a dominio, con hallazgos
+  esquemas.py                   Descarga y validación de los XSD oficiales
+  cargador.py                   Lotes: carpeta, ZIP, duplicados, sustituciones
+  ingesta.py                    Lote parseado a PostgreSQL, con rastro
+  cfdi.py                       Consola para revisar un lote
   herramientas.py               Superficie que la IA puede llamar
   harness.py                    Contrato, observación, riesgo y recuperación
   repositorio.py                Acceso a datos con tenant y RLS
@@ -163,8 +202,12 @@ engine/
   servidor.py                   API HTTP, solo librería estándar
   main.py                       Demo por consola
   pruebas.py                    Pruebas del motor
+  pruebas_cfdi.py               Pruebas del parser
+  pruebas_ingesta.py            Pruebas de parser más base de datos
   evals.py                      Evals del harness
   pruebas_db.py                 Pruebas de aislamiento entre empresas
+  fixtures_cfdi/                15 XML de casos reales
+  fixtures_datos.json           OC y pagos para el lote de prueba
 Containerfile                   Imagen OCI, compatible Podman y Docker
 compose.yaml                    Motor y base de datos
 ```
@@ -175,4 +218,4 @@ El plan de proyecto, con fases, supuestos, riesgos y el modelo de aprobación y 
 
 ## Siguiente paso
 
-Probar el motor con facturas reales y anotar cada caso que lo rompa. Cada caso raro es una regla que falta.
+Conectar el PAC en modo lectura y correr el parser con 50 facturas reales. Cada caso que rompa el motor es una regla que falta.

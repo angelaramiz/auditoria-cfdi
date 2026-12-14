@@ -1,1 +1,4 @@
 psycopg[binary]>=3.2
+# Solo para validar contra los XSD oficiales del SAT. Sin lxml el parser sigue
+# funcionando, pero la validación de esquema queda como "no disponible".
+lxml>=5

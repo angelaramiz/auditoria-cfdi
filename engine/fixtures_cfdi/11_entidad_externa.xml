@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE cfdi:Comprobante [ <!ENTITY xxe SYSTEM "file:///C:/Windows/win.ini"> ]>
+<cfdi:Comprobante xmlns:cfdi="http://www.sat.gob.mx/cfd/4" Version="4.0" Fecha="2026-11-27T10:00:00" FormaPago="03" NoCertificado="30001000000400002434" Certificado="ZmlybWE=" SubTotal="1000.00" Moneda="MXN" Total="1160.00" TipoDeComprobante="I" Exportacion="01" MetodoPago="PUE" LugarExpedicion="64000" Sello="ZmlybWE=">
+  <cfdi:Emisor Rfc="NDI150203K21" Nombre="&xxe;" RegimenFiscal="601"/>
+  <cfdi:Receptor Rfc="GHA180912Q34" Nombre="GRUPO HALCON SA DE CV" DomicilioFiscalReceptor="64000" RegimenFiscalReceptor="601" UsoCFDI="G03"/>
+  <cfdi:Conceptos>
+    <cfdi:Concepto ClaveProdServ="81111500" Cantidad="1" ClaveUnidad="E48" Descripcion="Archivo con entidad externa" ValorUnitario="1000.00" Importe="1000.00" ObjetoImp="02"/>
+  </cfdi:Conceptos>
+</cfdi:Comprobante>

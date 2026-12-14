@@ -17,3 +17,6 @@ facturas/
 venv/
 *.sqlite
 *.db
+engine/esquemas/
+engine/fixtures_cfdi/
+engine/fixtures_datos.json
