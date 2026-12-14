@@ -79,7 +79,7 @@ podman machine init
 podman machine start
 ```
 
-La imagen corre como usuario sin privilegios, con sistema de archivos de solo lectura, sin capacidades y con healthcheck. Pesa cerca de 150 MB porque no lleva ninguna dependencia de terceros.
+La imagen corre como usuario sin privilegios, con sistema de archivos de solo lectura, sin capacidades y con healthcheck. Pesa cerca de 180 MB porque no lleva ninguna dependencia de terceros.
 
 
 ## Estructura
