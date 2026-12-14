@@ -33,6 +33,55 @@ python pruebas.py   # pruebas de las reglas fiscales
 
 Sin dependencias externas. Python 3.10 o superior.
 
+## API
+
+```bash
+python engine/servidor.py     # escucha en el puerto 8080
+```
+
+| Método | Ruta | Para qué |
+|---|---|---|
+| GET | `/salud` | Estado del servicio, para el healthcheck |
+| GET | `/lote` | Resumen de auditoría de todas las facturas |
+| GET | `/excepciones` | Facturas que no pasaron, con el motivo |
+| GET | `/herramientas` | Catálogo que puede llamar el agente |
+| POST | `/auditar` | `{"uuid": "..."}` audita una factura |
+| POST | `/agente` | `{"pregunta": "..."}` pregunta en lenguaje natural |
+
+```bash
+curl -s localhost:8080/salud
+curl -s -X POST localhost:8080/auditar \
+  -H "Content-Type: application/json" \
+  -d "{\"uuid\":\"22222222-2222-2222-2222-222222222222\"}"
+```
+
+## Contenedor
+
+La imagen es OCI estándar, así que se construye igual con Podman y con Docker. Podman es la alternativa recomendada: sin demonio, sin privilegios de root y sin licencias que revisar.
+
+```bash
+# Podman (recomendado)
+podman build -t auditoria-cfdi:0.1.0 -f Containerfile .
+podman run -d --name auditoria-cfdi -p 8080:8080 \
+  --read-only --tmpfs /tmp --cap-drop=all \
+  --security-opt no-new-privileges \
+  auditoria-cfdi:0.1.0
+
+# Docker, mismos archivos
+docker build -t auditoria-cfdi:0.1.0 -f Containerfile .
+docker compose up -d
+```
+
+En Windows, Podman necesita su máquina virtual una sola vez:
+
+```powershell
+podman machine init
+podman machine start
+```
+
+La imagen corre como usuario sin privilegios, con sistema de archivos de solo lectura, sin capacidades y con healthcheck. Pesa cerca de 150 MB porque no lleva ninguna dependencia de terceros.
+
+
 ## Estructura
 
 ```
@@ -48,8 +97,11 @@ engine/
   herramientas.py               Superficie que la IA puede llamar
   agente.py                     Bucle y planificador
   datos_demo.py                 Seis facturas de ejemplo
-  main.py                       Demo
+  servidor.py                   API HTTP, solo librería estándar
+  main.py                       Demo por consola
   pruebas.py                    Pruebas
+Containerfile                   Imagen OCI, compatible Podman y Docker
+compose.yaml                    Servicio con límites de seguridad
 ```
 
 ## Documentación
