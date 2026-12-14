@@ -57,18 +57,41 @@ curl -s -X POST localhost:8080/auditar \
 
 ## Contenedor
 
-La imagen es OCI estándar, así que se construye igual con Podman y con Docker. Podman es la alternativa recomendada: sin demonio, sin privilegios de root y sin licencias que revisar.
+La imagen es OCI estándar y el `Containerfile` no cambia según el runtime. Probado con Kiri y con Docker.
+
+| Runtime | Instalación | Demonio | Nota |
+|---|---|---|---|
+| Kiri | MSI por usuario, sin administrador | Propio, en Rust | Lo que usa este equipo |
+| Podman | Instalador pide administrador en Windows | Ninguno | Alternativa sin root |
+| Docker Desktop | Requiere administrador | `dockerd` + containerd | Licencia de pago para empresas grandes |
+
+### Kiri
+
+```powershell
+# una sola vez, desde github.com/libracoder/kiri/releases
+msiexec /i Kiri-0.3.2-x86_64.msi /qn /norestart
+
+# al terminar la instalación, apuntar docker a Kiri
+kiri setup --use        # equivale a: docker context use kiri
+
+# comprobar que docker ya no va a Docker Desktop
+docker info --format "{{.Name}}"   # debe decir kiri
+```
 
 ```bash
-# Podman (recomendado)
-podman build -t auditoria-cfdi:0.1.0 -f Containerfile .
-podman run -d --name auditoria-cfdi -p 8080:8080 \
+docker build -t auditoria-cfdi:0.1.0 -f Containerfile .
+docker run -d --name auditoria-cfdi -p 8080:8080 \
   --read-only --tmpfs /tmp --cap-drop=all \
   --security-opt no-new-privileges \
   auditoria-cfdi:0.1.0
+```
 
-# Docker, mismos archivos
-docker build -t auditoria-cfdi:0.1.0 -f Containerfile .
+Para volver a Docker Desktop: `docker context use desktop-linux`.
+
+### Podman y Docker
+
+```bash
+podman build -t auditoria-cfdi:0.1.0 -f Containerfile .
 docker compose up -d
 ```
 
