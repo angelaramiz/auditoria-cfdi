@@ -88,6 +88,8 @@ docker run -d --name auditoria-cfdi -p 8080:8080 \
 
 Para volver a Docker Desktop: `docker context use desktop-linux`.
 
+En este equipo el contexto `kiri` queda como predeterminado y Docker Desktop está apagado. El servicio se levanta con `docker compose up -d` y no necesita nada más.
+
 ### Podman y Docker
 
 ```bash
