@@ -17,9 +17,11 @@ Prototipo funcional del núcleo. Corre y pasa sus pruebas, todavía con datos de
 | Categorización por reglas | Hecho |
 | Cadena de 6 puertas | Hecho |
 | Herramientas y bucle de agente | Hecho, con planificador de reglas |
+| Harness fiscal con evals | Hecho, 15/15 |
+| Esquema PostgreSQL con RLS por empresa | Hecho, aislamiento verificado |
+| Repositorio de datos | Parcial: empresas y facturas |
 | Parser CFDI real | Pendiente |
 | Conector SAT / PAC | Pendiente |
-| Persistencia y multi-tenant | Pendiente |
 | Bóveda de secretos | Pendiente |
 | Aprobación y envío de requerimientos | Pendiente |
 
@@ -32,6 +34,36 @@ python pruebas.py   # pruebas de las reglas fiscales
 ```
 
 Sin dependencias externas. Python 3.10 o superior.
+
+## Base de datos
+
+PostgreSQL 17 en contenedor, con aislamiento por empresa a nivel de motor, no de aplicación.
+
+```bash
+# 1. secreto local (el archivo .env no se versiona)
+echo "POSTGRES_PASSWORD=$(openssl rand -hex 20)" > .env   # o cualquier cadena larga
+
+# 2. levantar la base
+docker compose up -d db
+
+# 3. dependencias del cliente
+python -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
+
+# 4. aplicar migraciones
+$env:DATABASE_URL="postgresql://auditoria:TU_CLAVE@127.0.0.1:5433/auditoria"
+python db/aplicar.py
+
+# 5. verificar el aislamiento
+python engine/pruebas_db.py
+```
+
+Dos decisiones que hacen que el aislamiento sea real:
+
+- **`FORCE ROW LEVEL SECURITY`**: aplica también al dueño de la tabla.
+- **Rol `rol_app` sin privilegios de superusuario**: un superusuario ignora RLS aunque esté forzado. El repositorio cambia a ese rol en cada sesión.
+
+Sin empresa en la sesión, las consultas devuelven cero filas. Falla cerrado, no abierto.
 
 ## API
 
@@ -112,6 +144,10 @@ La imagen corre como usuario sin privilegios, con sistema de archivos de solo le
 ```
 docs/
   plan-auditoria-facturas.md    Plan completo: arquitectura, fases, riesgos, costos
+  harness-fiscal.md             Contrato del agente, política de error y evals
+db/
+  aplicar.py                    Aplica migraciones pendientes, una sola vez
+  migraciones/                  Esquema, RLS, empresas y rol de aplicación
 engine/
   dominio.py                    Modelo de datos. Decimal, nunca float
   motor_fiscal.py               Recálculo de subtotal, IVA, IEPS y total
@@ -120,13 +156,17 @@ engine/
   categorizacion.py             Reglas contables
   gates.py                      Las 6 puertas encadenadas
   herramientas.py               Superficie que la IA puede llamar
+  harness.py                    Contrato, observación, riesgo y recuperación
+  repositorio.py                Acceso a datos con tenant y RLS
   agente.py                     Bucle y planificador
   datos_demo.py                 Seis facturas de ejemplo
   servidor.py                   API HTTP, solo librería estándar
   main.py                       Demo por consola
-  pruebas.py                    Pruebas
+  pruebas.py                    Pruebas del motor
+  evals.py                      Evals del harness
+  pruebas_db.py                 Pruebas de aislamiento entre empresas
 Containerfile                   Imagen OCI, compatible Podman y Docker
-compose.yaml                    Servicio con límites de seguridad
+compose.yaml                    Motor y base de datos
 ```
 
 ## Documentación
