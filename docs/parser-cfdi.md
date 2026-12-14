@@ -77,6 +77,8 @@ ok        catPagos.xsd
 
 `catCFDI.xsd` pesa 6 MB y cambia con las actualizaciones de catálogo. Si el SAT publica una versión nueva, hay que revisar el cambio y actualizar la huella: es una decisión consciente, no automática.
 
+**La excepción que evita bloquear facturas buenas:** si el único problema es una clave que el catálogo local no conoce, se emite `XML_XSD_CATALOGO` como **alerta**, no como bloqueo. El SAT publica claves nuevas cada mes; bloquear por eso convertiría una actualización de catálogo en una factura parada. Lo que sí bloquea es un error de estructura: un nodo que falta, un orden inválido, un tipo mal formado.
+
 ## Seguridad del archivo
 
 Un XML es código si el parser lo deja serlo.
@@ -141,7 +143,7 @@ python engine/pruebas_cfdi.py      # parser, XSD, duplicados, ZIP, seguridad
 python engine/pruebas_ingesta.py   # parser + PostgreSQL + aislamiento
 ```
 
-Los 15 archivos de `engine/fixtures_cfdi/` son casos reales, no relleno:
+Los 16 archivos de `engine/fixtures_cfdi/` son casos reales, no relleno:
 
 | Archivo | Caso |
 |---|---|
@@ -160,6 +162,7 @@ Los 15 archivos de `engine/fixtures_cfdi/` son casos reales, no relleno:
 | `13_sin_conceptos.xml` | Falta el nodo `Conceptos` |
 | `14_ppd_factura_2.xml` | Segunda factura PPD |
 | `15_rep_saldo_mal.xml` | Complemento con saldo insoluto mal calculado |
+| `16_clave_fuera_catalogo.xml` | Clave de producto que el catálogo local no tiene |
 
 ## Siguiente paso
 

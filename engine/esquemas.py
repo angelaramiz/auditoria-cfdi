@@ -72,6 +72,7 @@ ESQUEMA_DE_COMPLEMENTO = {
 }
 
 MAX_ERRORES = 5
+LARGO_MENSAJE = 200
 
 
 class EsquemaNoDisponible(RuntimeError):
@@ -166,6 +167,7 @@ class ResultadoEsquema:
 
     disponible: bool = False
     nucleo_valido: bool | None = None
+    nucleo_solo_catalogo: bool = False
     errores: list[str] = field(default_factory=list)
     complementos: dict[str, str] = field(default_factory=dict)  # namespace -> válido/inválido/no auditado
     detalle_complementos: list[str] = field(default_factory=list)
@@ -177,6 +179,10 @@ class ResultadoEsquema:
         if self.nucleo_valido is not True:
             return False
         return not any(valor == "inválido" for valor in self.complementos.values())
+
+    @property
+    def complemento_invalido(self) -> bool:
+        return any(valor == "inválido" for valor in self.complementos.values())
 
 
 # --- lxml (opcional) ----------------------------------------------------
@@ -221,11 +227,31 @@ def _errores(esquema) -> list[str]:  # noqa: ANN001
     salida: list[str] = []
     for entrada in list(esquema.error_log)[:MAX_ERRORES]:
         mensaje = " ".join(str(entrada.message).split())
+        if len(mensaje) > LARGO_MENSAJE:
+            # Un error de catálogo enumera las miles de claves válidas.
+            mensaje = mensaje[: LARGO_MENSAJE - 1] + "…"
         salida.append(f"línea {entrada.line}: {mensaje}")
     total = len(esquema.error_log)
     if total > MAX_ERRORES:
         salida.append(f"... y {total - MAX_ERRORES} error(es) más")
     return salida
+
+
+def _solo_catalogo(esquema) -> bool:  # noqa: ANN001
+    """Un valor fuera de catálogo no invalida la factura, la marca para revisión.
+
+    El SAT actualiza los catálogos con frecuencia (claves de producto, unidades,
+    regímenes). Si el esquema local es más viejo que el del proveedor, la factura
+    es legítima aunque no pase el XSD. Por eso esto se avisa, no se bloquea.
+    """
+    entradas = list(esquema.error_log)
+    if not entradas:
+        return False
+    for entrada in entradas:
+        texto = str(entrada.message)
+        if "enumeration" not in texto and "not an element of the set" not in texto:
+            return False
+    return True
 
 
 def validar(contenido: bytes) -> ResultadoEsquema:
@@ -275,6 +301,7 @@ def validar(contenido: bytes) -> ResultadoEsquema:
     resultado.nucleo_valido = bool(esquema_nucleo.validate(arbol))
     if not resultado.nucleo_valido:
         resultado.errores.extend(_errores(esquema_nucleo))
+        resultado.nucleo_solo_catalogo = _solo_catalogo(esquema_nucleo)
 
     for complemento in complementos:
         if "}" in complemento.tag:

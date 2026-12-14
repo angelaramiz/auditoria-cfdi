@@ -56,16 +56,16 @@ def main() -> None:
 
     print("Primera importación")
     primero = guardar_lote(repo, empresa, lote)
-    revisar(primero["facturas_guardadas"] == 10, f"guarda 10 facturas (guardó {primero['facturas_guardadas']})")
-    revisar(primero["conceptos_guardados"] == 9, f"guarda 9 conceptos (guardó {primero['conceptos_guardados']})")
+    revisar(primero["facturas_guardadas"] == 11, f"guarda 11 facturas (guardó {primero['facturas_guardadas']})")
+    revisar(primero["conceptos_guardados"] == 10, f"guarda 10 conceptos (guardó {primero['conceptos_guardados']})")
     revisar(primero["complementos_guardados"] == 2, "guarda 2 complementos de pago")
 
-    revisar(contar(repo, empresa, "facturas") == 10, "la tabla facturas tiene 10 filas")
-    revisar(contar(repo, empresa, "conceptos") == 9, "la tabla conceptos tiene 9 filas")
+    revisar(contar(repo, empresa, "facturas") == 11, "la tabla facturas tiene 11 filas")
+    revisar(contar(repo, empresa, "conceptos") == 10, "la tabla conceptos tiene 10 filas")
     revisar(contar(repo, empresa, "complementos_pago") == 2, "dos complementos en la tabla")
     revisar(contar(repo, empresa, "doctos_pago") == 2, "dos documentos relacionados")
     revisar(contar(repo, empresa, "importaciones") == 1, "un registro de importación")
-    revisar(contar(repo, empresa, "importacion_archivos") == 15, "quince archivos con su resultado")
+    revisar(contar(repo, empresa, "importacion_archivos") == 16, "dieciséis archivos con su resultado")
 
     with repo.sesion(empresa) as conexion:
         with conexion.cursor() as cursor:
@@ -89,11 +89,11 @@ def main() -> None:
 
     print("\nSegunda importación del mismo lote")
     guardar_lote(repo, empresa, lote)
-    revisar(contar(repo, empresa, "facturas") == 10, "no duplica facturas")
-    revisar(contar(repo, empresa, "conceptos") == 9, "no duplica conceptos")
+    revisar(contar(repo, empresa, "facturas") == 11, "no duplica facturas")
+    revisar(contar(repo, empresa, "conceptos") == 10, "no duplica conceptos")
     revisar(contar(repo, empresa, "doctos_pago") == 2, "no duplica documentos de pago")
     revisar(contar(repo, empresa, "importaciones") == 2, "deja rastro de las dos importaciones")
-    revisar(contar(repo, empresa, "importacion_archivos") == 30, "guarda los 15 archivos de cada lote")
+    revisar(contar(repo, empresa, "importacion_archivos") == 32, "guarda los 16 archivos de cada lote")
 
     print("\nAislamiento")
     revisar(contar(repo, otra, "facturas") == 0, "la otra empresa no ve facturas")

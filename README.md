@@ -206,7 +206,7 @@ engine/
   pruebas_ingesta.py            Pruebas de parser más base de datos
   evals.py                      Evals del harness
   pruebas_db.py                 Pruebas de aislamiento entre empresas
-  fixtures_cfdi/                15 XML de casos reales
+  fixtures_cfdi/                16 XML de casos reales
   fixtures_datos.json           OC y pagos para el lote de prueba
 Containerfile                   Imagen OCI, compatible Podman y Docker
 compose.yaml                    Motor y base de datos

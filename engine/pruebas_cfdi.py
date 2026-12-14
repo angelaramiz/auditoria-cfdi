@@ -221,19 +221,29 @@ def test_sin_conceptos() -> None:
     revisar(any(h.codigo == "FISCAL_SIN_CONCEPTOS" for h in hallazgos), "el motor no puede recalcular")
 
 
+def test_catalogo_desactualizado() -> None:
+    print("Clave de producto fuera del catálogo local")
+    r = parsear(leer("16_clave_fuera_catalogo.xml"), "16.xml")
+    revisar(r.estado == "OBSERVADO", "se avisa, no se bloquea")
+    revisar("XML_XSD_CATALOGO" in codigos(r), "identifica que el problema es de catálogo")
+    revisar("XML_XSD" not in codigos(r), "no lo trata como XML inválido")
+    revisar(len(r.hallazgos[0].mensaje) < 400, "el mensaje no arrastra el catálogo completo")
+
+
 def test_lote_completo() -> None:
     print("Lote completo")
     lote = cargar(FIXTURES, tenant_rfc=TENANT)
     resumen = lote.resumen
 
-    revisar(resumen["archivos"] == 15, f"lee los 15 archivos (leyó {resumen['archivos']})")
+    revisar(resumen["archivos"] == 16, f"lee los 16 archivos (leyó {resumen['archivos']})")
     revisar(resumen["rechazados"] == 2, "dos archivos ilegibles")
     revisar(resumen["bloqueados"] == 4, f"cuatro bloqueados (fueron {resumen['bloqueados']})")
+    revisar(resumen["observados"] == 1, "una factura con clave fuera de catálogo queda observada")
 
     ctx = lote.contexto()
     revisar(
-        len(ctx.facturas_por_uuid) == 10,
-        f"diez facturas con UUID al contexto; la sin timbre no tiene identidad (fueron {len(ctx.facturas_por_uuid)})",
+        len(ctx.facturas_por_uuid) == 11,
+        f"once facturas con UUID al contexto; la sin timbre no tiene identidad (fueron {len(ctx.facturas_por_uuid)})",
     )
     revisar(len(ctx.complementos) == 2, "dos complementos de pago al contexto")
 
@@ -331,6 +341,7 @@ if __name__ == "__main__":
     test_archivo_peligroso()
     test_archivo_roto()
     test_sin_conceptos()
+    test_catalogo_desactualizado()
     test_lote_completo()
     test_duplicados()
     test_zip()

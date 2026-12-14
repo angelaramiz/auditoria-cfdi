@@ -690,17 +690,37 @@ def parsear(
         if not resultado.esquema.valido:
             detalle = resultado.esquema.errores[:3]
             detalle += [d for d in resultado.esquema.detalle_complementos[:2]]
-            lector.hallazgos.append(
-                Hallazgo(
-                    "XML_XSD",
-                    "BLOQUEO",
-                    "El XML no cumple el esquema oficial del SAT: " + " | ".join(detalle or ["ver detalle"]),
-                    "CFDI conforme al XSD",
-                    "con errores de esquema",
-                    "proveedor",
-                    "solicitar el XML original timbrado",
+            texto_detalle = " | ".join(detalle or ["ver detalle"])
+
+            if (
+                resultado.esquema.nucleo_valido is False
+                and resultado.esquema.nucleo_solo_catalogo
+                and not resultado.esquema.complemento_invalido
+            ):
+                # Catálogo desactualizado, no factura inválida.
+                lector.hallazgos.append(
+                    Hallazgo(
+                        "XML_XSD_CATALOGO",
+                        "ALERTA",
+                        "El XML usa una clave que no está en el catálogo local: " + texto_detalle,
+                        "clave vigente en el catálogo del SAT",
+                        "clave desconocida para el esquema local",
+                        "sistema",
+                        "actualizar esquemas con python engine/esquemas.py --forzar",
+                    )
                 )
-            )
+            else:
+                lector.hallazgos.append(
+                    Hallazgo(
+                        "XML_XSD",
+                        "BLOQUEO",
+                        "El XML no cumple el esquema oficial del SAT: " + texto_detalle,
+                        "CFDI conforme al XSD",
+                        "con errores de esquema",
+                        "proveedor",
+                        "solicitar el XML original timbrado",
+                    )
+                )
     elif resultado.esquema is not None:
         lector.aviso(
             "XML_XSD_NO_DISPONIBLE",
