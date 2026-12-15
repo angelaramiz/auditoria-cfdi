@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Mapa de tren · Simulador CFDI</title>
+<title>Diagrama de flujo · Simulador CFDI</title>
 <style>
 {{CSS}}
 </style>
@@ -12,13 +12,13 @@
 <div class="panel" id="panel">
   <header class="cabecera">
     <div class="eyebrow"><span class="punto-vivo"></span>Panel web · Simulador CFDI</div>
-    <h1 class="titulo">Mapa de tren de la auditoría</h1>
-    <p class="subtitulo">43 facturas de prueba recorren el motor: mira cuáles pasan limpias, cuáles se van con alerta o bloqueo y a qué responsable llega cada aviso. El recorrido usa la corrida real del simulador, factura por factura.</p>
+    <h1 class="titulo">Diagrama de flujo de la auditoría</h1>
+    <p class="subtitulo">{{SUBTITULO}}</p>
   </header>
 
   <section class="controles" aria-label="Controles del recorrido">
     <button class="btn primario" id="btn-play" type="button" aria-label="Iniciar o pausar recorrido">▶ Iniciar recorrido</button>
-    <button class="btn" id="btn-step" type="button" title="Avanza a la siguiente factura o clasificación">Paso a paso</button>
+    <button class="btn" id="btn-step" type="button" title="Avanza a la siguiente factura que entra a una puerta o que sale del flujo">Paso a paso</button>
     <button class="btn" id="btn-reset" type="button" title="Vuelve al inicio y reproduce otra vez">Reiniciar</button>
     <button class="btn" id="btn-all" type="button" title="Muestra el resultado final sin animación">Ver todo</button>
     <div class="vels" role="group" aria-label="Velocidad de reproducción">
@@ -43,7 +43,7 @@
 
   <div class="rejilla">
     <div class="mapa-col">
-      <div class="leyenda" aria-label="Leyenda del mapa">
+      <div class="leyenda" aria-label="Leyenda del diagrama">
 {{LEYENDA}}
       </div>
       <div class="mapa-caja">
@@ -51,17 +51,12 @@
 {{SVG}}
         </div>
       </div>
-      <p class="mapa-ayuda">Toca una estación para ver el detalle del caso. Si el mapa no cabe a lo ancho, deslízalo de lado a lado.</p>
+      <p class="mapa-ayuda">Toca una puerta, una bandeja o una ficha para ver su detalle. Si el diagrama no cabe a lo ancho, deslízalo de lado a lado.</p>
     </div>
 
     <aside class="sala" aria-label="Sala de seguimiento">
       <section class="caja" id="detalle" aria-live="polite">
 {{DETALLE}}
-      </section>
-
-      <section class="caja" id="bandejas">
-        <div class="caja-tit"><span>Bandejas de responsables</span><span id="bandejas-tot">41 avisos</span></div>
-{{BANDEJAS}}
       </section>
 
       <section class="caja" id="feed">
@@ -73,7 +68,7 @@
     </aside>
   </div>
 
-  <section class="expedientes" aria-label="Detalle completo por responsable">
+  <section class="expedientes" aria-label="Detalle completo por salida">
 {{EXPEDIENTES}}
   </section>
 
