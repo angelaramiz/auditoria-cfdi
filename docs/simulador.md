@@ -1,13 +1,14 @@
 # Simulador de auditoría
 
 Un auditor que nunca se equivoca no existe; uno que no se puede medir tampoco
-sirve. El simulador arma 25 facturas de prueba con la respuesta correcta
+sirve. El simulador arma 43 facturas de prueba con la respuesta correcta
 escrita a mano y compara lo que hace el motor contra ella.
 
 ```bash
 cd engine
 python simulador.py
 python simulador.py --json simulacion.json
+python simulador.py --expedientes salida/
 python pruebas_simulador.py
 ```
 
@@ -15,30 +16,64 @@ python pruebas_simulador.py
 
 | Grupo | Casos | Qué se espera |
 |---|---|---|
-| Controles | 4 | Factura LISTA y con cero hallazgos |
+| Controles | 7 | Factura LISTA y con cero hallazgos |
 | Integridad | 5 | UUID, RFC, fecha futura, total en cero |
 | Vigencia | 1 | Cancelada ante el SAT |
 | Cuadre fiscal | 6 | IVA, tasa, total, conceptos, moneda, descuento |
 | Conciliación | 5 | OC ausente, sin aprobar, diferencia, sobrepago, PUE sin pago |
-| Complementos | 3 | Saldo insoluto, REP sobre PUE, monto total |
+| Complementos | 4 | Saldo insoluto, REP sobre PUE, monto total, REP en divisa |
 | Contable | 1 | Sin regla de categorización |
+| Tolerancias | 5 | Límite exacto al centavo, tolerancia fija y servicios sin margen |
+| Pagos | 4 | PUE parcial, tesorería contra REP, cadena de parcialidades |
+| Moneda | 2 | Factura en USD contra OC en pesos y sobrepago de un centavo |
+| Setup | 3 | Tipo de gasto ausente, tipo de cambio fijado y moneda sin tasa |
 
 La verdad esperada se escribió a mano caso por caso. No se calcula con el
 mismo código que se prueba: si se calculara así, todo pasaría siempre y el
 tablero no valdría nada.
 
+## Conciliación exacta y Setup
+
+Los casos de tolerancia, moneda, pagos y Setup llevan dos cosas que los
+anteriores no tenían:
+
+- **Un `Setup` por caso.** Moneda base, fuente de tipos de cambio, tabla de
+  tasas y tolerancias se pasan igual que en producción. El simulador no elige
+  política a media operación.
+- **Evidencia numérica escrita a mano.** Además de los códigos de hallazgo se
+  declara la cifra exacta que debe sustentarlos: diferencia, tolerancia,
+  monto pagado y monto del REP. El JSON de salida incluye la evidencia que
+  produjo el motor.
+
+| Caso | Qué fija la expectativa |
+|---|---|
+| T01 | Material con 2%: diferencia de $20.00 contra límite de $20.00 es alerta, no bloqueo |
+| T02 | Un centavo más ($20.01 contra $20.00) ya bloquea |
+| T03 | Servicios sin tolerancia: $0.01 de diferencia bloquea |
+| T04 | Tolerancia fija de 50 centavos: diferencia de $0.50 es alerta |
+| T05 | Diferencia de $0.51 contra límite de $0.50 bloquea |
+| M01 | Factura USD 116.00 a 18.50 pagada con $2,146.00 MXN concilia limpio |
+| M02 | La misma factura contra OC en pesos por $2,146.00 concilia limpia |
+| M03 | OC en pesos por $2,200.00: diferencia exacta de -$54.00 contra $2,146.00 |
+| M04 | Pago en pesos por $2,146.01 sobre factura USD 116.00: un centavo de más bloquea |
+| P03 | Dos parcialidades: cada REP pasa solo, pero el saldo de la segunda no empata con la primera |
+| P05 | Factura PPD en USD pagada en pesos: el REP convierte a USD 116.00 exactos |
+| P06 | REP en USD con MontoTotalPagos un centavo abajo del equivalente en pesos bloquea |
+
 ## Cómo se califica
 
-Un caso pasa cuando se cumplen las tres cosas:
+Un caso pasa cuando se cumplen las cuatro cosas:
 
 1. El estado es el esperado: `LISTO` o `EXCEPCION`.
 2. Los hallazgos son exactamente los esperados. Ni uno de menos (falso
    negativo) ni uno de más (falso positivo).
 3. Cada hallazgo produjo un aviso, dirigido a su causante y con texto.
+4. Si el caso declara evidencia numérica, cada cifra coincide al carácter.
 
 Un control que salga con un bloqueo inventado reprueba. Un defecto que el
 auditor deje pasar reprueba. Un hallazgo de más también reprueba, aunque el
-estado sea el correcto.
+estado sea el correcto. Una cifra desviada un centavo reprueba aunque los
+códigos sean los correctos.
 
 ## Los responsables
 
@@ -48,37 +83,47 @@ Cada hallazgo se convierte en un aviso para quien puede resolverlo:
 |---|---|---|
 | `proveedor` | Proveedor, emisor de la factura | IVA no cuadra: pedir sustitución |
 | `interno` | Compras y tesorería | Pago que excede la factura: revisar duplicado |
-| `fiscalista` | Fiscalista | Gasto sin regla contable: clasificar a mano |
+| `fiscalista` | Fiscalista | Diferencia dentro de tolerancia: revisar antes de contabilizar |
+| `sistema` | Administrador del Setup | Tipo de gasto sin tolerancia configurada |
 
 En el simulador los responsables son bandejas de salida. Cada aviso lleva el
 caso, el UUID, el código del hallazgo, la gravedad, el dato esperado, el
-encontrado y la acción. La verificación comprueba que llegue uno solo por
-hallazgo, al causante correcto y con texto completo.
+encontrado y la acción. La verificación cuenta pares (código, actor) como
+multiconjunto: dos hallazgos con el mismo código y causante exigen dos avisos,
+no uno.
 
-Para conectarlo a agentes reales de OpenBot, la estructura ya está: un aviso
-por hallazgo, agrupable por responsable.
+Para conectarlo a agentes reales de OpenBot, `--expedientes salida/` escribe
+un expediente Markdown por responsable (`expediente_proveedor.md`,
+`expediente_interno.md`, `expediente_fiscalista.md`, `expediente_sistema.md`).
+Cada uno trae solo los hechos de sus facturas (importes, conceptos, OC, pagos,
+REP, Setup) y los avisos que recibió, sin la respuesta esperada del tablero.
+El responsable debe responder PROCEDE, NO PROCEDE o DUDA con la cuenta o la
+regla que lo sustenta.
 
 ## Lo que el simulador ya encontró
 
-En la primera corrida, una factura sin conceptos hacía que el auditor
-reclamara además "sin regla contable" y "sin cuenta asignada". Eran dos
-avisos de ruido encima del bloqueo real, y le mandaban al fiscalista una
-tarea que no podía resolver.
-
-Se corrigió en la puerta: sin conceptos no se clasifica. El simulador
-encontró lo que las pruebas unitarias no veían, que es exactamente para lo
-que sirve.
+- **Primera corrida:** una factura sin conceptos hacía que el auditor
+  reclamara además "sin regla contable" y "sin cuenta asignada". Eran dos
+  avisos de ruido encima del bloqueo real. Se corrigió en la puerta: sin
+  conceptos no se clasifica.
+- **Al sumar conciliación exacta:** la verificación de avisos marcaba como
+  duplicados dos hallazgos legítimos con el mismo código y causante. Ahora
+  cuenta cuántos debe recibir y cuántos recibió; si falta o sobra uno, lo dice.
 
 ## Cómo agregar un caso
 
 1. Arma la factura con `_factura` y su contexto con `_contexto`.
-2. Escribe en `esperados` la lista exacta de códigos que debe producir.
-3. Si el caso es un defecto, espera `EXCEPCION`; si es control, `LISTO`.
-4. Corre `python simulador.py`. Si sale "sobró" o "no detectó", decide si el
-   error es de la expectativa o del auditor. Las dos respuestas son útiles.
+2. Si el caso depende de política, pásale `tipo_gasto` y `setup`.
+3. Escribe en `esperados` la lista exacta de códigos que debe producir.
+4. Si es conciliación, agrega en `evidencia_esperada` las cifras exactas que
+   deben sustentarlo.
+5. Corre `python simulador.py`. Si sale "sobró", "no detectó" o una evidencia
+   distinta, decide si el error es de la expectativa o del auditor. Las dos
+   respuestas son útiles.
 
 ## Pruebas del propio simulador
 
 `pruebas_simulador.py` comprueba que el tablero pasa, que los avisos llegan
-bien y, sobre todo, que el tablero **puede reprobar**: un auditor ciego y uno
-que inventa hallazgos salen con veredicto `FALLA`.
+bien y, sobre todo, que el tablero **puede reprobar**: un auditor ciego, uno
+que inventa hallazgos, uno que ignora el Setup y uno cuya cifra esperada se
+mueve un centavo salen con veredicto `FALLA`.

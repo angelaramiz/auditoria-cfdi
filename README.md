@@ -123,23 +123,28 @@ El detalle está en [docs/lector-ia.md](docs/lector-ia.md).
 
 ## Simulador de auditoría
 
-25 facturas de prueba con la respuesta correcta escrita a mano: 4 limpias y 21
-con un defecto deliberado. Sirve para saber si el auditor detecta lo que debe y
-si no inventa hallazgos donde no los hay.
+43 facturas de prueba con la respuesta correcta escrita a mano: 7 controles
+limpios y 36 casos con defectos o alertas deliberadas. Sirve para saber si el
+auditor detecta lo que debe, si respeta el Setup y si no inventa hallazgos
+donde no los hay.
 
 ```bash
 python engine/simulador.py
 python engine/simulador.py --json simulacion.json
+python engine/simulador.py --expedientes salida/
 ```
 
 | Se espera | Casos | Qué cubre |
 |---|---|---|
-| LISTO sin hallazgos | 4 | Controles: servicio, honorarios con retenciones, exento, nota de crédito |
-| EXCEPCION | 21 | Integridad, vigencia, IVA, tasa, total, moneda, OC, pagos, REP, categorización |
-| Aviso a responsable | 26 | Proveedor, compras y tesorería, fiscalista |
+| LISTO sin hallazgos | 7 | Controles: servicio, honorarios con retenciones, exento, nota de crédito, factura USD contra OC y pago en pesos |
+| LISTO con alerta | 4 | Tolerancias dentro del límite, PUE con pago parcial, PUE sin pago |
+| EXCEPCION | 32 | Integridad, vigencia, IVA, tasa, total, OC, pagos, REP, parcialidades, tolerancias, monedas, Setup, categorización |
+| Aviso a responsable | 41 | Proveedor, compras y tesorería, fiscalista, administrador del Setup |
 
 - **La verdad está escrita a mano**, no calculada con el mismo código que se prueba.
 - **Un hallazgo de más reprueba** igual que uno de menos.
+- **La conciliación se mide al centavo**: diferencia, tolerancia y pagos contra REP se comparan con cifras escritas a mano.
+- **Cada caso lleva su Setup**: moneda base, fuente de tipos de cambio y tolerancias se fijan antes de auditar.
 - **Cada hallazgo genera un aviso** al causante correcto, con lo esperado, lo encontrado y la acción.
 
 El detalle está en [docs/simulador.md](docs/simulador.md).
@@ -293,6 +298,12 @@ engine/
   pruebas_conciliacion.py       Pruebas de conciliación exacta, Setup y casos aleatorios
   pruebas_cfdi.py               Pruebas del parser
   pruebas_documentos.py         Pruebas de Excel, CSV y PDF
+  simulador.py                  Tablero de 43 casos: orquesta y califica
+  simulador_base.py             Helpers, Caso y Setup de prueba
+  simulador_conciliacion.py     Casos de tolerancia, moneda, pagos y Setup
+  simulador_expedientes.py      Expedientes por responsable para revisión real
+  actores.py                    Avisos por hallazgo y verificación de bandejas
+  pruebas_simulador.py          Pruebas del tablero y de sus expedientes
   pruebas_ingesta.py            Pruebas de parser más base de datos
   evals.py                      Evals del harness
   pruebas_db.py                 Pruebas de aislamiento entre empresas

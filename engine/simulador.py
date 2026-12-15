@@ -13,8 +13,13 @@ auditor. Si se calculara con el mismo código que se prueba, todo pasaría
 siempre y el tablero no valdría nada.
 
 Cada hallazgo se convierte en un aviso al responsable que puede resolverlo
-(proveedor, compras y tesorería, fiscalista) y se comprueba que llegue una
-sola vez, a la persona correcta y con el texto completo.
+(proveedor, compras y tesorería, fiscalista, sistema) y se comprueba que
+llegue una sola vez, a la persona correcta y con el texto completo.
+
+Además de los códigos de hallazgo, los casos de conciliación declaran la
+evidencia numérica exacta que debe sustentarlos (diferencia, tolerancia,
+pagado contra REP). La política de moneda, tipos de cambio y tolerancias se
+pasa en un Setup por caso, igual que en producción.
 
 Corre con: python simulador.py [--json salida.json]
 """
@@ -29,130 +34,31 @@ from decimal import Decimal
 from pathlib import Path
 
 from actores import Aviso, Bandeja, avisos_de, verificar_avisos
-from dominio import (
-    ComplementoPago,
-    Concepto,
-    Contexto,
-    Cotizacion,
-    DoctoRelacionado,
-    Factura,
-    Pago,
-    d,
-)
+from conciliacion import ResultadoConciliacion, conciliar_detalle
+from dominio import d
 from gates import Auditoria, auditar
-
-RFC_EMISOR = "NDI150203K21"
-EMISOR = "NUBE DIGITAL SA DE CV"
-RFC_RECEPTOR = "GHA180912Q34"
-RECEPTOR = "GRUPO HALCON SA DE CV"
-FECHA = date(2026, 11, 20)
-
-
-# --- armado de casos -------------------------------------------------------
-def _uuid(n: int) -> str:
-    return f"00000000-0000-4000-8000-{n:012d}"
-
-
-def _concepto(
-    clave: str = "81111500",
-    descripcion: str = "Licencia anual de software",
-    valor: str = "1000",
-    tasa: str = "0.16",
-    exento: bool = False,
-) -> Concepto:
-    return Concepto(
-        clave_prod_serv=clave,
-        descripcion=descripcion,
-        cantidad=d("1"),
-        valor_unitario=d(valor),
-        tasa_iva=d(tasa),
-        iva_exento=exento,
-    )
+from simulador_base import (
+    SETUP_CENTAVOS,
+    SETUP_DIVISAS_DOCUMENTO,
+    SETUP_DIVISAS_FIJAS,
+    SETUP_MATERIALES,
+    SETUP_SIN_USD,
+    SETUP_SOLO_SERVICIOS,
+    Caso,
+    _concepto,
+    _contexto,
+    _factura,
+    _rep,
+    _uuid,
+    resumen_setup,
+)
+from simulador_conciliacion import construir_casos_conciliacion
+from simulador_expedientes import exportar_expedientes
 
 
-def _factura(uuid: str, concepto: Concepto, **cambios) -> Factura:
-    base = Factura(
-        uuid=uuid,
-        rfc_emisor=RFC_EMISOR,
-        nombre_emisor=EMISOR,
-        rfc_receptor=RFC_RECEPTOR,
-        fecha=FECHA,
-        sub_total=concepto.importe,
-        descuento=d("0"),
-        total=concepto.importe + concepto.iva + concepto.ieps,
-        iva_trasladado=concepto.iva,
-        conceptos=[concepto],
-    )
-    for clave, valor in cambios.items():
-        setattr(base, clave, valor)
-    return base
-
-
-def _contexto(
-    factura: Factura,
-    *,
-    oc: str | None = "igual",
-    aprobada: bool = True,
-    pago: str | None = "igual",
-    rep: ComplementoPago | None = None,
-) -> Contexto:
-    """Contexto mínimo: la factura, su orden de compra y su pago.
-
-    `oc=None` deja la factura sin orden de compra; `pago=None` la deja sin pago.
-    Un número en texto, como "1100.00", sustituye el monto para simular una
-    diferencia o un sobrepago.
-    """
-    ctx = Contexto(facturas_por_uuid={factura.uuid: factura})
-    if oc is not None:
-        monto = factura.total if oc == "igual" else d(oc)
-        ctx.cotizaciones[factura.uuid] = Cotizacion("OC-001", RFC_EMISOR, monto, aprobada)
-    if pago is not None:
-        monto = factura.total if pago == "igual" else d(pago)
-        ctx.pagos.append(Pago(factura.uuid, monto, date(2026, 11, 25), "TRF-001"))
-    if rep is not None:
-        ctx.complementos.append(rep)
-    return ctx
-
-
-@dataclass
-class Caso:
-    id: str
-    titulo: str
-    sector: str
-    factura: Factura
-    contexto: Contexto
-    esperado_estado: str
-    esperados: tuple[str, ...]
-    nota: str = ""
-
-
-def _rep(uuid_rep: str, factura: Factura, *, imp_pagado: str, saldo_anterior: str,
-         saldo_insoluto: str, monto_total: str, parcialidad: int = 1) -> ComplementoPago:
-    return ComplementoPago(
-        uuid=uuid_rep,
-        rfc_emisor=factura.rfc_emisor,
-        rfc_receptor=factura.rfc_receptor,
-        fecha_pago=date(2026, 11, 25),
-        forma_pago="03",
-        moneda="MXN",
-        tipo_cambio=d("1"),
-        monto_total_pagos=d(monto_total),
-        doctos=[
-            DoctoRelacionado(
-                uuid=factura.uuid,
-                moneda_dr="MXN",
-                equivalencia_dr=d("1"),
-                num_parcialidad=parcialidad,
-                imp_pagado=d(imp_pagado),
-                saldo_anterior=d(saldo_anterior),
-                saldo_insoluto=d(saldo_insoluto),
-            )
-        ],
-    )
-
-
-# --- los casos -------------------------------------------------------------
-def construir_casos() -> list[Caso]:
+# --- los casos base ----------------------------------------------------------
+def _construir_casos_base() -> list[Caso]:
+    """Controles y defectos de integridad, vigencia, fiscal, REP y contable."""
     casos: list[Caso] = []
 
     # Controles: facturas limpias que deben pasar sin ruido.
@@ -253,6 +159,11 @@ def construir_casos() -> list[Caso]:
     return casos
 
 
+def construir_casos() -> list[Caso]:
+    """Tablero completo: casos base más conciliación exacta y Setup."""
+    return _construir_casos_base() + construir_casos_conciliacion()
+
+
 # --- ejecución y veredicto -------------------------------------------------
 @dataclass
 class Resultado:
@@ -265,10 +176,32 @@ class Resultado:
     problemas_aviso: list[str]
     veredicto: str
     motivos: list[str] = field(default_factory=list)
+    evidencia: dict[str, str] = field(default_factory=dict)
 
     @property
     def es_control(self) -> bool:
         return self.caso.sector == "control"
+
+
+def _texto_evidencia(valor) -> str:
+    if isinstance(valor, Decimal):
+        return format(valor, "f")
+    return str(valor)
+
+
+def evidencia_conciliacion(detalle: ResultadoConciliacion) -> dict[str, str]:
+    """Números exactos que sustentan la conciliación, en texto comparable."""
+    datos: dict[str, str] = {}
+    if detalle.oc is not None:
+        for campo in ("moneda", "monto_oc", "monto_factura", "diferencia", "tolerancia", "excede"):
+            datos[f"oc.{campo}"] = _texto_evidencia(getattr(detalle.oc, campo))
+    if detalle.pagos is not None:
+        for campo in (
+            "moneda_factura", "total_factura", "pagado_interno",
+            "pagado_rep", "sobrepago", "coincide_rep",
+        ):
+            datos[f"pagos.{campo}"] = _texto_evidencia(getattr(detalle.pagos, campo))
+    return datos
 
 
 def evaluar(caso: Caso, auditoria: Auditoria) -> Resultado:
@@ -278,6 +211,8 @@ def evaluar(caso: Caso, auditoria: Auditoria) -> Resultado:
     extra = [c for c in hallados if c not in caso.esperados]
     avisos = avisos_de(auditoria, caso.id)
     problemas = verificar_avisos(auditoria, avisos)
+    detalle = conciliar_detalle(caso.factura, caso.contexto, caso.tipo_gasto, caso.setup)
+    evidencia = evidencia_conciliacion(detalle)
 
     motivos: list[str] = []
     if auditoria.estado != caso.esperado_estado:
@@ -286,6 +221,10 @@ def evaluar(caso: Caso, auditoria: Auditoria) -> Resultado:
         motivos.append("no detectó: " + ", ".join(faltantes))
     if extra:
         motivos.append("sobró: " + ", ".join(extra))
+    for clave, esperado in caso.evidencia_esperada.items():
+        actual = evidencia.get(clave, "(ausente)")
+        if actual != esperado:
+            motivos.append(f"evidencia {clave}: {actual}, se esperaba {esperado}")
     motivos.extend(problemas)
 
     return Resultado(
@@ -298,23 +237,28 @@ def evaluar(caso: Caso, auditoria: Auditoria) -> Resultado:
         problemas_aviso=problemas,
         veredicto="PASA" if not motivos else "FALLA",
         motivos=motivos,
+        evidencia=evidencia,
     )
 
 
 def correr() -> list[Resultado]:
     resultados: list[Resultado] = []
     for caso in construir_casos():
-        resultados.append(evaluar(caso, auditar(caso.factura, caso.contexto)))
+        auditoria = auditar(caso.factura, caso.contexto, caso.tipo_gasto, caso.setup)
+        resultados.append(evaluar(caso, auditoria))
     return resultados
 
 
-def resumen(resultados: list[Resultado]) -> dict[str, int]:
+def resumen(resultados: list[Resultado]) -> dict:
     controles = [r for r in resultados if r.es_control]
     defectos = [r for r in resultados if not r.es_control]
     bandeja = Bandeja()
     for r in resultados:
         for aviso in r.avisos:
             bandeja.entregar(aviso)
+    por_sector: dict[str, int] = {}
+    for r in resultados:
+        por_sector[r.caso.sector] = por_sector.get(r.caso.sector, 0) + 1
     return {
         "casos": len(resultados),
         "controles": len(controles),
@@ -324,6 +268,7 @@ def resumen(resultados: list[Resultado]) -> dict[str, int]:
         "veredictos_correctos": sum(1 for r in resultados if r.veredicto == "PASA"),
         "avisos": bandeja.total(),
         "por_actor": {actor: len(a) for actor, a in sorted(bandeja.por_actor.items())},
+        "por_sector": dict(sorted(por_sector.items())),
     }
 
 
@@ -335,12 +280,15 @@ def exportar(resultados: list[Resultado], ruta: str | Path) -> Path:
                 "id": r.caso.id,
                 "titulo": r.caso.titulo,
                 "sector": r.caso.sector,
+                "tipo_gasto": r.caso.tipo_gasto,
+                "setup": resumen_setup(r.caso.setup),
                 "esperado_estado": r.caso.esperado_estado,
                 "estado": r.auditoria.estado,
                 "esperados": list(r.caso.esperados),
                 "hallados": r.hallados,
                 "faltantes": r.faltantes,
                 "extra": r.extra,
+                "evidencia": r.evidencia,
                 "veredicto": r.veredicto,
                 "motivos": r.motivos,
                 "avisos": [asdict(a) for a in r.avisos],
@@ -349,6 +297,7 @@ def exportar(resultados: list[Resultado], ruta: str | Path) -> Path:
         ],
     }
     destino = Path(ruta)
+    destino.parent.mkdir(parents=True, exist_ok=True)
     destino.write_text(json.dumps(datos, ensure_ascii=False, indent=2), encoding="utf-8")
     return destino
 
@@ -369,7 +318,7 @@ def informe(resultados: list[Resultado]) -> str:
         "",
         "RESUMEN",
         f"  controles sin falsos positivos   {datos['controles_limpios']}/{datos['controles']}",
-        f"  defectos detectados              {datos['defectos_detectados']}/{datos['defectos']}",
+        f"  casos con defectos o alertas     {datos['defectos_detectados']}/{datos['defectos']}",
         f"  veredictos correctos             {datos['veredictos_correctos']}/{datos['casos']}",
         f"  avisos a responsables            {datos['avisos']}  "
         + ", ".join(f"{actor}: {n}" for actor, n in datos["por_actor"].items()),
@@ -392,6 +341,12 @@ def main(argv: list[str] | None = None) -> int:
         if indice + 1 < len(argv):
             destino = exportar(resultados, argv[indice + 1])
             print(f"\nDetalle escrito en {destino}")
+
+    if "--expedientes" in argv:
+        indice = argv.index("--expedientes")
+        if indice + 1 < len(argv):
+            destino = exportar_expedientes(resultados, argv[indice + 1])
+            print(f"Expedientes por responsable en {destino}")
 
     return 0 if all(r.veredicto == "PASA" for r in resultados) else 1
 

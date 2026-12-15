@@ -11,6 +11,7 @@ por hallazgo, con la factura, el dato esperado, el encontrado y la acción.
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
 
 ACTORES: dict[str, str] = {
@@ -73,21 +74,35 @@ def avisos_de(auditoria, caso: str) -> list[Aviso]:
     return salida
 
 
+def _actor_valido(causante: str) -> str:
+    return causante if causante in ACTORES else "sistema"
+
+
 def verificar_avisos(auditoria, avisos: list[Aviso]) -> list[str]:
-    """El responsable comprueba que le avisaron bien: uno a uno, sin sobras."""
+    """El responsable comprueba que le avisaron bien: uno a uno, sin sobras.
+
+    Se cuentan pares (código, actor) como multiconjunto. Dos hallazgos con el
+    mismo código y el mismo causante exigen dos avisos, no uno; el conteo
+    anterior los marcaba como duplicados aunque estuvieran bien.
+    """
     problemas: list[str] = []
     if len(avisos) != len(auditoria.hallazgos):
         problemas.append(
             f"se generaron {len(avisos)} avisos para {len(auditoria.hallazgos)} hallazgos"
         )
-    for hallazgo in auditoria.hallazgos:
-        coinciden = [
-            a for a in avisos if a.codigo == hallazgo.codigo and a.actor == hallazgo.causante
-        ]
-        if len(coinciden) != 1:
-            problemas.append(
-                f"{hallazgo.codigo}: {len(coinciden)} avisos para {hallazgo.causante}, se esperaba 1"
-            )
-        elif not coinciden[0].texto.strip():
-            problemas.append(f"{hallazgo.codigo}: aviso sin texto")
+
+    esperados = Counter((h.codigo, _actor_valido(h.causante)) for h in auditoria.hallazgos)
+    recibidos = Counter((a.codigo, a.actor) for a in avisos)
+
+    for (codigo, actor), faltan in sorted((esperados - recibidos).items()):
+        problemas.append(
+            f"{codigo}: faltan {faltan} aviso(s) para {actor}"
+        )
+    for (codigo, actor), sobran in sorted((recibidos - esperados).items()):
+        problemas.append(
+            f"{codigo}: sobran {sobran} aviso(s) para {actor}"
+        )
+    for aviso in avisos:
+        if not aviso.texto.strip():
+            problemas.append(f"{aviso.codigo}: aviso sin texto")
     return problemas
