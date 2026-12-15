@@ -127,3 +127,34 @@ regla que lo sustenta.
 bien y, sobre todo, que el tablero **puede reprobar**: un auditor ciego, uno
 que inventa hallazgos, uno que ignora el Setup y uno cuya cifra esperada se
 mueve un centavo salen con veredicto `FALLA`.
+
+## Panel web en vivo
+
+`panel_simulador.py` corre el simulador y genera `docs/panel-simulador.html`,
+un panel autocontenido para ver el recorrido factura por factura.
+
+```bash
+cd engine
+python panel_simulador.py
+python pruebas_panel.py
+```
+
+- **Mapa de tren.** Cada línea de color es un responsable; cada estación es un
+  caso, ubicado en la etapa donde se detecta. El círculo marca bloqueo, el rombo
+  alerta y el anillo punteado un ajuste pendiente (D05 y M04).
+- **Recorrido en vivo.** Los trenes salen del hub de generación, llegan a su
+  estación, actualizan contadores y bandejas, y alimentan el detalle y el feed.
+  Se puede pausar, avanzar paso a paso, cambiar velocidad o ver todo de golpe.
+- **Datos reales.** Los conteos y textos salen de `simulador.correr()`. Si
+  cambia un caso, se vuelve a ejecutar el generador. No usa red ni servicios
+  externos.
+- **Revisión de responsables.** Las bandejas muestran las respuestas reales:
+  Proveedor 27/27, Tesorería 9/9, Fiscalista 4/4 y Sistema validado, además de
+  los dos ajustes por decidir (texto de M04 y destino de D05).
+- **Accesibilidad.** Respeta `prefers-reduced-motion` mostrando el resultado
+  final y las estaciones se pueden activar con teclado.
+
+El panel es una reproducción paso a paso de la corrida, no una conexión en vivo
+al motor en producción. Para conectarlo a una ejecución real haría falta un
+servidor que transmita cada caso al navegador; hoy el HTML se regenera con cada
+corrida del simulador.

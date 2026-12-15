@@ -13,6 +13,9 @@ python main.py                    # auditoría del lote y demo del agente
 python pruebas.py                 # pruebas de las reglas fiscales
 python pruebas_conciliacion.py    # conciliación exacta, Setup y casos aleatorios
 python cfdi.py lote/ --auditar --setup setup.json
+python simulador.py               # 43 facturas de prueba contra el auditor
+python panel_simulador.py         # panel web con mapa de tren en vivo
+python pruebas_panel.py           # pruebas del panel
 ```
 
 ## Qué demuestra
