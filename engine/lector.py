@@ -416,6 +416,7 @@ def leer(
     *,
     lector: LectorOpenCode | None = None,
     permitir_ia: bool = True,
+    mapeo: object | None = None,
 ) -> list[ResultadoCFDI]:
     """Entrada única: decide quién lee y sólo llama al modelo si hace falta."""
     if clase == "xml":
@@ -440,5 +441,8 @@ def leer(
         if not permitir_ia:
             return resultados
         return _desde_modelo(nombre, contenido, "pdf", tenant_rfc, lector)
+
+    if clase in ("excel", "csv"):
+        return documentos.leer(nombre, contenido, clase, tenant_rfc, mapeo=mapeo)
 
     return documentos.leer(nombre, contenido, clase, tenant_rfc)

@@ -24,6 +24,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from almacen import resolver
+from boveda import descifrar_secreto
 from cargador import cargar
 from configuracion import Setup
 from ingesta import guardar_lote
@@ -92,6 +93,25 @@ def _marcar(dsn: str, tenant_id: str, trabajo_id: str, estado: str, *, progreso:
         )
 
 
+def _mapeo_de_trabajo(con, parametros: dict) -> dict | None:
+    """Resuelve y descifra la plantilla de mapeo pedida por el trabajo."""
+    nombre = parametros.get("mapeo")
+    if not nombre:
+        return None
+    if not isinstance(nombre, str):
+        raise ValueError("El nombre de la plantilla de mapeo es inválido.")
+    fila = con.execute(
+        "SELECT config_cifrada, activo FROM canales_config WHERE tipo = 'excel_mapeo' AND nombre = %s",
+        (nombre,),
+    ).fetchone()
+    if not fila or not fila["activo"]:
+        raise ValueError(f"La plantilla de mapeo {nombre!r} no existe o está inactiva.")
+    try:
+        return json.loads(descifrar_secreto(fila["config_cifrada"]))
+    except Exception as error:  # noqa: BLE001
+        raise ValueError(f"No se pudo descifrar la plantilla de mapeo {nombre!r}.") from error
+
+
 def procesar_trabajo(trabajo: dict, dsn: str | None = None) -> dict:
     """Procesa un trabajo ya reclamado. Nunca lanza: marca ``fallido`` y devuelve el detalle."""
     dsn = _dsn(dsn)
@@ -106,12 +126,14 @@ def procesar_trabajo(trabajo: dict, dsn: str | None = None) -> dict:
             con.execute("SET ROLE rol_app")
             con.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
             empresa = con.execute("SELECT rfc FROM tenants WHERE id = %s", (tenant_id,)).fetchone()
+            mapeo = _mapeo_de_trabajo(con, parametros)
         if not empresa:
             raise ValueError("La empresa del trabajo ya no existe.")
         lote = cargar(
             str(ruta),
             tenant_rfc=empresa["rfc"],
             usar_ia=bool(parametros.get("usar_ia", False)),
+            mapeo=mapeo,
         )
         lote.origen = parametros.get("nombre_original") or str(ruta)
         repo = Repositorio(dsn)
@@ -130,6 +152,8 @@ def procesar_trabajo(trabajo: dict, dsn: str | None = None) -> dict:
             "omitidos": lote.omitidos[:100],
             "sha256": parametros.get("sha256"),
         }
+        if parametros.get("mapeo"):
+            resultado["mapeo"] = parametros.get("mapeo")
         _marcar(dsn, tenant_id, trabajo_id, "terminado", progreso=100, resultado=resultado, error=None)
         return {"id": trabajo_id, "tenant_id": tenant_id, "estado": "terminado", "resultado": resultado, "error": None}
     except Exception as error:  # noqa: BLE001

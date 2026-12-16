@@ -19,7 +19,9 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
 import almacen
-from boveda import boveda
+from boveda import boveda, descifrar_secreto
+from cargador import clasificar
+from tabular import ErrorMapeo, detectar_tabla, leer_csv, leer_xlsx, normalizar_mapeo
 
 
 class ClaveEntrada(BaseModel):
@@ -30,6 +32,12 @@ class ConfigEntrada(BaseModel):
     tipo: str = Field(pattern="^(imap|excel_mapeo|webhook)$")
     nombre: str = Field(min_length=1, max_length=80)
     config: dict
+
+
+class VistaPreviaEntrada(BaseModel):
+    nombre_archivo: str = Field(min_length=1, max_length=200)
+    contenido_base64: str = Field(min_length=1)
+    mapeo: dict | None = None
 
 
 def _huella(texto: str) -> str:
@@ -167,8 +175,14 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
     def guardar_configuracion(entrada: ConfigEntrada, sesion: dict = Depends(sesion_actual)) -> dict:
         if sesion["rol"] not in ("administrador", "fiscalista"):
             raise HTTPException(status_code=403, detail="Solo administrador o fiscalista editan la configuración de canales.")
+        config_a_guardar: dict = entrada.config
+        if entrada.tipo == "excel_mapeo":
+            try:
+                config_a_guardar = normalizar_mapeo(entrada.config)
+            except ErrorMapeo as error:
+                raise HTTPException(status_code=400, detail=str(error)) from error
         try:
-            cifrada = boveda().cifrar_texto(json.dumps(entrada.config, ensure_ascii=False, sort_keys=True))
+            cifrada = boveda().cifrar_texto(json.dumps(config_a_guardar, ensure_ascii=False, sort_keys=True))
         except (TypeError, ValueError) as error:
             raise HTTPException(status_code=400, detail="La configuración no se pudo cifrar ni serializar.") from error
         with conexion(sesion["tenant_id"]) as con:
@@ -204,6 +218,81 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             )
         return {"ok": True, "id": str(fila["id"])}
 
+    def _letra_columna(indice: int) -> str:
+        letras = ""
+        while indice > 0:
+            indice, resto = divmod(indice - 1, 26)
+            letras = chr(65 + resto) + letras
+        return letras
+
+    @router.post("/mapeo/probar")
+    def probar_mapeo(entrada: VistaPreviaEntrada, sesion: dict = Depends(sesion_actual)) -> dict:
+        """Vista previa de un Excel/CSV con o sin plantilla de mapeo, sin guardar nada."""
+        if sesion["rol"] not in ("administrador", "fiscalista"):
+            raise HTTPException(status_code=403, detail="Solo administrador o fiscalista prueban plantillas de mapeo.")
+        try:
+            datos = base64.b64decode(entrada.contenido_base64, validate=True)
+        except Exception as error:  # noqa: BLE001
+            raise HTTPException(status_code=400, detail="El contenido base64 no es válido.") from error
+        if not datos:
+            raise HTTPException(status_code=400, detail="El archivo está vacío.")
+        if len(datos) > almacen.maximo_bytes():
+            raise HTTPException(status_code=413, detail="El archivo supera el tamaño máximo permitido.")
+        if entrada.mapeo is not None:
+            try:
+                normalizar_mapeo(entrada.mapeo)
+            except ErrorMapeo as error:
+                raise HTTPException(status_code=400, detail=str(error)) from error
+        clase = clasificar(entrada.nombre_archivo, datos)
+        if clase not in ("excel", "csv"):
+            raise HTTPException(status_code=400, detail="La vista previa solo aplica a Excel (.xlsx) y CSV.")
+        try:
+            hojas = leer_xlsx(datos) if clase == "excel" else [leer_csv(datos)]
+        except (ValueError, KeyError) as error:
+            raise HTTPException(status_code=400, detail=f"No se pudo abrir la hoja de cálculo: {error}") from error
+        try:
+            tabla = detectar_tabla(hojas, mapeo=entrada.mapeo)
+        except ErrorMapeo as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        if tabla is None:
+            raise HTTPException(
+                status_code=400,
+                detail="No se reconoció una fila de encabezados. Prueba con una plantilla de mapeo.",
+            )
+        return {
+            "hoja": tabla.hoja,
+            "hojas": [hoja.nombre for hoja in hojas],
+            "fila_cabecera": tabla.fila_cabecera,
+            "columnas": {campo: _letra_columna(col) for campo, col in sorted(tabla.columnas.items())},
+            "campos": sorted(tabla.columnas),
+            "total_filas": len(tabla.filas),
+            "numeros": tabla.numeros[:5],
+            "vista_previa": tabla.filas[:5],
+            "ignoradas": tabla.ignoradas[:10],
+        }
+
+    @router.get("/mapeo/{nombre}")
+    def ver_mapeo(nombre: str, sesion: dict = Depends(sesion_actual)) -> dict:
+        """Devuelve la plantilla de columnas (no es secreto) para editarla en el escritorio."""
+        if sesion["rol"] not in ("administrador", "fiscalista"):
+            raise HTTPException(status_code=403, detail="Solo administrador o fiscalista ven las plantillas de mapeo.")
+        with conexion(sesion["tenant_id"]) as con:
+            fila = con.execute(
+                """
+                SELECT id, tipo, nombre, activo, creado_en, actualizado_en, config_cifrada
+                  FROM canales_config
+                 WHERE tipo = 'excel_mapeo' AND nombre = %s
+                """,
+                (nombre.strip(),),
+            ).fetchone()
+        if not fila:
+            raise HTTPException(status_code=404, detail="Plantilla de mapeo no encontrada.")
+        try:
+            mapeo = json.loads(descifrar_secreto(fila["config_cifrada"]))
+        except Exception as error:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail="La plantilla de mapeo no se pudo descifrar.") from error
+        return {"configuracion": {**_meta_config(fila), "mapeo": mapeo}}
+
     async def _ingerir(
         request: Request,
         respuesta: Response,
@@ -222,7 +311,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
         nombre_meta = "archivo"
         origen = "api"
         if isinstance(cuerpo, dict):
-            nombre_meta = str(cuerpo.get("nombre_archivo") or "archivo")[:200] or "archivo"
+            nombre_meta = str(cuerpo.get("nombre_archivo") or cuerpo.get("nombre") or "archivo")[:200] or "archivo"
             origen = str(cuerpo.get("origen") or "api")[:40] or "api"
         sha_crudo = hashlib.sha256(crudo).hexdigest()
 
@@ -307,7 +396,26 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                     datos = None
                     error = (400, f"Carga inválida por el canal: {exc}")
 
+                mapeo_nombre: str | None = None
                 if datos is not None:
+                    bruto_mapeo = cuerpo.get("mapeo") if isinstance(cuerpo, dict) else None
+                    if bruto_mapeo not in (None, ""):
+                        if not isinstance(bruto_mapeo, str) or not bruto_mapeo.strip() or len(bruto_mapeo.strip()) > 80:
+                            error = (400, "El nombre de la plantilla de mapeo es inválido.")
+                        else:
+                            mapeo_nombre = bruto_mapeo.strip()
+                            plantilla = con.execute(
+                                """
+                                SELECT 1 FROM canales_config
+                                 WHERE tipo = 'excel_mapeo' AND nombre = %s AND activo
+                                """,
+                                (mapeo_nombre,),
+                            ).fetchone()
+                            if not plantilla:
+                                error = (404, f"Plantilla de mapeo no encontrada: {mapeo_nombre}.")
+                                mapeo_nombre = None
+
+                if datos is not None and error is None:
                     sha = hashlib.sha256(datos).hexdigest()
                     existente = con.execute(
                         """
@@ -369,6 +477,8 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                                     "canal": origen,
                                     "clave_id": clave_id,
                                 }
+                                if mapeo_nombre:
+                                    parametros["mapeo"] = mapeo_nombre
                                 fila = con.execute(
                                     """
                                     INSERT INTO trabajos
@@ -389,6 +499,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                                         "sha256": sha,
                                         "bytes": meta["tamano"],
                                         "origen": origen,
+                                        **({"mapeo": mapeo_nombre} if mapeo_nombre else {}),
                                     },
                                 )
                                 resultado = {
@@ -402,6 +513,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                                             "nombre_original": meta["nombre_original"],
                                             "sha256": sha,
                                             "bytes": meta["tamano"],
+                                            **({"mapeo": mapeo_nombre} if mapeo_nombre else {}),
                                         },
                                     },
                                 }

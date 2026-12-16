@@ -101,6 +101,11 @@ def _clase(nombre: str, datos: bytes) -> str:
     return "desconocido"
 
 
+def clasificar(nombre: str, datos: bytes) -> str:
+    """Clase de un archivo según su contenido: xml, pdf, excel, csv, imagen o desconocido."""
+    return _clase(nombre, datos)
+
+
 def _es_imagen(datos: bytes) -> bool:
     """Una foto de factura llega como JPG, PNG o WEBP, y se lee con modelo."""
     if datos[:3] == b"\xff\xd8\xff":
@@ -160,6 +165,17 @@ def _entradas(ruta: str, omitidos: list[str]):
 
     if not os.path.exists(ruta):
         omitidos.append(f"{ruta}: no existe")
+        return
+
+    extension = _extension(ruta)
+    if extension in EXT_HOJA | EXT_PDF | EXT_IMAGEN:
+        # Un .xlsx también es un ZIP por dentro: si llegó como archivo suelto
+        # es el documento completo, no un lote que haya que desempacar.
+        if os.path.getsize(ruta) > MAXIMO_DOCUMENTO:
+            omitidos.append(f"{os.path.basename(ruta)}: supera el tamaño máximo")
+            return
+        with open(ruta, "rb") as manejador:
+            yield os.path.basename(ruta), manejador.read()
         return
 
     if zipfile.is_zipfile(ruta):
@@ -354,6 +370,7 @@ def cargar(
     estatus_por_uuid: dict[str, str] | None = None,
     validar_esquema: bool = True,
     usar_ia: bool = False,
+    mapeo: object | None = None,
 ) -> Lote:
     """Carga un lote.
 
@@ -361,6 +378,8 @@ def cargar(
     proveedor externo es una decisión del usuario, no un efecto de cargar una
     carpeta. Con la bandera encendida, sólo los PDF escaneados y las imágenes
     llegan al modelo; el XML y el PDF con texto nunca.
+
+    `mapeo` es una plantilla de columnas guardada por empresa para Excel/CSV.
     """
     lote = Lote(origen=ruta)
     for nombre, contenido in _entradas(ruta, lote.omitidos):
@@ -377,7 +396,7 @@ def cargar(
             )
         elif clase in ("pdf", "excel", "csv", "imagen"):
             lote.resultados.extend(
-                leer_documento(nombre, contenido, clase, tenant_rfc, permitir_ia=usar_ia)
+                leer_documento(nombre, contenido, clase, tenant_rfc, permitir_ia=usar_ia, mapeo=mapeo)
             )
         else:
             lote.omitidos.append(f"{nombre}: formato no reconocido")

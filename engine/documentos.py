@@ -22,7 +22,7 @@ from dinero import q
 from dominio import Factura, Hallazgo, d
 from parser_cfdi import RE_RFC, RE_UUID, MetaCFDI, ResultadoCFDI, parsear
 from pdf import extraer_campos, texto_de_pdf, xml_incrustado
-from tabular import detectar_tabla, fecha as leer_fecha, leer_csv, leer_xlsx, numero
+from tabular import ErrorMapeo, detectar_tabla, fecha as leer_fecha, leer_csv, leer_xlsx, numero
 
 TIPOS_TEXTO = {
     "i": "I", "ingreso": "I", "factura": "I",
@@ -314,24 +314,40 @@ def _armar(
     return ResultadoCFDI(nombre=nombre, sha256=sha, factura=factura, meta=meta, hallazgos=hallazgos)
 
 
-def _desde_tabla(nombre: str, contenido: bytes, clase: str, tenant_rfc: str | None) -> list[ResultadoCFDI]:
+def _desde_tabla(
+    nombre: str,
+    contenido: bytes,
+    clase: str,
+    tenant_rfc: str | None,
+    mapeo: object | None = None,
+) -> list[ResultadoCFDI]:
     sha_archivo = hashlib.sha256(contenido).hexdigest()
+    origen_tabla = "csv" if clase == "csv" else "excel"
     try:
         hojas = leer_xlsx(contenido) if clase == "excel" else [leer_csv(contenido)]
     except (ValueError, KeyError) as error:
         return [_rechazo(nombre, sha_archivo, "DOC_NO_LEGIBLE",
                          "No se pudo abrir la hoja de cálculo.", str(error),
                          "guardar como .xlsx o CSV y volver a cargar",
-                         "csv" if clase == "csv" else "excel")]
+                         origen_tabla)]
 
-    tabla = detectar_tabla(hojas)
+    try:
+        tabla = detectar_tabla(hojas, mapeo=mapeo)
+    except ErrorMapeo as error:
+        return [_rechazo(
+            nombre, sha_archivo, "DOC_MAPEO_NO_COINCIDE",
+            "La plantilla de mapeo no coincide con el archivo.",
+            str(error)[:500],
+            "revisar la plantilla de columnas o el archivo",
+            origen_tabla,
+        )]
     if tabla is None:
         return [_rechazo(
             nombre, sha_archivo, "DOC_SIN_CABECERA",
             "No se reconoció una fila de encabezados con UUID, RFC, subtotal o total.",
             "hojas: " + ", ".join(hoja.nombre for hoja in hojas),
-            "renombrar las columnas como UUID, RFC emisor, Subtotal, IVA, Total",
-            "csv" if clase == "csv" else "excel",
+            "renombrar las columnas como UUID, RFC emisor, Subtotal, IVA, Total o aplicar una plantilla de mapeo",
+            origen_tabla,
         )]
 
     salida: list[ResultadoCFDI] = []
@@ -339,15 +355,24 @@ def _desde_tabla(nombre: str, contenido: bytes, clase: str, tenant_rfc: str | No
         firma = hashlib.sha256(
             f"{sha_archivo}|{numero_fila}|{json.dumps(campos, sort_keys=True, ensure_ascii=False)}".encode()
         ).hexdigest()
-        salida.append(
-            _armar(
-                f"{nombre} [{tabla.hoja} fila {numero_fila}]",
-                campos,
-                firma,
-                "csv" if clase == "csv" else "excel",
-                tenant_rfc,
-            )
+        resultado = _armar(
+            f"{nombre} [{tabla.hoja} fila {numero_fila}]",
+            campos,
+            firma,
+            origen_tabla,
+            tenant_rfc,
         )
+        if mapeo is not None:
+            resultado.hallazgos.append(
+                Hallazgo(
+                    "DOC_MAPEO_APLICADO", "INFO",
+                    "Las columnas se leyeron con la plantilla de mapeo de la empresa.",
+                    "columnas de la plantilla",
+                    f"hoja {tabla.hoja}, fila de cabecera {tabla.fila_cabecera}",
+                    "sistema", "",
+                )
+            )
+        salida.append(resultado)
     return salida
 
 
@@ -390,12 +415,19 @@ def _desde_pdf(nombre: str, contenido: bytes, tenant_rfc: str | None) -> list[Re
     return [resultado]
 
 
-def leer(nombre: str, contenido: bytes, clase: str, tenant_rfc: str | None = None) -> list[ResultadoCFDI]:
+def leer(
+    nombre: str,
+    contenido: bytes,
+    clase: str,
+    tenant_rfc: str | None = None,
+    *,
+    mapeo: object | None = None,
+) -> list[ResultadoCFDI]:
     """Entrada única para PDF, Excel y CSV. Nunca lanza por datos del archivo."""
     try:
         if clase == "pdf":
             return _desde_pdf(nombre, contenido, tenant_rfc)
-        return _desde_tabla(nombre, contenido, clase, tenant_rfc)
+        return _desde_tabla(nombre, contenido, clase, tenant_rfc, mapeo=mapeo)
     except Exception as error:  # el fiscalista no merece un stack trace
         return [_rechazo(
             nombre, hashlib.sha256(contenido).hexdigest(), "DOC_ERROR_LECTURA",

@@ -111,13 +111,37 @@ Detalles de correo:
   `archivo_canal`, `archivo_canal_duplicado`, `cuarentena_canal` y
   `canal_config_guardada`.
 
+### Segunda rebanada de M4: plantillas de mapeo para Excel y CSV (implementada)
+
+- **Plantilla por empresa** (`PUT /api/v1/canales/configuracion` con
+  `tipo: "excel_mapeo"`): guarda en `canales_config` (cifrada en sobre híbrido)
+  la hoja opcional, la fila de cabecera opcional y un mapa de campo canónico
+  (`uuid`, `rfc_emisor`, `subtotal`, `iva`, `total`, etc.) al título exacto que
+  trae el archivo. Se valida antes de guardar; un campo desconocido o dos
+  campos a la misma columna dan 400.
+- **Vista previa** (`POST /api/v1/canales/mapeo/probar`): recibe el archivo en
+  base64 y una plantilla opcional; devuelve hoja, fila de cabecera, columnas
+  detectadas por letra, primeras filas y total. No guarda nada.
+- **Lectura de plantilla** (`GET /api/v1/canales/mapeo/{nombre}`): devuelve la
+  plantilla descifrada a administradores y fiscalistas para editarla. La lista
+  general de configuraciones sigue sin mostrar contenido.
+- **Aplicación al cargar**: `POST /api/v1/archivos` acepta el campo de
+  formulario `mapeo`; `/api/v1/canales/ingesta` y `/webhook` aceptan
+  `"mapeo": "<nombre>"` en el cuerpo JSON. El trabajo guarda el nombre de la
+  plantilla; el worker la descifra y se la pasa al cargador. Si el archivo no
+  trae las columnas o la hoja de la plantilla, se rechaza con el código
+  `DOC_MAPEO_NO_COINCIDE` y el motivo a la vista, sin inventar facturas. Si se
+  aplica bien, cada factura lleva el hallazgo informativo `DOC_MAPEO_APLICADO`.
+- Cada fila del Excel/CSV sigue siendo una factura sin timbre (procedencia
+  `excel` o `csv`, con sus avisos de siempre) y pasa por las seis puertas.
+- También se corrigió que un `.xlsx` suelto se tratara como ZIP por error: cuando
+  llega como archivo individual se lee como libro completo, no se desempaca.
+
 ### Pendiente de M4
 
 - Worker de correo (IMAP y OAuth2 Gmail/Microsoft 365) que lea la configuración
   cifrada y llame al mismo contrato de ingesta. El almacenamiento de la
   configuración ya está; falta el conector y las pruebas contra un buzón real.
-- Plantillas de mapeo de Excel aplicadas al cargador (hoy el cargador reconoce
-  alias de columnas y el Excel/CSV ya entra por `/archivos` y por canales).
 - Carpetas compartidas, Drive y WhatsApp.
 
-Pruebas: `python engine/pruebas_canales.py`.
+Pruebas: `engine/pruebas_canales.py` y `engine/pruebas_mapeo.py`.

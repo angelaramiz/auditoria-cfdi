@@ -105,6 +105,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
     async def subir_archivo(
         archivo: UploadFile = File(...),
         usar_ia: bool = Form(False),
+        mapeo: str | None = Form(None),
         sesion: dict = Depends(sesion_actual),
     ) -> dict:
         _exigir_escritura(sesion)
@@ -115,6 +116,17 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             raise HTTPException(status_code=400, detail="El archivo está vacío.")
         if len(datos) > limite:
             raise HTTPException(status_code=413, detail="El archivo supera el tamaño máximo permitido.")
+        plantilla = (mapeo or "").strip() or None
+        if plantilla:
+            if len(plantilla) > 80:
+                raise HTTPException(status_code=400, detail="El nombre de la plantilla de mapeo es inválido.")
+            with conexion(sesion["tenant_id"]) as con:
+                existe = con.execute(
+                    "SELECT 1 FROM canales_config WHERE tipo = 'excel_mapeo' AND nombre = %s AND activo",
+                    (plantilla,),
+                ).fetchone()
+            if not existe:
+                raise HTTPException(status_code=404, detail=f"Plantilla de mapeo no encontrada: {plantilla}.")
         trabajo_id = uuid4()
         try:
             meta = almacen.guardar(str(sesion["tenant_id"]), str(trabajo_id), nombre, datos)
@@ -127,6 +139,8 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             "tamano": meta["tamano"],
             "usar_ia": bool(usar_ia),
         }
+        if plantilla:
+            parametros["mapeo"] = plantilla
         with conexion(sesion["tenant_id"]) as con:
             fila = con.execute(
                 """
@@ -152,6 +166,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                     "nombre": meta["nombre_original"],
                     "sha256": meta["sha256"],
                     "bytes": meta["tamano"],
+                    **({"mapeo": plantilla} if plantilla else {}),
                 },
             )
         return {"trabajo": _trabajo_publico(fila)}

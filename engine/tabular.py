@@ -70,6 +70,11 @@ FILAS_TITULO = {"total", "totales", "suma", "suma total", "gran total", "subtota
 class Hoja:
     nombre: str
     filas: list[dict[int, str]] = field(default_factory=list)
+    numeros: list[int] = field(default_factory=list)
+
+
+class ErrorMapeo(ValueError):
+    """La plantilla de mapeo no sirve o no coincide con el archivo."""
 
 
 @dataclass
@@ -162,7 +167,14 @@ def leer_xlsx(contenido: bytes) -> list[Hoja]:
         for nombre, ruta in _hojas_de(paquete):
             if ruta not in nombres:
                 continue
-            salida.append(Hoja(nombre=nombre, filas=list(_filas_de(paquete.read(ruta), compartidas))))
+            pares = list(_filas_de(paquete.read(ruta), compartidas))
+            salida.append(
+                Hoja(
+                    nombre=nombre,
+                    filas=[fila for _, fila in pares],
+                    numeros=[numero for numero, _ in pares],
+                )
+            )
     return salida
 
 
@@ -192,7 +204,7 @@ def _filas_de(datos: bytes, compartidas: list[str]):
             if texto:
                 celdas[columna] = texto
         if celdas:
-            yield celdas
+            yield numero, celdas
         if numero > MAXIMO_FILAS:
             return
 
@@ -215,17 +227,165 @@ def leer_csv(contenido: bytes) -> Hoja:
         separador = ","
 
     filas: list[dict[int, str]] = []
+    numeros: list[int] = []
     for numero, celdas in enumerate(csv.reader(io.StringIO(texto), delimiter=separador), start=1):
         fila = {i: (c or "").strip() for i, c in enumerate(celdas, start=1) if (c or "").strip()}
         if fila:
             filas.append(fila)
+            numeros.append(numero)
         if numero > MAXIMO_FILAS:
             break
-    return Hoja(nombre="csv", filas=filas)
+    return Hoja(nombre="csv", filas=filas, numeros=numeros)
 
 
-def detectar_tabla(hojas: list[Hoja]) -> Tabla | None:
-    """Busca la hoja y la fila de cabecera con más columnas reconocidas."""
+def normalizar_mapeo(config: object) -> dict:
+    """Valida y normaliza una plantilla de mapeo guardada por empresa.
+
+    Forma esperada: ``{"hoja": "Facturas", "fila_cabecera": 3, "columnas":
+    {"uuid": "Folio Fiscal", ...}}``. ``hoja`` y ``fila_cabecera`` son
+    opcionales; ``columnas`` mapea un campo canónico del cargador al título
+    exacto que trae el archivo (se compara sin acentos ni mayúsculas).
+    """
+    if not isinstance(config, dict):
+        raise ErrorMapeo("La plantilla de mapeo debe ser un objeto.")
+    columnas = config.get("columnas")
+    if not isinstance(columnas, dict) or not columnas:
+        raise ErrorMapeo("La plantilla de mapeo no tiene columnas.")
+    if len(columnas) > 40:
+        raise ErrorMapeo("La plantilla de mapeo tiene demasiadas columnas.")
+    limpias: dict[str, str] = {}
+    for campo, origen in columnas.items():
+        if campo not in ALIAS:
+            raise ErrorMapeo(f"Campo desconocido en la plantilla: {campo!r}.")
+        if not isinstance(origen, str) or not origen.strip():
+            raise ErrorMapeo(f"La columna para {campo!r} está vacía.")
+        limpias[campo] = origen.strip()[:120]
+    vistos: dict[str, str] = {}
+    for campo, origen in limpias.items():
+        clave = normalizar(origen)
+        if clave in vistos:
+            raise ErrorMapeo(f"Los campos {vistos[clave]!r} y {campo!r} apuntan a la misma columna.")
+        vistos[clave] = campo
+
+    hoja = config.get("hoja")
+    if hoja is not None:
+        if not isinstance(hoja, str) or not hoja.strip():
+            raise ErrorMapeo("El nombre de la hoja debe ser texto.")
+        hoja = hoja.strip()[:120]
+    fila = config.get("fila_cabecera")
+    if fila is not None:
+        if isinstance(fila, bool) or not isinstance(fila, int) or fila < 1 or fila > MAXIMO_FILAS:
+            raise ErrorMapeo("La fila de cabecera debe ser un número entero positivo.")
+    return {"hoja": hoja, "fila_cabecera": fila, "columnas": limpias}
+
+
+def _numero_fila(hoja: Hoja, indice: int) -> int:
+    if indice < len(hoja.numeros):
+        return hoja.numeros[indice]
+    return indice + 1
+
+
+def _armar_tabla(hoja: Hoja, indice: int, columnas: dict[str, int]) -> Tabla:
+    filas: list[dict[str, str]] = []
+    numeros: list[int] = []
+    ignoradas: list[str] = []
+    for posicion in range(indice + 1, len(hoja.filas)):
+        fila = hoja.filas[posicion]
+        primera = normalizar(fila.get(min(fila), ""))
+        if primera in FILAS_TITULO:
+            ignoradas.append(f"fila de totales omitida: {' '.join(fila.values())[:60]}")
+            continue
+        registro = {
+            campo: fila.get(columna, "")
+            for campo, columna in columnas.items()
+            if fila.get(columna, "")
+        }
+        if registro:
+            filas.append(registro)
+            numeros.append(_numero_fila(hoja, posicion))
+    return Tabla(
+        hoja=hoja.nombre,
+        columnas=columnas,
+        filas=filas,
+        fila_cabecera=_numero_fila(hoja, indice),
+        ignoradas=ignoradas,
+        numeros=numeros,
+    )
+
+
+def _mapear_fila(fila: dict[int, str], columnas_esperadas: dict[str, str]) -> tuple[dict[str, int], list[str]]:
+    por_titulo: dict[str, int] = {}
+    for columna, valor in sorted(fila.items()):
+        etiqueta = normalizar(valor)
+        if etiqueta and etiqueta not in por_titulo:
+            por_titulo[etiqueta] = columna
+    columnas: dict[str, int] = {}
+    faltantes: list[str] = []
+    for campo, origen in columnas_esperadas.items():
+        columna = por_titulo.get(normalizar(origen))
+        if columna is None:
+            faltantes.append(origen)
+        else:
+            columnas[campo] = columna
+    return columnas, faltantes
+
+
+def _detectar_con_mapeo(hojas: list[Hoja], mapeo: object) -> Tabla:
+    reglas = normalizar_mapeo(mapeo)
+    if reglas["hoja"]:
+        buscada = normalizar(reglas["hoja"])
+        candidatas = [h for h in hojas if normalizar(h.nombre) == buscada]
+        if not candidatas:
+            disponibles = ", ".join(h.nombre for h in hojas) or "ninguna"
+            raise ErrorMapeo(
+                f"No existe la hoja {reglas['hoja']!r} en el archivo; hojas disponibles: {disponibles}."
+            )
+    else:
+        candidatas = list(hojas)
+
+    mejor: tuple[int, Hoja, int, dict[str, int]] | None = None
+    problemas: list[str] = []
+    for hoja in candidatas:
+        if reglas["fila_cabecera"] is not None:
+            objetivo = reglas["fila_cabecera"]
+            pares = [
+                (indice, fila)
+                for indice, fila in enumerate(hoja.filas)
+                if _numero_fila(hoja, indice) == objetivo
+            ]
+            if not pares:
+                problemas.append(f"la fila {objetivo} de la hoja {hoja.nombre!r} está vacía o no existe")
+                continue
+        else:
+            pares = list(enumerate(hoja.filas[:50]))
+        for indice, fila in pares:
+            columnas, faltantes = _mapear_fila(fila, reglas["columnas"])
+            if not faltantes:
+                if mejor is None or len(columnas) > mejor[0]:
+                    mejor = (len(columnas), hoja, indice, columnas)
+            else:
+                problemas.append(
+                    f"hoja {hoja.nombre!r} fila {_numero_fila(hoja, indice)}: "
+                    f"faltan columnas {', '.join(repr(x) for x in faltantes)}"
+                )
+
+    if mejor is None:
+        detalle = problemas[0] if problemas else "no se encontró la fila de cabecera"
+        raise ErrorMapeo(f"La plantilla no coincide con el archivo ({detalle}).")
+    _, hoja, indice, columnas = mejor
+    return _armar_tabla(hoja, indice, columnas)
+
+
+def detectar_tabla(hojas: list[Hoja], mapeo: object | None = None) -> Tabla | None:
+    """Busca la hoja y la fila de cabecera con más columnas reconocidas.
+
+    Con ``mapeo`` (plantilla guardada por empresa) se usan las columnas que
+    diga la plantilla en vez de adivinar por alias. Si la plantilla no
+    coincide, lanza ``ErrorMapeo`` con el motivo a la vista.
+    """
+    if mapeo is not None:
+        return _detectar_con_mapeo(hojas, mapeo)
+
     mejor: tuple[int, Hoja, int, dict[str, int]] | None = None
 
     for hoja in hojas:
@@ -245,31 +405,7 @@ def detectar_tabla(hojas: list[Hoja]) -> Tabla | None:
         return None
 
     _, hoja, indice, columnas = mejor
-    filas: list[dict[str, str]] = []
-    numeros: list[int] = []
-    ignoradas: list[str] = []
-    for posicion, fila in enumerate(hoja.filas[indice + 1:], start=indice + 2):
-        primera = normalizar(fila.get(min(fila), ""))
-        if primera in FILAS_TITULO:
-            ignoradas.append(f"fila de totales omitida: {' '.join(fila.values())[:60]}")
-            continue
-        registro = {
-            campo: fila.get(columna, "")
-            for campo, columna in columnas.items()
-            if fila.get(columna, "")
-        }
-        if registro:
-            filas.append(registro)
-            numeros.append(posicion)
-
-    return Tabla(
-        hoja=hoja.nombre,
-        columnas=columnas,
-        filas=filas,
-        fila_cabecera=indice + 1,
-        ignoradas=ignoradas,
-        numeros=numeros,
-    )
+    return _armar_tabla(hoja, indice, columnas)
 
 
 # --- conversión de celdas ------------------------------------------------
