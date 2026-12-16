@@ -26,6 +26,10 @@ solo cambia la dirección del servidor en el primer arranque.
 - **La FIEL y la CIEC nunca llegan al escritorio.** Viven cifradas en el
   servidor; la app solo manda usuario y contraseña.
 - **La empresa sale del token de sesión**, nunca de un dato que mande la app.
+- **Lo sensible pide permiso aparte:** cambios de e.firma, CIEC, permisos o
+  exportaciones masivas exigen segundo factor fresco y un token temporal de un
+  solo uso; el transporte y los datos guardados usan criptografía híbrida
+  post-cuántica. Detalle en [seguridad-pqc-mfa.md](seguridad-pqc-mfa.md).
 
 ## Backend
 
@@ -35,7 +39,7 @@ solo cambia la dirección del servidor en el primer arranque.
 | Base de datos | PostgreSQL con las migraciones y RLS ya existentes | Cada tabla nueva nace con `tenant_id` |
 | Trabajos largos | Tabla `trabajos` y un proceso worker con la misma imagen | Bajar del SAT, OCR, conciliación y reportes no bloquean la app |
 | Archivos | Interfaz de almacenamiento: disco local cifrado o S3 compatible | Render no guarda archivos en su disco efímero |
-| Sesión | Usuario y contraseña con hash fuerte; token de acceso corto y refresco | Guardado en el llavero del sistema operativo |
+| Sesión | Usuario y contraseña con hash fuerte; token de acceso corto y refresco; token temporal con MFA para operaciones sensibles | Guardado en el llavero del sistema operativo |
 | Permisos | Administrador, fiscalista, auditor o CEO (solo lectura con detalle) | El auditor ve todo el detalle, no puede modificar |
 | Bitácora | Registro de quién vio, subió o cambió qué y cuándo | Exportable para el cliente |
 
