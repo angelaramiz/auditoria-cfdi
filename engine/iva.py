@@ -1,0 +1,570 @@
+"""Libro de IVA del mes (M7, primera rebanada): causado y acreditable.
+
+Reglas que implementa este módulo, con aritmética exacta en centavos:
+
+- **IVA causado**: facturas emitidas por la empresa (tipo I suma, tipo E de
+  nota de crédito resta) en el mes de su fecha de emisión. Se desglosa por tasa
+  de cada concepto (16%, 8%, 0%, exento u otra tasa que se marca para revisar).
+- **IVA acreditable PUE**: facturas recibidas (tipo I suma, tipo E resta) en el
+  mes de su fecha. Si la empresa las marcó como no acreditables, van al bloque
+  ``no_acreditable`` con su motivo.
+- **IVA acreditable PPD**: se acredita cuando se paga, en el mes del pago del
+  complemento (REP), en proporción al importe pagado. Se usa un acumulado por
+  factura para que la suma de pagos parciales nunca derive centavos: al pagar
+  el total, el IVA acreditado es exactamente el IVA de la factura. Lo pagado
+  antes del mes se arrastra; lo que falta por acreditar queda en
+  ``pendiente_ppd``.
+- **Moneda extranjera**: por ahora el libro solo procesa facturas y pagos en
+  MXN; lo demás se lista en ``excluidas`` con su motivo, sin inventar cambios.
+- **Evidencia**: cada fila trae factura, concepto (cuando aplica) y pago REP
+  (cuando es PPD). El cuadre compara el libro contra los importes declarados en
+  las facturas y contra los pagos del periodo.
+"""
+
+from __future__ import annotations
+
+from datetime import date, timedelta
+from decimal import Decimal
+from fractions import Fraction
+
+from dinero import CERO, q
+
+CENTAVO_ENTERO = Decimal("0.01")
+GRUPOS_BASE = ("16%", "8%", "0%", "exento", "sin_desglose", "ajuste_cabecera")
+
+
+def _cargos(valor: Decimal) -> int:
+    """Convierte un importe a centavos enteros con redondeo half-up."""
+    return int((q(valor) * 100).to_integral_value())
+
+
+def _monto(centavos: int) -> Decimal:
+    return (Decimal(centavos) / Decimal(100)).quantize(CENTAVO_ENTERO)
+
+
+def _fmt(centavos: int) -> str:
+    return format(_monto(centavos), "f")
+
+
+def _repartir(total_centavos: int, pesos: dict[str, int]) -> dict[str, int]:
+    """Reparte ``total_centavos`` entre grupos proporcional a sus pesos (centavos).
+
+    Usa el método del mayor residuo con Fraction para no perder centavos. Si el
+    total es negativo, se reparte su valor absoluto y se devuelve con signo.
+    """
+    peso_total = sum(pesos.values())
+    if peso_total <= 0 or total_centavos == 0:
+        return {grupo: 0 for grupo in pesos}
+    signo = -1 if total_centavos < 0 else 1
+    objetivo = abs(total_centavos)
+    partes: dict[str, int] = {}
+    residuos: list[tuple[Fraction, str]] = []
+    for grupo, peso in pesos.items():
+        exacto = Fraction(objetivo * peso, peso_total)
+        base = exacto.numerator // exacto.denominator
+        partes[grupo] = base
+        residuos.append((exacto - base, grupo))
+    restante = objetivo - sum(partes.values())
+    residuos.sort(key=lambda par: (-par[0], list(pesos).index(par[1])))
+    for indice in range(restante):
+        grupo = residuos[indice % len(residuos)][1]
+        partes[grupo] += 1
+    return {grupo: signo * valor for grupo, valor in partes.items()}
+
+
+def _intervalo_mes(anio: int, mes: int) -> tuple[date, date]:
+    if not (2000 <= anio <= 2100) or not (1 <= mes <= 12):
+        raise ValueError("El periodo debe ser un año entre 2000 y 2100 y un mes entre 1 y 12.")
+    inicio = date(anio, mes, 1)
+    siguiente = date(anio + (1 if mes == 12 else 0), 1 if mes == 12 else mes + 1, 1)
+    return inicio, siguiente - timedelta(days=1)
+
+
+def _grupo(concepto: dict) -> tuple[str, bool]:
+    if concepto["iva_exento"]:
+        return "exento", False
+    tasa = Decimal(concepto["tasa_iva"])
+    if tasa == Decimal("0.16"):
+        return "16%", False
+    if tasa == Decimal("0.08"):
+        return "8%", False
+    if tasa == Decimal("0"):
+        return "0%", False
+    etiqueta = format((tasa * 100).normalize(), "f")
+    return f"{etiqueta}%", True
+
+
+def _esquema_factura(factura: dict, conceptos: list[dict]) -> dict:
+    """Desglose positivo por concepto (más ajuste de cabecera si hace falta)."""
+    base_decl = q(Decimal(factura["subtotal"]) - Decimal(factura["descuento"]))
+    iva_decl = q(Decimal(factura["iva_trasladado"]))
+    if not conceptos:
+        fila = {
+            "grupo": "sin_desglose", "tasa": None, "concepto_id": None,
+            "clave_prod_serv": None, "descripcion": "Cabecera sin conceptos",
+            "base": base_decl, "iva": iva_decl, "revisar": True,
+            "motivo": "La factura no tiene conceptos; se usa la cabecera.",
+            "origen": "sin_desglose",
+        }
+        return {
+            "base_decl": base_decl, "iva_decl": iva_decl, "filas": [fila],
+            "ajuste": None, "sin_desglose": True, "no_cuadra": True,
+            "motivo_no_cuadre": "sin conceptos: se usó la cabecera",
+        }
+
+    filas: list[dict] = []
+    suma_base = CERO
+    suma_iva = CERO
+    for concepto in conceptos:
+        base = q(Decimal(concepto["importe"]))
+        tasa = Decimal(concepto["tasa_iva"])
+        iva = CERO if concepto["iva_exento"] else q(base * tasa)
+        grupo, tasa_rara = _grupo(concepto)
+        filas.append({
+            "grupo": grupo,
+            "tasa": format(tasa, "f"),
+            "concepto_id": int(concepto["id"]),
+            "clave_prod_serv": concepto["clave_prod_serv"],
+            "descripcion": concepto["descripcion"],
+            "base": base,
+            "iva": iva,
+            "revisar": tasa_rara,
+            "motivo": "Tasa de IVA fuera de 0%, 8% y 16%." if tasa_rara else None,
+            "origen": "concepto",
+        })
+        suma_base += base
+        suma_iva += iva
+
+    diferencia_base = q(base_decl - suma_base)
+    diferencia_iva = q(iva_decl - suma_iva)
+    ajuste = None
+    no_cuadra = diferencia_base != CERO or diferencia_iva != CERO
+    motivo_no_cuadre = None
+    if no_cuadra:
+        ajuste = {
+            "grupo": "ajuste_cabecera", "tasa": None, "concepto_id": None,
+            "clave_prod_serv": None, "descripcion": "Ajuste entre conceptos y cabecera",
+            "base": diferencia_base, "iva": diferencia_iva, "revisar": True,
+            "motivo": "La suma de conceptos no coincide con la cabecera de la factura.",
+            "origen": "ajuste_cabecera",
+        }
+        motivo_no_cuadre = (
+            f"diferencia de base {format(diferencia_base, 'f')} e IVA {format(diferencia_iva, 'f')} "
+            "entre conceptos y cabecera"
+        )
+    return {
+        "base_decl": base_decl, "iva_decl": iva_decl, "filas": filas,
+        "ajuste": ajuste, "sin_desglose": False, "no_cuadra": no_cuadra,
+        "motivo_no_cuadre": motivo_no_cuadre,
+    }
+
+
+def _fila_final(
+    factura: dict,
+    fila: dict,
+    *,
+    signo: int,
+    contraparte_rfc: str,
+    contraparte_nombre: str | None,
+    momento: str,
+    tratamiento: str | None = None,
+    motivo_tratamiento: str = "",
+    pago: dict | None = None,
+    origen: str | None = None,
+) -> dict:
+    revisar = bool(fila["revisar"])
+    motivo = fila.get("motivo")
+    if motivo_tratamiento:
+        motivo = f"{motivo} {motivo_tratamiento}".strip() if motivo else motivo_tratamiento
+    return {
+        "factura_id": str(factura["id"]),
+        "factura_uuid": factura["uuid_cfdi"],
+        "tipo": factura["tipo"],
+        "signo": signo,
+        "fecha_factura": factura["fecha"].isoformat(),
+        "metodo_pago": factura["metodo_pago"],
+        "rfc_contraparte": contraparte_rfc,
+        "nombre_contraparte": contraparte_nombre,
+        "grupo": fila["grupo"],
+        "tasa": fila.get("tasa"),
+        "concepto_id": fila.get("concepto_id"),
+        "clave_prod_serv": fila.get("clave_prod_serv"),
+        "descripcion": fila.get("descripcion"),
+        "base": _fmt(signo * _cargos(fila["base"])),
+        "iva": _fmt(signo * _cargos(fila["iva"])),
+        "origen": origen or fila["origen"],
+        "revisar": revisar,
+        "motivo": motivo or None,
+        "momento": momento,
+        "tratamiento": tratamiento,
+        "pago": pago,
+    }
+
+
+def _resumen(rows: list[dict]) -> dict:
+    grupos: dict[str, dict] = {}
+    total_base = 0
+    total_iva = 0
+    for fila in rows:
+        grupo = fila["grupo"]
+        datos = grupos.setdefault(grupo, {"base": 0, "iva": 0, "facturas": set(), "filas": 0})
+        datos["base"] += _cargos(Decimal(fila["base"]))
+        datos["iva"] += _cargos(Decimal(fila["iva"]))
+        datos["facturas"].add(fila["factura_uuid"])
+        datos["filas"] += 1
+        total_base += _cargos(Decimal(fila["base"]))
+        total_iva += _cargos(Decimal(fila["iva"]))
+    orden = [g for g in GRUPOS_BASE if g in grupos] + sorted(g for g in grupos if g not in GRUPOS_BASE)
+    return {
+        "total_base": _fmt(total_base),
+        "total_iva": _fmt(total_iva),
+        "por_tasa": {
+            grupo: {
+                "base": _fmt(grupos[grupo]["base"]),
+                "iva": _fmt(grupos[grupo]["iva"]),
+                "facturas": len(grupos[grupo]["facturas"]),
+                "filas": grupos[grupo]["filas"],
+            }
+            for grupo in orden
+        },
+        "filas": rows,
+    }
+
+
+def _conceptos_por_factura(con, ids: list) -> dict:
+    if not ids:
+        return {}
+    filas = con.execute(
+        """
+        SELECT id, factura_id, clave_prod_serv, descripcion, cantidad, valor_unitario,
+               descuento, tasa_iva, iva_exento, tasa_ieps, importe
+          FROM conceptos WHERE factura_id = ANY(%s) ORDER BY factura_id, id
+        """,
+        (list(ids),),
+    ).fetchall()
+    salida: dict = {}
+    for fila in filas:
+        salida.setdefault(fila["factura_id"], []).append(fila)
+    return salida
+
+
+_SQL_FACTURA = """
+    SELECT id, uuid_cfdi, tipo, fecha, metodo_pago, forma_pago, rfc_emisor, nombre_emisor,
+           rfc_receptor, moneda, subtotal, descuento, iva_trasladado, total, estatus_sat
+      FROM facturas
+"""
+
+
+def _pago_publico(docto: dict) -> dict:
+    return {
+        "uuid_rep": docto["uuid_rep"],
+        "fecha_pago": docto["fecha_pago"].isoformat(),
+        "forma_pago": docto["forma_pago"],
+        "num_parcialidad": int(docto["num_parcialidad"]),
+        "imp_pagado": format(q(Decimal(docto["imp_pagado"])), "f"),
+        "moneda_dr": docto["moneda_dr"],
+        "saldo_insoluto": format(q(Decimal(docto["saldo_insoluto"])), "f"),
+    }
+
+
+def _asignacion_acumulada(
+    pagado: Decimal,
+    total: Decimal,
+    base_decl: Decimal,
+    iva_decl: Decimal,
+    base_pesos: dict[str, int],
+    iva_pesos: dict[str, int],
+) -> tuple[dict[str, int], dict[str, int]]:
+    """Reparte lo pagado acumulado entre grupos, con el método del mayor residuo."""
+    if pagado <= CERO or total <= CERO:
+        return {g: 0 for g in base_pesos}, {g: 0 for g in iva_pesos}
+    aplicado = min(pagado, total)
+    base_objetivo = _cargos((aplicado * base_decl) / total)
+    iva_objetivo = _cargos((aplicado * iva_decl) / total)
+    return (
+        _repartir(base_objetivo, base_pesos),
+        _repartir(iva_objetivo, iva_pesos),
+    )
+
+
+def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
+    """Arma el libro de IVA del mes para la empresa dada."""
+    inicio, fin = _intervalo_mes(anio, mes)
+    empresa = con.execute("SELECT rfc, nombre FROM tenants WHERE id = %s", (str(tenant_id),)).fetchone()
+    if not empresa:
+        raise ValueError("La empresa no existe.")
+    rfc = empresa["rfc"]
+
+    tratamientos: dict[str, tuple[str, str]] = {}
+    for fila in con.execute(
+        """
+        SELECT f.uuid_cfdi, t.tratamiento, t.motivo
+          FROM iva_tratamiento_factura t
+          JOIN facturas f ON f.id = t.factura_id
+         WHERE t.tenant_id = %s
+        """,
+        (str(tenant_id),),
+    ).fetchall():
+        if fila["tratamiento"] == "no_acreditable":
+            tratamientos[fila["uuid_cfdi"]] = (fila["tratamiento"], fila["motivo"] or "")
+
+    excluidas: dict[str, dict] = {}
+    conceptos_no_cuadran: list[dict] = []
+
+    def excluir(factura: dict, motivo: str) -> None:
+        excluidas.setdefault(
+            factura["uuid_cfdi"],
+            {
+                "factura_uuid": factura["uuid_cfdi"],
+                "fecha": factura["fecha"].isoformat(),
+                "tipo": factura["tipo"],
+                "moneda": factura["moneda"],
+                "motivo": motivo,
+            },
+        )
+
+    def anotar_no_cuadre(factura: dict, esquema: dict) -> None:
+        if esquema["no_cuadra"]:
+            conceptos_no_cuadran.append(
+                {"factura_uuid": factura["uuid_cfdi"], "motivo": esquema["motivo_no_cuadre"]}
+            )
+
+    # --- causado (facturas emitidas) --------------------------------------
+    emitidas = con.execute(
+        _SQL_FACTURA
+        + """
+         WHERE rfc_emisor = %s AND tipo IN ('I', 'E') AND estatus_sat <> 'cancelada'
+           AND fecha BETWEEN %s AND %s
+         ORDER BY fecha, uuid_cfdi
+        """,
+        (rfc, inicio, fin),
+    ).fetchall()
+    conceptos_emitidas = _conceptos_por_factura(con, [f["id"] for f in emitidas])
+    causado_rows: list[dict] = []
+    causado_esperado_iva = 0
+    facturas_causado = 0
+    for factura in emitidas:
+        if factura["moneda"] != "MXN":
+            excluir(factura, f"moneda extranjera ({factura['moneda']}); el libro solo procesa MXN")
+            continue
+        esquema = _esquema_factura(factura, conceptos_emitidas.get(factura["id"], []))
+        anotar_no_cuadre(factura, esquema)
+        signo = 1 if factura["tipo"] == "I" else -1
+        for fila in esquema["filas"] + ([esquema["ajuste"]] if esquema["ajuste"] else []):
+            causado_rows.append(
+                _fila_final(
+                    factura, fila, signo=signo,
+                    contraparte_rfc=factura["rfc_receptor"], contraparte_nombre=None,
+                    momento="factura",
+                )
+            )
+        causado_esperado_iva += signo * _cargos(esquema["iva_decl"])
+        facturas_causado += 1
+
+    # --- recibidas del mes (PUE y notas de crédito) -----------------------
+    recibidas_mes = con.execute(
+        _SQL_FACTURA
+        + """
+         WHERE rfc_receptor = %s AND tipo IN ('I', 'E') AND estatus_sat <> 'cancelada'
+           AND fecha BETWEEN %s AND %s
+         ORDER BY fecha, uuid_cfdi
+        """,
+        (rfc, inicio, fin),
+    ).fetchall()
+    conceptos_recibidas = _conceptos_por_factura(con, [f["id"] for f in recibidas_mes])
+
+    acreditable_rows: list[dict] = []
+    no_acreditable_rows: list[dict] = []
+    pue_esperado_iva = 0
+    libro_pue_iva = 0
+    facturas_pue = 0
+    for factura in recibidas_mes:
+        if factura["moneda"] != "MXN":
+            excluir(factura, f"moneda extranjera ({factura['moneda']}); el libro solo procesa MXN")
+            continue
+        es_nota = factura["tipo"] == "E"
+        if not es_nota and factura["metodo_pago"] != "PUE":
+            continue  # los PPD se acreditan cuando se pagan
+        esquema = _esquema_factura(factura, conceptos_recibidas.get(factura["id"], []))
+        anotar_no_cuadre(factura, esquema)
+        signo = -1 if es_nota else 1
+        tratamiento, motivo = tratamientos.get(factura["uuid_cfdi"], ("acreditable", ""))
+        destino = no_acreditable_rows if tratamiento == "no_acreditable" else acreditable_rows
+        for fila in esquema["filas"] + ([esquema["ajuste"]] if esquema["ajuste"] else []):
+            nueva = _fila_final(
+                factura, fila, signo=signo,
+                contraparte_rfc=factura["rfc_emisor"], contraparte_nombre=factura["nombre_emisor"],
+                momento="factura", tratamiento=tratamiento, motivo_tratamiento=motivo,
+            )
+            destino.append(nueva)
+            libro_pue_iva += _cargos(Decimal(nueva["iva"]))
+        pue_esperado_iva += signo * _cargos(esquema["iva_decl"])
+        facturas_pue += 1
+
+    # --- PPD: IVA acreditable en el mes del pago --------------------------
+    ppd_facturas = con.execute(
+        _SQL_FACTURA
+        + """
+         WHERE rfc_receptor = %s AND tipo = 'I' AND metodo_pago = 'PPD'
+           AND estatus_sat <> 'cancelada' AND fecha <= %s
+         ORDER BY fecha, uuid_cfdi
+        """,
+        (rfc, fin),
+    ).fetchall()
+    conceptos_ppd = _conceptos_por_factura(con, [f["id"] for f in ppd_facturas])
+    pagos_por_factura: dict[str, list[dict]] = {}
+    if ppd_facturas:
+        uuid_ppd = [f["uuid_cfdi"] for f in ppd_facturas]
+        for docto in con.execute(
+            """
+            SELECT d.id AS docto_id, d.uuid_factura, d.moneda_dr, d.equivalencia, d.num_parcialidad,
+                   d.imp_pagado, d.saldo_anterior, d.saldo_insoluto,
+                   c.uuid_rep, c.fecha_pago, c.forma_pago, c.monto_total
+              FROM doctos_pago d
+              JOIN complementos_pago c ON c.id = d.complemento_id
+             WHERE d.uuid_factura = ANY(%s) AND c.fecha_pago <= %s
+             ORDER BY c.fecha_pago, c.uuid_rep, d.num_parcialidad, d.id
+            """,
+            (uuid_ppd, fin),
+        ).fetchall():
+            pagos_por_factura.setdefault(docto["uuid_factura"], []).append(docto)
+
+    ppd_esperado_iva = 0
+    libro_ppd_iva = 0
+    pagos_ppd_periodo = 0
+    pendiente_ppd: list[dict] = []
+    for factura in ppd_facturas:
+        uuid = factura["uuid_cfdi"]
+        pagos = pagos_por_factura.get(uuid, [])
+        if factura["moneda"] != "MXN":
+            excluir(factura, f"moneda extranjera ({factura['moneda']}); el libro solo procesa MXN")
+            continue
+        if any(p["moneda_dr"] != "MXN" for p in pagos):
+            excluir(factura, "pago en moneda extranjera; el libro solo procesa pagos MXN")
+            continue
+        esquema = _esquema_factura(factura, conceptos_ppd.get(factura["id"], []))
+        anotar_no_cuadre(factura, esquema)
+        total = q(Decimal(factura["total"]))
+        base_decl = esquema["base_decl"]
+        iva_decl = esquema["iva_decl"]
+        tratamiento, motivo = tratamientos.get(uuid, ("acreditable", ""))
+        destino = no_acreditable_rows if tratamiento == "no_acreditable" else acreditable_rows
+
+        filas_grupo = esquema["filas"] + ([esquema["ajuste"]] if esquema["ajuste"] else [])
+        base_pesos: dict[str, int] = {}
+        iva_pesos: dict[str, int] = {}
+        grupo_info: dict[str, dict] = {}
+        for fila in filas_grupo:
+            grupo = fila["grupo"]
+            base_pesos[grupo] = base_pesos.get(grupo, 0) + _cargos(fila["base"])
+            iva_pesos[grupo] = iva_pesos.get(grupo, 0) + _cargos(fila["iva"])
+            info = grupo_info.setdefault(grupo, {"tasa": fila.get("tasa"), "revisar": False, "motivo": None})
+            if fila["revisar"]:
+                info["revisar"] = True
+                info["motivo"] = info["motivo"] or fila.get("motivo")
+
+        if iva_pesos and sum(iva_pesos.values()) != _cargos(iva_decl):
+            # El ajuste de cabecera ya cuadra los pesos; esto es una red de seguridad.
+            iva_pesos = {g: 0 for g in iva_pesos}
+            iva_pesos["ajuste_cabecera"] = _cargos(iva_decl)
+            base_pesos = {g: 0 for g in base_pesos}
+            base_pesos["ajuste_cabecera"] = _cargos(base_decl)
+            grupo_info["ajuste_cabecera"] = {"tasa": None, "revisar": True, "motivo": "Ajuste de cabecera."}
+
+        pagado_antes = sum((Decimal(p["imp_pagado"]) for p in pagos if p["fecha_pago"] < inicio), CERO)
+        base_prev, iva_prev = _asignacion_acumulada(pagado_antes, total, base_decl, iva_decl, base_pesos, iva_pesos)
+        acumulado_pagado = pagado_antes
+        for pago in pagos:
+            if pago["fecha_pago"] < inicio:
+                continue
+            acumulado_pagado += Decimal(pago["imp_pagado"])
+            base_actual, iva_actual = _asignacion_acumulada(acumulado_pagado, total, base_decl, iva_decl, base_pesos, iva_pesos)
+            evidencia = _pago_publico(pago)
+            for grupo in base_pesos:
+                delta_base = base_actual.get(grupo, 0) - base_prev.get(grupo, 0)
+                delta_iva = iva_actual.get(grupo, 0) - iva_prev.get(grupo, 0)
+                if delta_base == 0 and delta_iva == 0:
+                    continue
+                info = grupo_info.get(grupo, {"tasa": None, "revisar": False, "motivo": None})
+                fila = {
+                    "grupo": grupo, "tasa": info["tasa"], "concepto_id": None,
+                    "clave_prod_serv": None,
+                    "descripcion": f"Pago PPD proporcional al grupo {grupo}",
+                    "base": _monto(delta_base), "iva": _monto(delta_iva),
+                    "revisar": info["revisar"], "motivo": info["motivo"],
+                    "origen": "pago_ppd",
+                }
+                destino.append(
+                    _fila_final(
+                        factura, fila, signo=1,
+                        contraparte_rfc=factura["rfc_emisor"], contraparte_nombre=factura["nombre_emisor"],
+                        momento="pago", tratamiento=tratamiento, motivo_tratamiento=motivo,
+                        pago=evidencia, origen="pago_ppd",
+                    )
+                )
+                libro_ppd_iva += delta_iva
+            ppd_esperado_iva += sum(iva_actual.values()) - sum(iva_prev.values())
+            base_prev, iva_prev = base_actual, iva_actual
+            pagos_ppd_periodo += 1
+
+        if tratamiento != "no_acreditable":
+            acum_iva = sum(iva_prev.values())
+            acum_base = sum(base_prev.values())
+            iva_pendiente = _cargos(iva_decl) - acum_iva
+            if iva_pendiente > 0:
+                pendiente_ppd.append({
+                    "factura_uuid": uuid,
+                    "rfc_emisor": factura["rfc_emisor"],
+                    "nombre_emisor": factura["nombre_emisor"],
+                    "fecha_factura": factura["fecha"].isoformat(),
+                    "total": format(total, "f"),
+                    "pagado_acumulado": format(q(min(acumulado_pagado, total)), "f"),
+                    "base_total": format(base_decl, "f"),
+                    "iva_total": format(iva_decl, "f"),
+                    "base_acreditable_acumulada": _monto(acum_base),
+                    "iva_acreditable_acumulado": _monto(acum_iva),
+                    "iva_pendiente": _monto(iva_pendiente),
+                    "tratamiento": tratamiento,
+                })
+
+    causado = _resumen(causado_rows)
+    acreditable = _resumen(acreditable_rows)
+    no_acreditable = _resumen(no_acreditable_rows)
+
+    causado_libro = _cargos(Decimal(causado["total_iva"]))
+    acreditable_libro = _cargos(Decimal(acreditable["total_iva"]))
+    no_acreditable_libro = _cargos(Decimal(no_acreditable["total_iva"]))
+    diferencia_causado = causado_libro - causado_esperado_iva
+    diferencia_pue = libro_pue_iva - pue_esperado_iva
+    diferencia_ppd = libro_ppd_iva - ppd_esperado_iva
+    cuadre = {
+        "cuadra": diferencia_causado == 0 and diferencia_pue == 0 and diferencia_ppd == 0,
+        "causado_declarado": _fmt(causado_esperado_iva),
+        "causado_libro": _fmt(causado_libro),
+        "diferencia_causado": _fmt(diferencia_causado),
+        "pue_declarado": _fmt(pue_esperado_iva),
+        "pue_libro": _fmt(libro_pue_iva),
+        "diferencia_pue": _fmt(diferencia_pue),
+        "ppd_pagos_iva": _fmt(ppd_esperado_iva),
+        "ppd_libro": _fmt(libro_ppd_iva),
+        "diferencia_ppd": _fmt(diferencia_ppd),
+        "facturas_causado": facturas_causado,
+        "facturas_recibidas_pue": facturas_pue,
+        "pagos_ppd_periodo": pagos_ppd_periodo,
+        "conceptos_no_cuadran": conceptos_no_cuadran,
+    }
+    pendiente_total = sum((_cargos(Decimal(p["iva_pendiente"])) for p in pendiente_ppd), 0)
+    return {
+        "periodo": {
+            "anio": anio, "mes": mes,
+            "desde": inicio.isoformat(), "hasta": fin.isoformat(),
+            "empresa_rfc": rfc, "empresa_nombre": empresa["nombre"],
+        },
+        "causado": causado,
+        "acreditable": acreditable,
+        "no_acreditable": no_acreditable,
+        "pendiente_ppd": pendiente_ppd,
+        "pendiente_ppd_iva": _fmt(pendiente_total),
+        "excluidas": list(excluidas.values()),
+        "cuadre": cuadre,
+    }

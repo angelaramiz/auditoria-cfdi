@@ -1,0 +1,335 @@
+"""Pruebas del libro de IVA M7: causado, acreditable PUE/PPD, tratamiento y REP.
+
+Nivel 1: helpers de centavos, reparto proporcional y grupos de tasa.
+
+Nivel 2, con PostgreSQL y los XML de ejemplo:
+- empresa emisora (NDI): IVA causado del mes por tasa, nota de crédito restando,
+  factura sin conceptos y tasa inválida marcadas para revisar;
+- empresa receptora (GHA): IVA acreditable PUE y PPD con dos pagos parciales
+  (REP), saldo pendiente por acreditar, factura en dólares excluida con motivo,
+  cuadre contra cabeceras y pagos al centavo;
+- marcar como no acreditable una factura PUE y una PPD, con motivo obligatorio,
+  y restablecerlas; aislamiento entre empresas y roles.
+
+    python pruebas_iva.py
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+from datetime import date
+from decimal import Decimal
+
+sys.stdout.reconfigure(encoding="utf-8")
+RAIZ = pathlib.Path(__file__).resolve().parent.parent
+FALLOS: list[str] = []
+
+
+def revisar(condicion: bool, mensaje: str) -> None:
+    print(("  ok    " if condicion else "  FALLA ") + mensaje)
+    if not condicion:
+        FALLOS.append(mensaje)
+
+
+def _dsn() -> str | None:
+    if os.environ.get("DATABASE_URL"):
+        return os.environ["DATABASE_URL"]
+    env = RAIZ / ".env"
+    if env.exists():
+        for linea in env.read_text(encoding="utf-8").splitlines():
+            if linea.startswith("POSTGRES_PASSWORD="):
+                clave = linea.split("=", 1)[1].strip().strip('"').strip("'")
+                if clave:
+                    return f"postgresql://auditoria:{clave}@127.0.0.1:5433/auditoria"
+    return None
+
+
+FIX = pathlib.Path(__file__).resolve().parent / "fixtures_cfdi"
+UUID_06 = "66666666-6666-6666-6666-666666666666"
+UUID_09 = "99999999-9999-9999-9999-999999999999"
+UUID_13 = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+UUID_14 = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+UUID_16 = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"
+UUID_05 = "55555555-5555-5555-5555-555555555555"
+
+
+def probar_unidad() -> None:
+    import iva
+
+    print("Aritmética de centavos y reparto")
+    revisar(iva._cargos(Decimal("1379.310344827")) == 137931, "convierte 1379.3103 a 137931 centavos")
+    revisar(iva._fmt(137931) == "1379.31" and iva._fmt(-16000) == "-160.00", "formatea centavos con signo")
+    partes = iva._repartir(100, {"a": 1, "b": 1, "c": 1})
+    revisar(partes == {"a": 34, "b": 33, "c": 33} and sum(partes.values()) == 100, "reparte centavos por mayor residuo sin perder ninguno")
+    negativo = iva._repartir(-100, {"a": 1, "b": 1, "c": 1})
+    revisar(negativo == {"a": -34, "b": -33, "c": -33}, "el reparto negativo conserva el signo")
+    revisar(iva._repartir(500, {"a": 0, "b": 0}) == {"a": 0, "b": 0}, "sin pesos no inventa reparto")
+
+    print("Pago parcial PPD sin deriva de centavos")
+    base_pesos = {"16%": 2_000_000}
+    iva_pesos = {"16%": 320_000}
+    base1, iva1 = iva._asignacion_acumulada(Decimal("10000.00"), Decimal("23200.00"), Decimal("20000.00"), Decimal("3200.00"), base_pesos, iva_pesos)
+    revisar(base1 == {"16%": 862069} and iva1 == {"16%": 137931}, "pago de 10,000 de una factura de 23,200: base 8,620.69 e IVA 1,379.31")
+    revisar(sum(base1.values()) + sum(iva1.values()) == 1_000_000, "base más IVA del pago suman exactamente lo pagado")
+    acumulado_base = 0
+    acumulado_iva = 0
+    previa_base, previa_iva = {"16%": 0}, {"16%": 0}
+    total_pagado = Decimal("0")
+    for pago in (Decimal("7733.33"), Decimal("7733.33"), Decimal("7733.34")):
+        total_pagado += pago
+        base_actual, iva_actual = iva._asignacion_acumulada(total_pagado, Decimal("23200.00"), Decimal("20000.00"), Decimal("3200.00"), base_pesos, iva_pesos)
+        acumulado_base += base_actual["16%"] - previa_base["16%"]
+        acumulado_iva += iva_actual["16%"] - previa_iva["16%"]
+        previa_base, previa_iva = base_actual, iva_actual
+    revisar(acumulado_base == 2_000_000 and acumulado_iva == 320_000, "tres pagos parciales acreditan exactamente la base y el IVA totales")
+
+    print("Grupos por tasa y periodo")
+    revisar(iva._grupo({"iva_exento": True, "tasa_iva": Decimal("0.1600")}) == ("exento", False), "exento va a su propio grupo")
+    revisar(iva._grupo({"iva_exento": False, "tasa_iva": Decimal("0.1600")}) == ("16%", False), "16% se agrupa como 16%")
+    revisar(iva._grupo({"iva_exento": False, "tasa_iva": Decimal("0.0800")}) == ("8%", False), "8% se agrupa como 8%")
+    revisar(iva._grupo({"iva_exento": False, "tasa_iva": Decimal("0.0000")}) == ("0%", False), "0% se agrupa como 0%")
+    grupo, rara = iva._grupo({"iva_exento": False, "tasa_iva": Decimal("0.1500")})
+    revisar(grupo == "15%" and rara is True, "una tasa rara se marca para revisar")
+    revisar(iva._intervalo_mes(2026, 11) == (date(2026, 11, 1), date(2026, 11, 30)), "noviembre de 2026 termina el día 30")
+    revisar(iva._intervalo_mes(2026, 12) == (date(2026, 12, 1), date(2026, 12, 31)), "diciembre termina el día 31")
+    revisar(iva._intervalo_mes(2028, 2)[1] == date(2028, 2, 29), "febrero bisiesto termina el día 29")
+    try:
+        iva._intervalo_mes(2026, 13)
+        revisar(False, "rechaza mes 13")
+    except ValueError:
+        revisar(True, "rechaza mes 13")
+
+
+def probar_con_base() -> None:
+    dsn = _dsn()
+    if not dsn:
+        print("Falta DATABASE_URL (o .env con POSTGRES_PASSWORD) para las pruebas de IVA con base.")
+        FALLOS.append("sin base de datos")
+        return
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="auditoria_iva_"))
+    os.environ["DATABASE_URL"] = dsn
+    os.environ["AUDITORIA_ARCHIVOS"] = str(tmp / "archivos")
+
+    import psycopg
+    from fastapi.testclient import TestClient
+
+    import api_cli
+    import worker
+    from api import aplicacion
+
+    RFC_EMI = "NDI150203K21"
+    RFC_REC = "GHA180912Q34"
+    RFC_B = "IVA240516AB1"
+    PWD = "Clave-IVA-2026"
+    cliente = TestClient(aplicacion)
+
+    def limpiar() -> None:
+        with psycopg.connect(dsn, autocommit=True) as con:
+            con.execute("DELETE FROM tenants WHERE rfc IN (%s, %s, %s)", (RFC_EMI, RFC_REC, RFC_B))
+
+    def login(empresa: str, email: str) -> str:
+        return cliente.post("/api/v1/sesiones", json={"empresa": empresa, "email": email, "password": PWD}).json()["token"]
+
+    def cab(token: str) -> dict:
+        return {"Authorization": f"Bearer {token}"}
+
+    def subir(token: str, nombre: str) -> None:
+        datos = (FIX / nombre).read_bytes()
+        respuesta = cliente.post(
+            "/api/v1/archivos",
+            files={"archivo": (nombre, datos, "application/xml")},
+            headers=cab(token),
+        )
+        if respuesta.status_code != 202:
+            raise RuntimeError(f"No se pudo subir {nombre}: {respuesta.status_code} {respuesta.text}")
+
+    def libro(token: str, mes: int = 11, anio: int = 2026) -> dict:
+        respuesta = cliente.get("/api/v1/iva/libro", params={"anio": anio, "mes": mes}, headers=cab(token))
+        if respuesta.status_code != 200:
+            raise RuntimeError(f"Libro IVA falló: {respuesta.status_code} {respuesta.text}")
+        return respuesta.json()
+
+    print("Preparación con base")
+    resultado = subprocess.run(
+        [sys.executable, str(RAIZ / "db" / "aplicar.py")],
+        env={**os.environ, "DATABASE_URL": dsn},
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    if resultado.returncode != 0:
+        raise RuntimeError(resultado.stderr or resultado.stdout)
+    limpiar()
+    emi_id = api_cli.crear_empresa("Emisora NDI", RFC_EMI)
+    rec_id = api_cli.crear_empresa("Receptora GHA", RFC_REC)
+    api_cli.crear_empresa("Ajena IVA", RFC_B)
+    api_cli.crear_usuario(RFC_EMI, "admin@emi.mx", "Admin Emisora", "administrador", PWD)
+    api_cli.crear_usuario(RFC_REC, "admin@rec.mx", "Admin Receptora", "administrador", PWD)
+    api_cli.crear_usuario(RFC_REC, "fiscal@rec.mx", "Fiscal Receptora", "fiscalista", PWD)
+    api_cli.crear_usuario(RFC_REC, "auditor@rec.mx", "Auditor Receptora", "auditor", PWD)
+    api_cli.crear_usuario(RFC_REC, "captura@rec.mx", "Captura Receptora", "capturista", PWD)
+    api_cli.crear_usuario(RFC_B, "admin@biva.mx", "Admin Ajena", "administrador", PWD)
+    tok_emi = login(RFC_EMI, "admin@emi.mx")
+    tok_admin = login(RFC_REC, "admin@rec.mx")
+    tok_fiscal = login(RFC_REC, "fiscal@rec.mx")
+    tok_auditor = login(RFC_REC, "auditor@rec.mx")
+    tok_captura = login(RFC_REC, "captura@rec.mx")
+    tok_b = login(RFC_B, "admin@biva.mx")
+
+    try:
+        print("Carga de facturas y complementos de ejemplo")
+        for nombre in (
+            "01_pue_correcta.xml", "02_iva_tasa_invalida.xml", "06_nota_credito_sin_relacion.xml",
+            "07_sin_timbre.xml", "09_ppd_factura.xml", "10_otro_receptor.xml",
+            "13_sin_conceptos.xml", "14_ppd_factura_2.xml", "16_clave_fuera_catalogo.xml",
+        ):
+            subir(tok_emi, nombre)
+        for nombre in (
+            "01_pue_correcta.xml", "02_iva_tasa_invalida.xml", "03_exento.xml",
+            "04_retenciones_honorarios.xml", "05_usd_sin_tipo_cambio.xml",
+            "06_nota_credito_sin_relacion.xml", "08_rep_pago.xml", "09_ppd_factura.xml",
+            "13_sin_conceptos.xml", "14_ppd_factura_2.xml", "15_rep_saldo_mal.xml",
+            "16_clave_fuera_catalogo.xml",
+        ):
+            subir(tok_admin, nombre)
+        procesados_emi = worker.procesar_todos(tenant_id=emi_id, limite=100)
+        procesados_rec = worker.procesar_todos(tenant_id=rec_id, limite=100)
+        revisar(len(procesados_emi) == 9 and all(p["estado"] == "terminado" for p in procesados_emi), "el worker procesa los XML de la emisora")
+        revisar(len(procesados_rec) == 12 and all(p["estado"] == "terminado" for p in procesados_rec), "el worker procesa los XML y REP de la receptora")
+        with psycopg.connect(dsn) as con:
+            total_emi = con.execute("SELECT count(*) FROM facturas WHERE tenant_id = %s", (emi_id,)).fetchone()[0]
+            total_rec = con.execute("SELECT count(*) FROM facturas WHERE tenant_id = %s", (rec_id,)).fetchone()[0]
+            reps = con.execute("SELECT count(*) FROM complementos_pago WHERE tenant_id = %s", (rec_id,)).fetchone()[0]
+        revisar(total_emi == 8 and total_rec == 10, "la factura sin timbre no se guarda como factura (8 y 10 filas)")
+        revisar(reps == 2, "los dos complementos de pago quedan guardados para la receptora")
+
+        print("IVA causado de la emisora (noviembre 2026)")
+        libro_emi = libro(tok_emi)
+        causado = libro_emi["causado"]
+        revisar(causado["total_base"] == "29160.00" and causado["total_iva"] == "4630.00", "causado total: base 29,160.00 e IVA 4,630.00")
+        grupos = causado["por_tasa"]
+        revisar(grupos.get("16%", {}).get("base") == "27000.00" and grupos.get("16%", {}).get("iva") == "4320.00" and grupos["16%"]["facturas"] == 6, "grupo 16%: base 27,000.00, IVA 4,320.00, seis facturas")
+        revisar(grupos.get("15%", {}).get("base") == "1000.00" and grupos.get("15%", {}).get("iva") == "150.00", "grupo 15% marcado para revisión con su importe")
+        revisar(grupos.get("sin_desglose", {}).get("base") == "1160.00" and grupos.get("sin_desglose", {}).get("iva") == "160.00", "factura sin conceptos se reporta como sin_desglose")
+        filas_emi = causado["filas"]
+        nota = next((f for f in filas_emi if f["factura_uuid"] == UUID_06), None)
+        revisar(nota is not None and nota["signo"] == -1 and nota["base"] == "-1000.00" and nota["iva"] == "-160.00", "la nota de crédito emitida resta base e IVA")
+        fila_01 = next((f for f in filas_emi if f["factura_uuid"].startswith("11111111")), None)
+        revisar(fila_01 is not None and fila_01["concepto_id"] is not None and fila_01["origen"] == "concepto" and fila_01["base"] == "1000.00" and fila_01["iva"] == "160.00", "cada fila del causado abre a su factura y concepto")
+        fila_13 = next((f for f in filas_emi if f["factura_uuid"] == UUID_13), None)
+        revisar(fila_13 is not None and fila_13["origen"] == "sin_desglose" and fila_13["revisar"] is True and fila_13["concepto_id"] is None, "la factura sin conceptos queda marcada para revisar")
+        fila_02 = next((f for f in filas_emi if f["factura_uuid"].startswith("22222222")), None)
+        revisar(fila_02 is not None and fila_02["grupo"] == "15%" and fila_02["revisar"] is True and "Tasa" in (fila_02["motivo"] or ""), "la tasa inválida queda marcada con motivo")
+        revisar(libro_emi["cuadre"]["cuadra"] is True and libro_emi["cuadre"]["diferencia_causado"] == "0.00", "el causado cuadra al centavo contra las cabeceras")
+        revisar(libro_emi["cuadre"]["causado_declarado"] == "4630.00" and libro_emi["cuadre"]["causado_libro"] == "4630.00", "cuadre muestra declarado y libro del causado")
+        revisar(any(c["factura_uuid"] == UUID_13 for c in libro_emi["cuadre"]["conceptos_no_cuadran"]), "el cuadre denuncia la factura sin conceptos")
+        revisar(libro_emi["acreditable"]["total_iva"] == "0.00" and libro_emi["pendiente_ppd"] == [], "la emisora no tiene IVA acreditable ni PPD pendiente")
+        revisar(libro_emi["excluidas"] == [], "la emisora no tiene facturas excluidas por moneda")
+
+        print("IVA acreditable de la receptora (noviembre 2026)")
+        libro_rec = libro(tok_admin)
+        acreditable = libro_rec["acreditable"]
+        revisar(acreditable["total_base"] == "27091.03" and acreditable["total_iva"] == "4138.97", "acreditable total: base 27,091.03 e IVA 4,138.97")
+        grupos_acc = acreditable["por_tasa"]
+        revisar(grupos_acc.get("16%", {}).get("base") == "23931.03" and grupos_acc.get("16%", {}).get("iva") == "3828.97", "grupo 16%: base 23,931.03, IVA 3,828.97")
+        revisar(grupos_acc.get("15%", {}).get("iva") == "150.00" and grupos_acc.get("15%", {}).get("base") == "1000.00", "grupo 15% de la factura con tasa inválida")
+        revisar(grupos_acc.get("exento", {}).get("base") == "1000.00" and grupos_acc.get("exento", {}).get("iva") == "0.00", "grupo exento con IVA en cero")
+        revisar(grupos_acc.get("sin_desglose", {}).get("base") == "1160.00" and grupos_acc.get("sin_desglose", {}).get("iva") == "160.00", "grupo sin desglose de la factura sin conceptos")
+        filas_acc = acreditable["filas"]
+        pago_09 = next((f for f in filas_acc if f["factura_uuid"] == UUID_09 and f["origen"] == "pago_ppd"), None)
+        revisar(pago_09 is not None and pago_09["momento"] == "pago" and pago_09["metodo_pago"] == "PPD", "el pago PPD de la factura 09 aparece como fila de pago")
+        revisar(pago_09 is not None and pago_09["base"] == "8620.69" and pago_09["iva"] == "1379.31" and pago_09["grupo"] == "16%", "pago de 10,000 de la factura 09: base 8,620.69 e IVA 1,379.31")
+        revisar(pago_09 is not None and pago_09["pago"]["uuid_rep"].startswith("88888888") and pago_09["pago"]["fecha_pago"] == "2026-11-25" and pago_09["pago"]["imp_pagado"] == "10000.00" and pago_09["pago"]["num_parcialidad"] == 1, "la fila PPD abre al REP, fecha, importe y parcialidad")
+        pago_14 = next((f for f in filas_acc if f["factura_uuid"] == UUID_14 and f["origen"] == "pago_ppd"), None)
+        revisar(pago_14 is not None and pago_14["base"] == "4310.34" and pago_14["iva"] == "689.66" and pago_14["pago"]["uuid_rep"].startswith("dddddddd"), "pago de 5,000 de la factura 14: base 4,310.34 e IVA 689.66")
+        fila_01_acc = next((f for f in filas_acc if f["factura_uuid"].startswith("11111111")), None)
+        revisar(fila_01_acc is not None and fila_01_acc["momento"] == "factura" and fila_01_acc["pago"] is None and fila_01_acc["concepto_id"] is not None, "la factura PUE abre a su concepto sin pago")
+        nota_acc = next((f for f in filas_acc if f["factura_uuid"] == UUID_06), None)
+        revisar(nota_acc is not None and nota_acc["signo"] == -1 and nota_acc["iva"] == "-160.00" and nota_acc["base"] == "-1000.00", "la nota de crédito recibida resta del IVA acreditable")
+        pendientes = {p["factura_uuid"]: p for p in libro_rec["pendiente_ppd"]}
+        revisar(set(pendientes) == {UUID_09, UUID_14} and libro_rec["pendiente_ppd_iva"] == "1931.03", "quedan dos PPD con IVA pendiente por 1,931.03")
+        revisar(pendientes[UUID_09]["iva_total"] == "3200.00" and pendientes[UUID_09]["pagado_acumulado"] == "10000.00" and pendientes[UUID_09]["iva_acreditable_acumulado"] == "1379.31" and pendientes[UUID_09]["iva_pendiente"] == "1820.69", "pendiente de la factura 09: 1,820.69")
+        revisar(pendientes[UUID_14]["iva_total"] == "800.00" and pendientes[UUID_14]["pagado_acumulado"] == "5000.00" and pendientes[UUID_14]["iva_acreditable_acumulado"] == "689.66" and pendientes[UUID_14]["iva_pendiente"] == "110.34", "pendiente de la factura 14: 110.34")
+        revisar(libro_rec["no_acreditable"]["total_iva"] == "0.00" and libro_rec["no_acreditable"]["filas"] == [], "sin tratamiento especial no hay IVA no acreditable")
+        revisar(len(libro_rec["excluidas"]) == 1 and libro_rec["excluidas"][0]["factura_uuid"] == UUID_05 and "moneda extranjera" in libro_rec["excluidas"][0]["motivo"], "la factura en dólares queda excluida con motivo visible")
+        cuadre = libro_rec["cuadre"]
+        revisar(cuadre["cuadra"] is True, "el libro de la receptora cuadra")
+        revisar(cuadre["pue_declarado"] == "2070.00" and cuadre["pue_libro"] == "2070.00" and cuadre["diferencia_pue"] == "0.00", "PUE: libro y cabeceras cuadran en 2,070.00")
+        revisar(cuadre["ppd_pagos_iva"] == "2068.97" and cuadre["ppd_libro"] == "2068.97" and cuadre["diferencia_ppd"] == "0.00", "PPD: IVA de pagos del periodo cuadra en 2,068.97")
+        revisar(cuadre["facturas_causado"] == 0 and cuadre["facturas_recibidas_pue"] == 7 and cuadre["pagos_ppd_periodo"] == 2, "conteos del cuadre: 0 causadas, 7 PUE y 2 pagos PPD")
+        revisar(any(c["factura_uuid"] == UUID_13 for c in cuadre["conceptos_no_cuadran"]), "el cuadre marca la factura sin conceptos de la receptora")
+
+        print("Meses vecinos y aislamiento")
+        libro_dic = libro(tok_admin, mes=12)
+        revisar(libro_dic["acreditable"]["total_iva"] == "0.00" and libro_dic["causado"]["total_iva"] == "0.00", "diciembre no tiene movimientos nuevos")
+        revisar(libro_dic["pendiente_ppd_iva"] == "1931.03" and len(libro_dic["pendiente_ppd"]) == 2, "el pendiente PPD sigue visible en diciembre sin acreditarse dos veces")
+        libro_oct = libro(tok_admin, mes=10)
+        revisar(libro_oct["acreditable"]["total_iva"] == "0.00" and libro_oct["pendiente_ppd"] == [] and libro_oct["excluidas"] == [], "octubre está vacío y sin pendientes")
+        revisar(libro(tok_auditor)["acreditable"]["total_iva"] == "4138.97", "el auditor puede leer el libro de su empresa")
+        libro_b = libro(tok_b)
+        revisar(libro_b["causado"]["total_iva"] == "0.00" and libro_b["acreditable"]["total_iva"] == "0.00" and libro_b["causado"]["filas"] == [], "otra empresa no ve movimientos ajenos")
+        revisar(cliente.get("/api/v1/iva/libro", params={"anio": 2026, "mes": 11}).status_code == 401, "sin sesión el libro responde 401")
+        revisar(cliente.get("/api/v1/iva/libro", params={"anio": 2026, "mes": 13}, headers=cab(tok_admin)).status_code in (400, 422), "un mes inválido se rechaza")
+
+        print("Tratamiento no acreditable de una factura PUE")
+        r_sin_motivo = cliente.put(f"/api/v1/iva/facturas/{UUID_16}/tratamiento", json={"tratamiento": "no_acreditable", "motivo": "  "}, headers=cab(tok_fiscal))
+        revisar(r_sin_motivo.status_code == 400, "marcar no acreditable sin motivo da 400")
+        revisar(cliente.put(f"/api/v1/iva/facturas/{UUID_16}/tratamiento", json={"tratamiento": "no_acreditable", "motivo": "Gasto sin relación"}, headers=cab(tok_captura)).status_code == 403, "un capturista no cambia el tratamiento")
+        revisar(cliente.put(f"/api/v1/iva/facturas/{UUID_16}/tratamiento", json={"tratamiento": "no_acreditable", "motivo": "Gasto sin relación"}, headers=cab(tok_b)).status_code == 404, "otra empresa no marca facturas ajenas")
+        revisar(cliente.put(f"/api/v1/iva/facturas/{UUID_16}/tratamiento", json={"tratamiento": "raro", "motivo": "x"}, headers=cab(tok_fiscal)).status_code in (400, 422), "un tratamiento inventado se rechaza")
+        r_trat = cliente.put(f"/api/v1/iva/facturas/{UUID_16}/tratamiento", json={"tratamiento": "no_acreditable", "motivo": "Gasto sin relación con la actividad"}, headers=cab(tok_fiscal))
+        revisar(r_trat.status_code == 200 and r_trat.json()["tratamiento"] == "no_acreditable", "el fiscalista marca la factura como no acreditable")
+        libro_trat = libro(tok_admin)
+        revisar(libro_trat["acreditable"]["total_iva"] == "3978.97" and libro_trat["acreditable"]["total_base"] == "26091.03", "el IVA de la factura 16 sale del acreditable (3,978.97 y 26,091.03)")
+        revisar(libro_trat["no_acreditable"]["total_iva"] == "160.00" and libro_trat["no_acreditable"]["total_base"] == "1000.00", "el IVA no acreditable se muestra aparte por 160.00")
+        fila_na = libro_trat["no_acreditable"]["filas"][0] if libro_trat["no_acreditable"]["filas"] else {}
+        revisar(fila_na.get("factura_uuid") == UUID_16 and fila_na.get("iva") == "160.00" and "Gasto sin relación" in (fila_na.get("motivo") or ""), "la fila no acreditable explica el motivo y la factura")
+        revisar(libro_trat["cuadre"]["cuadra"] is True and libro_trat["cuadre"]["diferencia_pue"] == "0.00", "el cuadre sigue en cero con el tratamiento especial")
+        revisar(cliente.delete(f"/api/v1/iva/facturas/{UUID_16}/tratamiento", headers=cab(tok_captura)).status_code == 403, "un capturista no restablece el tratamiento")
+        revisar(cliente.delete(f"/api/v1/iva/facturas/{UUID_16}/tratamiento", headers=cab(tok_fiscal)).status_code == 200, "el fiscalista restablece el tratamiento")
+        libro_reset = libro(tok_admin)
+        revisar(libro_reset["acreditable"]["total_iva"] == "4138.97" and libro_reset["no_acreditable"]["total_iva"] == "0.00", "al restablecer, el IVA vuelve al acreditable")
+
+        print("Tratamiento no acreditable de una factura PPD")
+        r_ppd = cliente.put(f"/api/v1/iva/facturas/{UUID_09}/tratamiento", json={"tratamiento": "no_acreditable", "motivo": "Operación no deducible"}, headers=cab(tok_admin))
+        revisar(r_ppd.status_code == 200, "el administrador marca la factura PPD 09 como no acreditable")
+        libro_ppd = libro(tok_admin)
+        revisar(libro_ppd["acreditable"]["total_iva"] == "2759.66" and libro_ppd["acreditable"]["total_base"] == "18470.34", "el pago PPD de la factura 09 sale del acreditable (2,759.66)")
+        revisar(libro_ppd["no_acreditable"]["total_iva"] == "1379.31" and libro_ppd["no_acreditable"]["total_base"] == "8620.69", "el pago PPD no acreditable conserva su importe proporcional")
+        fila_ppd_na = next((f for f in libro_ppd["no_acreditable"]["filas"] if f["origen"] == "pago_ppd"), None)
+        revisar(fila_ppd_na is not None and fila_ppd_na["factura_uuid"] == UUID_09 and fila_ppd_na["pago"]["uuid_rep"].startswith("88888888") and "Operación no deducible" in (fila_ppd_na["motivo"] or ""), "la fila PPD no acreditable conserva pago, REP y motivo")
+        revisar(len(libro_ppd["pendiente_ppd"]) == 1 and libro_ppd["pendiente_ppd"][0]["factura_uuid"] == UUID_14 and libro_ppd["pendiente_ppd_iva"] == "110.34", "una factura no acreditable ya no figura en el pendiente por acreditar")
+        revisar(libro_ppd["cuadre"]["cuadra"] is True and libro_ppd["cuadre"]["diferencia_ppd"] == "0.00", "el cuadre PPD sigue en cero tras el cambio de tratamiento")
+        revisar(cliente.delete(f"/api/v1/iva/facturas/{UUID_09}/tratamiento", headers=cab(tok_fiscal)).status_code == 200, "se restablece el tratamiento de la factura PPD")
+        libro_final = libro(tok_admin)
+        revisar(libro_final["acreditable"]["total_iva"] == "4138.97" and libro_final["pendiente_ppd_iva"] == "1931.03", "el libro vuelve a sus totales originales")
+
+        print("Bitácora de tratamientos")
+        eventos = cliente.get("/api/v1/bitacora", params={"limite": 400}, headers=cab(tok_admin)).json()["eventos"]
+        nombres = [e["evento"] for e in eventos]
+        revisar("iva_tratamiento_cambiado" in nombres and "iva_tratamiento_restablecido" in nombres, "la bitácora registra los cambios de tratamiento de IVA")
+    finally:
+        limpiar()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def main() -> int:
+    probar_unidad()
+    print()
+    probar_con_base()
+    print()
+    if FALLOS:
+        print(f"{len(FALLOS)} prueba(s) fallaron")
+        for fallo in FALLOS:
+            print(f"  - {fallo}")
+        return 1
+    print("Todas las pruebas del libro de IVA pasan")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

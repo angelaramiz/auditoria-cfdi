@@ -31,6 +31,7 @@ Prototipo funcional del núcleo. Corre y pasa sus pruebas, todavía con datos de
 | Canales API, webhook, correo y mapeo (M4) | Hecho en código: claves por empresa, firma HMAC, deduplicación, cuarentena, configuración cifrada, plantillas de mapeo Excel/CSV y worker IMAP con contraseña de aplicación u OAuth2 (Gmail/Microsoft 365). Faltan pruebas contra buzones reales, carpetas/Drive y webhooks de salida |
 | Bóveda y bitácora firmada (M5) | Hecho primera rebanada: FIEL/CIEC/PAC cifradas con sobre híbrido y autorización de cuatro ojos; bitácora encadenada y firmada Ed25519+ML-DSA-65; faltan KMS externo y TLS híbrido verificado |
 | Módulo SAT / PAC | Pendiente (M6) |
+| Libro de IVA (M7) | Hecho primera rebanada: causado y acreditable por tasa, PUE/PPD con pagos REP al centavo, pendiente por acreditar, tratamiento no acreditable con motivo, excluidas por moneda y cuadre con evidencia; faltan conciliación bancaria y estados de cuenta |
 | Aprobación y envío de requerimientos | Pendiente |
 
 ## Empezar

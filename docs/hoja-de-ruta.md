@@ -12,7 +12,10 @@ cuarentena y configuración cifrada; plantillas de mapeo para Excel/CSV con
 vista previa; y worker de correo IMAP/OAuth2 (Gmail y Microsoft 365) que
 alimenta el mismo contrato de ingesta. De M5 ya están la bóveda de
 FIEL/CIEC/PAC con autorización temporal y la bitácora encadenada y firmada en
-híbrido.
+híbrido. De M7 ya está la primera rebanada del libro de IVA: causado y
+acreditable por tasa, PUE y PPD con pagos REP al centavo, tratamiento no
+acreditable con motivo y cuadre con evidencia; faltan estados de cuenta y
+conciliación bancaria, además de M6, M8 y M9.
 **Supuesto:** un desarrollador con agentes de IA, sin bloqueos externos. Las
 fechas son estimadas y se recalculan al cerrar cada hito. Un mes de calendario
 equivale a unas cuatro semanas de trabajo efectivo.
