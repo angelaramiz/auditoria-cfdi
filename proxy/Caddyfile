@@ -1,0 +1,17 @@
+# Proxy TLS para el modo empresa / VPS (perfil "tls" del compose).
+# - En la empresa: nombre interno (p. ej. auditoria.empresa.local) con `tls internal`.
+#   Los equipos deben confiar en la CA de Caddy (/data/caddy/pki/authorities/local/root.crt).
+# - En VPS con dominio público: comenta `tls internal` y usa `tls correo@dominio.mx`
+#   (o deja que Caddy negocie Let's Encrypt automáticamente).
+{$AUDITORIA_DOMINIO:localhost} {
+	tls internal
+	encode zstd gzip
+	reverse_proxy api:8080
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+}

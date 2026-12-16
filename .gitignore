@@ -23,6 +23,7 @@ vault/
 data/
 datos/
 node_modules/
+respaldos/
 facturas/
 xml/
 *.sqlite

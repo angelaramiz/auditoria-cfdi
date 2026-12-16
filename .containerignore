@@ -15,6 +15,10 @@ xml/
 facturas/
 .venv/
 venv/
+node_modules/
+escritorio/
+datos/
+respaldos/
 *.sqlite
 *.db
 engine/esquemas/

@@ -1,0 +1,130 @@
+# Despliegue: tres modos con la misma imagen
+
+La imagen del `Containerfile` sirve para los tres modos. El punto de entrada
+(`engine/arranque.py`) espera a PostgreSQL, aplica migraciones pendientes (con
+candado para que solo una réplica migre) y levanta la API (`api`), el worker
+(`worker`) o ambos procesos con `api` + `AUDITORIA_WORKER_EN_HILO=1`.
+
+| Modo | Base de datos | Archivos | Worker | TLS |
+|---|---|---|---|---|
+| Empresa (Docker Compose) | Contenedor `db` | Volumen `archivos` | Servicio `worker` | Caddy interno opcional (`--profile tls`) |
+| Render | PostgreSQL gestionado | Disco persistente `/datos/archivos` | Hilo dentro de la API | Borde de Render |
+| VPS | Contenedor `db` o gestionada | Volumen `archivos` | Servicio `worker` | Caddy con Let's Encrypt |
+
+## Antes de desplegar
+
+1. Copia `.env.example` a `.env` y completa:
+   - `POSTGRES_PASSWORD` larga.
+   - `AUDITORIA_BOVEDA_LLAVE` (32 bytes en base64 o frase larga). En
+     producción (`AUDITORIA_ENTORNO=produccion`) es obligatoria; sin ella no
+     arranca la API y se pierde la posibilidad de descifrar secretos TOTP.
+   - `AUDITORIA_ORIGENES` (CORS) y `AUDITORIA_WEBAUTHN_*` con tu dominio.
+2. `.env` no se versiona. En Render los secretos se capturan como variables
+   `sync: false`.
+3. Alta de la primera empresa y usuario administrador:
+   `python engine/api_cli.py empresa ...`, `usuario ...`, `mfa ...`.
+
+## 1. Modo empresa (servidor propio, red interna o VPN)
+
+```bash
+cp .env.example .env      # editar secretos
+docker compose up -d --build
+docker compose ps         # db, api (8080) y worker deben estar arriba
+python scripts/humo.py --url http://127.0.0.1:8080
+```
+
+- `db` publica 5433; `api` publica 8080; `worker` comparte la imagen, el
+  volumen `/datos/archivos` y la red interna.
+- Contenedores sin privilegios, `cap_drop: ALL`, `read_only: true` y
+  `no-new-privileges`.
+- La app de escritorio se conecta a `http://<ip-o-nombre>:8080` por la red
+  interna o VPN.
+
+### TLS interno opcional
+
+```bash
+AUDITORIA_DOMINIO=auditoria.empresa.local docker compose --profile tls up -d --build
+```
+
+Caddy usa `tls internal` y publica 443/80. Exporta su CA raíz y confíala en
+los equipos que usarán la app (`docker compose cp proxy:/data/caddy/pki/authorities/local/root.crt ./caddy-root.crt`).
+Luego prueba con `python scripts/humo.py --url https://auditoria.empresa.local --inseguro`.
+
+## 2. Render
+
+El blueprint es `render.yaml`: un servicio web Docker con la imagen del repo,
+PostgreSQL gestionado y un disco persistente en `/datos/archivos`. Para no
+compartir disco entre servicios, el worker corre en un hilo dentro de la API
+(`AUDITORIA_WORKER_EN_HILO=1`); es el mismo código y el mismo disco.
+
+1. En Render: **New → Blueprint** y elige el repositorio.
+2. Captura `AUDITORIA_BOVEDA_LLAVE`, `AUDITORIA_ORIGENES`,
+   `AUDITORIA_WEBAUTHN_RP_ID` y `AUDITORIA_WEBAUTHN_ORIGENES` (marcados
+   `sync: false`). Ajusta planes al catálogo vigente.
+3. Cuando el servicio esté verde:
+   `python scripts/humo.py --url https://<tu-servicio>.onrender.com`.
+4. Crea empresa y usuarios con la consola del servicio
+   (`python /app/engine/api_cli.py ...`).
+
+Notas: el disco del contenedor es efímero; solo sobrevive lo que está en
+`/datos/archivos` o en PostgreSQL. Si más adelante separas el worker en otro
+servicio, Render no comparte discos entre servicios: hay que pasar los archivos
+a S3 compatible. El TLS del borde lo pone Render; el TLS híbrido post-cuántico
+depende de que su balanceador negocie X25519MLKEM768.
+
+## 3. VPS
+
+```bash
+# Ubuntu 24.04, Docker Engine + compose plugin, DNS apuntando al VPS
+git clone <tu-repo> /opt/auditoria-cfdi && cd /opt/auditoria-cfdi
+cp .env.example .env       # secretos + AUDITORIA_DOMINIO=auditoria.tudominio.mx
+# En proxy/Caddyfile cambia "tls internal" por "tls correo@tudominio.mx" (Let's Encrypt)
+docker compose --profile tls up -d --build
+python scripts/humo.py --url https://auditoria.tudominio.mx
+```
+
+- Cortafuegos: solo 22 (idealmente por llave), 80 y 443.
+- Caddy renueva certificados y aplica HSTS y cabeceras de seguridad.
+- Actualización: `git pull && docker compose --profile tls up -d --build`; las
+  migraciones pendientes se aplican al arrancar.
+- Registro y monitoreo: `docker compose logs -f api worker` y el healthcheck de
+  `/salud`.
+- TLS híbrido: con OpenSSL 3.5 o superior puedes comprobar
+  `openssl s_client -connect auditoria.tudominio.mx:443 -groups X25519MLKEM768`.
+  Si el stack del proxy no lo ofrece, la sesión usa TLS 1.3 clásico; los
+  secretos en reposo siguen protegidos por la bóveda híbrida.
+
+## Respaldos y restauración probada
+
+```powershell
+# Respaldo (base + archivos) cifrado con la bóveda híbrida post-cuántica
+.\.venv\Scripts\python.exe scripts\respaldo.py
+
+# Prueba de restauración en una base temporal; no toca la base real
+.\.venv\Scripts\python.exe scripts\restaurar.py --entrada respaldos\auditoria-AAAAMMDD-HHMMSS.pqc
+
+# Solo verificar que el sobre se descifra y lista su contenido
+.\.venv\Scripts\python.exe scripts\restaurar.py --entrada respaldos\auditoria-AAAAMMDD-HHMMSS.pqc --solo-verificar
+```
+
+- `scripts/respaldo.py` ejecuta `pg_dump -Fc` dentro del contenedor `db`, añade
+  el tar de `/datos/archivos`, arma un ZIP con manifiesto y lo cifra con la
+  bóveda híbrida (X25519 + ML-KEM-768 + AES-256-GCM).
+- `scripts/restaurar.py` descifra, restaura en una base temporal, imprime
+  conteos de facturas, usuarios, auditorías y hallazgos, y borra la base
+  temporal. Con `--archivos-destino` extrae también los archivos.
+- `deploy/respaldo.sh` y `deploy/restaurar-prueba.sh` son la variante shell
+  para cron/systemd (AES-256-CBC con PBKDF2 y frase `RESPALDO_CLAVE` separada).
+- Frecuencia recomendada: diaria a las 02:00 (cron o Task Scheduler), retención
+  30 días, copia fuera del servidor y prueba de restauración mensual.
+
+## Qué se verificó en esta máquina
+
+| Prueba | Resultado |
+|---|---|
+| `docker compose build` de la imagen única | Pasa |
+| `docker compose up -d` con `db`, `api` y `worker` | Los tres servicios arriba; API healthy |
+| `scripts/humo.py` contra la API en contenedor | `/salud`, `/docs` y 401 sin sesión correctos |
+| Carga real por HTTP al contenedor + worker en contenedor | XML procesado, factura visible con 6 puertas y 2 hallazgos |
+| `scripts/respaldo.py` y `scripts/restaurar.py` | Sobre híbrido descifrado y restaurado en base temporal (1 factura, 1 usuario, 1 auditoría, 2 hallazgos) |
+| Render y VPS reales | Pendientes: el blueprint y las guías están listos, pero no hay credenciales/servidor en esta máquina para desplegarlos |

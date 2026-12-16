@@ -25,6 +25,9 @@ Prototipo funcional del núcleo. Corre y pasa sus pruebas, todavía con datos de
 | API de identidad (Fase 1) | Hecho: login por empresa, sesiones, roles, MFA con TOTP y passkeys, bloqueo, recuperación y autorizaciones temporales con cuatro ojos |
 | API de facturas y excepciones (M2) | Hecho: carga por API, cola de trabajos, worker, bandeja, detalle trazable y gestión de excepciones |
 | App de escritorio (M2) | Hecho v1: Electron + React + TypeScript; conexiones guardadas, login, bandeja, detalle, excepciones y carga |
+| Imagen única API + worker (M3) | Hecho: `Containerfile`, `arranque.py`, migraciones con candado y Compose con TLS interno opcional |
+| Respaldos cifrados y restauración (M3) | Hecho y probado en local: `scripts/respaldo.py` y `scripts/restaurar.py` con sobre híbrido post-cuántico |
+| Render / VPS | Blueprint y guías listos; falta desplegar en esas cuentas |
 | Conector SAT / PAC | Pendiente (M6) |
 | Bóveda de secretos FIEL/CIEC | Pendiente (M5); bóveda híbrida base y secreto TOTP ya cifrados |
 | Aprobación y envío de requerimientos | Pendiente |

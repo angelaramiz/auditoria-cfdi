@@ -27,22 +27,27 @@ def main() -> None:
         sys.exit("Falta DATABASE_URL en el entorno.")
 
     with psycopg.connect(dsn, autocommit=True) as conexion:
-        conexion.execute(TABLA_CONTROL)
-        aplicadas = {fila[0] for fila in conexion.execute("SELECT nombre FROM migraciones_aplicadas")}
+        # Varias réplicas (API y worker) pueden arrancar a la vez: solo una migra.
+        conexion.execute("SELECT pg_advisory_lock(742026)")
+        try:
+            conexion.execute(TABLA_CONTROL)
+            aplicadas = {fila[0] for fila in conexion.execute("SELECT nombre FROM migraciones_aplicadas")}
 
-        pendientes = [f for f in sorted(MIGRACIONES.glob("*.sql")) if f.name not in aplicadas]
-        if not pendientes:
-            print("Nada pendiente.")
-            return
+            pendientes = [f for f in sorted(MIGRACIONES.glob("*.sql")) if f.name not in aplicadas]
+            if not pendientes:
+                print("Nada pendiente.")
+                return
 
-        for archivo in pendientes:
-            sql = archivo.read_text(encoding="utf-8")
-            with conexion.transaction():
-                conexion.execute(sql)
-                conexion.execute("INSERT INTO migraciones_aplicadas (nombre) VALUES (%s)", (archivo.name,))
-            print(f"aplicada  {archivo.name}")
+            for archivo in pendientes:
+                sql = archivo.read_text(encoding="utf-8")
+                with conexion.transaction():
+                    conexion.execute(sql)
+                    conexion.execute("INSERT INTO migraciones_aplicadas (nombre) VALUES (%s)", (archivo.name,))
+                print(f"aplicada  {archivo.name}")
 
-    print(f"{len(pendientes)} migración(es) aplicadas.")
+            print(f"{len(pendientes)} migración(es) aplicadas.")
+        finally:
+            conexion.execute("SELECT pg_advisory_unlock(742026)")
 
 
 if __name__ == "__main__":

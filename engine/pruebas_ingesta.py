@@ -66,6 +66,8 @@ def main() -> None:
     revisar(contar(repo, empresa, "doctos_pago") == 2, "dos documentos relacionados")
     revisar(contar(repo, empresa, "importaciones") == 1, "un registro de importación")
     revisar(contar(repo, empresa, "importacion_archivos") == 16, "dieciséis archivos con su resultado")
+    revisar(contar(repo, empresa, "auditorias") == 11, "una auditoría guardada por factura")
+    revisar(contar(repo, empresa, "hallazgos") > 0, "los hallazgos de las seis puertas quedan guardados")
 
     with repo.sesion(empresa) as conexion:
         with conexion.cursor() as cursor:
@@ -94,6 +96,7 @@ def main() -> None:
     revisar(contar(repo, empresa, "doctos_pago") == 2, "no duplica documentos de pago")
     revisar(contar(repo, empresa, "importaciones") == 2, "deja rastro de las dos importaciones")
     revisar(contar(repo, empresa, "importacion_archivos") == 32, "guarda los 16 archivos de cada lote")
+    revisar(contar(repo, empresa, "auditorias") == 22, "la reimportación deja su nueva foto de auditoría")
 
     print("\nAislamiento")
     revisar(contar(repo, otra, "facturas") == 0, "la otra empresa no ve facturas")
