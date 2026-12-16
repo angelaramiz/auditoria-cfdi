@@ -283,6 +283,10 @@ def test_html() -> None:
     revisar("mapa de tren" not in HTML.lower(), "no quedan restos del mapa de tren")
     revisar("Recorrido por las 6 puertas" in HTML, "el detalle muestra el recorrido por puertas")
     revisar("Última clasificada" in HTML and "P06" in HTML, "el detalle estático arranca con la última clasificada")
+    revisar("width: 100%" in HTML and "max-width: none" in HTML, "el panel ocupa todo el ancho de la pantalla")
+    revisar("max-width: 1500px" not in HTML, "el panel ya no se encajona en 1500 px")
+    revisar("box-sizing: border-box" in HTML, "el relleno del panel no desborda la pantalla")
+    revisar("clamp(344px, 21vw, 440px)" in HTML, "la sala de seguimiento acompaña el ancho en pantallas grandes")
 
 
 def test_salida() -> None:

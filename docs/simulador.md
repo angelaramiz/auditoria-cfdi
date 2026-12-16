@@ -167,6 +167,10 @@ python pruebas_panel.py
   final; las puertas, bandejas, salidas y fichas se pueden activar con teclado.
   En pantallas angostas el diagrama se desliza de lado a lado y arranca por el
   inicio del flujo.
+- **Ancho completo.** El panel ocupa toda la pantalla de izquierda a derecha,
+  sin encajonarse en 1500 px. El relleno lateral crece un poco en monitores
+  anchos y la sala de seguimiento se ensancha con la pantalla (de 344 a 440 px),
+  así el diagrama y el detalle aprovechan el espacio sin desbordar de lado.
 
 El panel es una reproducción paso a paso de la corrida, no una conexión en vivo
 al motor en producción. Para conectarlo a una ejecución real haría falta un

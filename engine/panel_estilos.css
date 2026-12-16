@@ -19,9 +19,11 @@ body { margin: 0; }
   font-family: var(--font-sans, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif);
   font-size: 14px;
   line-height: 1.42;
-  max-width: 1500px;
-  margin: 0 auto;
-  padding: 14px 16px 24px;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: none;
+  margin: 0;
+  padding: 14px clamp(16px, 1.5vw, 32px) 24px;
   text-align: left;
 }
 .panel *, .panel *::before, .panel *::after { box-sizing: border-box; }
@@ -117,7 +119,7 @@ body { margin: 0; }
 .panel .mapa-col { min-width: 0; }
 .panel .sala { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 @media (min-width: 1320px) {
-  .panel .rejilla { grid-template-columns: minmax(0, 1fr) 344px; align-items: start; }
+  .panel .rejilla { grid-template-columns: minmax(0, 1fr) clamp(344px, 21vw, 440px); align-items: start; }
   .panel .sala { position: sticky; top: 10px; }
 }
 
