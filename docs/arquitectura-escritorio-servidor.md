@@ -30,6 +30,9 @@ solo cambia la dirección del servidor en el primer arranque.
   exportaciones masivas exigen segundo factor fresco y un token temporal de un
   solo uso; el transporte y los datos guardados usan criptografía híbrida
   post-cuántica. Detalle en [seguridad-pqc-mfa.md](seguridad-pqc-mfa.md).
+- **Varias puertas, un mismo motor:** correo, API, webhooks, Excel, carpetas
+  compartidas y la app entran por un contrato único de ingesta. Detalle en
+  [canales-integraciones.md](canales-integraciones.md).
 
 ## Backend
 
@@ -38,6 +41,7 @@ solo cambia la dirección del servidor en el primer arranque.
 | API | FastAPI, rutas `/api/v1` con documentación OpenAPI | Reemplaza al `servidor.py` de demostración, que hoy usa datos en memoria |
 | Base de datos | PostgreSQL con las migraciones y RLS ya existentes | Cada tabla nueva nace con `tenant_id` |
 | Trabajos largos | Tabla `trabajos` y un proceso worker con la misma imagen | Bajar del SAT, OCR, conciliación y reportes no bloquean la app |
+| Canales | Correo, API, webhooks, Excel, carpetas y Drive entran por el mismo cargador | Credenciales de cada canal en la bóveda, nunca en el escritorio |
 | Archivos | Interfaz de almacenamiento: disco local cifrado o S3 compatible | Render no guarda archivos en su disco efímero |
 | Sesión | Usuario y contraseña con hash fuerte; token de acceso corto y refresco; token temporal con MFA para operaciones sensibles | Guardado en el llavero del sistema operativo |
 | Permisos | Administrador, fiscalista, auditor o CEO (solo lectura con detalle) | El auditor ve todo el detalle, no puede modificar |
