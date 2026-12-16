@@ -2,16 +2,18 @@
 
 Genera un HTML autocontenido con la corrida real del simulador. El diagrama
 muestra el proceso como cajas y nodos: las facturas entran por el inicio,
-recorren las 6 puertas del motor en orden y salen limpias, con alerta o a la
-bandeja de rechazados. Cuando una puerta encuentra un hallazgo, el aviso se
-desvía al reparto y a la bandeja del responsable; la factura sigue su camino
-hasta la última puerta, igual que en gates.py.
+recorren las 6 puertas del motor en orden y al final bajan a su bandeja: pasa
+limpia, bandeja de alertas o bandeja de rechazados. Cuando una puerta encuentra
+un hallazgo, un aviso (insignia con "!") cae al reparto y de ahí al área del
+responsable; la ficha de la factura sigue su recorrido, igual que gates.py.
 
-El panel reproduce la corrida paso a paso con fichas que avanzan por el flujo.
+El panel reproduce la corrida paso a paso con fichas que avanzan por el flujo
+y permite cambiar entre varias semillas sin recargar la página.
 
 Uso:
     python panel_simulador.py
     python panel_simulador.py --salida ../docs/panel-simulador.html
+    python panel_simulador.py --semilla 7 --salida semilla7.html
 
 No toca la red ni necesita dependencias fuera de la biblioteca estándar.
 """
@@ -29,6 +31,7 @@ from simulador import correr, resumen
 
 RAIZ = Path(__file__).resolve().parent
 SALIDA_POR_OMISION = RAIZ.parent / "docs" / "panel-simulador.html"
+SEMILLAS_PANEL = [0, 7, 19, 42]
 
 ACTOR_A_LINEA = {
     "proveedor": "prov",
@@ -71,11 +74,24 @@ LINEAS_BASE = {
 }
 
 REVISION = {
-    "prov": {"texto": "27/27 PROCEDE", "confirmados": 27, "total": 27},
-    "teso": {"texto": "9/9 PROCEDE", "confirmados": 9, "total": 9},
-    "fisc": {"texto": "4/4 PROCEDE", "confirmados": 4, "total": 4},
-    "sist": {"texto": "Validado por PM", "confirmados": 1, "total": 1},
+    "prov": {"texto": "27/27 PROCEDE", "confirmados": 27, "total": 27, "revisada": True},
+    "teso": {"texto": "9/9 PROCEDE", "confirmados": 9, "total": 9, "revisada": True},
+    "fisc": {"texto": "4/4 PROCEDE", "confirmados": 4, "total": 4, "revisada": True},
+    "sist": {"texto": "Validado por PM", "confirmados": 1, "total": 1, "revisada": True},
 }
+
+
+def _revision_semilla() -> dict:
+    """Las variantes generadas no tienen revisión de agentes; no se finge que sí."""
+    return {
+        clave: {
+            "texto": "Pendiente de revisión",
+            "confirmados": 0,
+            "total": 0,
+            "revisada": False,
+        }
+        for clave in REVISION
+    }
 
 # Ajustes que los revisores marcaron y que siguen pendientes de decisión.
 PENDIENTES = {
@@ -136,14 +152,14 @@ RESULTADOS_BASE = {
         "etq": "SALIDA · LIMPIA",
     },
     "alerta": {
-        "titulo": "Pasa con alerta",
-        "sub": "Se contabiliza con aviso",
-        "etq": "SALIDA · ALERTA",
+        "titulo": "Bandeja de alertas",
+        "sub": "Pasa con alerta y aviso al responsable",
+        "etq": "BANDEJA · ALERTAS",
     },
     "bloqueo": {
         "titulo": "Bandeja de rechazados",
         "sub": "No se contabiliza hasta corregir",
-        "etq": "SALIDA · BLOQUEO",
+        "etq": "BANDEJA · RECHAZOS",
     },
 }
 
@@ -228,7 +244,7 @@ ETQ_PILL = {"limpia": "Limpia · pasa", "alerta": "Alerta · pasa", "bloqueo": "
 ETQ_FEED = {"limpia": "Limpia", "alerta": "Alerta", "bloqueo": "Bloquea"}
 ETQ_SALIDA = {
     "limpia": "Pasa limpia",
-    "alerta": "Pasa con alerta",
+    "alerta": "Bandeja de alertas",
     "bloqueo": "Bandeja de rechazados",
 }
 
@@ -311,11 +327,17 @@ def _tiempo_salida(indice: int, categoria: str, geom: dict) -> float:
 # Datos reales de la corrida
 # ---------------------------------------------------------------------------
 
-def construir_datos() -> dict:
-    """Corre el simulador de verdad y arma los datos del panel."""
-    resultados = correr()
+def construir_datos(semilla: int | None = None) -> dict:
+    """Corre el simulador de verdad y arma los datos del panel.
+
+    Sin semilla (o con 0) usa el tablero curado de 43 casos. Con otra semilla
+    usa la variante reproducible correspondiente.
+    """
+    es_base = semilla is None or int(semilla) == 0
+    resultados = correr(None if es_base else int(semilla))
     res = resumen(resultados)
     geom = _geometria()
+    revision = dict(REVISION) if es_base else _revision_semilla()
 
     lineas = {k: dict(v, avisos=0, casos=0) for k, v in LINEAS_BASE.items()}
     actores_casos: dict[str, set[str]] = {k: set() for k in CLAVES_AGENTE}
@@ -378,14 +400,14 @@ def construir_datos() -> dict:
         salidas[categoria]["n"] += 1
         salidas[categoria]["casos"].append(cid)
 
-        if cid not in TITULOS_CORTOS:
+        if cid not in TITULOS_CORTOS and es_base:
             raise ValueError(f"Falta título corto para {cid}")
 
         casos.append(
             {
                 "id": cid,
                 "titulo": c.titulo,
-                "tituloCorto": TITULOS_CORTOS[cid],
+                "tituloCorto": TITULOS_CORTOS.get(cid, c.titulo),
                 "sector": c.sector,
                 "estado": r.auditoria.estado,
                 "esperadoEstado": c.esperado_estado,
@@ -412,9 +434,11 @@ def construir_datos() -> dict:
         raise ValueError(f"La suma de avisos por puerta ({total_avisos}) no coincide con el resumen ({res['avisos']})")
 
     return {
+        "semilla": 0 if es_base else int(semilla),
+        "esBase": es_base,
         "resumen": res,
         "lineas": lineas,
-        "revision": REVISION,
+        "revision": revision,
         "gates": gates,
         "salidas": salidas,
         "casos": casos,
@@ -529,10 +553,10 @@ def _svg_reparto(datos: dict) -> str:
         f'<g class="reparto" id="reparto">'
         f'<rect class="reparto-caja" x="{x}" y="{y}" width="{w}" height="{h}" rx="16"/>'
         f'<text class="reparto-etq" x="{x + 22}" y="{y + 23}">REPARTO DE AVISOS</text>'
-        f'<text class="reparto-tit" x="{x + 22}" y="{y + 46}">Un aviso por hallazgo, a su responsable</text>'
-        f'<text class="reparto-sub" x="{x + 22}" y="{y + 64}">Si una puerta falla, el aviso se desvía; la factura sigue.</text>'
+        f'<text class="reparto-tit" x="{x + 22}" y="{y + 46}">Cada hallazgo baja al área de su responsable</text>'
+        f'<text class="reparto-sub" x="{x + 22}" y="{y + 64}">Por cada aviso que cae, la factura sigue su recorrido.</text>'
         f'<text class="reparto-pie" x="{x + w - 22}" y="{y + 48}" text-anchor="end">'
-        f'<tspan id="reparto-n">{total}</tspan> / {total} avisos enviados a bandeja</text>'
+        f'<tspan id="reparto-n">{total}</tspan> / {total} avisos entregados</text>'
         "</g>"
     )
 
@@ -543,7 +567,7 @@ def _svg_bandeja(clave: str, datos: dict) -> str:
     pos = datos["geom"]["bandejas"][clave]
     x, y, w, h = pos["x"], pos["y"], pos["w"], pos["h"]
     color = L["color"]
-    badge = f'✓ {rev["texto"]}'
+    badge = ("✓ " if rev.get("revisada", True) else "") + rev["texto"]
     ancho_badge = max(108, int(len(badge) * 6.6 + 20))
     etiqueta = f'{L["nombre"]}: {L["avisos"]} avisos en {L["casos"]} casos. Revisión: {rev["texto"]}'
     partes = [
@@ -638,6 +662,12 @@ def _svg_salida(
     total = len(datos["casos"])
     color = _color_salida(categoria)
     x, y, w, h = caja["x"], caja["y"], caja["w"], caja["h"]
+    # Las semillas pueden traer más limpias, alertas o rechazos. La caja crece
+    # por filas para que las fichas y el pie nunca se traslapen.
+    filas = max(1, (len(datos["salidas"][categoria]["casos"]) + columnas - 1) // columnas)
+    fin_fichas = chips_y + filas * (CHIP_H + 4) - 4
+    pie_y = fin_fichas + 16
+    h = max(h, pie_y - y + (len(pie) - 1) * 14 + 12)
     etiqueta = f'{info["titulo"]}: {n} de {total} facturas'
     partes = [
         f'<g class="salida {categoria}" id="salida-{categoria}" data-sel="outcome:{categoria}" tabindex="0" role="button" '
@@ -645,16 +675,16 @@ def _svg_salida(
         f'<rect class="salida-caja" x="{x}" y="{y}" width="{w}" height="{h}" rx="16"/>',
         f'<text class="salida-etq" x="{x + 16}" y="{y + 24}" fill="{color}">{esc(info["etq"])}</text>',
         f'<text class="salida-tit" x="{x + 16}" y="{y + 47}">{esc(info["titulo"])}</text>',
-        f'<text class="salida-cuenta" x="{x + w - 16}" y="{y + 49}" text-anchor="end">'
+        f'<text class="salida-cuenta" x="{x + w - 16}" y="{y + 48}" text-anchor="end">'
         f'<tspan id="out-{categoria}-n">{n}</tspan><tspan class="salida-de"> / {total}</tspan></text>',
-        f'<text class="salida-sub" x="{x + 16}" y="{y + 63}">{esc(info["sub"])}</text>',
+        f'<text class="salida-sub" x="{x + 16}" y="{y + 66}">{esc(info["sub"])}</text>',
     ]
     for i, cid in enumerate(datos["salidas"][categoria]["casos"]):
         fila, col = divmod(i, columnas)
         caso = next(c for c in datos["casos"] if c["id"] == cid)
         partes.append(_svg_chip(cid, caso["titulo"], x0 + col * (CHIP_W + CHIP_GAP), chips_y + fila * (CHIP_H + 4), caso["pendiente"]))
     for i, linea in enumerate(pie):
-        partes.append(f'<text class="salida-pie" x="{x + 16}" y="{pie_y + i * 13}">{esc(linea)}</text>')
+        partes.append(f'<text class="salida-pie" x="{x + 16}" y="{pie_y + i * 14}">{esc(linea)}</text>')
     partes.append("</g>")
     return "".join(partes)
 
@@ -670,8 +700,8 @@ def construir_svg(datos: dict) -> str:
         'xmlns="http://www.w3.org/2000/svg">',
         "<title>Diagrama de flujo de la auditoría CFDI</title>",
         "<desc>Cada factura entra por el inicio a la izquierda, pasa por las seis puertas en orden de izquierda a derecha "
-        "y termina en una de tres salidas. Si una puerta encuentra un hallazgo, el aviso baja al reparto y de ahí a la "
-        "bandeja del responsable mientras la factura continúa.</desc>",
+        "y al final baja a su bandeja: pasa limpia, bandeja de alertas o bandeja de rechazados. Si una puerta encuentra "
+        "un hallazgo, el aviso cae al reparto y de ahí al área del responsable; la factura sigue su recorrido.</desc>",
     ]
 
     # 1. Flechas principales y ramales de avisos (debajo de las cajas).
@@ -899,9 +929,9 @@ def _html_feed_item(caso: dict) -> str:
 def _html_subtitulo(datos: dict) -> str:
     total = len(datos["casos"])
     return (
-        f"{total} facturas de prueba entran al motor, recorren las 6 puertas en orden y salen limpias, "
-        "con alerta o a la bandeja de rechazados. Si una puerta encuentra un fallo, el aviso se desvía "
-        "al responsable mientras la factura sigue su camino."
+        f"{total} facturas de prueba entran al motor, recorren las 6 puertas en orden y al final bajan a su bandeja: "
+        "pasa limpia, bandeja de alertas o bandeja de rechazados. Si una puerta encuentra un fallo, el aviso cae al "
+        "reparto y al área del responsable mientras la factura sigue su recorrido."
     )
 
 
@@ -924,7 +954,11 @@ def _html_metricas(casos: list[dict], resumen: dict) -> str:
 
 
 def _html_leyenda(datos: dict) -> str:
-    items = []
+    items = [
+        '<span class="item"><span class="glifo ficha-mini">C01</span><b>Factura:</b> recorre las 6 puertas</span>',
+        '<span class="item"><span class="glifo aviso-mini">!</span><b>Aviso:</b> cae al reparto y al área de su responsable</span>',
+        '<span class="sep"></span>',
+    ]
     nombres_cortos = {"prov": "Proveedor", "teso": "Tesorería", "fisc": "Fiscalista", "sist": "Sistema"}
     for clave in CLAVES_AGENTE:
         L = datos["lineas"][clave]
@@ -937,11 +971,6 @@ def _html_leyenda(datos: dict) -> str:
         '<span class="item"><span class="glifo"><svg width="15" height="15" viewBox="0 0 16 16">'
         '<circle cx="8" cy="8" r="6.2" fill="none" stroke="#c98a12" stroke-width="1.7" '
         'stroke-dasharray="3 2.3"/></svg></span>Ajuste pendiente (D05 · M04)</span>'
-    )
-    items.append(
-        '<span class="item"><span class="glifo"><svg width="22" height="12" viewBox="0 0 22 12">'
-        '<line x1="1" y1="6" x2="21" y2="6" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="4 4"/></svg></span>'
-        "Aviso desviado</span>"
     )
     return "\n".join(items)
 
@@ -996,26 +1025,55 @@ def _html_expedientes(datos: dict) -> str:
 # Ensamblado
 # ---------------------------------------------------------------------------
 
-def generar_html(datos: dict) -> str:
-    plantilla = (RAIZ / "panel_plantilla.html").read_text(encoding="utf-8")
-    css = (RAIZ / "panel_estilos.css").read_text(encoding="utf-8")
-    js = (RAIZ / "panel_gui.js").read_text(encoding="utf-8")
+def _etiqueta_semilla(datos: dict) -> tuple[str, str]:
+    n = len(datos["casos"])
+    if datos.get("esBase", True):
+        return f"Base curada · {n} casos", f"Base · {n}"
+    semilla = datos["semilla"]
+    return f"Semilla {semilla} · {n} casos", f"Semilla {semilla} · {n}"
 
-    resumen_datos = datos["resumen"]
-    casos_ordenados = sorted(datos["casos"], key=lambda c: c["tSalida"])
-    ultimo = casos_ordenados[-1]
 
-    datos_json = json.dumps(datos, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
-    pie = (
-        f'Fuente: <code>engine/simulador.py</code> · {resumen_datos["veredictos_correctos"]}/{resumen_datos["casos"]} '
-        f'veredictos correctos · {resumen_datos["avisos"]} avisos derivados. Revisión de responsables: '
-        "Proveedor 27/27 PROCEDE · Tesorería 9/9 PROCEDE · Fiscalista 4/4 PROCEDE · Sistema validado. "
+def _reemplazar(plantilla: str, reemplazos: dict[str, str]) -> str:
+    html = plantilla
+    for token, valor in reemplazos.items():
+        html = html.replace("{{" + token + "}}", valor)
+    pendientes = [t for t in reemplazos if "{{" + t + "}}" in html]
+    if pendientes:
+        raise ValueError(f"Quedaron marcadores sin reemplazar: {pendientes}")
+    return html
+
+
+def _datos_json(valor) -> str:
+    return json.dumps(valor, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
+
+
+def _pie(datos: dict) -> str:
+    r = datos["resumen"]
+    if datos.get("esBase", True):
+        revision = (
+            "Revisión de responsables: Proveedor 27/27 PROCEDE · Tesorería 9/9 PROCEDE · "
+            "Fiscalista 4/4 PROCEDE · Sistema validado. "
+        )
+    else:
+        revision = (
+            f"Semilla {datos['semilla']}: facturas, montos y cantidad generados de forma reproducible; "
+            "la revisión de responsables de esta variante está pendiente. "
+        )
+    return (
+        f'Fuente: <code>engine/simulador.py</code> · {r["veredictos_correctos"]}/{r["casos"]} '
+        f'veredictos correctos · {r["avisos"]} avisos derivados. {revision}'
         "El recorrido es una reproducción paso a paso de la corrida real; para actualizarlo ejecuta "
         "<code>python panel_simulador.py</code>."
     )
 
+
+def _render_panel(datos: dict) -> str:
+    cuerpo = (RAIZ / "panel_cuerpo.html").read_text(encoding="utf-8")
+    etiqueta, _ = _etiqueta_semilla(datos)
+    resumen_datos = datos["resumen"]
+    casos_ordenados = sorted(datos["casos"], key=lambda c: c["tSalida"])
     reemplazos = {
-        "CSS": css,
+        "SEMILLA_ETQ": esc(etiqueta),
         "SUBTITULO": _html_subtitulo(datos),
         "METRICAS": _html_metricas(datos["casos"], resumen_datos),
         "TICKER": _html_ticker_inicial(datos),
@@ -1024,17 +1082,82 @@ def generar_html(datos: dict) -> str:
         "DETALLE": _html_detalle_inicial(datos),
         "FEED": "\n".join(_html_feed_item(c) for c in reversed(casos_ordenados)),
         "EXPEDIENTES": _html_expedientes(datos),
-        "PIE": pie,
-        "DATOS": datos_json,
-        "JS": js,
+        "PIE": _pie(datos),
     }
-    html = plantilla
-    for token, valor in reemplazos.items():
-        html = html.replace("{{" + token + "}}", valor)
-    pendientes = [t for t in reemplazos if "{{" + t + "}}" in html]
-    if pendientes:
-        raise ValueError(f"Quedaron marcadores sin reemplazar: {pendientes}")
-    return html
+    interior = _reemplazar(cuerpo, reemplazos)
+    semilla = datos.get("semilla", 0)
+    return f'<div class="panel" id="panel" data-semilla="{esc(semilla)}">\n{interior}</div>'
+
+
+def _documento(datos: dict, panel_html: str, paneles_json: str, barra_semillas: str = "") -> str:
+    plantilla = (RAIZ / "panel_plantilla.html").read_text(encoding="utf-8")
+    css = (RAIZ / "panel_estilos.css").read_text(encoding="utf-8")
+    js = (RAIZ / "panel_gui.js").read_text(encoding="utf-8")
+    return _reemplazar(
+        plantilla,
+        {
+            "CSS": css,
+            "BARRA_SEMILLAS": barra_semillas,
+            "PANEL": panel_html,
+            "DATOS": _datos_json(datos),
+            "PANELES": paneles_json,
+            "JS": js,
+        },
+    )
+
+
+def generar_html(datos: dict) -> str:
+    """Documento de una sola corrida (sin selector de semillas)."""
+    return _documento(datos, _render_panel(datos), "{}")
+
+
+def generar_html_semillas(lista_datos: list[dict], inicial: int | None = None) -> str:
+    """Documento con varias corridas y un selector de semilla que las intercambia."""
+    if not lista_datos:
+        raise ValueError("Se necesita al menos una corrida para armar el panel")
+    preparados: dict[str, dict] = {}
+    claves: list[str] = []
+    for datos in lista_datos:
+        clave = str(datos.get("semilla", 0))
+        if clave in preparados:
+            raise ValueError(f"Semilla repetida en el panel: {clave}")
+        etiqueta, boton = _etiqueta_semilla(datos)
+        claves.append(clave)
+        preparados[clave] = {
+            "etiqueta": etiqueta,
+            "boton": boton,
+            "html": _render_panel(datos),
+            "datos": datos,
+        }
+    clave_inicial = str(inicial if inicial is not None else (0 if "0" in preparados else claves[0]))
+    if clave_inicial not in preparados:
+        clave_inicial = claves[0]
+    botones = []
+    for clave in claves:
+        item = preparados[clave]
+        activa = clave == clave_inicial
+        botones.append(
+            f'<button class="semilla-btn{" activa" if activa else ""}" type="button" '
+            f'data-semilla="{esc(clave)}" aria-pressed="{"true" if activa else "false"}" '
+            f'title="Ver {esc(item["etiqueta"])}">{esc(item["boton"])}</button>'
+        )
+    barra = (
+        '<nav class="semillas" id="semillas" aria-label="Semillas del simulador">'
+        '<span class="semillas-etq">Semilla de la corrida</span>'
+        + "".join(botones)
+        + '<span class="semillas-nota">Cambia la semilla para ver otras facturas, montos, casos y cantidad.</span>'
+        "</nav>"
+    )
+    paneles_json = _datos_json(
+        {clave: {"html": item["html"], "datos": item["datos"]} for clave, item in preparados.items()}
+    )
+    return _documento(preparados[clave_inicial]["datos"], preparados[clave_inicial]["html"], paneles_json, barra)
+
+
+def generar_panel_publicado(semillas: list[int] | None = None) -> str:
+    """Panel que se escribe en docs: incluye el tablero base y varias semillas."""
+    elegidas = list(SEMILLAS_PANEL if semillas is None else semillas)
+    return generar_html_semillas([construir_datos(s) for s in elegidas], inicial=0 if 0 in elegidas else elegidas[0])
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1050,17 +1173,42 @@ def main(argv: list[str] | None = None) -> int:
             print("Falta la ruta después de --salida")
             return 2
         salida = Path(argv[indice + 1])
-    datos = construir_datos()
-    html = generar_html(datos)
+    semilla: int | None = None
+    if "--semilla" in argv:
+        indice = argv.index("--semilla")
+        if indice + 1 >= len(argv):
+            print("Falta un número después de --semilla")
+            return 2
+        try:
+            semilla = int(argv[indice + 1])
+        except ValueError:
+            print(f"La semilla debe ser un número entero, no {argv[indice + 1]!r}")
+            return 2
+
+    if semilla is not None:
+        datos = construir_datos(semilla)
+        html = generar_html(datos)
+        res = datos["resumen"]
+        print(f"Panel escrito en {salida} (semilla {semilla})")
+        print(
+            f"Casos: {len(datos['casos'])} · avisos: {res['avisos']} · "
+            f"veredictos correctos: {res['veredictos_correctos']}/{res['casos']}"
+        )
+        correcto = res["veredictos_correctos"] == res["casos"]
+    else:
+        corridas = [construir_datos(s) for s in SEMILLAS_PANEL]
+        html = generar_html_semillas(corridas, inicial=0 if 0 in SEMILLAS_PANEL else SEMILLAS_PANEL[0])
+        res = corridas[0]["resumen"]
+        print(f"Panel escrito en {salida} (semillas {', '.join(str(s) for s in SEMILLAS_PANEL)})")
+        print(
+            "Casos por semilla: "
+            + ", ".join(f"{c['semilla']}: {len(c['casos'])}" for c in corridas)
+            + f" · avisos base: {res['avisos']} · veredictos base: {res['veredictos_correctos']}/{res['casos']}"
+        )
+        correcto = all(c["resumen"]["veredictos_correctos"] == c["resumen"]["casos"] for c in corridas)
     salida.parent.mkdir(parents=True, exist_ok=True)
     salida.write_text(html, encoding="utf-8")
-    res = datos["resumen"]
-    print(f"Panel escrito en {salida}")
-    print(
-        f"Casos: {len(datos['casos'])} · avisos: {res['avisos']} · "
-        f"veredictos correctos: {res['veredictos_correctos']}/{res['casos']}"
-    )
-    return 0 if res["veredictos_correctos"] == res["casos"] else 1
+    return 0 if correcto else 1
 
 
 if __name__ == "__main__":

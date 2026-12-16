@@ -8,9 +8,10 @@ sirve. Este módulo arma un tablero de casos:
 - Facturas con un defecto deliberado, cada una con la lista exacta de
   hallazgos que el auditor debe producir. Si falta uno, es un falso negativo.
 
-La verdad esperada está escrita a mano, caso por caso, no calculada por el
-auditor. Si se calculara con el mismo código que se prueba, todo pasaría
-siempre y el tablero no valdría nada.
+La corrida base tiene 43 casos y su verdad esperada está escrita a mano, caso
+por caso, no calculada por el auditor. Además, ``--semilla N`` pide una
+variante reproducible (otras facturas, montos y cantidad de casos) armada con
+recetas de verdad explícita en ``simulador_semillas.py``.
 
 Cada hallazgo se convierte en un aviso al responsable que puede resolverlo
 (proveedor, compras y tesorería, fiscalista, sistema) y se comprueba que
@@ -21,7 +22,7 @@ evidencia numérica exacta que debe sustentarlos (diferencia, tolerancia,
 pagado contra REP). La política de moneda, tipos de cambio y tolerancias se
 pasa en un Setup por caso, igual que en producción.
 
-Corre con: python simulador.py [--json salida.json]
+Corre con: python simulador.py [--semilla N] [--json salida.json]
 """
 
 from __future__ import annotations
@@ -54,6 +55,7 @@ from simulador_base import (
 )
 from simulador_conciliacion import construir_casos_conciliacion
 from simulador_expedientes import exportar_expedientes
+from simulador_semillas import construir_casos_semilla
 
 
 # --- los casos base ----------------------------------------------------------
@@ -159,9 +161,16 @@ def _construir_casos_base() -> list[Caso]:
     return casos
 
 
-def construir_casos() -> list[Caso]:
-    """Tablero completo: casos base más conciliación exacta y Setup."""
-    return _construir_casos_base() + construir_casos_conciliacion()
+def construir_casos(semilla: int | None = None) -> list[Caso]:
+    """Tablero completo.
+
+    Sin semilla (o con semilla 0) devuelve los 43 casos curados escritos a mano.
+    Con otra semilla devuelve una variante reproducible con otras facturas,
+    montos, tipos de cambio y cantidad de casos.
+    """
+    if semilla is None or int(semilla) == 0:
+        return _construir_casos_base() + construir_casos_conciliacion()
+    return construir_casos_semilla(int(semilla))
 
 
 # --- ejecución y veredicto -------------------------------------------------
@@ -241,9 +250,9 @@ def evaluar(caso: Caso, auditoria: Auditoria) -> Resultado:
     )
 
 
-def correr() -> list[Resultado]:
+def correr(semilla: int | None = None) -> list[Resultado]:
     resultados: list[Resultado] = []
-    for caso in construir_casos():
+    for caso in construir_casos(semilla):
         auditoria = auditar(caso.factura, caso.contexto, caso.tipo_gasto, caso.setup)
         resultados.append(evaluar(caso, auditoria))
     return resultados
@@ -272,8 +281,9 @@ def resumen(resultados: list[Resultado]) -> dict:
     }
 
 
-def exportar(resultados: list[Resultado], ruta: str | Path) -> Path:
+def exportar(resultados: list[Resultado], ruta: str | Path, semilla: int | None = None) -> Path:
     datos = {
+        "semilla": semilla,
         "resumen": resumen(resultados),
         "casos": [
             {
@@ -333,13 +343,27 @@ def main(argv: list[str] | None = None) -> int:
     except (AttributeError, OSError):
         pass
 
-    resultados = correr()
+    semilla: int | None = None
+    if "--semilla" in argv:
+        indice = argv.index("--semilla")
+        if indice + 1 >= len(argv):
+            print("Falta un número después de --semilla")
+            return 2
+        try:
+            semilla = int(argv[indice + 1])
+        except ValueError:
+            print(f"La semilla debe ser un número entero, no {argv[indice + 1]!r}")
+            return 2
+
+    resultados = correr(semilla)
     print(informe(resultados))
+    if semilla not in (None, 0):
+        print(f"\nSemilla: {semilla} · {len(resultados)} casos generados")
 
     if "--json" in argv:
         indice = argv.index("--json")
         if indice + 1 < len(argv):
-            destino = exportar(resultados, argv[indice + 1])
+            destino = exportar(resultados, argv[indice + 1], semilla)
             print(f"\nDetalle escrito en {destino}")
 
     if "--expedientes" in argv:

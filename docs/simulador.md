@@ -2,15 +2,44 @@
 
 Un auditor que nunca se equivoca no existe; uno que no se puede medir tampoco
 sirve. El simulador arma 43 facturas de prueba con la respuesta correcta
-escrita a mano y compara lo que hace el motor contra ella.
+escrita a mano y también puede generar tableros variantes con una semilla:
+otras facturas, montos, tipos de cambio y cantidad de casos.
 
 ```bash
 cd engine
 python simulador.py
-python simulador.py --json simulacion.json
+python simulador.py --semilla 7
+python simulador.py --semilla 7 --json simulacion.json
 python simulador.py --expedientes salida/
 python pruebas_simulador.py
 ```
+
+## Semillas: otras facturas, casos y cantidad
+
+Sin `--semilla` (o con semilla 0) corre el tablero base curado de 43 casos. Con
+cualquier otra semilla se arma una variante reproducible desde recetas con
+verdad explícita (`simulador_semillas.py`):
+
+| Semilla | Casos | Controles | Alertas | Rechazos | Avisos |
+|---|---|---|---|---|---|
+| Base (0) | 43 | 7 | 4 | 32 | 41 |
+| 7 | 51 | 10 | 5 | 36 | 46 |
+| 19 | 48 | 8 | 4 | 36 | 46 |
+| 42 | 50 | 8 | 5 | 37 | 50 |
+
+- **Qué cambia.** UUID, RFC, descripciones, fechas, montos, tipos de cambio,
+  títulos de casos y entre 4 y 12 casos extra de familias ya conocidas (IDs
+  nuevos, p. ej. `D22`, `M09`). La cantidad total queda entre 47 y 55.
+- **Qué no cambia.** Cada familia conserva su verdad escrita en la receta:
+  estado y códigos esperados son literales. Los importes de la variante se
+  calculan con aritmética decimal simple en la receta, fuera del motor fiscal.
+  La misma semilla produce exactamente el mismo tablero; otra semilla cambia
+  facturas, montos y cantidad.
+- **Cobertura.** Toda semilla incluye una variante de cada familia y de cada
+  código crítico, y se le exigen expectativas exactas y avisos bien dirigidos.
+- **Revisión de responsables.** La revisión humana/agentes (Proveedor 27/27,
+  Tesorería 9/9, Fiscalista 4/4, Sistema validado) corresponde al tablero base.
+  Las semillas nuevas muestran "Pendiente de revisión" y no presumen PROCEDE.
 
 ## Qué mide
 
@@ -141,15 +170,26 @@ python pruebas_panel.py
 
 - **Diagrama de flujo horizontal de cajas y nodos.** Todo corre de izquierda a
   derecha: el inicio (el simulador), las 6 puertas del motor (`gates.py`) en fila
-  y, al final, dos diamantes que separan las salidas: pasa limpia, pasa con
-  alerta o cae en la bandeja de rechazados. Debajo de las puertas está el reparto
-  de avisos y, en una fila, las cuatro bandejas de los responsables (Proveedor,
+  y, al final, dos diamantes que separan las salidas: pasa limpia, bandeja de
+  alertas o bandeja de rechazados. Debajo de las puertas está el reparto de
+  avisos y, en una fila, las cuatro áreas de los responsables (Proveedor,
   Tesorería, Fiscalista o Sistema). El veredicto cierra a lo ancho.
-- **La factura sigue aunque falle.** Cada ficha avanza por el carril horizontal
-  y recorre las 6 puertas. Cuando una puerta encuentra un hallazgo, el aviso baja
-  en curva hasta la bandeja de su responsable y la ficha continúa a la siguiente
-  puerta, igual que en `gates.auditar()`. Los avisos llevan el color del
-  responsable.
+- **Dos recorridos claros.** La ficha de la factura (su ID) recorre las 6
+  puertas y al final baja al diamante que le toca y a su bandeja: pasa limpia,
+  bandeja de alertas o bandeja de rechazados. Si una puerta falla, lo que sale
+  de ella es un aviso distinto, una insignia redonda con "!" del color de su
+  responsable. El aviso sigue el ramal dibujado: baja al reparto, cruza el
+  reparto hasta la columna de su bandeja y cae al área del responsable. La
+  factura sigue su recorrido aunque el aviso ya haya caído.
+- **Cajas de salida que crecen.** Si una semilla trae más limpias, alertas o
+  rechazos, la bandeja final agrega filas y crece para que las fichas y el pie
+  no se traslapen.
+- **Semillas en el panel.** `docs/panel-simulador.html` publica cuatro
+  corridas: Base (43), semilla 7 (51), semilla 19 (48) y semilla 42 (50). La
+  barra superior cambia de semilla y reemplaza el panel completo (encabezado,
+  diagrama, colores, expedientes y feed) sin recargar; el bucle de animación
+  anterior se detiene. Para publicar una sola semilla:
+  `python panel_simulador.py --semilla 7 --salida semilla7.html`.
 - **Recorrido en vivo.** Cada ficha es una factura con su ID; cambia de color
   cuando ya trae una alerta (ámbar) o un bloqueo (rojo). Los contadores de cada
   puerta, los diamantes, las salidas, las bandejas, el feed y el detalle se
@@ -159,12 +199,13 @@ python pruebas_panel.py
   ficha del feed o un caso para ver qué revisa esa puerta, qué avisos recibió un
   responsable, o el recorrido completo de una factura con sus 6 puertas.
 - **Datos reales.** Los conteos y textos salen de `simulador.correr()`. Si
-  cambia un caso, se vuelve a ejecutar el generador. No usa red ni servicios
-  externos.
-- **Revisión de responsables.** Las bandejas muestran las respuestas reales:
-  Proveedor 27/27, Tesorería 9/9, Fiscalista 4/4 y Sistema validado, además de
-  los dos ajustes por decidir (texto de M04 y destino de D05), que también se
-  marcan con anillo ámbar en las fichas de la bandeja de rechazados.
+  cambia un caso o una semilla, se vuelve a ejecutar el generador. No usa red ni
+  servicios externos.
+- **Revisión de responsables.** En el tablero base las bandejas muestran las
+  respuestas reales: Proveedor 27/27, Tesorería 9/9, Fiscalista 4/4 y Sistema
+  validado, además de los dos ajustes por decidir (texto de M04 y destino de
+  D05), que también se marcan con anillo ámbar en las fichas de la bandeja de
+  rechazados. Las semillas generadas muestran "Pendiente de revisión".
 - **Accesibilidad.** Respeta `prefers-reduced-motion` mostrando el resultado
   final; las puertas, bandejas, salidas y fichas se pueden activar con teclado.
   En pantallas angostas el diagrama se desliza de lado a lado y arranca por el

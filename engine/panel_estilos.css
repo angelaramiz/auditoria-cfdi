@@ -1,6 +1,24 @@
 /* Estilos del panel del simulador. Se incrustan en el HTML generado. */
 
-body { margin: 0; }
+body { margin: 0; background: #ffffff; }
+
+/* Barra de semillas: queda fuera del panel para cambiar la corrida completa */
+.semillas {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 7px;
+  padding: 14px clamp(16px, 1.5vw, 32px) 0;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-size: 12px; color: #5d697c;
+}
+.semillas .semillas-etq { font-weight: 750; color: #17202e; margin-right: 2px; }
+.semillas .semilla-btn {
+  appearance: none; border: 1px solid rgba(105, 120, 140, 0.26); background: #ffffff;
+  color: #17202e; border-radius: 9px; padding: 6px 10px; font: inherit;
+  font-size: 12px; font-weight: 700; cursor: pointer; line-height: 1.1;
+}
+.semillas .semilla-btn:hover { background: rgba(125, 135, 155, 0.12); }
+.semillas .semilla-btn.activa { background: #17202e; border-color: #17202e; color: #ffffff; }
+.semillas .semilla-btn:focus-visible { outline: 2px solid #17202e; outline-offset: 2px; }
+.semillas .semillas-nota { font-size: 11px; color: #5d697c; }
 
 .panel {
   --tinta: var(--foreground, #17202e);
@@ -32,7 +50,7 @@ body { margin: 0; }
 /* Cabecera */
 .panel .cabecera { margin-bottom: 4px; }
 .panel .eyebrow {
-  display: flex; align-items: center; gap: 8px;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
   font-size: 11px; font-weight: 750; letter-spacing: 0.1em;
   text-transform: uppercase; color: var(--tenue);
 }
@@ -131,6 +149,18 @@ body { margin: 0; }
 .panel .leyenda .item b { color: var(--tinta); font-weight: 700; }
 .panel .leyenda .muestra { width: 14px; height: 5px; border-radius: 4px; background: var(--lc); display: inline-block; }
 .panel .leyenda .glifo { display: inline-flex; align-items: center; }
+.panel .leyenda .ficha-mini {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 30px; height: 17px; padding: 0 5px; border-radius: 5px;
+  background: #52627a; color: #ffffff; font-size: 9px; font-weight: 800;
+  letter-spacing: 0.01em; line-height: 1;
+}
+.panel .leyenda .aviso-mini {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 17px; height: 17px; border-radius: 50%;
+  background: #d89a1c; color: #ffffff; font-size: 11px; font-weight: 800;
+  line-height: 1;
+}
 .panel .leyenda .sep { width: 1px; height: 14px; background: var(--borde); }
 
 /* Lienzo del diagrama */
@@ -250,10 +280,10 @@ body { margin: 0; }
 .mapa .ficha.alerta rect { fill: #d89a1c; }
 .mapa .ficha.bloqueo rect { fill: #e04b44; }
 .mapa .ficha.limpia rect { fill: #16a06b; }
-
-.mapa .aviso-viaja { pointer-events: none; filter: drop-shadow(0 1px 1.5px rgba(15, 23, 42, 0.2)); }
-.mapa .aviso-viaja rect { fill: var(--tarjeta); stroke: currentColor; stroke-width: 1.6; }
-.mapa .aviso-viaja text { font-size: 9px; font-weight: 800; fill: currentColor; }
+.mapa .aviso-viaja { pointer-events: none; filter: drop-shadow(0 1px 2px rgba(15, 23, 42, 0.3)); }
+.mapa .aviso-viaja .aviso-halo { fill: var(--tarjeta); opacity: 0.9; }
+.mapa .aviso-viaja .aviso-cuerpo { fill: currentColor; stroke: var(--tarjeta); stroke-width: 1.4; }
+.mapa .aviso-viaja .aviso-signo { font-size: 11px; font-weight: 800; fill: var(--tarjeta); pointer-events: none; }
 .mapa .aviso-viaja.linea-prov { color: var(--c-prov); }
 .mapa .aviso-viaja.linea-teso { color: var(--c-teso); }
 .mapa .aviso-viaja.linea-fisc { color: var(--c-fisc); }

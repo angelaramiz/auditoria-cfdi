@@ -31,6 +31,7 @@ from simulador import (
     informe,
     resumen,
 )
+from simulador_semillas import construir_casos_semilla
 from simulador_expedientes import exportar_expedientes
 
 fallos: list[str] = []
@@ -232,6 +233,61 @@ def test_cobertura() -> None:
     revisar(criticos <= codigos, "todos los códigos críticos tienen al menos un caso")
 
 
+def test_semillas() -> None:
+    print("Tableros con otras semillas")
+    semillas = [1, 2, 3, 7, 19, 42]
+    firmas = set()
+    conteos = set()
+    for semilla in semillas:
+        casos = construir_casos(semilla)
+        repetidos = construir_casos(semilla)
+        revisar(
+            [c.id for c in casos] == [c.id for c in repetidos]
+            and [c.factura.total for c in casos] == [c.factura.total for c in repetidos],
+            f"semilla {semilla}: la misma semilla reproduce el mismo tablero",
+        )
+        revisar(len(casos) >= 47, f"semilla {semilla}: {len(casos)} casos con variantes extra")
+        revisar(len({c.id for c in casos}) == len(casos), f"semilla {semilla}: IDs de caso únicos")
+        revisar(
+            len({c.factura.uuid for c in casos}) == len(casos),
+            f"semilla {semilla}: UUID de factura únicos",
+        )
+        resultados = correr(semilla)
+        revisar(
+            all(r.veredicto == "PASA" for r in resultados),
+            f"semilla {semilla}: todos los casos pasan ({sum(r.veredicto == 'PASA' for r in resultados)}/{len(resultados)})",
+        )
+        revisar(
+            all(not r.extra and not r.faltantes and not r.problemas_aviso for r in resultados),
+            f"semilla {semilla}: expectativas exactas y avisos bien dirigidos",
+        )
+        codigos = {c for caso in casos for c in caso.esperados}
+        criticos = {"INT_UUID", "FISCAL_IVA", "CONC_SOBREPAGO", "REP_MONTO_TOTAL", "CAT_SIN_REGLA"}
+        revisar(criticos <= codigos, f"semilla {semilla}: conserva la cobertura de códigos críticos")
+        revisar(
+            all(c.setup is not None for c in casos if c.sector in {"tolerancia", "moneda", "setup"}),
+            f"semilla {semilla}: tolerancias, moneda y Setup llevan política explícita",
+        )
+        firmas.add((len(casos), tuple(sorted(c.factura.uuid for c in casos)), sum(c.factura.total for c in casos)))
+        conteos.add(len(casos))
+    revisar(len(firmas) == len(semillas), "cada semilla produce facturas y montos distintos")
+    revisar(len(conteos) >= 3, f"la cantidad de casos cambia entre semillas ({sorted(conteos)})")
+    revisar(
+        [c.id for c in construir_casos(0)] == [c.id for c in construir_casos()],
+        "semilla 0 conserva el tablero base de 43 casos",
+    )
+
+    # El tablero con semilla también sabe reprobar: un auditor ciego falla.
+    caso = next(c for c in construir_casos(7) if c.id == "D07")
+    ciego = Auditoria(caso.factura.uuid, "LISTO", None, caso.factura.total, gates=[])
+    revisar(evaluar(caso, ciego).veredicto == "FALLA", "semilla 7: un auditor ciego reprueba")
+    revisar(len(construir_casos_semilla(7)) == len(construir_casos(7)), "el atajo de semilla da el mismo tablero")
+
+    # Las variantes de crédito conservan el UUID relacionado y su control pasa.
+    control = next(c for c in construir_casos(7) if c.id == "C04")
+    revisar(bool(control.factura.uuid_relacionado), "semilla 7: C04 trae UUID relacionado distinto")
+
+
 def test_expedientes() -> None:
     print("Expedientes por responsable")
     resultados = correr()
@@ -320,6 +376,7 @@ def main() -> int:
     test_el_tablero_reprueba()
     test_setup_no_se_ignora()
     test_evidencia_al_centavo()
+    test_semillas()
     test_cobertura()
     test_expedientes()
     test_exportacion()

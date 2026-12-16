@@ -1,0 +1,63 @@
+<header class="cabecera">
+    <div class="eyebrow"><span class="punto-vivo"></span>Panel web · Simulador CFDI · {{SEMILLA_ETQ}}</div>
+    <h1 class="titulo">Diagrama de flujo de la auditoría</h1>
+    <p class="subtitulo">{{SUBTITULO}}</p>
+  </header>
+
+  <section class="controles" aria-label="Controles del recorrido">
+    <button class="btn primario" id="btn-play" type="button" aria-label="Iniciar o pausar recorrido">▶ Iniciar recorrido</button>
+    <button class="btn" id="btn-step" type="button" title="Avanza a la siguiente factura que entra a una puerta o que sale del flujo">Paso a paso</button>
+    <button class="btn" id="btn-reset" type="button" title="Vuelve al inicio y reproduce otra vez">Reiniciar</button>
+    <button class="btn" id="btn-all" type="button" title="Muestra el resultado final sin animación">Ver todo</button>
+    <div class="vels" role="group" aria-label="Velocidad de reproducción">
+      <button class="vel activo" type="button" data-vel="1">1×</button>
+      <button class="vel" type="button" data-vel="2">2×</button>
+      <button class="vel" type="button" data-vel="4">4×</button>
+    </div>
+    <div class="linea-tiempo">
+      <input id="tiempo" type="range" min="0" max="100" step="0.05" value="100" aria-label="Avance del recorrido">
+      <span class="reloj" id="reloj">43/43</span>
+    </div>
+    <div class="estado-repro" id="estado-repro">Recorrido completo · 43 de 43 facturas clasificadas</div>
+  </section>
+
+  <section class="metricas" aria-label="Indicadores de la corrida">
+{{METRICAS}}
+  </section>
+
+  <div class="ticker" id="ticker" aria-live="polite">
+{{TICKER}}
+  </div>
+
+  <div class="rejilla">
+    <div class="mapa-col">
+      <div class="leyenda" aria-label="Leyenda del diagrama">
+{{LEYENDA}}
+      </div>
+      <div class="mapa-caja">
+        <div class="mapa-scroll">
+{{SVG}}
+        </div>
+      </div>
+      <p class="mapa-ayuda">El flujo corre de izquierda a derecha. Toca una puerta, una bandeja o una ficha para ver su detalle; si el diagrama no cabe a lo ancho, deslízalo de lado a lado.</p>
+    </div>
+
+    <aside class="sala" aria-label="Sala de seguimiento">
+      <section class="caja" id="detalle" aria-live="polite">
+{{DETALLE}}
+      </section>
+
+      <section class="caja" id="feed">
+        <div class="caja-tit"><span>Clasificación en vivo</span><span id="feed-cuenta">43 facturas</span></div>
+        <div class="feed-lista" id="feed-lista">
+{{FEED}}
+        </div>
+      </section>
+    </aside>
+  </div>
+
+  <section class="expedientes" aria-label="Detalle completo por salida">
+{{EXPEDIENTES}}
+  </section>
+
+  <p class="pie">{{PIE}}</p>

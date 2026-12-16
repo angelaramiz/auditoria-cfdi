@@ -24,9 +24,11 @@ from panel_simulador import (
     ETQ_PILL,
     GATES_BASE,
     PENDIENTES,
+    SEMILLAS_PANEL,
     construir_datos,
     construir_svg,
     generar_html,
+    generar_panel_publicado,
     main,
 )
 
@@ -319,6 +321,66 @@ def test_html() -> None:
     revisar("El flujo corre de izquierda a derecha" in HTML, "la ayuda explica que el flujo es horizontal")
 
 
+def test_semillas_panel() -> None:
+    print("Panel con varias semillas")
+    revisiones = []
+    for semilla in SEMILLAS_PANEL:
+        datos = construir_datos(semilla)
+        revisiones.append(datos)
+        if semilla == 0:
+            revisar(len(datos["casos"]) == 43, "base: 43 casos")
+            revisar(all(v.get("revisada") for v in datos["revision"].values()), "base: revisión de agentes registrada")
+        else:
+            revisar(len(datos["casos"]) >= 47, f"semilla {semilla}: {len(datos['casos'])} casos variados")
+            revisar(
+                all(not v.get("revisada") for v in datos["revision"].values()),
+                f"semilla {semilla}: no se atribuye revisión de agentes a casos nuevos",
+            )
+            revisar(
+                not any("PROCEDE" in v["texto"] for v in datos["revision"].values()),
+                f"semilla {semilla}: la bandeja no presume PROCEDE sin revisión",
+            )
+        revisar(datos["resumen"]["veredictos_correctos"] == len(datos["casos"]), f"semilla {semilla}: todos los casos pasan")
+        revisar(
+            all(c["veredicto"] == "PASA" for c in datos["casos"]),
+            f"semilla {semilla}: ningún veredicto reprueba",
+        )
+    conteos = {len(d["casos"]) for d in revisiones}
+    revisar(len(conteos) == len(revisiones), f"cada semilla del panel tiene distinta cantidad de casos ({sorted(conteos)})")
+    firmas = {(len(d["casos"]), tuple(c["id"] for c in d["casos"])) for d in revisiones}
+    revisar(len(firmas) == len(revisiones), "las semillas del panel no repiten tablero")
+
+    datos_seed = construir_datos(7)
+    html_seed = generar_html(datos_seed)
+    revisar('data-semilla="7"' in html_seed, "el panel de una semilla se marca con su número")
+    revisar("Pendiente de revisión" in html_seed, "el panel de semilla muestra revisión pendiente")
+    revisar("Semilla 7" in html_seed, "el encabezado nombra la semilla")
+    revisar(not re.search(r"\{\{[A-Z_]+\}\}", html_seed), "el panel de semilla no deja marcadores sin reemplazar")
+
+    publicado = generar_panel_publicado()
+    revisar('class="semillas" id="semillas"' in publicado, "el panel publicado trae la barra de semillas")
+    for semilla in SEMILLAS_PANEL:
+        revisar(f'data-semilla="{semilla}"' in publicado, f"hay botón para la semilla {semilla}")
+        datos = construir_datos(semilla)
+        etiqueta = f"Base curada · {len(datos['casos'])} casos" if semilla == 0 else f"Semilla {semilla} · {len(datos['casos'])} casos"
+        revisar(etiqueta in publicado, f"la etiqueta de la semilla {semilla} está en el panel")
+    revisar(publicado.count('class="semilla-btn') == len(SEMILLAS_PANEL), "un botón por semilla")
+    import json as _json
+    import re as _re
+    m = _re.search(r'<script id="paneles-semilla" type="application/json">(.*?)</script>', publicado, _re.S)
+    revisar(m is not None, "el panel publicado incrusta las corridas")
+    if m:
+        incrustados = _json.loads(m.group(1))
+        revisar(set(incrustados) == {str(s) for s in SEMILLAS_PANEL}, "las corridas incrustadas son las semillas pedidas")
+        for clave, item in incrustados.items():
+            revisar(
+                len(item["datos"]["casos"]) >= 43 and 'class="panel" id="panel"' in item["html"],
+                f"semilla {clave}: trae datos y HTML propio para intercambiar",
+            )
+    revisar("function activarSemilla" in publicado, "el cambio de semilla reemplaza el panel completo")
+    revisar("if (miGeneracion !== generacionPanel) return;" in publicado, "el bucle anterior se detiene al cambiar de semilla")
+
+
 def test_salida() -> None:
     print("Salida a archivo")
     with tempfile.TemporaryDirectory() as tmp:
@@ -327,9 +389,16 @@ def test_salida() -> None:
         revisar(codigo == 0, "main devuelve 0")
         revisar(destino.exists() and destino.stat().st_size > 50_000, "el archivo se escribió completo")
         if destino.exists():
-            revisar(destino.read_text(encoding="utf-8") == HTML, "el archivo coincide con lo generado")
+            revisar(destino.read_text(encoding="utf-8") == generar_panel_publicado(), "el archivo coincide con el panel publicado")
         codigo_malo = main(["--salida"])
         revisar(codigo_malo == 2, "sin ruta después de --salida devuelve error")
+
+        destino_seed = Path(tmp) / "semilla7.html"
+        codigo_seed = main(["--salida", str(destino_seed), "--semilla", "7"])
+        revisar(codigo_seed == 0, "main con --semilla devuelve 0")
+        if destino_seed.exists():
+            revisar(destino_seed.read_text(encoding="utf-8") == generar_html(construir_datos(7)), "la semilla pedida genera su panel")
+        revisar(main(["--semilla"]) == 2, "sin número después de --semilla devuelve error")
 
 
 def main_pruebas() -> int:
@@ -339,6 +408,7 @@ def main_pruebas() -> int:
     test_svg()
     test_diagrama_horizontal()
     test_html()
+    test_semillas_panel()
     test_salida()
 
     print()

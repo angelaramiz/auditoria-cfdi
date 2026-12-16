@@ -2,8 +2,11 @@
 (function () {
   "use strict";
 
-  const P = JSON.parse(document.getElementById("datos-panel").textContent);
-  const NS = "http://www.w3.org/2000/svg";
+  let generacionPanel = 0;
+
+  function iniciarPanel(P) {
+    const miGeneracion = ++generacionPanel;
+    const NS = "http://www.w3.org/2000/svg";
   const $ = (sel, root) => (root || document).querySelector(sel);
   const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
   const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (m) => ({
@@ -21,7 +24,7 @@
   const CLAVES_AGENTE = ["prov", "teso", "fisc", "sist"];
   const ETQ_PILL = { limpia: "Limpia · pasa", alerta: "Alerta · pasa", bloqueo: "No pasa · bloqueo" };
   const ETQ_FEED = { limpia: "Limpia", alerta: "Alerta", bloqueo: "Bloquea" };
-  const ETQ_SALIDA = { limpia: "Pasa limpia", alerta: "Pasa con alerta", bloqueo: "Bandeja de rechazados" };
+  const ETQ_SALIDA = { limpia: "Pasa limpia", alerta: "Bandeja de alertas", bloqueo: "Bandeja de rechazados" };
   const COLOR_SALIDA = { limpia: "var(--c-ctrl)", alerta: "var(--c-alerta)", bloqueo: "var(--c-bloqueo)" };
   const CASOS = P.casos;
   const POR_ID = {};
@@ -40,13 +43,36 @@
   const VEL = RITMO.velocidad;
   const SEP = RITMO.separacion;
 
-  function rutaDe(cat) {
-    const pts = GEOM.rutas[cat];
+  function rutaDePuntos(pts) {
     const acum = [0];
     for (let i = 1; i < pts.length; i++) {
       acum.push(acum[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
     }
     return { pts: pts, acum: acum, largo: acum[acum.length - 1] };
+  }
+
+  function rutaDe(cat) {
+    return rutaDePuntos(GEOM.rutas[cat]);
+  }
+
+  // El aviso sigue el trazo dibujado: baja de la puerta al reparto, cruza el
+  // reparto hasta la columna de su bandeja y baja al área del responsable.
+  function rutaAviso(gateId, clave) {
+    const g = GEOM.puertas[gateId];
+    const b = GEOM.bandejas[clave];
+    const r = GEOM.reparto;
+    const xEntrada = Math.min(g.centro_x, r.x + r.w - 30);
+    const yPuerta = g.y + g.alto;
+    const yCarril = r.y + r.h - 10;
+    const pts = [[g.centro_x, yPuerta]];
+    if (xEntrada === g.centro_x) {
+      pts.push([g.centro_x, yCarril]);
+    } else {
+      const codo = yPuerta + 30;
+      pts.push([g.centro_x, codo], [xEntrada, codo], [xEntrada, yCarril]);
+    }
+    pts.push([b.cx, yCarril], [b.cx, b.y - 7]);
+    return rutaDePuntos(pts);
   }
 
   function puntoEn(ruta, s) {
@@ -78,9 +104,11 @@
       paso.hallazgos.forEach(() => {
         const aviso = c.avisos[k];
         const tLanza = c.tPuerta[paso.gate] + RITMO.pausa_aviso + n * RITMO.paso_aviso;
+        const ruta = rutaAviso(paso.gate, aviso.linea);
+        const vuelo = Math.min(1.8, Math.max(0.55, ruta.largo / 520));
         c.envios.push({
           aviso: aviso, gate: paso.gate, indice: k, clave: c.id + ":" + k,
-          tLanza: tLanza, tLlega: tLanza + RITMO.vuelo
+          ruta: ruta, tLanza: tLanza, tLlega: tLanza + vuelo
         });
         k++;
         n++;
@@ -242,7 +270,7 @@
       "</b> · Avisos: <b>" + gate.avisos + "</b> (" + gate.bloqueos + (gate.bloqueos === 1 ? " bloqueo, " : " bloqueos, ") +
       gate.alertas + (gate.alertas === 1 ? " alerta)" : " alertas)") + "</div>" +
       '<div class="det-bloque">Todas las facturas pasan por esta puerta, aunque ya traigan un bloqueo de una puerta anterior. ' +
-      "Si hay hallazgo, el aviso se desvía al responsable y la factura continúa.</div>" +
+      "Si hay hallazgo, el aviso cae al reparto y al área del responsable; la factura sigue su recorrido.</div>" +
       "<div>" + filas + "</div></div>";
   }
 
@@ -264,7 +292,8 @@
       '<div class="det-cab-fila"><span class="det-id" style="--lc:' + L.color + '"><span class="det-linea-dot"></span>' +
       esc(L.nombre) + "</span></div>" +
       '<p class="det-meta">' + esc(L.subtitulo) + "</p>" +
-      '<div class="det-cab-fila"><span class="revision-badge">✓ Revisión: ' + esc(rev.texto) +
+      '<div class="det-cab-fila"><span class="revision-badge">' +
+      (rev.revisada ? "✓ Revisión: " : "") + esc(rev.texto) +
       '</span><span class="pill neutra">' + L.avisos + " avisos · " + L.casos +
       (L.casos === 1 ? " caso" : " casos") + "</span></div>" +
       nota + bloques + "</div>";
@@ -378,11 +407,11 @@
       el = document.createElementNS(NS, "g");
       el.dataset.caso = c.id;
       const rect = document.createElementNS(NS, "rect");
-      rect.setAttribute("x", "-23");
-      rect.setAttribute("y", "-9");
-      rect.setAttribute("width", "46");
-      rect.setAttribute("height", "18");
-      rect.setAttribute("rx", "9");
+      rect.setAttribute("x", "-24");
+      rect.setAttribute("y", "-10");
+      rect.setAttribute("width", "48");
+      rect.setAttribute("height", "20");
+      rect.setAttribute("rx", "5");
       const txt = document.createElementNS(NS, "text");
       txt.setAttribute("text-anchor", "middle");
       txt.setAttribute("y", "3.4");
@@ -413,30 +442,26 @@
       return;
     }
     const f = Math.min(1, Math.max(0, (t - e.tLanza) / (e.tLlega - e.tLanza)));
-    const g = GEOM.puertas[e.gate], b = GEOM.bandejas[e.aviso.linea];
-    // Sale del fondo de la puerta que falló y baja en curva hasta la bandeja
-    // de su responsable, cruzando el reparto.
-    const p0x = g.centro_x, p0y = g.y + g.alto;
-    const p1x = p0x, p1y = p0y + 46;
-    const p2x = b.cx, p2y = b.y - 63;
-    const p3x = b.cx, p3y = b.y - 5;
-    const u = 1 - f;
-    const x = u * u * u * p0x + 3 * u * u * f * p1x + 3 * u * f * f * p2x + f * f * f * p3x;
-    const y = u * u * u * p0y + 3 * u * u * f * p1y + 3 * u * f * f * p2y + f * f * f * p3y;
+    // El aviso (una insignia con "!", no la ficha de la factura) recorre el
+    // ramal dibujado: puerta -> reparto -> columna de su bandeja -> área.
+    const pt = puntoEn(e.ruta, f * e.ruta.largo);
+    const x = pt[0], y = pt[1];
     if (!el) {
       el = document.createElementNS(NS, "g");
       el.setAttribute("class", "aviso-viaja linea-" + e.aviso.linea + (e.aviso.gravedad === "BLOQUEO" ? " bloqueo" : " alerta"));
-      const rect = document.createElementNS(NS, "rect");
-      rect.setAttribute("x", "-17");
-      rect.setAttribute("y", "-8");
-      rect.setAttribute("width", "34");
-      rect.setAttribute("height", "16");
-      rect.setAttribute("rx", "8");
+      const halo = document.createElementNS(NS, "circle");
+      halo.setAttribute("class", "aviso-halo");
+      halo.setAttribute("r", "10.5");
+      const cuerpo = document.createElementNS(NS, "circle");
+      cuerpo.setAttribute("class", "aviso-cuerpo");
+      cuerpo.setAttribute("r", "8");
       const txt = document.createElementNS(NS, "text");
+      txt.setAttribute("class", "aviso-signo");
       txt.setAttribute("text-anchor", "middle");
-      txt.setAttribute("y", "3.2");
-      txt.textContent = c.id;
-      el.appendChild(rect);
+      txt.setAttribute("y", "3.6");
+      txt.textContent = "!";
+      el.appendChild(halo);
+      el.appendChild(cuerpo);
       el.appendChild(txt);
       capaAvisos.appendChild(el);
       particulasDOM.set(e.clave, el);
@@ -447,7 +472,7 @@
   /* ---------- Pintado por tiempo ---------- */
   function render(t) {
     const eps = 1e-9;
-    let generadas = 0, clasificadas = 0, limpias = 0, alertas = 0, bloqueos = 0, avisosLlegados = 0, sorter = 0;
+    let generadas = 0, clasificadas = 0, limpias = 0, alertas = 0, bloqueos = 0, avisosLlegados = 0;
     const avisosLinea = { prov: 0, teso: 0, fisc: 0, sist: 0 };
     const gateRec = {}, gateHall = {}, gateAv = {}, ultimoGolpe = {};
     GATE_IDS.forEach((gid) => {
@@ -501,7 +526,6 @@
       }
       for (let ei = 0; ei < c.envios.length; ei++) {
         const e = c.envios[ei];
-        if (t + eps >= e.tLanza) sorter++;
         if (t + eps >= e.tLlega) {
           avisosLlegados++;
           avisosLinea[e.aviso.linea]++;
@@ -546,7 +570,7 @@
     }
 
     /* Reparto, decisiones y salidas */
-    setTxt(dom.repartoN, String(sorter));
+    setTxt(dom.repartoN, String(avisosLlegados));
     setTxt(dom.d1si, String(d1si));
     setTxt(dom.d1no, String(d1no));
     setTxt(dom.d2si, String(d2si));
@@ -626,6 +650,7 @@
   }
 
   function loop(ts) {
+    if (miGeneracion !== generacionPanel) return;
     if (ultimoTS == null) ultimoTS = ts;
     const dt = Math.min(0.08, Math.max(0, (ts - ultimoTS) / 1000));
     ultimoTS = ts;
@@ -771,22 +796,54 @@
     });
   }
 
-  /* ---------- Arranque ---------- */
-  // El diagrama arranca alineado a la izquierda: en pantallas angostas se
-  // desliza de lado a lado, pero siempre se empieza por el inicio del flujo.
-  const mapaScroll = $(".mapa-scroll");
-  if (mapaScroll) mapaScroll.scrollLeft = 0;
+    // El diagrama arranca alineado a la izquierda: en pantallas angostas se
+    // desliza de lado a lado, pero siempre se empieza por el inicio del flujo.
+    const mapaScroll = $(".mapa-scroll");
+    if (mapaScroll) mapaScroll.scrollLeft = 0;
 
-  document.documentElement.classList.add("js");
-  const reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  if (reduce) {
-    tActual = TOTAL;
-    jugando = false;
-  } else {
-    tActual = 0;
-    jugando = true;
+    document.documentElement.classList.add("js");
+    const reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (reduce) {
+      tActual = TOTAL;
+      jugando = false;
+    } else {
+      tActual = 0;
+      jugando = true;
+    }
+    render(tActual);
+    actualizarBoton();
+    window.requestAnimationFrame(loop);
   }
-  render(tActual);
-  actualizarBoton();
-  window.requestAnimationFrame(loop);
+
+  /* ---------- Arranque y cambio de semilla ---------- */
+  const datosIniciales = JSON.parse(document.getElementById("datos-panel").textContent);
+  const panelesSemilla = JSON.parse(document.getElementById("paneles-semilla").textContent || "{}");
+  const barraSemillas = document.getElementById("semillas");
+
+  function activarSemilla(clave) {
+    if (!barraSemillas || !panelesSemilla[clave]) return false;
+    const raiz = document.getElementById("panel-raiz");
+    if (!raiz) return false;
+    raiz.innerHTML = panelesSemilla[clave].html;
+    const scriptDatos = document.getElementById("datos-panel");
+    if (scriptDatos) {
+      scriptDatos.textContent = JSON.stringify(panelesSemilla[clave].datos).replace(/</g, "\\u003c");
+    }
+    Array.from(barraSemillas.querySelectorAll("[data-semilla]")).forEach((b) => {
+      const activa = b.dataset.semilla === clave;
+      b.classList.toggle("activa", activa);
+      b.setAttribute("aria-pressed", activa ? "true" : "false");
+    });
+    iniciarPanel(panelesSemilla[clave].datos);
+    return true;
+  }
+
+  if (barraSemillas) {
+    barraSemillas.addEventListener("click", (ev) => {
+      const b = ev.target.closest ? ev.target.closest("button[data-semilla]") : null;
+      if (b) activarSemilla(b.dataset.semilla);
+    });
+  }
+
+  iniciarPanel(datosIniciales);
 })();

@@ -126,11 +126,14 @@ El detalle está en [docs/lector-ia.md](docs/lector-ia.md).
 43 facturas de prueba con la respuesta correcta escrita a mano: 7 controles
 limpios y 36 casos con defectos o alertas deliberadas. Sirve para saber si el
 auditor detecta lo que debe, si respeta el Setup y si no inventa hallazgos
-donde no los hay.
+donde no los hay. Con `--semilla N` se generan tableros reproducibles con otras
+facturas, montos, tipos de cambio y cantidad de casos (por ejemplo, semilla 7
+trae 51). El panel web permite cambiar entre Base, semilla 7, 19 y 42.
 
 ```bash
 python engine/simulador.py
-python engine/simulador.py --json simulacion.json
+python engine/simulador.py --semilla 7
+python engine/simulador.py --semilla 7 --json simulacion.json
 python engine/simulador.py --expedientes salida/
 ```
 
@@ -298,9 +301,10 @@ engine/
   pruebas_conciliacion.py       Pruebas de conciliación exacta, Setup y casos aleatorios
   pruebas_cfdi.py               Pruebas del parser
   pruebas_documentos.py         Pruebas de Excel, CSV y PDF
-  simulador.py                  Tablero de 43 casos: orquesta y califica
+  simulador.py                  Tablero base de 43 casos y variantes con semilla
   simulador_base.py             Helpers, Caso y Setup de prueba
   simulador_conciliacion.py     Casos de tolerancia, moneda, pagos y Setup
+  simulador_semillas.py         Recetas reproducibles para --semilla N
   simulador_expedientes.py      Expedientes por responsable para revisión real
   actores.py                    Avisos por hallazgo y verificación de bandejas
   pruebas_simulador.py          Pruebas del tablero y de sus expedientes
