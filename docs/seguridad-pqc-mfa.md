@@ -89,10 +89,16 @@ un **token de autorización temporal**, parecido a la confirmación de un banco:
 
 ## Estado real
 
-La autorización temporal con MFA (TOTP) y la bitácora ya funcionan en la API
-(`engine/api.py`, ver [api-identidad.md](api-identidad.md)); las sesiones usan
-tokens opacos y las contraseñas scrypt. La criptografía post-cuántica, la bóveda
-con cifrado del secreto TOTP y el segundo factor con passkeys siguen pendientes.
-Antes existían el aislamiento por empresa en PostgreSQL, el modo local del lector
-y los secretos fuera de git. Este documento fija el diseño para que la API real
-nazca con estos controles y no como parche posterior.
+La autorización temporal con MFA (TOTP y passkeys WebAuthn ES256), el bloqueo
+por intentos fallidos, la recuperación de contraseña y la bitácora ya funcionan
+en la API (`engine/api.py`, ver [api-identidad.md](api-identidad.md)). Las
+sesiones usan tokens opacos y las contraseñas scrypt.
+
+La criptografía híbrida post-cuántica está implementada en `engine/cripto.py`:
+X25519 + ML-KEM-768 con AES-256-GCM para la bóveda que cifra el secreto TOTP en
+reposo, y Ed25519 + ML-DSA-65 para firmas (probada en `pruebas_cripto.py`). Los
+sobres llevan algoritmo y `kid` para rotar llaves. Falta llevar esa firma a la
+cadena completa de la bitácora, la bóveda de FIEL/CIEC, TLS híbrido en el proxy
+y la integración de passkeys en la interfaz de escritorio; eso corresponde a M5
+y a la app de la Fase 2. Antes existían el aislamiento por empresa en
+PostgreSQL, el modo local del lector y los secretos fuera de git.

@@ -33,11 +33,18 @@ Documentación interactiva en `http://127.0.0.1:8000/docs`.
 | `POST /api/v1/sesiones` | Público | Login con RFC de empresa, correo y contraseña; devuelve token opaco |
 | `DELETE /api/v1/sesiones/actual` | Sesión | Revoca la sesión actual |
 | `GET /api/v1/yo` | Sesión | Perfil, rol, MFA activo y empresa |
-| `POST /api/v1/yo/mfa/iniciar` | Sesión | Genera secreto TOTP y enlace `otpauth://` (una vez) |
+| `POST /api/v1/yo/mfa/iniciar` | Sesión | Genera secreto TOTP cifrado en sobre híbrido y enlace `otpauth://` (una vez) |
 | `POST /api/v1/yo/mfa/activar` | Sesión | Activa MFA con un código de 6 dígitos |
+| `POST /api/v1/recuperacion` | Público | Canjea token de consola por contraseña nueva (un uso, 30 min) |
+| `POST /api/v1/yo/password` | Sesión | Cambia la contraseña propia y revoca las otras sesiones |
+| `GET /api/v1/yo/passkeys` | Sesión | Lista las passkeys del usuario |
+| `POST /api/v1/yo/passkeys/registro` | Sesión | Opciones WebAuthn para registrar una passkey (ES256) |
+| `POST /api/v1/yo/passkeys/registro/confirmar` | Sesión | Verifica y guarda la passkey |
+| `DELETE /api/v1/yo/passkeys/{id}` | Sesión | Borra una passkey propia |
+| `POST /api/v1/autorizaciones/{id}/passkey/desafio` | Solicitante o aprobador | Desafío WebAuthn atado a la autorización |
 | `POST /api/v1/autorizaciones` | Sesión con MFA | Crea solicitud de acción sensible (vigencia 15 min) |
-| `POST /api/v1/autorizaciones/{id}/confirmar` | Solicitante | Confirma con su código MFA |
-| `POST /api/v1/autorizaciones/{id}/aprobar` | Otro administrador | Segundo MFA para acciones de cuatro ojos |
+| `POST /api/v1/autorizaciones/{id}/confirmar` | Solicitante | Confirma con código TOTP o aserción de passkey |
+| `POST /api/v1/autorizaciones/{id}/aprobar` | Otro administrador | Segundo factor (TOTP o passkey) para acciones de cuatro ojos |
 | `POST /api/v1/autorizaciones/{id}/token` | Solicitante | Emite el token temporal de un solo uso |
 | `GET /api/v1/acciones-sensibles` | Sesión | Catálogo de acciones, vigencia y si exigen aprobador |
 | `GET /api/v1/usuarios` | Administrador | Lista usuarios de su empresa |
@@ -63,27 +70,50 @@ Documentación interactiva en `http://127.0.0.1:8000/docs`.
 ## Seguridad de esta rebanada
 
 - Contraseñas con scrypt, sal aleatoria por usuario y comparación en tiempo
-  constante.
+  constante. Tras 5 intentos fallidos la cuenta se bloquea 15 minutos (429).
 - Tokens de sesión y de autorización opacos (256 bits aleatorios); en la base
   solo se guarda su SHA-256. El token de sesión lleva delante el UUID de la
   empresa para resolver el tenant; ese UUID no es secreto.
-- RLS activado y forzado en usuarios, sesiones, autorizaciones y bitácora;
-  sin empresa en la sesión no se devuelve ninguna fila.
+- Recuperación de contraseña con token de un solo uso emitido desde consola
+  (`python api_cli.py recuperar --empresa RFC --email ...`), válido 30 minutos;
+  al canjearlo se limpia el bloqueo y se revocan las sesiones.
 - MFA TOTP de 6 dígitos, paso de 30 segundos, ventana ±1 y rechazo de pasos
-  anteriores al último usado.
-- Toda sesión, MFA y autorización deja evento en la bitácora.
+  anteriores al último usado. El secreto se guarda cifrado con la bóveda
+  híbrida post-cuántica (X25519 + ML-KEM-768 + AES-256-GCM, ver `cripto.py`).
+- Passkeys WebAuthn ES256 como step-up alterno al TOTP: registro con
+  atestación `none`, desafío de un solo uso de 5 minutos, validación de origen,
+  `rpIdHash`, firma y contador. El desafío queda atado a la autorización exacta.
+- RLS activado y forzado en usuarios, sesiones, autorizaciones, bitácora,
+  passkeys, desafíos y recuperaciones; sin empresa en la sesión no se devuelve
+  ninguna fila.
+- Toda sesión, MFA, passkey, recuperación y autorización deja evento en la
+  bitácora.
 
-## Pendiente de M1 y M5
+## Configuración de la bóveda y WebAuthn
 
-- Passkeys o WebAuthn como primer factor de step-up (hoy solo TOTP).
-- Cifrado del secreto TOTP en reposo con la bóveda (hoy vive en la columna
-  `mfa_secreto`; la base debe estar cifrada en disco hasta M5).
-- Recuperación de contraseña y bloqueo por intentos fallidos.
-- Reemplazar el contenedor de demostración por esta API (M2 y M3).
+| Variable | Para qué | Por omisión |
+|---|---|---|
+| `AUDITORIA_BOVEDA_LLAVE` | Llave maestra (32 bytes base64 o frase larga); en producción es obligatoria | Derivada de una constante local de desarrollo |
+| `AUDITORIA_WEBAUTHN_RP_ID` | Dominio de las passkeys | `localhost` |
+| `AUDITORIA_WEBAUTHN_ORIGENES` | Orígenes permitidos separados por coma | `http://localhost:5173`, `http://localhost:8000` y sus `127.0.0.1` |
+| `AUDITORIA_MAX_INTENTOS` | Intentos fallidos antes del bloqueo | 5 |
+| `AUDITORIA_BLOQUEO_MIN` | Minutos de bloqueo | 15 |
+
+La criptografía híbrida está probada en `cripto.py` y `pruebas_cripto.py`:
+sobres versionados con `alg` y `kid`, y firmas Ed25519 + ML-DSA-65 para la
+bitácora (integración de la firma de bitácora en M5).
+
+## Pendiente de M5
+
+- Bóveda completa de FIEL y CIEC y firma híbrida encadenada de la bitácora.
+- TLS con intercambio híbrido en el proxy donde el stack lo permita.
+- Passkeys en la interfaz de escritorio (la API ya las acepta; la UI llega en
+  la Fase 2).
 
 ## Pruebas
 
 ```powershell
 ..\.venv\Scripts\python.exe pruebas_seguridad.py   # sin base ni red
+..\.venv\Scripts\python.exe pruebas_cripto.py      # cripto híbrida, bóveda y WebAuthn
 ..\.venv\Scripts\python.exe pruebas_api.py         # integración con PostgreSQL
 ```

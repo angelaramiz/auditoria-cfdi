@@ -200,7 +200,21 @@ ACCIONES_SENSIBLES: dict[str, AccionSensible] = {
 }
 
 VIGENCIA_SOLICITUD = 900  # segundos para completar MFA y aprobación
+VIGENCIA_RECUPERACION = 30 * 60  # segundos para canjear un token de recuperación
+MAX_INTENTOS_LOGIN = 5
+MINUTOS_BLOQUEO_LOGIN = 15
 
 
 def accion_sensible(codigo: str) -> AccionSensible | None:
     return ACCIONES_SENSIBLES.get((codigo or "").strip())
+
+
+# --- tokens auxiliares -----------------------------------------------------
+def nuevo_token_recuperacion() -> str:
+    """Token de recuperación de contraseña: 256 bits aleatorios."""
+    return secrets.token_urlsafe(32)
+
+
+def nuevo_desafio_webauthn() -> str:
+    """Desafío WebAuthn: 256 bits aleatorios en base64url."""
+    return secrets.token_urlsafe(32)

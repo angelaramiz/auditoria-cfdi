@@ -19,7 +19,16 @@ from uuid import uuid4
 import psycopg
 from psycopg.rows import dict_row
 
-from seguridad import ROLES, hash_password, nuevo_secreto_mfa, uri_otpauth
+from boveda import cifrar_secreto
+from seguridad import (
+    ROLES,
+    VIGENCIA_RECUPERACION,
+    hash_password,
+    huella_token,
+    nuevo_secreto_mfa,
+    nuevo_token_recuperacion,
+    uri_otpauth,
+)
 
 DSN_POR_OMISION = "postgresql://auditoria:auditoria@127.0.0.1:5433/auditoria"
 
@@ -116,11 +125,35 @@ def preparar_mfa(rfc: str, email: str) -> dict:
             WHERE email = %s
             RETURNING id, email
             """,
-            (secreto, email),
+            (cifrar_secreto(secreto), email),
         ).fetchone()
     if not fila:
         raise ValueError(f"No existe el usuario {email!r} en la empresa {rfc!r}.")
     return {"secreto": secreto, "otpauth": uri_otpauth(secreto, fila["email"])}
+
+
+def crear_recuperacion(rfc: str, email: str) -> dict:
+    """Emite un token de un solo uso para que el usuario restablezca su contraseña.
+
+    Se entrega en consola al administrador; el usuario lo canjea en
+    ``POST /api/v1/recuperacion``. En la base solo queda su SHA-256.
+    """
+    tenant_id = resolver_empresa(rfc)
+    email = (email or "").strip().lower()
+    token = nuevo_token_recuperacion()
+    with _ConexionRol(tenant_id) as con:
+        usuario = con.execute("SELECT id, email FROM usuarios WHERE email = %s", (email,)).fetchone()
+        if not usuario:
+            raise ValueError(f"No existe el usuario {email!r} en la empresa {rfc!r}.")
+        fila = con.execute(
+            """
+            INSERT INTO recuperaciones_password (tenant_id, usuario_id, token_hash, expira_en)
+            VALUES (%s, %s, %s, now() + make_interval(secs => %s))
+            RETURNING expira_en
+            """,
+            (tenant_id, usuario["id"], huella_token(token), VIGENCIA_RECUPERACION),
+        ).fetchone()
+    return {"token": token, "expira_en": fila["expira_en"], "email": email}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -142,6 +175,10 @@ def main(argv: list[str] | None = None) -> int:
     p_mfa.add_argument("--empresa", required=True, help="RFC de la empresa")
     p_mfa.add_argument("--email", required=True)
 
+    p_rec = ordenes.add_parser("recuperar", help="Emitir un token temporal para restablecer contraseña")
+    p_rec.add_argument("--empresa", required=True, help="RFC de la empresa")
+    p_rec.add_argument("--email", required=True)
+
     opciones = analizador.parse_args(argv)
     try:
         if opciones.orden == "empresa":
@@ -157,13 +194,18 @@ def main(argv: list[str] | None = None) -> int:
                     return 2
             usuario = crear_usuario(opciones.empresa, opciones.email, opciones.nombre, opciones.rol, password)
             print(f"Usuario creado: {usuario['id']}  {usuario['email']}  ({usuario['rol']})")
-        else:
+        elif opciones.orden == "mfa":
             datos = preparar_mfa(opciones.empresa, opciones.email)
             print("Secreto MFA (mostrar una sola vez):")
             print(f"  {datos['secreto']}")
             print("Enlace para la app de códigos:")
             print(f"  {datos['otpauth']}")
             print("Después, activar con POST /api/v1/yo/mfa/activar y un código de 6 dígitos.")
+        else:
+            datos = crear_recuperacion(opciones.empresa, opciones.email)
+            print("Token de recuperación (mostrar una sola vez; vence en 30 minutos):")
+            print(f"  {datos['token']}")
+            print("El usuario lo canjea en POST /api/v1/recuperacion con su nueva contraseña.")
     except ValueError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 2
