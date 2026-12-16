@@ -1,0 +1,112 @@
+# Arquitectura: app de escritorio y backend desplegable
+
+Decisión: **un solo backend en Python y un cliente de escritorio delgado**. El
+mismo backend corre en el servidor de la empresa, en Render o en un VPS; la app
+solo cambia la dirección del servidor en el primer arranque.
+
+```
+┌─────────────────────────┐       HTTPS / JSON        ┌──────────────────────────────┐
+│ App de escritorio       │ ────────────────────────▶ │ Backend API (Python)         │
+│ login, bandejas,        │ ◀──────────────────────── │ auth y permisos por empresa  │
+│ reportes, preguntas     │   trabajos y avisos       │ ingesta, motor, cola         │
+└─────────────────────────┘                           └──────────────┬───────────────┘
+                                                                     │
+                                                        ┌────────────▼──────────────┐
+                                                        │ PostgreSQL + archivos     │
+                                                        │ XML/PDF por empresa       │
+                                                        └───────────────────────────┘
+```
+
+## Reglas de la casa
+
+- **El cliente no calcula ni decide.** La app es vitrina: muestra, captura y
+  pregunta. Toda regla fiscal, permiso y cálculo vive en el backend.
+- **Mismo código en los tres modos.** Lo único que cambia son variables de
+  entorno: base de datos, almacenamiento, destino del modelo de visión y llaves.
+- **La FIEL y la CIEC nunca llegan al escritorio.** Viven cifradas en el
+  servidor; la app solo manda usuario y contraseña.
+- **La empresa sale del token de sesión**, nunca de un dato que mande la app.
+
+## Backend
+
+| Pieza | Elección | Nota |
+|---|---|---|
+| API | FastAPI, rutas `/api/v1` con documentación OpenAPI | Reemplaza al `servidor.py` de demostración, que hoy usa datos en memoria |
+| Base de datos | PostgreSQL con las migraciones y RLS ya existentes | Cada tabla nueva nace con `tenant_id` |
+| Trabajos largos | Tabla `trabajos` y un proceso worker con la misma imagen | Bajar del SAT, OCR, conciliación y reportes no bloquean la app |
+| Archivos | Interfaz de almacenamiento: disco local cifrado o S3 compatible | Render no guarda archivos en su disco efímero |
+| Sesión | Usuario y contraseña con hash fuerte; token de acceso corto y refresco | Guardado en el llavero del sistema operativo |
+| Permisos | Administrador, fiscalista, auditor o CEO (solo lectura con detalle) | El auditor ve todo el detalle, no puede modificar |
+| Bitácora | Registro de quién vio, subió o cambió qué y cuándo | Exportable para el cliente |
+
+## App de escritorio
+
+Recomendación: **Electron con React y TypeScript** si se quiere reutilizar lo
+que el equipo ya sabe (HTML, CSS y JavaScript del panel). Alternativa más
+liviana: **Flutter**. Tauri queda fuera porque su cascarón usa Rust.
+
+| Opción | Ventaja | Costo |
+|---|---|---|
+| Electron | Se reutiliza el equipo y el código web; actualización automática madura | Aplicación pesada (más de 100 MB) |
+| Flutter | Liviana, rápida, Windows, macOS y Linux | Un lenguaje nuevo, Dart |
+| PySide6 | Mismo lenguaje del backend | Empaquetado pesado y UI más artesanal |
+
+Qué debe tener la primera versión:
+
+1. **Varias conexiones guardadas:** nombre, dirección del servidor y recuerdo de
+   sesión. Útil para despachos que atienden a varios clientes.
+2. **Inicio de sesión** y selección de empresa cuando el usuario tenga varias.
+3. **Bandeja de excepciones y avisos** con filtros por responsable y gravedad.
+4. **Detalle trazable:** de la línea del estado o del IVA a la factura, el
+   concepto, el XML y la regla aplicada.
+5. **Carga de archivos:** XML, ZIP, PDF, Excel o estado de cuenta bancario.
+6. **Preguntas al fiscalista** y reportes descargables en Excel y PDF.
+7. **Actualización automática firmada** y modo sin conexión solo de lectura
+   sobre lo último consultado.
+
+## Tres modos de despliegue, una sola imagen
+
+| Modo | Dónde corre | Base de datos | Archivos | HTTPS | Ideal para |
+|---|---|---|---|---|---|
+| Empresa | Mini servidor o VM en la empresa, con Docker Compose | Contenedor PostgreSQL | Volumen cifrado | Proxy interno o VPN | Clientes con confidencialidad estricta |
+| Render | Servicio web con la imagen Docker, worker y PostgreSQL gestionado | Gestionada | Disco persistente o S3 | Automático | Arrancar rápido sin administrador de sistemas |
+| VPS | Docker Compose en un servidor propio | Contenedor o gestionada | Volumen cifrado con respaldo | Proxy con certificados automáticos | Control de costo, región y datos |
+
+Notas por modo:
+
+- **Render:** el disco del contenedor es efímero; usar disco persistente o
+  almacenamiento S3 y un worker aparte. Evitar el plan gratuito por el apagado
+  por inactividad. Revisar en qué región queda la información.
+- **Empresa:** funciona sin internet público; el escritorio debe alcanzar la
+  dirección del servidor en la red o por VPN. Entregar paquete de instalación,
+  respaldo y actualización.
+- **VPS:** hay que operar el sistema operativo, cortafuegos, parches y
+  respaldos. Conviene un proxy con TLS automático y acceso solo por llave.
+
+En los tres: `/salud` para vigilancia, respaldo nocturno cifrado de base y
+archivos, y prueba de restauración antes de venderlo como respaldo.
+
+## Lo que ya existe y lo que falta
+
+| Pieza | Estado |
+|---|---|
+| Motor de auditoría, gating y pruebas | Hecho |
+| PostgreSQL con tablas y RLS por empresa | Hecho |
+| `Containerfile` y `compose.yaml` con base y contenedor del motor | Hecho, sirve de base |
+| `engine/servidor.py` | Demostración con datos en memoria y sin login; se reemplaza |
+| API real sobre PostgreSQL con auth, empresas y permisos | Por hacer |
+| Cola de trabajos y almacenamiento de archivos | Por hacer |
+| App de escritorio | Por hacer |
+| Recetas de despliegue para los tres modos | Por hacer |
+
+## Orden propuesto
+
+1. **API real mínima:** login, empresas y usuarios, listar facturas y
+   hallazgos, subir archivos, trabajos. Empaquetada en Docker.
+2. **Primer modo completo: servidor de la empresa** con el `compose.yaml`
+   actual; después Render y VPS con la misma imagen.
+3. **Escritorio v1:** login, bandeja, detalle trazable, carga de archivos y
+   reportes.
+4. **Operación:** respaldos, bitácora, actualización automática y multiempresa.
+5. **Módulos de negocio:** conector SAT, libro de IVA, conciliación bancaria y
+   estado de resultados con detalle.
