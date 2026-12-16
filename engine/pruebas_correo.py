@@ -1,0 +1,558 @@
+"""Pruebas del canal de correo (M4, segunda rebanada: IMAP/OAuth2).
+
+Nivel 1, sin base ni red reales:
+- validación de la configuración del buzón;
+- extracción de adjuntos MIME y lista de remitentes permitidos;
+- rechazo de ejecutables y archivos con macros;
+- renovación OAuth2 (Gmail y Microsoft 365) con transporte simulado;
+- secuencia IMAP real de ``BuzonIMAP`` con un servidor simulado (login,
+  XOAUTH2, búsqueda de no leídos, lectura y marcar como leído).
+
+Nivel 2, con PostgreSQL y un buzón simulado inyectado:
+- el worker procesa un trabajo de correo, encola los adjuntos válidos por el
+  contrato único, deduplica entre mensajes, pone en cuarentena remitente
+  desconocido, adjunto peligroso, adjunto no soportado y correo sin adjuntos;
+- el mismo XML que entró por correo ya no se duplica si llega por la API;
+- la plantilla de mapeo configurada en el buzón se aplica al Excel adjunto;
+- el sondeo periódico encola revisiones vencidas y no duplica pendientes;
+- un error de configuración deja el trabajo fallido y visible en el estado
+  del buzón.
+
+    python pruebas_correo.py
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import zipfile
+from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
+
+sys.stdout.reconfigure(encoding="utf-8")
+RAIZ = pathlib.Path(__file__).resolve().parent.parent
+FALLOS: list[str] = []
+
+
+def revisar(condicion: bool, mensaje: str) -> None:
+    print(("  ok    " if condicion else "  FALLA ") + mensaje)
+    if not condicion:
+        FALLOS.append(mensaje)
+
+
+def _dsn() -> str | None:
+    if os.environ.get("DATABASE_URL"):
+        return os.environ["DATABASE_URL"]
+    env = RAIZ / ".env"
+    if env.exists():
+        for linea in env.read_text(encoding="utf-8").splitlines():
+            if linea.startswith("POSTGRES_PASSWORD="):
+                clave = linea.split("=", 1)[1].strip().strip('"').strip("'")
+                if clave:
+                    return f"postgresql://auditoria:{clave}@127.0.0.1:5433/auditoria"
+    return None
+
+
+AQUI = pathlib.Path(__file__).resolve().parent
+FIX = AQUI / "fixtures_cfdi"
+UUID1 = "11111111-1111-1111-1111-111111111111"
+UUID2 = "22222222-2222-2222-2222-222222222222"
+UUID_EXCEL = "44444444-4444-4444-4444-444444444444"
+EMISOR = "NDI150203K21"
+EMISOR_NOMBRE = "NUBE DIGITAL SA DE CV"
+ENCABEZADOS = [
+    "UUID Factura", "RFC del Proveedor", "Nombre del Proveedor", "Fecha Emitida",
+    "Monto Base", "IVA Causado", "Gran Importe",
+]
+MAPEO = {
+    "fila_cabecera": 1,
+    "columnas": {
+        "uuid": "UUID Factura",
+        "rfc_emisor": "RFC del Proveedor",
+        "nombre_emisor": "Nombre del Proveedor",
+        "fecha": "Fecha Emitida",
+        "subtotal": "Monto Base",
+        "iva": "IVA Causado",
+        "total": "Gran Importe",
+    },
+}
+
+
+def mensaje_mime(remitente: str, asunto: str, adjuntos: list[tuple[str, bytes, str, str]], cuerpo: str = "Adjunto factura.") -> bytes:
+    msg = EmailMessage()
+    msg["From"] = remitente
+    msg["To"] = "facturas@empresa.mx"
+    msg["Subject"] = asunto
+    msg.set_content(cuerpo)
+    for nombre, datos, principal, secundario in adjuntos:
+        msg.add_attachment(datos, maintype=principal, subtype=secundario, filename=nombre)
+    return msg.as_bytes()
+
+
+# --- nivel 1: sin base ---------------------------------------------------
+def probar_unidad() -> None:
+    import correo
+
+    print("Configuración del buzón")
+    base = {
+        "host": "imap.ejemplo.mx",
+        "usuario": "facturas@empresa.mx",
+        "password": "Clave-App-IMAP",
+        "carpeta": "Facturas",
+        "remitentes_permitidos": ["Proveedor.MX", "jefe@empresa.mx", "@aliado.mx"],
+    }
+    normal = correo.validar_config_imap(base)
+    revisar(normal["puerto"] == 993 and normal["autenticacion"] == "password", "normaliza puerto y autenticación")
+    revisar(normal["carpeta"] == "Facturas" and normal["intervalo_segundos"] == 300 and normal["max_mensajes"] == 50, "aplica valores por omisión sanos")
+    revisar(normal["remitentes_permitidos"] == ["proveedor.mx", "jefe@empresa.mx", "@aliado.mx"], "normaliza los remitentes permitidos")
+    revisar(normal["mapeo"] is None, "un buzón sin plantilla de mapeo queda con mapeo nulo")
+    oauth = correo.validar_config_imap({
+        "host": "imap.gmail.com", "usuario": "facturas@empresa.mx", "autenticacion": "oauth2",
+        "oauth2": {"proveedor": "gmail", "access_token": "tok", "refresh_token": "ref", "client_id": "cid", "client_secret": "sec"},
+        "remitentes_permitidos": ["proveedor.mx"],
+    })
+    revisar(oauth["oauth2"]["proveedor"] == "gmail" and oauth["oauth2"]["client_id"] == "cid", "acepta y normaliza OAuth2")
+    invalidos = [
+        ({**base, "host": "imap malo\r\nX"}, "host con saltos de línea"),
+        ({**base, "puerto": 70000}, "puerto fuera de rango"),
+        ({**base, "usuario": ""}, "usuario vacío"),
+        ({**base, "password": ""}, "contraseña vacía en modo password"),
+        ({**base, "autenticacion": "oauth2", "oauth2": {"proveedor": "gmail"}}, "OAuth2 sin tokens"),
+        ({**base, "remitentes_permitidos": []}, "lista de remitentes vacía"),
+        ({**base, "remitentes_permitidos": "proveedor.mx"}, "remitentes que no son lista"),
+        ({**base, "carpeta": 'Facturas"\r\n'}, "carpeta con caracteres raros"),
+        ({**base, "intervalo_segundos": 5}, "intervalo demasiado corto"),
+    ]
+    for config, motivo in invalidos:
+        try:
+            correo.validar_config_imap(config)
+            revisar(False, f"rechaza {motivo}")
+        except correo.ErrorCorreo:
+            revisar(True, f"rechaza {motivo}")
+
+    print("Remitentes permitidos")
+    permitidos = ["proveedor.mx", "jefe@empresa.mx", "@aliado.mx"]
+    revisar(correo.remitente_permitido("Facturas <facturas@proveedor.mx>", permitidos), "acepta un correo de un dominio permitido")
+    revisar(correo.remitente_permitido("sub@sub.proveedor.mx", permitidos), "acepta un subdominio del dominio permitido")
+    revisar(correo.remitente_permitido("JEFE@EMPRESA.MX", permitidos), "acepta el correo exacto sin importar mayúsculas")
+    revisar(correo.remitente_permitido("otro@empresa.mx", permitidos) is False, "no acepta otro buzón del mismo dominio si solo se permitió uno exacto")
+    revisar(correo.remitente_permitido("alguien@aliado.mx", permitidos), "acepta dominio con prefijo @")
+    revisar(correo.remitente_permitido("spam@proveedor.mx.malo.com", permitidos) is False, "no confunde sufijos parecidos con el dominio permitido")
+    revisar(correo.remitente_permitido("sin-arroba", permitidos) is False, "rechaza remitente sin arroba")
+    revisar(correo.remitente_permitido("facturas@proveedor.mx", []) is False, "con lista vacía todo queda fuera")
+
+    print("Lectura MIME de adjuntos")
+    xml1 = (FIX / "01_pue_correcta.xml").read_bytes()
+    crudo = mensaje_mime(
+        "Facturas Proveedor <facturas@proveedor.mx>", "Facturas de noviembre",
+        [
+            ("01_pue_correcta.xml", xml1, "application", "xml"),
+            ("control.csv", "UUID,Total\n".encode("utf-8"), "text", "csv"),
+        ],
+        cuerpo="Hola, van las facturas del mes.",
+    )
+    remitente, asunto, adjuntos = correo.extraer_adjuntos(crudo)
+    revisar(remitente == "facturas@proveedor.mx" and asunto == "Facturas de noviembre", "lee remitente y asunto del mensaje")
+    revisar([n for n, _ in adjuntos] == ["01_pue_correcta.xml", "control.csv"], "extrae solo los adjuntos, no el cuerpo")
+    revisar(adjuntos[0][1] == xml1, "el adjunto conserva los bytes exactos")
+    sin_adjuntos = mensaje_mime("jefe@empresa.mx", "Sin archivos", [])
+    revisar(correo.extraer_adjuntos(sin_adjuntos)[2] == [], "un correo sin adjuntos devuelve lista vacía")
+
+    print("Adjuntos peligrosos")
+    zip_macro = io.BytesIO()
+    with zipfile.ZipFile(zip_macro, "w") as paquete:
+        paquete.writestr("xl/vbaProject.bin", b"macro")
+    revisar(correo.motivo_peligro("factura.exe", b"hola") is not None, "rechaza extensión .exe")
+    revisar(correo.motivo_peligro("formato.xlsm", b"PK") is not None, "rechaza libro con macros habilitadas")
+    revisar(correo.motivo_peligro("factura.xml", b"MZ\x90\x00ejecutable") is not None, "rechaza un archivo que en realidad es ejecutable")
+    revisar(correo.motivo_peligro("factura.zip", zip_macro.getvalue()) is not None, "rechaza un ZIP con vbaProject.bin")
+    revisar(correo.motivo_peligro("factura.zip", xml1) is None, "un XML con extensión .zip no es peligroso por sí mismo")
+    revisar(correo.motivo_peligro("01_pue_correcta.xml", xml1) is None, "un XML normal pasa")
+    revisar(correo.motivo_peligro("control.csv", b"uuid,total\n") is None, "un CSV normal pasa")
+    revisar(correo.motivo_peligro("factura.pdf", b"%PDF-1.4\n") is None, "un PDF normal pasa")
+    revisar(correo.motivo_peligro("nota.xml", b"#!/bin/sh\nrm -rf /") is not None, "rechaza script disfrazado de XML")
+
+    print("OAuth2: renovación de token")
+    llamadas: list[tuple[str, dict]] = []
+
+    def transporte_ok(url, campos, cabeceras=None):
+        llamadas.append((url, dict(campos)))
+        return 200, {"access_token": "tok-nuevo", "expires_in": 3600}
+
+    config_gmail = {
+        "oauth2": {"proveedor": "gmail", "refresh_token": "ref-1", "client_id": "cid", "client_secret": "sec"},
+    }
+    token = correo.obtener_token_oauth(config_gmail, transporte_ok)
+    revisar(token == "tok-nuevo" and llamadas[0][0] == "https://oauth2.googleapis.com/token", "Gmail renueva contra su endpoint")
+    revisar(llamadas[0][1]["grant_type"] == "refresh_token" and llamadas[0][1]["refresh_token"] == "ref-1" and llamadas[0][1]["client_id"] == "cid", "manda refresh_token, client_id y grant_type")
+    revisar("scope" not in llamadas[0][1], "Gmail no manda scope inventado")
+    config_ms = {
+        "oauth2": {"proveedor": "microsoft365", "refresh_token": "ref-2", "client_id": "cid2"},
+    }
+    token_ms = correo.obtener_token_oauth(config_ms, transporte_ok)
+    revisar(token_ms == "tok-nuevo" and "login.microsoftonline.com" in llamadas[1][0], "Microsoft 365 renueva contra su endpoint")
+    revisar("outlook.office365.com/IMAP.AccessAsUser.All" in llamadas[1][1].get("scope", ""), "Microsoft 365 pide el permiso IMAP")
+    solo_token = {"oauth2": {"proveedor": "gmail", "access_token": "tok-directo"}}
+    revisar(correo.obtener_token_oauth(solo_token, lambda *a: (_ for _ in ()).throw(AssertionError("no debía llamar"))) == "tok-directo", "sin refresh_token usa el access_token existente")
+
+    def transporte_error(url, campos, cabeceras=None):
+        return 400, {"error": "invalid_grant", "error_description": "Token has been expired or revoked."}
+
+    try:
+        correo.obtener_token_oauth(config_gmail, transporte_error)
+        revisar(False, "propaga error del proveedor OAuth2")
+    except correo.ErrorCorreo as error:
+        revisar("invalid_grant" in str(error), "propaga error del proveedor OAuth2")
+
+    print("Secuencia IMAP real con servidor simulado")
+    llamadas_imap: list[tuple] = []
+    raw_ejemplo = crudo
+
+    class FakeIMAP:
+        def __init__(self, host, puerto, timeout=None, ssl_context=None):
+            llamadas_imap.append(("conectar", host, puerto))
+
+        def login(self, usuario, password):
+            llamadas_imap.append(("login", usuario, password))
+            return "OK", [b"ok"]
+
+        def authenticate(self, mecanismo, authobject):
+            respuesta = authobject(b"")
+            llamadas_imap.append(("authenticate", mecanismo, respuesta))
+            return "OK", [b"ok"]
+
+        def select(self, carpeta, readonly=False):
+            llamadas_imap.append(("select", carpeta, readonly))
+            return "OK", [b"1"]
+
+        def uid(self, comando, *args):
+            llamadas_imap.append(("uid", comando, *args))
+            if comando == "search":
+                return "OK", [b"7 9"]
+            if comando == "fetch":
+                return "OK", [(f"1 (UID {args[0]} BODY[] {{len(raw_ejemplo)}}".encode(), raw_ejemplo), b")"]
+            if comando == "store":
+                return "OK", [b"7 (FLAGS (\\Seen))"]
+            return "NO", [b"desconocido"]
+
+        def logout(self):
+            llamadas_imap.append(("logout",))
+
+    original = correo.imaplib.IMAP4_SSL
+    correo.imaplib.IMAP4_SSL = FakeIMAP
+    try:
+        config_imap = correo.validar_config_imap(base)
+        with correo.BuzonIMAP(config_imap) as buzon:
+            uids = buzon.buscar_no_leidos()
+            leido = buzon.leer("7")
+            buzon.marcar_leido("7")
+        revisar(uids == ["7", "9"], "busca los UID no leídos")
+        revisar(leido == raw_ejemplo, "lee el mensaje completo")
+        revisar(("conectar", "imap.ejemplo.mx", 993) in llamadas_imap, "conecta por IMAP sobre TLS al puerto configurado")
+        revisar(("login", "facturas@empresa.mx", "Clave-App-IMAP") in llamadas_imap, "inicia sesión con usuario y contraseña de aplicación")
+        revisar(("select", "Facturas", False) in llamadas_imap, "abre la carpeta configurada en modo lectura/escritura")
+        revisar(("uid", "search", None, "UNSEEN") in llamadas_imap, "busca solo los no leídos")
+        revisar(("uid", "fetch", "7", "(BODY.PEEK[])") in llamadas_imap, "lee con BODY.PEEK para no marcar antes de tiempo")
+        revisar(("uid", "store", "7", "+FLAGS", "(\\Seen)") in llamadas_imap, "marca el mensaje como leído al terminar")
+        revisar(llamadas_imap[-1] == ("logout",), "cierra la sesión IMAP al salir")
+
+        llamadas_imap.clear()
+        config_oauth = correo.validar_config_imap({
+            "host": "imap.gmail.com", "usuario": "facturas@empresa.mx", "autenticacion": "oauth2",
+            "oauth2": {"proveedor": "gmail", "access_token": "tok-directo"},
+            "remitentes_permitidos": ["proveedor.mx"],
+        })
+        with correo.BuzonIMAP(config_oauth) as buzon:
+            buzon.buscar_no_leidos()
+        auth = [c for c in llamadas_imap if c[0] == "authenticate"]
+        revisar(bool(auth) and auth[0][1] == "XOAUTH2", "OAuth2 usa SASL XOAUTH2")
+        revisar(auth[0][2] == b"user=facturas@empresa.mx\x01auth=Bearer tok-directo\x01\x01", "arma el saludo XOAUTH2 que espera el proveedor")
+        revisar(not any(c[0] == "login" for c in llamadas_imap), "con OAuth2 no manda contraseña")
+    finally:
+        correo.imaplib.IMAP4_SSL = original
+
+
+# --- nivel 2: con PostgreSQL ---------------------------------------------
+def probar_con_base() -> None:
+    dsn = _dsn()
+    if not dsn:
+        print("Falta DATABASE_URL (o .env con POSTGRES_PASSWORD) para las pruebas de correo con base.")
+        FALLOS.append("sin base de datos")
+        return
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="auditoria_correo_"))
+    os.environ["DATABASE_URL"] = dsn
+    os.environ["AUDITORIA_ARCHIVOS"] = str(tmp / "archivos")
+
+    import psycopg
+    from fastapi.testclient import TestClient
+
+    import api_cli
+    import correo
+    import worker
+    from api import aplicacion
+    from muestras import crear_xlsx
+
+    RFC_A = "MCA240516AB1"
+    RFC_B = "MCB240516CD2"
+    PWD = "Clave-Correo-2026"
+    NOMBRE_BUZON = "Buzón compras"
+    NOMBRE_MAPEO = "Control correo"
+    cliente = TestClient(aplicacion)
+
+    def limpiar() -> None:
+        with psycopg.connect(dsn, autocommit=True) as con:
+            con.execute("DELETE FROM tenants WHERE rfc IN (%s, %s)", (RFC_A, RFC_B))
+
+    def login(empresa: str, email: str) -> str:
+        return cliente.post("/api/v1/sesiones", json={"empresa": empresa, "email": email, "password": PWD}).json()["token"]
+
+    def cab(token: str) -> dict:
+        return {"Authorization": f"Bearer {token}"}
+
+    class BuzonFalso:
+        def __init__(self, mensajes: dict[str, bytes]):
+            self.mensajes = {uid: [crudo, False] for uid, crudo in mensajes.items()}
+            self.leidos: list[str] = []
+            self.abierto = False
+            self.cerrado = False
+
+        def __enter__(self):
+            self.abierto = True
+            return self
+
+        def __exit__(self, *_exc):
+            self.cerrado = True
+            return False
+
+        def buscar_no_leidos(self) -> list[str]:
+            return [uid for uid, (_, leido) in self.mensajes.items() if not leido]
+
+        def leer(self, uid: str) -> bytes:
+            return self.mensajes[uid][0]
+
+        def marcar_leido(self, uid: str) -> None:
+            self.mensajes[uid][1] = True
+            self.leidos.append(uid)
+
+    print("Preparación con base")
+    resultado = subprocess.run(
+        [sys.executable, str(RAIZ / "db" / "aplicar.py")],
+        env={**os.environ, "DATABASE_URL": dsn},
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    if resultado.returncode != 0:
+        raise RuntimeError(resultado.stderr or resultado.stdout)
+    limpiar()
+    tenant_a = api_cli.crear_empresa("Correo Alfa", RFC_A)
+    api_cli.crear_empresa("Correo Beta", RFC_B)
+    api_cli.crear_usuario(RFC_A, "admin@correo.mx", "Admin Correo", "administrador", PWD)
+    api_cli.crear_usuario(RFC_A, "fiscal@correo.mx", "Fiscal Correo", "fiscalista", PWD)
+    api_cli.crear_usuario(RFC_A, "captura@correo.mx", "Captura Correo", "capturista", PWD)
+    api_cli.crear_usuario(RFC_B, "admin@bcorreo.mx", "Admin Beta", "administrador", PWD)
+    tok_admin = login(RFC_A, "admin@correo.mx")
+    tok_fiscal = login(RFC_A, "fiscal@correo.mx")
+    tok_captura = login(RFC_A, "captura@correo.mx")
+    tok_b = login(RFC_B, "admin@bcorreo.mx")
+
+    carpeta = tmp / "docs"
+    carpeta.mkdir(parents=True, exist_ok=True)
+    xml1 = (FIX / "01_pue_correcta.xml").read_bytes()
+    xml2 = (FIX / "02_iva_tasa_invalida.xml").read_bytes()
+    xml3 = (FIX / "03_exento.xml").read_bytes()
+    xlsx = crear_xlsx(
+        carpeta / "control.xlsx",
+        [ENCABEZADOS, [UUID_EXCEL, EMISOR, EMISOR_NOMBRE, "20/11/2026", "1000.00", "160.00", "1160.00"]],
+    ).read_bytes()
+
+    mensajes = {
+        "101": mensaje_mime(
+            "Facturas Proveedor <facturas@proveedor.mx>", "Facturas noviembre",
+            [
+                ("01_pue_correcta.xml", xml1, "application", "xml"),
+                ("02_iva_tasa_invalida.xml", xml2, "application", "xml"),
+                ("macro.xlsm", b"PK\x03\x04macro", "application", "vnd.ms-excel.sheet.macroEnabled.12"),
+                ("logo.png", b"\x89PNG\r\n\x1a\n", "image", "png"),
+            ],
+        ),
+        "102": mensaje_mime(
+            "Desconocido <spam@ajeno.mx>", "XML de regalo",
+            [("03_exento.xml", xml3, "application", "xml")],
+        ),
+        "103": mensaje_mime(
+            "Jefa Compras <jefe@empresa.mx>", "Control de facturas",
+            [("control.xlsx", xlsx, "application", "vnd.openxmlformats-officedocument.spreadsheetml.sheet")],
+        ),
+        "104": mensaje_mime("facturas@proveedor.mx", "Solo saludo", []),
+        "105": mensaje_mime(
+            "facturas@proveedor.mx", "Reenvío de la primera",
+            [("01_pue_correcta.xml", xml1, "application", "xml")],
+        ),
+    }
+    creados: list[BuzonFalso] = []
+    buzon_principal = BuzonFalso(mensajes)
+
+    def fabrica_falsa(config):
+        creados.append(buzon_principal)
+        return buzon_principal
+
+    original_fabrica = correo.abrir_buzon_imap
+    correo.abrir_buzon_imap = fabrica_falsa
+    try:
+        print("Plantilla de mapeo y configuración cifrada del buzón")
+        r_mapeo = cliente.put(
+            "/api/v1/canales/configuracion",
+            json={"tipo": "excel_mapeo", "nombre": NOMBRE_MAPEO, "config": MAPEO},
+            headers=cab(tok_admin),
+        )
+        revisar(r_mapeo.status_code == 200, "el administrador guarda la plantilla de Excel")
+        config_imap = {
+            "host": "imap.ejemplo.mx", "puerto": 993, "usuario": "facturas@empresa.mx",
+            "autenticacion": "password", "password": "Secreto-IMAP-2026", "carpeta": "Facturas",
+            "remitentes_permitidos": ["proveedor.mx", "jefe@empresa.mx"],
+            "mapeo": NOMBRE_MAPEO, "intervalo_segundos": 300, "max_mensajes": 50,
+        }
+        revisar(cliente.put("/api/v1/canales/configuracion", json={"tipo": "imap", "nombre": NOMBRE_BUZON, "config": {**config_imap, "remitentes_permitidos": []}}, headers=cab(tok_admin)).status_code == 400, "un buzón sin remitentes permitidos se rechaza")
+        revisar(cliente.put("/api/v1/canales/configuracion", json={"tipo": "imap", "nombre": NOMBRE_BUZON, "config": config_imap}, headers=cab(tok_captura)).status_code == 403, "un capturista no configura buzones")
+        r_cfg = cliente.put("/api/v1/canales/configuracion", json={"tipo": "imap", "nombre": NOMBRE_BUZON, "config": config_imap}, headers=cab(tok_admin))
+        revisar(r_cfg.status_code == 200 and r_cfg.json()["configuracion"]["tipo"] == "imap", "el administrador guarda el buzón")
+        cfg_id = r_cfg.json()["configuracion"]["id"]
+        with psycopg.connect(dsn) as con:
+            cifrada = con.execute("SELECT config_cifrada FROM canales_config WHERE id = %s", (cfg_id,)).fetchone()[0]
+        revisar(cifrada.startswith("pqc1:") and "Secreto-IMAP-2026" not in cifrada, "la contraseña del buzón queda cifrada en sobre híbrido")
+        lista_cfg = cliente.get("/api/v1/canales/configuracion", headers=cab(tok_fiscal))
+        revisar(lista_cfg.status_code == 200 and "Secreto-IMAP-2026" not in lista_cfg.text and "facturas@empresa.mx" not in lista_cfg.text, "listar configuraciones no filtra credenciales ni usuario")
+        r_oauth = cliente.put(
+            "/api/v1/canales/configuracion",
+            json={
+                "tipo": "imap", "nombre": "Buzón OAuth",
+                "config": {
+                    "host": "imap.gmail.com", "usuario": "facturas@gmail.com", "autenticacion": "oauth2",
+                    "oauth2": {"proveedor": "gmail", "access_token": "tok-temporal"},
+                    "remitentes_permitidos": ["proveedor.mx"],
+                },
+            },
+            headers=cab(tok_admin),
+        )
+        revisar(r_oauth.status_code == 200, "también se guarda un buzón OAuth2 (Gmail/Microsoft 365)")
+        cliente.delete(f"/api/v1/canales/configuracion/{r_oauth.json()['configuracion']['id']}", headers=cab(tok_admin))
+
+        print("Encolar revisión del buzón")
+        revisar(cliente.post(f"/api/v1/canales/correo/{cfg_id}/revisar", headers=cab(tok_captura)).status_code == 403, "un capturista no dispara la revisión")
+        revisar(cliente.post("/api/v1/canales/correo/00000000-0000-0000-0000-000000000000/revisar", headers=cab(tok_admin)).status_code == 404, "un buzón inexistente da 404")
+        r_rev = cliente.post(f"/api/v1/canales/correo/{cfg_id}/revisar", headers=cab(tok_fiscal))
+        revisar(r_rev.status_code == 202 and r_rev.json()["trabajo"]["tipo"] == "correo" and r_rev.json()["duplicado"] is False, "el fiscalista encola la revisión del buzón")
+        r_rev2 = cliente.post(f"/api/v1/canales/correo/{cfg_id}/revisar", headers=cab(tok_admin))
+        revisar(r_rev2.status_code == 200 and r_rev2.json()["duplicado"] is True and r_rev2.json()["trabajo"]["id"] == r_rev.json()["trabajo"]["id"], "si ya hay una revisión pendiente no se encola otra")
+
+        print("El worker revisa el buzón")
+        res = worker.procesar_siguiente(tenant_id=str(tenant_a))
+        revisar(res is not None and res["estado"] == "terminado", "el worker procesa el trabajo de correo")
+        datos = res["resultado"]
+        revisar(datos.get("encolados") == 3 and datos.get("duplicados") == 1, "encola tres adjuntos nuevos y detecta un duplicado entre mensajes")
+        revisar(datos.get("cuarentena") == 4, "cuarentena: macro, adjunto no soportado, remitente desconocido y correo sin adjuntos")
+        revisar(datos.get("adjuntos") == 6 and datos.get("mensajes") == 3, "cuenta los adjuntos y mensajes procesados")
+        revisar(len(creados) == 1 and creados[0].cerrado and sorted(creados[0].leidos) == ["101", "102", "103", "104", "105"], "marca los mensajes procesados como leídos y cierra el buzón")
+        with psycopg.connect(dsn) as con:
+            pendientes = con.execute(
+                "SELECT count(*) FROM trabajos WHERE tenant_id = %s AND tipo = 'importacion' AND estado = 'pendiente'",
+                (tenant_a,),
+            ).fetchone()[0]
+            correo_job = con.execute(
+                "SELECT origen, parametros FROM trabajos WHERE id = %s", (res["id"],),
+            ).fetchone()
+        revisar(pendientes == 3, "quedan tres trabajos de importación encolados por el correo")
+        revisar(correo_job[0] == "correo" and correo_job[1].get("config_id") == cfg_id, "el trabajo de correo recuerda su buzón")
+
+        print("Auditoría de los adjuntos del correo")
+        procesados = worker.procesar_todos(tenant_id=str(tenant_a))
+        revisar(len(procesados) == 3 and all(p["estado"] == "terminado" for p in procesados), "el worker procesa los tres adjuntos encolados")
+        bandeja = cliente.get("/api/v1/facturas", headers=cab(tok_admin)).json()
+        revisar(bandeja["total"] == 3, "quedan tres facturas auditadas (dos XML y una del Excel mapeado)")
+        uuids = {f["uuid_cfdi"] for f in bandeja["facturas"]}
+        revisar(uuids == {UUID1, UUID2, UUID_EXCEL}, "no entra el XML del remitente desconocido ni se duplica el reenviado")
+        with psycopg.connect(dsn) as con:
+            jobs_correo = con.execute(
+                "SELECT parametros, origen FROM trabajos WHERE tenant_id = %s AND origen = 'correo' AND tipo = 'importacion' ORDER BY creado_en",
+                (str(tenant_a),),
+            ).fetchall()
+        revisar(len(jobs_correo) == 3 and any(j[0].get("mapeo") == NOMBRE_MAPEO for j in jobs_correo), "el adjunto Excel conserva la plantilla de mapeo del buzón")
+        revisar(all(j[0].get("remitente") in ("facturas@proveedor.mx", "jefe@empresa.mx") for j in jobs_correo), "cada trabajo recuerda el remitente que lo originó")
+
+        print("Cuarentena visible y aislamiento")
+        r_cuarentena = cliente.get("/api/v1/canales/cuarentena", headers=cab(tok_admin))
+        cuarentena = r_cuarentena.json()["cuarentena"]
+        motivos = {c["motivo"] for c in cuarentena}
+        revisar(r_cuarentena.status_code == 200 and {"adjunto_peligroso", "adjunto_no_soportado", "remitente_desconocido", "correo_sin_adjuntos"} <= motivos, "la administradora ve los cuatro motivos de cuarentena")
+        revisar(all(c["origen"] == "correo" and c["prefijo"] == "correo" for c in cuarentena), "las entradas de cuarentena recuerdan que vinieron del correo")
+        revisar(any("spam@ajeno.mx" in (c["nombre_archivo"] or "") and "XML de regalo" in (c["nombre_archivo"] or "") for c in cuarentena), "la cuarentena muestra remitente y asunto del desconocido")
+        revisar(cliente.get("/api/v1/canales/cuarentena", headers=cab(tok_b)).json()["cuarentena"] == [], "otra empresa no ve la cuarentena ajena")
+
+        print("Estado del buzón y bitácora")
+        configs = cliente.get("/api/v1/canales/configuracion", headers=cab(tok_admin)).json()["configuraciones"]
+        buzon_meta = next(c for c in configs if c["id"] == cfg_id)
+        revisar(buzon_meta["ultimo_sondeo_en"] is not None and buzon_meta["ultimo_error"] is None, "el estado del buzón guarda la última revisión sin error")
+        revisar(buzon_meta["ultimos_mensajes"] == 3, "el estado del buzón guarda cuántos mensajes se procesaron")
+        eventos = cliente.get("/api/v1/bitacora", params={"limite": 400}, headers=cab(tok_admin)).json()["eventos"]
+        nombres = [e["evento"] for e in eventos]
+        revisar("correo_revision_encolada" in nombres and "cuarentena_canal" in nombres and "archivo_canal" in nombres, "la bitácora registra la revisión, los adjuntos y la cuarentena")
+        revisar(any(e["evento"] == "archivo_canal" and (e.get("detalle") or {}).get("origen") == "correo" and (e.get("detalle") or {}).get("remitente") == "facturas@proveedor.mx" for e in eventos), "la bitácora guarda el remitente de los archivos que entraron por correo")
+
+        print("El mismo XML por correo y por la API de canales")
+        clave = cliente.post("/api/v1/canales/claves", json={"nombre": "ERP correo"}, headers=cab(tok_admin)).json()["clave"]
+        cuerpo = json.dumps({"nombre_archivo": "01_pue_correcta.xml", "contenido_base64": base64.b64encode(xml1).decode("ascii")}).encode("utf-8")
+        r_canal = cliente.post("/api/v1/canales/ingesta", content=cuerpo, headers={"Content-Type": "application/json", "X-Auditoria-Clave": clave})
+        revisar(r_canal.status_code == 200 and r_canal.json().get("duplicado") is True, "la API reconoce que el XML ya entró por correo")
+        revisar(worker.procesar_siguiente(tenant_id=str(tenant_a)) is None, "no queda trabajo nuevo por el reenvío")
+
+        print("Sondeo periódico de buzones")
+        revisar(worker.encolar_correos(dsn) == 0, "recién revisado el buzón, el barrido no lo vuelve a encolar")
+        futuro = datetime.now(timezone.utc) + timedelta(seconds=301)
+        revisar(worker.encolar_correos(dsn, ahora=futuro) == 1, "pasado el intervalo, el barrido encola la revisión del buzón")
+        revisar(worker.encolar_correos(dsn, ahora=futuro) == 0, "el barrido no duplica una revisión pendiente")
+        res_auto = worker.procesar_siguiente(tenant_id=str(tenant_a))
+        revisar(res_auto is not None and res_auto["estado"] == "terminado" and res_auto["resultado"].get("mensajes") == 0, "la revisión automática de un buzón sin mensajes nuevos termina bien")
+
+        print("Error de configuración visible en el estado del buzón")
+        with psycopg.connect(dsn) as con:
+            antes = con.execute("SELECT count(*) FROM cuarentena_canal WHERE tenant_id = %s", (str(tenant_a),)).fetchone()[0]
+        config_mala = {**config_imap, "mapeo": "Plantilla fantasma"}
+        revisar(cliente.put("/api/v1/canales/configuracion", json={"tipo": "imap", "nombre": NOMBRE_BUZON, "config": config_mala}, headers=cab(tok_admin)).status_code == 200, "se actualiza el buzón con una plantilla de mapeo inexistente")
+        r_rev3 = cliente.post(f"/api/v1/canales/correo/{cfg_id}/revisar", headers=cab(tok_admin))
+        revisar(r_rev3.status_code == 202, "la revisión con configuración inválida se encola")
+        res_malo = worker.procesar_siguiente(tenant_id=str(tenant_a))
+        revisar(res_malo is not None and res_malo["estado"] == "fallido" and "Plantilla fantasma" in (res_malo.get("error") or ""), "el trabajo falla con un mensaje que nombra la plantilla")
+        configs = cliente.get("/api/v1/canales/configuracion", headers=cab(tok_admin)).json()["configuraciones"]
+        buzon_meta = next(c for c in configs if c["id"] == cfg_id)
+        revisar("Plantilla fantasma" in (buzon_meta.get("ultimo_error") or ""), "el estado del buzón muestra el último error")
+        with psycopg.connect(dsn) as con:
+            despues = con.execute("SELECT count(*) FROM cuarentena_canal WHERE tenant_id = %s", (str(tenant_a),)).fetchone()[0]
+        revisar(despues == antes, "el error de configuración no toca la cuarentena ni marca mensajes")
+    finally:
+        correo.abrir_buzon_imap = original_fabrica
+        limpiar()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def main() -> int:
+    probar_unidad()
+    print()
+    probar_con_base()
+    print()
+    if FALLOS:
+        print(f"{len(FALLOS)} prueba(s) fallaron")
+        for fallo in FALLOS:
+            print(f"  - {fallo}")
+        return 1
+    print("Todas las pruebas de correo pasan")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

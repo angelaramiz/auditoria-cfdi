@@ -6,10 +6,13 @@ intentos, recuperación, bóveda híbrida y firma post-cuántica). M2 entregado 
 código: API de facturas, excepciones, carga y cola con worker; app Electron v1.
 M3 en local: imagen única API+worker, Compose con TLS interno opcional,
 blueprint de Render, guía de VPS y respaldo cifrado con restauración probada.
-Faltan las pruebas en Render y VPS reales y los hitos M4 a M9. De M4 ya está
-la primera rebanada (claves de canal, API y webhook firmados, deduplicación,
-cuarentena y configuración cifrada). De M5 ya están la bóveda de FIEL/CIEC/PAC
-con autorización temporal y la bitácora encadenada y firmada en híbrido.
+Faltan las pruebas en Render y VPS reales y los hitos M6 a M9. De M4 ya están
+dos rebanadas: claves de canal, API y webhook firmados, deduplicación,
+cuarentena y configuración cifrada; plantillas de mapeo para Excel/CSV con
+vista previa; y worker de correo IMAP/OAuth2 (Gmail y Microsoft 365) que
+alimenta el mismo contrato de ingesta. De M5 ya están la bóveda de
+FIEL/CIEC/PAC con autorización temporal y la bitácora encadenada y firmada en
+híbrido.
 **Supuesto:** un desarrollador con agentes de IA, sin bloqueos externos. Las
 fechas son estimadas y se recalculan al cerrar cada hito. Un mes de calendario
 equivale a unas cuatro semanas de trabajo efectivo.

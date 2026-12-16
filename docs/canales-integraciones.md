@@ -137,11 +137,54 @@ Detalles de correo:
 - También se corrigió que un `.xlsx` suelto se tratara como ZIP por error: cuando
   llega como archivo individual se lee como libro completo, no se desempaca.
 
+### Tercera rebanada de M4: correo IMAP y OAuth2 (implementada)
+
+- **Configuración del buzón** (`PUT /api/v1/canales/configuracion` con
+  `tipo: "imap"`): guarda cifrado el host, puerto, usuario, carpeta, remitentes
+  permitidos (correo exacto o dominio, obligatorio al menos uno), plantilla de
+  mapeo opcional, intervalo de sondeo y credenciales. Autenticación:
+  - `password`: contraseña de aplicación del buzón.
+  - `oauth2`: `proveedor` `gmail` o `microsoft365`, con `access_token` o
+    `refresh_token` + `client_id` (+ `client_secret`). El worker renueva el
+    token contra el endpoint oficial del proveedor cuando hay refresh token.
+  - La API nunca devuelve la contraseña ni los tokens; el listado solo muestra
+    metadatos y el estado del último sondeo (`ultimo_sondeo_en`,
+    `ultimo_error`, `ultimos_mensajes`).
+- **Revisión del buzón** (`POST /api/v1/canales/correo/{config_id}/revisar`):
+  administrador o fiscalista encolan un trabajo `tipo: "correo"`. Si ya hay
+  una revisión pendiente para ese buzón, responde 200 con la existente.
+- **Worker de correo** (`engine/correo.py`): se conecta por IMAP sobre TLS,
+  busca solo los mensajes `UNSEEN`, lee cabecera y adjuntos, y por cada
+  mensaje:
+  - remitente no permitido: cuarentena `remitente_desconocido`, no entra a la
+    cola y el mensaje se marca leído para no repetirlo;
+  - sin adjuntos: cuarentena `correo_sin_adjuntos` (el cuerpo con datos aún no
+    se interpreta);
+  - adjunto con extensión peligrosa, ejecutable o macros (`vbaProject.bin`):
+    cuarentena `adjunto_peligroso`;
+  - adjunto de extensión no soportada o demasiado grande: cuarentena
+    `adjunto_no_soportado` o `adjunto_grande`;
+  - adjunto válido (XML, PDF, ZIP, XLSX, CSV, TSV): pasa por el mismo
+    contrato único que la API (`engine/contrato_ingesta.py`), con origen
+    `correo`, deduplicación por SHA-256, trabajo en cola y auditoría en el
+    motor. Si el buzón tiene plantilla de mapeo, el Excel/CSV la usa.
+  - Solo al terminar bien el mensaje se marca como leído; si el proceso falla
+    antes, queda sin leer y el reintento no duplica lo ya ingresado.
+- **Sondeo automático**: el bucle del worker encola la revisión de cada buzón
+  activo cuando pasó su `intervalo_segundos` (por omisión 300); el barrido se
+  controla con `AUDITORIA_CORREO_BARRIDO` (segundos, por omisión 30).
+- La bitácora registra `correo_revision_encolada`, `archivo_canal`,
+  `archivo_canal_duplicado` y `cuarentena_canal`, con remitente y UID del
+  mensaje en el detalle.
+
 ### Pendiente de M4
 
-- Worker de correo (IMAP y OAuth2 Gmail/Microsoft 365) que lea la configuración
-  cifrada y llame al mismo contrato de ingesta. El almacenamiento de la
-  configuración ya está; falta el conector y las pruebas contra un buzón real.
-- Carpetas compartidas, Drive y WhatsApp.
+- Probar el worker de correo contra un buzón real de Gmail, Microsoft 365 y
+  un IMAP con contraseña de aplicación; aquí se validó la secuencia IMAP con
+  un servidor simulado y la renovación OAuth2 con transporte simulado.
+- Interpretar facturas cuyos datos vienen en el cuerpo del correo (hoy solo
+  adjuntos).
+- Carpetas compartidas, Drive, WhatsApp y webhooks de salida.
 
-Pruebas: `engine/pruebas_canales.py` y `engine/pruebas_mapeo.py`.
+Pruebas: `engine/pruebas_canales.py`, `engine/pruebas_mapeo.py` y
+`engine/pruebas_correo.py`.

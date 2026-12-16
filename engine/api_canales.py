@@ -13,14 +13,16 @@ import hashlib
 import hmac
 import json
 import secrets
-from uuid import uuid4
+from uuid import uuid4  # noqa: F401  (compatibilidad con pruebas que parchean)
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
 import almacen
+import correo
 from boveda import boveda, descifrar_secreto
 from cargador import clasificar
+from contrato_ingesta import recibir_archivo
 from tabular import ErrorMapeo, detectar_tabla, leer_csv, leer_xlsx, normalizar_mapeo
 
 
@@ -157,6 +159,9 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             "tipo": f["tipo"],
             "nombre": f["nombre"],
             "activo": f["activo"],
+            "ultimo_sondeo_en": f["ultimo_sondeo_en"].isoformat() if f.get("ultimo_sondeo_en") else None,
+            "ultimo_error": f.get("ultimo_error"),
+            "ultimos_mensajes": f.get("ultimos_mensajes") or 0,
             "creado_en": f["creado_en"].isoformat(),
             "actualizado_en": f["actualizado_en"].isoformat(),
         }
@@ -167,7 +172,11 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             raise HTTPException(status_code=403, detail="Solo administrador o fiscalista ven la configuración de canales.")
         with conexion(sesion["tenant_id"]) as con:
             filas = con.execute(
-                "SELECT id, tipo, nombre, activo, creado_en, actualizado_en FROM canales_config ORDER BY tipo, nombre"
+                """
+                SELECT id, tipo, nombre, activo, creado_en, actualizado_en,
+                       ultimo_sondeo_en, ultimo_error, ultimos_mensajes
+                  FROM canales_config ORDER BY tipo, nombre
+                """
             ).fetchall()
         return {"configuraciones": [_meta_config(f) for f in filas]}
 
@@ -181,6 +190,11 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                 config_a_guardar = normalizar_mapeo(entrada.config)
             except ErrorMapeo as error:
                 raise HTTPException(status_code=400, detail=str(error)) from error
+        elif entrada.tipo == "imap":
+            try:
+                config_a_guardar = correo.validar_config_imap(entrada.config)
+            except correo.ErrorCorreo as error:
+                raise HTTPException(status_code=400, detail=str(error)) from error
         try:
             cifrada = boveda().cifrar_texto(json.dumps(config_a_guardar, ensure_ascii=False, sort_keys=True))
         except (TypeError, ValueError) as error:
@@ -192,7 +206,8 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                 VALUES (%s, %s, %s, %s)
                 ON CONFLICT (tenant_id, tipo, nombre) DO UPDATE
                    SET config_cifrada = EXCLUDED.config_cifrada, activo = true, actualizado_en = now()
-                RETURNING id, tipo, nombre, activo, creado_en, actualizado_en
+                RETURNING id, tipo, nombre, activo, creado_en, actualizado_en,
+                          ultimo_sondeo_en, ultimo_error, ultimos_mensajes
                 """,
                 (str(sesion["tenant_id"]), entrada.tipo, entrada.nombre.strip(), cifrada),
             ).fetchone()
@@ -279,7 +294,8 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
         with conexion(sesion["tenant_id"]) as con:
             fila = con.execute(
                 """
-                SELECT id, tipo, nombre, activo, creado_en, actualizado_en, config_cifrada
+                SELECT id, tipo, nombre, activo, creado_en, actualizado_en,
+                       ultimo_sondeo_en, ultimo_error, ultimos_mensajes, config_cifrada
                   FROM canales_config
                  WHERE tipo = 'excel_mapeo' AND nombre = %s
                 """,
@@ -292,6 +308,68 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
         except Exception as error:  # noqa: BLE001
             raise HTTPException(status_code=500, detail="La plantilla de mapeo no se pudo descifrar.") from error
         return {"configuracion": {**_meta_config(fila), "mapeo": mapeo}}
+
+    def _trabajo_correo_publico(fila: dict) -> dict:
+        parametros = fila.get("parametros") or {}
+        if isinstance(parametros, str):
+            parametros = json.loads(parametros)
+        return {
+            "id": str(fila["id"]),
+            "tipo": fila["tipo"],
+            "origen": fila.get("origen") or "escritorio",
+            "estado": fila["estado"],
+            "progreso": fila["progreso"],
+            "parametros": parametros,
+            "resultado": fila.get("resultado"),
+            "error": fila.get("error"),
+            "intentos": fila["intentos"],
+            "usuario_id": str(fila["usuario_id"]) if fila.get("usuario_id") else None,
+            "creado_en": fila["creado_en"].isoformat() if fila.get("creado_en") else None,
+            "iniciado_en": fila["iniciado_en"].isoformat() if fila.get("iniciado_en") else None,
+            "terminado_en": fila["terminado_en"].isoformat() if fila.get("terminado_en") else None,
+        }
+
+    @router.post("/correo/{config_id}/revisar", status_code=202)
+    def revisar_correo(config_id: str, respuesta: Response, sesion: dict = Depends(sesion_actual)) -> dict:
+        """Encola una revisión del buzón; si ya hay una pendiente, devuelve esa."""
+        if sesion["rol"] not in ("administrador", "fiscalista"):
+            raise HTTPException(status_code=403, detail="Solo administrador o fiscalista revisan buzones de correo.")
+        with conexion(sesion["tenant_id"]) as con:
+            buzon = con.execute(
+                "SELECT id, nombre FROM canales_config WHERE id = %s AND tipo = 'imap' AND activo",
+                (config_id,),
+            ).fetchone()
+            if not buzon:
+                raise HTTPException(status_code=404, detail="Buzón de correo no encontrado o inactivo.")
+            existente = con.execute(
+                """
+                SELECT * FROM trabajos
+                 WHERE tipo = 'correo' AND estado IN ('pendiente', 'procesando')
+                   AND parametros->>'config_id' = %s
+                 ORDER BY creado_en DESC LIMIT 1
+                """,
+                (str(config_id),),
+            ).fetchone()
+            if existente:
+                respuesta.status_code = 200
+                return {"duplicado": True, "trabajo": _trabajo_correo_publico(existente)}
+            fila = con.execute(
+                """
+                INSERT INTO trabajos (tenant_id, usuario_id, tipo, origen, estado, parametros)
+                VALUES (%s, %s, 'correo', 'correo', 'pendiente', %s::jsonb)
+                RETURNING *
+                """,
+                (
+                    str(sesion["tenant_id"]),
+                    sesion["usuario_id"],
+                    json.dumps({"config_id": str(config_id)}, ensure_ascii=False),
+                ),
+            ).fetchone()
+            bitacora(
+                con, sesion["tenant_id"], sesion["usuario_id"], "correo_revision_encolada",
+                {"config_id": str(config_id), "nombre": buzon["nombre"], "trabajo_id": str(fila["id"])},
+            )
+        return {"duplicado": False, "trabajo": _trabajo_correo_publico(fila)}
 
     async def _ingerir(
         request: Request,
@@ -416,107 +494,24 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                                 mapeo_nombre = None
 
                 if datos is not None and error is None:
-                    sha = hashlib.sha256(datos).hexdigest()
-                    existente = con.execute(
-                        """
-                        SELECT id, estado FROM trabajos
-                        WHERE sha256 = %s AND estado IN ('pendiente', 'procesando', 'terminado')
-                        ORDER BY creado_en DESC LIMIT 1
-                        """,
-                        (sha,),
-                    ).fetchone()
-                    if existente:
-                        con.execute("UPDATE claves_canal SET ultimo_uso_en = now() WHERE id = %s", (clave["id"],))
-                        bitacora(
-                            con, tenant_id, None, "archivo_canal_duplicado",
-                            {"clave_id": clave_id, "sha256": sha, "trabajo_id": str(existente["id"]), "origen": origen},
+                    try:
+                        contexto = {"clave_id": clave_id, "prefijo": clave["prefijo"]}
+                        if mapeo_nombre:
+                            contexto["mapeo"] = mapeo_nombre
+                        resultado = recibir_archivo(
+                            con,
+                            tenant_id,
+                            nombre_meta,
+                            datos,
+                            origen=origen,
+                            usar_ia=bool(cuerpo.get("usar_ia", False)),
+                            extra_parametros={"clave_id": clave_id, "mapeo": mapeo_nombre},
+                            contexto=contexto,
+                            bitacora=bitacora,
                         )
-                        resultado = {
-                            "duplicado": True,
-                            "via": "trabajo",
-                            "trabajo_id": str(existente["id"]),
-                            "estado": existente["estado"],
-                            "sha256": sha,
-                        }
-                    else:
-                        previa = con.execute(
-                            """
-                            SELECT importacion_id, nombre, estado, creado_en
-                            FROM importacion_archivos WHERE sha256 = %s
-                            ORDER BY creado_en DESC LIMIT 1
-                            """,
-                            (sha,),
-                        ).fetchone()
-                        if previa:
-                            con.execute("UPDATE claves_canal SET ultimo_uso_en = now() WHERE id = %s", (clave["id"],))
-                            bitacora(
-                                con, tenant_id, None, "archivo_canal_duplicado",
-                                {"clave_id": clave_id, "sha256": sha, "importacion_id": str(previa["importacion_id"]), "origen": origen},
-                            )
-                            resultado = {
-                                "duplicado": True,
-                                "via": "importacion",
-                                "importacion_id": str(previa["importacion_id"]),
-                                "archivo": previa["nombre"],
-                                "estado": previa["estado"],
-                                "sha256": sha,
-                            }
-                        else:
-                            trabajo_id = uuid4()
-                            try:
-                                meta = almacen.guardar(str(tenant_id), str(trabajo_id), nombre_meta, datos)
-                            except ValueError as exc:
-                                error = (400, str(exc))
-                            if error is None:
-                                parametros = {
-                                    "ruta_relativa": meta["ruta_relativa"],
-                                    "nombre_original": meta["nombre_original"],
-                                    "sha256": sha,
-                                    "tamano": meta["tamano"],
-                                    "usar_ia": bool(cuerpo.get("usar_ia", False)),
-                                    "canal": origen,
-                                    "clave_id": clave_id,
-                                }
-                                if mapeo_nombre:
-                                    parametros["mapeo"] = mapeo_nombre
-                                fila = con.execute(
-                                    """
-                                    INSERT INTO trabajos
-                                        (id, tenant_id, usuario_id, tipo, estado, parametros, sha256, origen)
-                                    VALUES (%s, %s, NULL, 'importacion', 'pendiente', %s::jsonb, %s, %s)
-                                    RETURNING *
-                                    """,
-                                    (str(trabajo_id), str(tenant_id), json.dumps(parametros, ensure_ascii=False), sha, origen),
-                                ).fetchone()
-                                con.execute("UPDATE claves_canal SET ultimo_uso_en = now() WHERE id = %s", (clave["id"],))
-                                bitacora(
-                                    con, tenant_id, None, "archivo_canal",
-                                    {
-                                        "clave_id": clave_id,
-                                        "prefijo": clave["prefijo"],
-                                        "trabajo_id": str(trabajo_id),
-                                        "nombre": meta["nombre_original"],
-                                        "sha256": sha,
-                                        "bytes": meta["tamano"],
-                                        "origen": origen,
-                                        **({"mapeo": mapeo_nombre} if mapeo_nombre else {}),
-                                    },
-                                )
-                                resultado = {
-                                    "duplicado": False,
-                                    "trabajo": {
-                                        "id": str(fila["id"]),
-                                        "tipo": fila["tipo"],
-                                        "estado": fila["estado"],
-                                        "origen": origen,
-                                        "parametros": {
-                                            "nombre_original": meta["nombre_original"],
-                                            "sha256": sha,
-                                            "bytes": meta["tamano"],
-                                            **({"mapeo": mapeo_nombre} if mapeo_nombre else {}),
-                                        },
-                                    },
-                                }
+                        con.execute("UPDATE claves_canal SET ultimo_uso_en = now() WHERE id = %s", (clave["id"],))
+                    except ValueError as exc:
+                        error = (400, str(exc))
 
         if error is not None:
             raise HTTPException(status_code=error[0], detail=error[1])

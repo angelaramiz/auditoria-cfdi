@@ -18,12 +18,15 @@ import json
 import os
 import sys
 import time
+from datetime import datetime, timezone
 from typing import Any
 
 import psycopg
 from psycopg.rows import dict_row
 
+import correo
 from almacen import resolver
+from bitacora import registrar_evento
 from boveda import descifrar_secreto
 from cargador import cargar
 from configuracion import Setup
@@ -112,9 +115,109 @@ def _mapeo_de_trabajo(con, parametros: dict) -> dict | None:
         raise ValueError(f"No se pudo descifrar la plantilla de mapeo {nombre!r}.") from error
 
 
+def _procesar_correo(trabajo: dict, dsn: str) -> dict:
+    """Revisa un buzón configurado y deja los adjuntos como trabajos de importación."""
+    tenant_id = str(trabajo["tenant_id"])
+    trabajo_id = str(trabajo["id"])
+    parametros = trabajo.get("parametros") or {}
+    if isinstance(parametros, str):
+        parametros = json.loads(parametros)
+    config_id = parametros.get("config_id")
+    resultado: dict[str, Any] | None = None
+    try:
+        if not config_id:
+            raise ValueError("El trabajo de correo no indica el buzón.")
+        with psycopg.connect(dsn, row_factory=dict_row) as con:
+            con.execute("SET ROLE rol_app")
+            con.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
+            fila = con.execute(
+                "SELECT id, nombre, tipo, activo, config_cifrada FROM canales_config WHERE id = %s AND tipo = 'imap'",
+                (str(config_id),),
+            ).fetchone()
+            if not fila or not fila["activo"]:
+                raise ValueError("El buzón de correo no existe o está inactivo.")
+            config = json.loads(descifrar_secreto(fila["config_cifrada"]))
+            resumen = correo.revisar_buzon(con, tenant_id, str(fila["id"]), config, bitacora=registrar_evento)
+            resultado = {"nombre": fila["nombre"], **resumen}
+            con.execute(
+                """
+                UPDATE canales_config
+                   SET ultimo_sondeo_en = now(), ultimo_error = NULL, ultimos_mensajes = %s
+                 WHERE id = %s
+                """,
+                (resumen["mensajes"], str(fila["id"])),
+            )
+        _marcar(dsn, tenant_id, trabajo_id, "terminado", progreso=100, resultado=resultado, error=None)
+        return {"id": trabajo_id, "tenant_id": tenant_id, "estado": "terminado", "resultado": resultado, "error": None}
+    except Exception as error:  # noqa: BLE001
+        mensaje = f"{type(error).__name__}: {error}"[:1000]
+        if config_id:
+            try:
+                with psycopg.connect(dsn, row_factory=dict_row) as con:
+                    con.execute("SET ROLE rol_app")
+                    con.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
+                    con.execute(
+                        "UPDATE canales_config SET ultimo_sondeo_en = now(), ultimo_error = %s WHERE id = %s",
+                        (mensaje[:500], str(config_id)),
+                    )
+            except Exception:  # noqa: BLE001
+                pass
+        _marcar(dsn, tenant_id, trabajo_id, "fallido", progreso=0, resultado=None, error=mensaje)
+        return {"id": trabajo_id, "tenant_id": tenant_id, "estado": "fallido", "resultado": None, "error": mensaje}
+
+
+def encolar_correos(dsn: str | None = None, ahora: datetime | None = None) -> int:
+    """Encola la revisión de los buzones activos cuyo intervalo ya venció."""
+    dsn = _dsn(dsn)
+    momento = ahora or datetime.now(timezone.utc)
+    encolados = 0
+    with psycopg.connect(dsn, row_factory=dict_row) as con:
+        filas = con.execute(
+            """
+            SELECT id, tenant_id, nombre, config_cifrada, ultimo_sondeo_en
+              FROM canales_config
+             WHERE tipo = 'imap' AND activo
+             ORDER BY id
+               FOR UPDATE SKIP LOCKED
+            """
+        ).fetchall()
+        for fila in filas:
+            try:
+                config = json.loads(descifrar_secreto(fila["config_cifrada"]))
+                intervalo = int(config.get("intervalo_segundos") or 300)
+            except Exception:  # noqa: BLE001
+                intervalo = 300
+            ultimo = fila["ultimo_sondeo_en"]
+            if ultimo is not None and (momento - ultimo).total_seconds() < intervalo:
+                continue
+            pendiente = con.execute(
+                """
+                SELECT 1 FROM trabajos
+                 WHERE tenant_id = %s AND tipo = 'correo'
+                   AND estado IN ('pendiente', 'procesando')
+                   AND parametros->>'config_id' = %s
+                 LIMIT 1
+                """,
+                (str(fila["tenant_id"]), str(fila["id"])),
+            ).fetchone()
+            if pendiente:
+                continue
+            con.execute(
+                """
+                INSERT INTO trabajos (tenant_id, tipo, origen, estado, parametros)
+                VALUES (%s, 'correo', 'correo', 'pendiente', %s::jsonb)
+                """,
+                (str(fila["tenant_id"]), json.dumps({"config_id": str(fila["id"])}, ensure_ascii=False)),
+            )
+            encolados += 1
+    return encolados
+
+
 def procesar_trabajo(trabajo: dict, dsn: str | None = None) -> dict:
     """Procesa un trabajo ya reclamado. Nunca lanza: marca ``fallido`` y devuelve el detalle."""
     dsn = _dsn(dsn)
+    if trabajo.get("tipo") == "correo":
+        return _procesar_correo(trabajo, dsn)
     tenant_id = str(trabajo["tenant_id"])
     trabajo_id = str(trabajo["id"])
     parametros = trabajo.get("parametros") or {}
@@ -182,8 +285,21 @@ def procesar_todos(dsn: str | None = None, tenant_id: str | None = None, limite:
 
 def bucle(intervalo: float = 2.0, dsn: str | None = None) -> None:
     print("Worker de auditoría CFDI escuchando trabajos...", flush=True)
+    try:
+        barrido = max(2.0, float(os.environ.get("AUDITORIA_CORREO_BARRIDO", "30")))
+    except ValueError:
+        barrido = 30.0
+    ultimo_barrido = 0.0
     while True:
         try:
+            if time.monotonic() - ultimo_barrido >= barrido:
+                ultimo_barrido = time.monotonic()
+                try:
+                    encolados = encolar_correos(dsn=dsn)
+                    if encolados:
+                        print(f"correo: {encolados} buzón(es) encolado(s) para revisión", flush=True)
+                except Exception as error:  # noqa: BLE001
+                    print(f"Worker: no se pudieron encolar correos: {error}", file=sys.stderr, flush=True)
             resultado = procesar_siguiente(dsn=dsn)
             if resultado is None:
                 time.sleep(intervalo)

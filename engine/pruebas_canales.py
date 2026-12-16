@@ -191,7 +191,13 @@ def main() -> int:
         revisar(worker.procesar_siguiente(tenant_id=empresa_a) is None, "no queda trabajo extra en la cola")
 
         print("Configuración cifrada")
-        config = {"host": "imap.ejemplo.mx", "usuario": "compras@ejemplo.mx", "password": "S3creto-IMAP", "carpeta": "Facturas"}
+        config = {
+            "host": "imap.ejemplo.mx",
+            "usuario": "compras@ejemplo.mx",
+            "password": "S3creto-IMAP",
+            "carpeta": "Facturas",
+            "remitentes_permitidos": ["ejemplo.mx"],
+        }
         r_cfg = cliente.put(
             "/api/v1/canales/configuracion",
             json={"tipo": "imap", "nombre": "Buzón compras", "config": config},

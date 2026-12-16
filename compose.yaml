@@ -74,7 +74,11 @@ services:
       AUDITORIA_BOVEDA_LLAVE: ${AUDITORIA_BOVEDA_LLAVE:-}
       AUDITORIA_ENTORNO: ${AUDITORIA_ENTORNO:-desarrollo}
       AUDITORIA_WORKER_INTERVALO: ${AUDITORIA_WORKER_INTERVALO:-2}
+      AUDITORIA_CORREO_BARRIDO: ${AUDITORIA_CORREO_BARRIDO:-30}
       AUDITORIA_MIGRAR: "0"
+    # El HEALTHCHECK de la imagen es el de la API; el worker no abre puerto.
+    healthcheck:
+      disable: true
     volumes:
       - archivos:/datos/archivos
     depends_on:
