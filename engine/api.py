@@ -951,5 +951,7 @@ def listar_acciones(sesion: dict = Depends(sesion_actual)) -> dict:
 
 # --- Fase 2: facturas, hallazgos, excepciones, carga y trabajos ------------
 from api_negocio import crear_router as _crear_router_negocio  # noqa: E402
+from api_canales import crear_router as _crear_router_canales  # noqa: E402
 
 aplicacion.include_router(_crear_router_negocio(conexion, _bitacora, sesion_actual))
+aplicacion.include_router(_crear_router_canales(conexion, _bitacora, sesion_actual))

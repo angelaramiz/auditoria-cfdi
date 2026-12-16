@@ -85,8 +85,39 @@ Detalles de correo:
 
 ## Estado real
 
-Hoy existe la carga de archivos y carpetas desde la consola y el escritorio
-futuro (`cargador.py`, con XML, PDF, Excel, CSV y ZIP). No existen aún el
-contrato único con bitácora de origen, ni correo, ni API de entrada, ni
-webhooks. Este documento fija el diseño para construirlos sobre el cargador
-actual.
+### Primera rebanada de M4 (implementada)
+
+- **Claves de canal por empresa** (`POST/GET/DELETE /api/v1/canales/claves`):
+  se muestran una sola vez; en la base solo queda su SHA-256. Solo el
+  administrador las crea, lista y revoca.
+- **Ingesta por API** (`POST /api/v1/canales/ingesta`): cabecera
+  `X-Auditoria-Clave: ac_<prefijo>.<secreto>` y cuerpo JSON con
+  `nombre_archivo` y `contenido_base64`. Entra al mismo contrato de siempre:
+  almacén por empresa, trabajo en cola, worker y motor de auditoría.
+- **Webhook firmado** (`POST /api/v1/canales/webhook`): además exige
+  `X-Auditoria-Firma: sha256=<HMAC-SHA256 del cuerpo exacto con el secreto de la clave>`.
+- **Deduplicación entre canales**: si el mismo SHA-256 ya está en un trabajo
+  activo/terminado o en `importacion_archivos`, responde `200` con
+  `duplicado: true` y no crea otro trabajo. Si el XML ya entró por el
+  escritorio, el canal también lo detecta.
+- **Cuarentena** (`GET /api/v1/canales/cuarentena`): firma inválida, carga
+  inválida o clave desconocida no entran a la cola; quedan registrados el
+  motivo, prefijo, tamaño y hash. La empresa ve lo suyo; lo de claves
+  desconocidas queda solo para el operador de la base.
+- **Configuración cifrada de canales** (`GET/PUT/DELETE /api/v1/canales/configuracion`):
+  guarda la configuración de correo (IMAP/OAuth), webhooks o mapeo de Excel en
+  un sobre híbrido post-cuántico; la API nunca devuelve los secretos al listar.
+- La bitácora registra `clave_canal_creada`, `clave_canal_revocada`,
+  `archivo_canal`, `archivo_canal_duplicado`, `cuarentena_canal` y
+  `canal_config_guardada`.
+
+### Pendiente de M4
+
+- Worker de correo (IMAP y OAuth2 Gmail/Microsoft 365) que lea la configuración
+  cifrada y llame al mismo contrato de ingesta. El almacenamiento de la
+  configuración ya está; falta el conector y las pruebas contra un buzón real.
+- Plantillas de mapeo de Excel aplicadas al cargador (hoy el cargador reconoce
+  alias de columnas y el Excel/CSV ya entra por `/archivos` y por canales).
+- Carpetas compartidas, Drive y WhatsApp.
+
+Pruebas: `python engine/pruebas_canales.py`.

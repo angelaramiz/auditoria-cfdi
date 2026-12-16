@@ -60,6 +60,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
         return {
             "id": str(fila["id"]),
             "tipo": fila["tipo"],
+            "origen": fila.get("origen") or "escritorio",
             "estado": fila["estado"],
             "progreso": fila["progreso"],
             "parametros": _parametros_publicos(fila.get("parametros")),
@@ -129,8 +130,8 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
         with conexion(sesion["tenant_id"]) as con:
             fila = con.execute(
                 """
-                INSERT INTO trabajos (id, tenant_id, usuario_id, tipo, estado, parametros)
-                VALUES (%s, %s, %s, 'importacion', 'pendiente', %s::jsonb)
+                INSERT INTO trabajos (id, tenant_id, usuario_id, tipo, estado, parametros, sha256)
+                VALUES (%s, %s, %s, 'importacion', 'pendiente', %s::jsonb, %s)
                 RETURNING *
                 """,
                 (
@@ -138,6 +139,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                     str(sesion["tenant_id"]),
                     sesion["usuario_id"],
                     json.dumps(parametros, ensure_ascii=False),
+                    meta["sha256"],
                 ),
             ).fetchone()
             bitacora(
