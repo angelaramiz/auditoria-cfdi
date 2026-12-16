@@ -36,20 +36,12 @@
 
   /* ---------- Rutas y tiempos (escenario) ---------- */
   const EJE = GEOM.eje;
-  const Y_INICIO = GEOM.inicio_y;
-  const SALIDAS = GEOM.salidas;
+  const X_INICIO = GEOM.inicio_x;
   const VEL = RITMO.velocidad;
   const SEP = RITMO.separacion;
 
   function rutaDe(cat) {
-    const pts = [[EJE, Y_INICIO]];
-    if (cat === "bloqueo") {
-      pts.push([EJE, GEOM.d1_y], [SALIDAS.bloqueo[0], SALIDAS.bloqueo[1]]);
-    } else {
-      pts.push([EJE, GEOM.d2_y]);
-      if (cat === "alerta") pts.push([SALIDAS.alerta[0], SALIDAS.alerta[1]]);
-      else pts.push([SALIDAS.limpia[0], SALIDAS.limpia[1]]);
-    }
+    const pts = GEOM.rutas[cat];
     const acum = [0];
     for (let i = 1; i < pts.length; i++) {
       acum.push(acum[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
@@ -75,10 +67,10 @@
     c.tSalida = c.tEmite + c.ruta.largo / VEL;
     c.tPuerta = {};
     GATE_IDS.forEach((gid) => {
-      c.tPuerta[gid] = c.tEmite + (GEOM.filas[gid] - Y_INICIO) / VEL;
+      c.tPuerta[gid] = c.tEmite + (GEOM.columnas[gid] - X_INICIO) / VEL;
     });
-    c.tD1 = c.tEmite + (GEOM.d1_y - Y_INICIO) / VEL;
-    c.tD2 = c.tEmite + (GEOM.d2_y - Y_INICIO) / VEL;
+    c.tD1 = c.tEmite + (GEOM.d1_x - X_INICIO) / VEL;
+    c.tD2 = c.tEmite + (GEOM.d2_x - X_INICIO) / VEL;
     c.envios = [];
     let k = 0;
     c.pasos.forEach((paso) => {
@@ -422,8 +414,12 @@
     }
     const f = Math.min(1, Math.max(0, (t - e.tLanza) / (e.tLlega - e.tLanza)));
     const g = GEOM.puertas[e.gate], b = GEOM.bandejas[e.aviso.linea];
-    const p0x = 660, p0y = g.centro, p1x = 700, p1y = g.centro;
-    const p2x = 720, p2y = b.cy, p3x = 752, p3y = b.cy;
+    // Sale del fondo de la puerta que falló y baja en curva hasta la bandeja
+    // de su responsable, cruzando el reparto.
+    const p0x = g.centro_x, p0y = g.y + g.alto;
+    const p1x = p0x, p1y = p0y + 46;
+    const p2x = b.cx, p2y = b.y - 63;
+    const p3x = b.cx, p3y = b.y - 5;
     const u = 1 - f;
     const x = u * u * u * p0x + 3 * u * u * f * p1x + 3 * u * f * f * p2x + f * f * f * p3x;
     const y = u * u * u * p0y + 3 * u * u * f * p1y + 3 * u * f * f * p2y + f * f * f * p3y;

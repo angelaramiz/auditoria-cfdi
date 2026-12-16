@@ -19,6 +19,7 @@ No toca la red ni necesita dependencias fuera de la biblioteca estándar.
 from __future__ import annotations
 
 import json
+import math
 import sys
 from dataclasses import asdict
 from html import escape
@@ -43,24 +44,28 @@ LINEAS_BASE = {
         "nombre": "Proveedor",
         "agente": "Proveedor",
         "subtitulo": "Emisor de la factura",
+        "subtitulo_bandeja": "Emisor de la factura",
         "color": "#e04b44",
     },
     "teso": {
         "nombre": "Compras y tesorería",
         "agente": "Tesorería",
         "subtitulo": "Pagos, OC y tesorería",
+        "subtitulo_bandeja": "Pagos, OC y tesorería",
         "color": "#2f7fe8",
     },
     "fisc": {
         "nombre": "Fiscalista",
         "agente": "Fiscalista",
         "subtitulo": "Tolerancias y reglas contables",
+        "subtitulo_bandeja": "Tolerancias y reglas",
         "color": "#8f66ea",
     },
     "sist": {
         "nombre": "Sistema · Setup",
         "agente": "Sistema",
         "subtitulo": "Administrador de la configuración",
+        "subtitulo_bandeja": "Configuración del Setup",
         "color": "#d89a1c",
     },
 }
@@ -84,31 +89,43 @@ GATES_BASE = [
         "id": "G1",
         "nombre": "Integridad",
         "sub": "UUID, RFC, fecha y total válidos",
+        "titulo_lineas": ["Integridad"],
+        "sub_lineas": ["UUID, RFC, fecha", "y total válidos"],
     },
     {
         "id": "G2",
         "nombre": "Vigencia",
         "sub": "La factura sigue vigente ante el SAT",
+        "titulo_lineas": ["Vigencia"],
+        "sub_lineas": ["La factura sigue", "vigente ante el SAT"],
     },
     {
         "id": "G3",
         "nombre": "Cuadre aritmético",
         "sub": "Recalcula conceptos, impuestos, retenciones y total",
+        "titulo_lineas": ["Cuadre", "aritmético"],
+        "sub_lineas": ["Recalcula conceptos,", "impuestos, retenciones", "y total"],
     },
     {
         "id": "G4",
         "nombre": "Conciliación y complementos",
         "sub": "OC, tolerancias del Setup, pagos, moneda y REP",
+        "titulo_lineas": ["Conciliación y", "complementos"],
+        "sub_lineas": ["OC, tolerancias", "del Setup, pagos,", "moneda y REP"],
     },
     {
         "id": "G5",
         "nombre": "Categorización",
         "sub": "Busca la regla contable del gasto",
+        "titulo_lineas": ["Categorización"],
+        "sub_lineas": ["Busca la regla", "contable del gasto"],
     },
     {
         "id": "G6",
         "nombre": "Pre-flight",
         "sub": "Confirma la cuenta contable antes de contabilizar",
+        "titulo_lineas": ["Pre-flight"],
+        "sub_lineas": ["Confirma la cuenta", "contable antes de", "contabilizar"],
     },
 ]
 
@@ -178,29 +195,28 @@ TITULOS_CORTOS = {
 
 # ---------------------------------------------------------------------------
 # Geometría del diagrama (la comparten el SVG y el JS)
+# Flujo horizontal de izquierda a derecha: inicio, 6 puertas, 2 decisiones y
+# salidas. Los avisos bajan al reparto y de ahí a la bandeja de su responsable.
 # ---------------------------------------------------------------------------
-ANCHO = 1200
-ALTO = 1310
-EJE = 173  # centro del carril por donde viajan las fichas
-CARRIL_FIN = 206  # borde derecho del carril dentro de cada caja
-CAJA_X, CAJA_W = 140, 520
-GATE_Y0, GATE_PASO, GATE_H = 140, 120, 94
-GATE_CENTRO = 48  # del tope de la caja al centro del ramal de avisos
-INICIO = {"x": 140, "y": 20, "w": 520, "h": 86}
-TRONCO_X = 704
-REPARTO = {"x": 760, "y": 140, "w": 420, "h": 96}
-BANDEJAS_X, BANDEJAS_W = 760, 420
-BANDEJA_Y0, BANDEJA_H, BANDEJA_PASO = 256, 92, 100
-VEREDICTO = {"x": 760, "y": 672, "w": 420, "h": 132}
-RECHAZO = {"x": 760, "y": 828, "w": 420, "h": 176}
-ALERTA_OUT = {"x": 420, "y": 986, "w": 240, "h": 148}
-LIMPIA_OUT = {"x": 23, "y": 1170, "w": 300, "h": 114}
-D1 = {"x": 173, "y": 916, "hw": 152, "hh": 56}
-D2 = {"x": 173, "y": 1060, "hw": 146, "hh": 56}
+ANCHO = 1800
+ALTO = 706
+EJE = 170  # altura del carril por donde viajan las fichas
+CARRIL_ALTO = 44  # alto de la franja del carril dentro de cada caja
+INICIO = {"x": 24, "y": 92, "w": 160, "h": 156}
+CAJA_X, CAJA_Y, CAJA_W, CAJA_H, CAJA_PASO = 204, 72, 160, 196, 172
+D1 = {"cx": 1306, "cy": EJE, "hw": 64, "hh": 50}
+D2 = {"cx": 1458, "cy": EJE, "hw": 56, "hh": 50}
+CODO_Y = 292  # altura del codo de la decisión de alerta
+LIMPIA_OUT = {"x": 1546, "y": 98, "w": 224, "h": 146}
+RECHAZO = {"x": 1126, "y": 332, "w": 360, "h": 188}
+ALERTA_OUT = {"x": 1512, "y": 332, "w": 252, "h": 132}
+REPARTO = {"x": 24, "y": 332, "w": 1056, "h": 88}
+BANDEJAS_X, BANDEJAS_W, BANDEJA_Y, BANDEJA_H, BANDEJA_PASO = 24, 255, 446, 132, 267
+VEREDICTO = {"x": 24, "y": 600, "w": 1752, "h": 82}
 CHIP_W, CHIP_H, CHIP_GAP = 36, 17, 4
 
 RITMO = {
-    "separacion": GATE_PASO,
+    "separacion": CAJA_PASO,
     "velocidad": 200,
     "vuelo": 0.85,
     "pausa_aviso": 0.10,
@@ -227,57 +243,63 @@ def _fmt(segundos: float) -> str:
 
 
 def _geometria() -> dict:
-    # La ficha viaja en línea recta por el carril (x = EJE): su altura coincide
-    # con el centro de cada puerta y con el centro de cada decisión.
-    filas = {}
+    # La ficha viaja en horizontal por el carril (y = EJE): su posición en x
+    # coincide con el centro de cada puerta y con el centro de cada decisión.
+    columnas = {}
     puertas = {}
     for i, gate in enumerate(GATES_BASE):
-        y = GATE_Y0 + i * GATE_PASO
-        filas[gate["id"]] = y + GATE_CENTRO
+        x = CAJA_X + i * CAJA_PASO
+        columnas[gate["id"]] = x + CAJA_W / 2
         puertas[gate["id"]] = {
-            "y": y,
-            "alto": GATE_H,
-            "centro": y + GATE_CENTRO,
-            "fila": y + GATE_CENTRO,
+            "x": x,
+            "y": CAJA_Y,
+            "ancho": CAJA_W,
+            "alto": CAJA_H,
+            "centro_x": x + CAJA_W / 2,
         }
     bandejas = {}
     for i, clave in enumerate(CLAVES_AGENTE):
-        y = BANDEJA_Y0 + i * BANDEJA_PASO
+        x = BANDEJAS_X + i * BANDEJA_PASO
         bandejas[clave] = {
-            "x": BANDEJAS_X,
-            "y": y,
+            "x": x,
+            "y": BANDEJA_Y,
             "w": BANDEJAS_W,
             "h": BANDEJA_H,
-            "cy": y + BANDEJA_H // 2,
+            "cx": x + BANDEJAS_W / 2,
+            "cy": BANDEJA_Y + BANDEJA_H / 2,
         }
+    inicio_x = INICIO["x"] + INICIO["w"]
+    alerta_cx = ALERTA_OUT["x"] + ALERTA_OUT["w"] / 2
+    rutas = {
+        "bloqueo": [[inicio_x, EJE], [D1["cx"], EJE], [D1["cx"], RECHAZO["y"] - 8]],
+        "alerta": [
+            [inicio_x, EJE],
+            [D2["cx"], EJE],
+            [D2["cx"], CODO_Y],
+            [alerta_cx, CODO_Y],
+            [alerta_cx, ALERTA_OUT["y"] - 8],
+        ],
+        "limpia": [[inicio_x, EJE], [LIMPIA_OUT["x"] - 8, EJE]],
+    }
     return {
         "ancho": ANCHO,
         "alto": ALTO,
         "eje": EJE,
-        "inicio_y": INICIO["y"] + INICIO["h"],
-        "filas": filas,
+        "inicio_x": inicio_x,
+        "columnas": columnas,
         "puertas": puertas,
-        "d1_y": D1["y"],
-        "d2_y": D2["y"],
-        "salidas": {
-            "limpia": [EJE, LIMPIA_OUT["y"] - 4],
-            "alerta": [ALERTA_OUT["x"] - 8, D2["y"]],
-            "bloqueo": [RECHAZO["x"] - 8, D1["y"]],
-        },
+        "d1_x": D1["cx"],
+        "d2_x": D2["cx"],
+        "codo_y": CODO_Y,
+        "rutas": rutas,
         "bandejas": bandejas,
-        "reparto_x": REPARTO["x"],
+        "reparto": dict(REPARTO),
     }
 
 
 def _largo_ruta(categoria: str, geom: dict) -> float:
-    inicio = geom["inicio_y"]
-    if categoria == "bloqueo":
-        x, _ = geom["salidas"]["bloqueo"]
-        return (geom["d1_y"] - inicio) + (x - geom["eje"])
-    if categoria == "alerta":
-        x, _ = geom["salidas"]["alerta"]
-        return (geom["d2_y"] - inicio) + abs(x - geom["eje"])
-    return geom["salidas"]["limpia"][1] - inicio
+    puntos = geom["rutas"][categoria]
+    return sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(puntos, puntos[1:]))
 
 
 def _tiempo_salida(indice: int, categoria: str, geom: dict) -> float:
@@ -381,7 +403,7 @@ def construir_datos() -> dict:
 
     for gate in gates:
         pos = geom["puertas"][gate["id"]]
-        gate.update({"y": pos["y"], "centro": pos["centro"], "fila": pos["fila"]})
+        gate.update({"x": pos["x"], "y": pos["y"], "centro_x": pos["centro_x"]})
         if gate["recibidas"] != len(resultados):
             raise ValueError(f"{gate['id']}: no todas las facturas recorrieron la puerta")
 
@@ -416,64 +438,85 @@ def _flecha_v(x: float, y1: float, y2: float, clase: str = "trazo") -> str:
 
 def _flecha_h(y: float, x1: float, x2: float, clase: str = "trazo") -> str:
     return (
-        f'<line class="{clase}" x1="{x1}" y1="{y}" x2="{x2 - 8}" y2="{y}"/>'
-        f'<polygon class="{clase}-punta" points="{x2},{y} {x2 - 8},{y - 5} {x2 - 8},{y + 5}"/>'
+        f'<line class="{clase}" x1="{x1}" y1="{y}" x2="{x2 - 7}" y2="{y}"/>'
+        f'<polygon class="{clase}-punta" points="{x2},{y} {x2 - 7},{y - 4} {x2 - 7},{y + 4}"/>'
     )
 
 
-def _carril_path(y: float, h: float, r: float = 16) -> str:
-    """Franja izquierda de una caja, con las esquinas izquierdas redondeadas."""
-    x0, x1 = CAJA_X, CARRIL_FIN
+def _carril_path(x: float, y: float, w: float, h: float, r: float = 16) -> str:
+    """Franja horizontal del carril dentro de una caja, con esquinas redondeadas."""
     return (
-        f"M {x0 + r} {y} H {x1} V {y + h} H {x0 + r} "
-        f"A {r} {r} 0 0 1 {x0} {y + h - r} V {y + r} A {r} {r} 0 0 1 {x0 + r} {y} Z"
+        f"M {x + r} {y} H {x + w - r} A {r} {r} 0 0 1 {x + w} {y + r} "
+        f"V {y + h - r} A {r} {r} 0 0 1 {x + w - r} {y + h} H {x + r} "
+        f"A {r} {r} 0 0 1 {x} {y + h - r} V {y + r} A {r} {r} 0 0 1 {x + r} {y} Z"
     )
+
+
+def _y_carril() -> float:
+    return EJE - CARRIL_ALTO / 2
 
 
 def _svg_inicio(datos: dict) -> str:
     total = len(datos["casos"])
     r = datos["resumen"]
     x, y, w, h = INICIO["x"], INICIO["y"], INICIO["w"], INICIO["h"]
-    tx = x + 86
+    tx = x + 14
     return (
         '<g class="inicio" id="inicio">'
-        f'<rect class="inicio-caja" x="{x}" y="{y}" width="{w}" height="{h}" rx="18"/>'
-        f'<path class="inicio-carril" d="{_carril_path(y, h)}"/>'
-        f'<line class="inicio-divisor" x1="{CARRIL_FIN}" y1="{y + 12}" x2="{CARRIL_FIN}" y2="{y + h - 12}"/>'
-        f'<text class="inicio-etq" x="{tx}" y="{y + 23}">INICIO · SIMULADOR CFDI</text>'
-        f'<text class="inicio-tit" x="{tx}" y="{y + 47}">{total} facturas de prueba entran al motor</text>'
-        f'<text class="inicio-sub" x="{tx}" y="{y + 66}">'
-        f'{r["controles"]} controles limpios · {r["defectos"]} con defectos o alertas · verdad escrita a mano</text>'
+        f'<rect class="inicio-caja" x="{x}" y="{y}" width="{w}" height="{h}" rx="16"/>'
+        f'<path class="inicio-carril" d="{_carril_path(x, _y_carril(), w, CARRIL_ALTO)}"/>'
+        f'<text class="inicio-etq" x="{tx}" y="{y + 18}">INICIO · SIMULADOR</text>'
+        f'<text class="inicio-tit" x="{tx}" y="{y + 35}">{total} facturas de</text>'
+        f'<text class="inicio-tit" x="{tx}" y="{y + 50}">prueba al motor</text>'
+        f'<text class="inicio-sub" x="{tx}" y="{y + 114}">{r["controles"]} controles limpios</text>'
+        f'<text class="inicio-sub" x="{tx}" y="{y + 126}">{r["defectos"]} con defectos o alertas</text>'
         "</g>"
     )
 
 
 def _svg_puerta(gate: dict) -> str:
     gid = gate["id"]
-    x, y, w, h = CAJA_X, gate["y"], CAJA_W, GATE_H
-    c = gate["centro"]
-    cx_badge = x + 86
-    tx = x + 138
+    x, y, w, h = gate["x"], gate["y"], CAJA_W, CAJA_H
+    cx = gate["centro_x"]
+    tx = x + 12
+    badge_x, badge_y, badge_w, badge_h = x + 10, y + 8, 34, 21
     etiqueta = (
         f'{gid} · {gate["nombre"]}: {gate["recibidas"]} recibidas, '
         f'{gate["con_hallazgo"]} con hallazgo, {gate["avisos"]} avisos'
     )
+    lineas_tit = [
+        f'<text class="gate-tit" x="{tx}" y="{y + 46 + i * 16}">{esc(linea)}</text>'
+        for i, linea in enumerate(gate["titulo_lineas"])
+    ]
+    base_sub = y + (134 if len(gate["sub_lineas"]) == 2 else 129)
+    lineas_sub = [
+        f'<text class="gate-sub" x="{tx}" y="{base_sub + i * 12}">{esc(linea)}</text>'
+        for i, linea in enumerate(gate["sub_lineas"])
+    ]
+    stats = [
+        ("rec", gate["recibidas"], "recibidas", x + 34),
+        ("hall", gate["con_hallazgo"], "hallazgo", x + 80),
+        ("av", gate["avisos"], "avisos", x + 126),
+    ]
+    bloques_stats = []
+    for sufijo, valor, etq, sx in stats:
+        bloques_stats.append(
+            f'<text class="gate-num" x="{sx}" y="{y + 179}" text-anchor="middle">'
+            f'<tspan id="gate-{gid}-{sufijo}">{valor}</tspan></text>'
+            f'<text class="gate-etq" x="{sx}" y="{y + 190}" text-anchor="middle">{etq}</text>'
+        )
     return (
         f'<g class="gate" id="gate-{gid}" data-sel="gate:{gid}" tabindex="0" role="button" '
         f'aria-label="{esc(etiqueta)}">'
         f'<rect class="gate-caja" x="{x}" y="{y}" width="{w}" height="{h}" rx="16"/>'
-        f'<path class="gate-carril" d="{_carril_path(y, h)}"/>'
-        f'<line class="gate-divisor" x1="{CARRIL_FIN}" y1="{y + 12}" x2="{CARRIL_FIN}" y2="{y + h - 12}"/>'
-        f'<rect class="gate-badge" x="{cx_badge}" y="{y + 14}" width="38" height="38" rx="11"/>'
-        f'<text class="gate-badge-t" x="{cx_badge + 19}" y="{y + 38}" text-anchor="middle">{gid}</text>'
-        f'<text class="gate-tit" x="{tx}" y="{y + 28}">{esc(gate["nombre"])}</text>'
-        f'<text class="gate-sub" x="{tx}" y="{y + 45}">{esc(gate["sub"])}</text>'
-        f'<text class="gate-cuenta" x="{tx}" y="{y + 64}">'
-        f'Recibidas: <tspan id="gate-{gid}-rec">{gate["recibidas"]}</tspan> · '
-        f'Con hallazgo: <tspan id="gate-{gid}-hall">{gate["con_hallazgo"]}</tspan> · '
-        f'Avisos: <tspan id="gate-{gid}-av">{gate["avisos"]}</tspan></text>'
-        f'<rect class="ramal-pill-caja" x="{TRONCO_X - 36}" y="{c - 21}" width="28" height="15" rx="7.5"/>'
-        f'<text class="ramal-pill-t" id="gate-{gid}-pill" x="{TRONCO_X - 22}" y="{c - 10}" '
+        f'<path class="gate-carril" d="{_carril_path(x, _y_carril(), w, CARRIL_ALTO)}"/>'
+        f'<rect class="gate-badge" x="{badge_x}" y="{badge_y}" width="{badge_w}" height="{badge_h}" rx="7"/>'
+        f'<text class="gate-badge-t" x="{badge_x + badge_w / 2}" y="{badge_y + 15}" text-anchor="middle">{gid}</text>'
+        + "".join(lineas_tit)
+        + "".join(lineas_sub)
+        + "".join(bloques_stats)
+        + f'<rect class="ramal-pill-caja" x="{cx - 14}" y="{y + h + 9}" width="28" height="15" rx="7.5"/>'
+        f'<text class="ramal-pill-t" id="gate-{gid}-pill" x="{cx}" y="{y + h + 20}" '
         f'text-anchor="middle">{gate["avisos"]}</text>'
         "</g>"
     )
@@ -485,10 +528,10 @@ def _svg_reparto(datos: dict) -> str:
     return (
         f'<g class="reparto" id="reparto">'
         f'<rect class="reparto-caja" x="{x}" y="{y}" width="{w}" height="{h}" rx="16"/>'
-        f'<text class="reparto-etq" x="{x + 22}" y="{y + 24}">REPARTO DE AVISOS</text>'
-        f'<text class="reparto-tit" x="{x + 22}" y="{y + 48}">Un aviso por hallazgo, a su responsable</text>'
-        f'<text class="reparto-sub" x="{x + 22}" y="{y + 66}">Si una puerta falla, el aviso se desvía; la factura sigue.</text>'
-        f'<text class="reparto-pie" x="{x + 22}" y="{y + 85}">'
+        f'<text class="reparto-etq" x="{x + 22}" y="{y + 23}">REPARTO DE AVISOS</text>'
+        f'<text class="reparto-tit" x="{x + 22}" y="{y + 46}">Un aviso por hallazgo, a su responsable</text>'
+        f'<text class="reparto-sub" x="{x + 22}" y="{y + 64}">Si una puerta falla, el aviso se desvía; la factura sigue.</text>'
+        f'<text class="reparto-pie" x="{x + w - 22}" y="{y + 48}" text-anchor="end">'
         f'<tspan id="reparto-n">{total}</tspan> / {total} avisos enviados a bandeja</text>'
         "</g>"
     )
@@ -501,7 +544,7 @@ def _svg_bandeja(clave: str, datos: dict) -> str:
     x, y, w, h = pos["x"], pos["y"], pos["w"], pos["h"]
     color = L["color"]
     badge = f'✓ {rev["texto"]}'
-    ancho_badge = max(112, int(len(badge) * 6.9 + 22))
+    ancho_badge = max(108, int(len(badge) * 6.6 + 20))
     etiqueta = f'{L["nombre"]}: {L["avisos"]} avisos en {L["casos"]} casos. Revisión: {rev["texto"]}'
     partes = [
         f'<g class="bandeja {clave}" id="bandeja-{clave}" data-sel="actor:{clave}" tabindex="0" role="button" '
@@ -510,22 +553,24 @@ def _svg_bandeja(clave: str, datos: dict) -> str:
         f'<rect class="bandeja-filo" x="{x}" y="{y + 12}" width="5" height="{h - 24}" rx="2.5" fill="{color}"/>',
         f'<circle cx="{x + 25}" cy="{y + 22}" r="5" fill="{color}"/>',
         f'<text class="bandeja-nombre" x="{x + 37}" y="{y + 26.5}">{esc(L["nombre"])}</text>',
-        f'<text class="bandeja-cuenta" x="{x + w - 18}" y="{y + 31}" text-anchor="end">'
+        f'<text class="bandeja-cuenta" x="{x + w - 16}" y="{y + 29}" text-anchor="end">'
         f'<tspan id="bandeja-{clave}-n">{L["avisos"]}</tspan></text>',
-        f'<text class="bandeja-total" x="{x + w - 18}" y="{y + 47}" text-anchor="end">'
-        f'/ {L["avisos"]} avisos · {L["casos"]} {"caso" if L["casos"] == 1 else "casos"}</text>',
-        f'<text class="bandeja-sub" x="{x + 22}" y="{y + 43}">{esc(L["subtitulo"])}</text>',
-        f'<rect class="bandeja-badge" x="{x + 22}" y="{y + 51}" width="{ancho_badge}" height="20" rx="10"/>',
-        f'<text class="bandeja-badge-t" x="{x + 32}" y="{y + 64.5}">{esc(badge)}</text>',
+        f'<text class="bandeja-total" x="{x + w - 16}" y="{y + 43}" text-anchor="end">'
+        f'/ {L["avisos"]} avisos</text>',
+        f'<text class="bandeja-sub" x="{x + 22}" y="{y + 45}">{esc(L["subtitulo_bandeja"])}</text>',
+        f'<rect class="bandeja-badge" x="{x + 22}" y="{y + 54}" width="{ancho_badge}" height="20" rx="10"/>',
+        f'<text class="bandeja-badge-t" x="{x + 32}" y="{y + 67.5}">{esc(badge)}</text>',
+        f'<text class="bandeja-total" x="{x + w - 16}" y="{y + 68}" text-anchor="end">'
+        f'{L["casos"]} {"caso" if L["casos"] == 1 else "casos"}</text>',
     ]
     if clave == "teso":
         partes.append(
-            f'<text class="bandeja-pend" x="{x + 22 + ancho_badge + 8}" y="{y + 64.5}">Por decidir: M04 · D05</text>'
+            f'<text class="bandeja-pend" x="{x + 22}" y="{y + 89}">Por decidir: M04 · D05</text>'
         )
     partes.extend(
         [
-            f'<rect class="bandeja-barra" x="{x + 22}" y="{y + h - 17}" width="{w - 44}" height="5" rx="2.5"/>',
-            f'<rect class="bandeja-avance" id="barra-{clave}" x="{x + 22}" y="{y + h - 17}" '
+            f'<rect class="bandeja-barra" x="{x + 22}" y="{y + h - 16}" width="{w - 44}" height="5" rx="2.5"/>',
+            f'<rect class="bandeja-avance" id="barra-{clave}" x="{x + 22}" y="{y + h - 16}" '
             f'width="{w - 44}" height="5" rx="2.5" fill="{color}"/>',
             "</g>",
         ]
@@ -540,14 +585,15 @@ def _svg_veredicto(datos: dict) -> str:
     return (
         '<g class="veredicto" id="veredicto">'
         f'<rect class="veredicto-caja" x="{x}" y="{y}" width="{w}" height="{h}" rx="16"/>'
-        f'<text class="veredicto-etq" x="{x + 22}" y="{y + 24}">VEREDICTO DEL SIMULADOR</text>'
-        f'<text class="veredicto-big" x="{x + 22}" y="{y + 58}">{r["veredictos_correctos"]}/{total}</text>'
-        f'<text class="veredicto-mid" x="{x + 120}" y="{y + 55}">aciertos del auditor</text>'
-        f'<text class="veredicto-linea" x="{x + 22}" y="{y + 84}">'
+        f'<text class="veredicto-etq" x="{x + 24}" y="{y + 22}">VEREDICTO DEL SIMULADOR</text>'
+        f'<text class="veredicto-big" x="{x + 24}" y="{y + 61}">{r["veredictos_correctos"]}/{total}</text>'
+        f'<text class="veredicto-mid" x="{x + 122}" y="{y + 58}">aciertos del auditor</text>'
+        f'<line class="veredicto-sep" x1="{x + 300}" y1="{y + 16}" x2="{x + 300}" y2="{y + h - 16}"/>'
+        f'<text class="veredicto-linea" x="{x + 322}" y="{y + 38}">'
         f'{r["controles_limpios"]}/{r["controles"]} controles limpios sin falsos positivos</text>'
-        f'<text class="veredicto-linea" x="{x + 22}" y="{y + 102}">'
+        f'<text class="veredicto-linea" x="{x + 322}" y="{y + 57}">'
         f'{r["defectos_detectados"]}/{r["defectos"]} defectos o alertas detectados</text>'
-        f'<text class="veredicto-nota" x="{x + 22}" y="{y + 120}">'
+        f'<text class="veredicto-nota" x="{x + w - 24}" y="{y + 49}" text-anchor="end">'
         "Un falso positivo o un falso negativo reprueba el caso.</text>"
         "</g>"
     )
@@ -615,48 +661,72 @@ def _svg_salida(
 
 def construir_svg(datos: dict) -> str:
     geom = datos["geom"]
-    g6_y, g6_h = geom["puertas"]["G6"]["y"], GATE_H
+    inicio_x = INICIO["x"] + INICIO["w"]
+    g6_fin = CAJA_X + (len(GATES_BASE) - 1) * CAJA_PASO + CAJA_W
+    alerta_cx = ALERTA_OUT["x"] + ALERTA_OUT["w"] / 2
     partes: list[str] = [
         f'<svg id="mapa" class="mapa" viewBox="0 0 {ANCHO} {ALTO}" role="img" '
-        'aria-label="Diagrama de flujo: las facturas recorren seis puertas y salen limpias, con alerta o a la bandeja de rechazados" '
+        'aria-label="Diagrama de flujo horizontal: las facturas recorren seis puertas de izquierda a derecha y salen limpias, con alerta o a la bandeja de rechazados" '
         'xmlns="http://www.w3.org/2000/svg">',
         "<title>Diagrama de flujo de la auditoría CFDI</title>",
-        "<desc>Cada factura entra por el inicio, pasa por las seis puertas en orden y termina en una de tres salidas. "
-        "Si una puerta encuentra un hallazgo, el aviso se desvía al responsable y la factura continúa.</desc>",
+        "<desc>Cada factura entra por el inicio a la izquierda, pasa por las seis puertas en orden de izquierda a derecha "
+        "y termina en una de tres salidas. Si una puerta encuentra un hallazgo, el aviso baja al reparto y de ahí a la "
+        "bandeja del responsable mientras la factura continúa.</desc>",
     ]
 
     # 1. Flechas principales y ramales de avisos (debajo de las cajas).
-    y_rep = REPARTO["y"] + REPARTO["h"] // 2
-    partes.append(_flecha_v(EJE, INICIO["y"] + INICIO["h"], GATE_Y0))
+    partes.append(_flecha_h(EJE, inicio_x, CAJA_X))
     for i in range(len(GATES_BASE) - 1):
-        y = GATE_Y0 + i * GATE_PASO
-        partes.append(_flecha_v(EJE, y + GATE_H, y + GATE_PASO))
-    partes.append(_flecha_v(EJE, g6_y + g6_h, D1["y"] - D1["hh"]))
+        x_fin = CAJA_X + i * CAJA_PASO + CAJA_W
+        x_sig = CAJA_X + (i + 1) * CAJA_PASO
+        partes.append(_flecha_h(EJE, x_fin, x_sig))
+    partes.append(_flecha_h(EJE, g6_fin, D1["cx"] - D1["hw"]))
+    partes.append(_flecha_h(EJE, D1["cx"] + D1["hw"], D2["cx"] - D2["hw"]))
+    partes.append(_flecha_h(EJE, D2["cx"] + D2["hw"], LIMPIA_OUT["x"]))
 
+    # Decisiones finales: bloqueo baja recto a rechazados; alerta baja en codo
+    # hasta su salida; limpia sigue de largo por el carril.
+    partes.append(_flecha_v(D1["cx"], D1["cy"] + D1["hh"], RECHAZO["y"]))
+    partes.append(
+        f'<path class="trazo" d="M {D2["cx"]} {D2["cy"] + D2["hh"]} V {CODO_Y} H {alerta_cx} V {ALERTA_OUT["y"] - 8}"/>'
+        f'<polygon class="trazo-punta" points="{alerta_cx},{ALERTA_OUT["y"]} '
+        f'{alerta_cx - 5},{ALERTA_OUT["y"] - 8} {alerta_cx + 5},{ALERTA_OUT["y"] - 8}"/>'
+    )
+
+    # Ramales de avisos: de cada puerta al reparto (el de G6 entra en codo).
+    reparto_tope = REPARTO["y"]
     for i in range(len(GATES_BASE)):
-        c = GATE_Y0 + i * GATE_PASO + GATE_CENTRO
-        partes.append(f'<line class="ramal" x1="{CAJA_X + CAJA_W}" y1="{c}" x2="{TRONCO_X}" y2="{c}"/>')
-    partes.append(f'<path class="ramal" d="M {TRONCO_X} {GATE_Y0 + 5 * GATE_PASO + GATE_CENTRO} L {TRONCO_X} {y_rep} L {REPARTO["x"] - 8} {y_rep}"/>')
-    partes.append(f'<polygon class="ramal-punta" points="{REPARTO["x"]},{y_rep} {REPARTO["x"] - 8},{y_rep - 5} {REPARTO["x"] - 8},{y_rep + 5}"/>')
-
-    # Abanico del reparto a las bandejas.
-    for clave in CLAVES_AGENTE:
-        cy = geom["bandejas"][clave]["cy"]
-        inicio_x, inicio_y = REPARTO["x"] + 18, REPARTO["y"] + REPARTO["h"]
-        fin_x = BANDEJAS_X - 9
+        cx = CAJA_X + i * CAJA_PASO + CAJA_W / 2
+        y0 = CAJA_Y + CAJA_H
+        tx = min(cx, REPARTO["x"] + REPARTO["w"] - 30)
+        if tx == cx:
+            partes.append(
+                f'<line class="ramal" x1="{cx}" y1="{y0}" x2="{cx}" y2="{reparto_tope - 8}"/>'
+            )
+        else:
+            codo = y0 + 30
+            partes.append(
+                f'<path class="ramal" d="M {cx} {y0} V {codo} H {tx} V {reparto_tope - 8}"/>'
+            )
         partes.append(
-            f'<path class="ramal" d="M {inicio_x} {inicio_y} C {inicio_x - 34} {inicio_y + 8}, '
-            f'{fin_x - 6} {cy - 14}, {fin_x} {cy}"/>'
+            f'<polygon class="ramal-punta" points="{tx},{reparto_tope} '
+            f'{tx - 5},{reparto_tope - 8} {tx + 5},{reparto_tope - 8}"/>'
         )
-        partes.append(f'<polygon class="ramal-punta" points="{BANDEJAS_X},{cy} {fin_x},{cy - 4.5} {fin_x},{cy + 4.5}"/>')
 
-    # Decisiones finales.
-    partes.append(_flecha_v(EJE, D1["y"] + D1["hh"], D2["y"] - D2["hh"]))
-    partes.append(_flecha_h(D1["y"], EJE + D1["hw"], RECHAZO["x"]))
-    partes.append(_flecha_h(D2["y"], EJE - D2["hw"], ALERTA_OUT["x"] + ALERTA_OUT["w"]))
-    partes.append(_flecha_v(EJE, D2["y"] + D2["hh"], LIMPIA_OUT["y"]))
+    # Abanico del reparto a las cuatro bandejas, en fila debajo.
+    reparto_base = REPARTO["y"] + REPARTO["h"]
+    for clave in CLAVES_AGENTE:
+        b = geom["bandejas"][clave]
+        cx = b["cx"]
+        partes.append(
+            f'<line class="ramal" x1="{cx}" y1="{reparto_base}" x2="{cx}" y2="{b["y"] - 8}"/>'
+        )
+        partes.append(
+            f'<polygon class="ramal-punta" points="{cx},{b["y"]} '
+            f'{cx - 5},{b["y"] - 8} {cx + 5},{b["y"] - 8}"/>'
+        )
 
-    # 2. Cajas del flujo principal.
+    # 2. Cajas del flujo principal, de izquierda a derecha.
     partes.append(_svg_inicio(datos))
     for gate in datos["gates"]:
         partes.append(_svg_puerta(gate))
@@ -666,29 +736,29 @@ def construir_svg(datos: dict) -> str:
     clean = datos["salidas"]["limpia"]["n"]
     alerta = datos["salidas"]["alerta"]["n"]
     decisiones = [
-        _svg_decision(D1["x"], D1["y"], D1["hw"], D1["hh"], "¿Algún bloqueo?", "d1-si", "d1-no", datos["salidas"]["bloqueo"]["n"], no_bloqueo, "bloqueo"),
-        _svg_decision(D2["x"], D2["y"], D2["hw"], D2["hh"], "¿Alguna alerta?", "d2-si", "d2-no", alerta, clean, "alerta"),
+        _svg_decision(D1["cx"], D1["cy"], D1["hw"], D1["hh"], "¿Algún bloqueo?", "d1-si", "d1-no", datos["salidas"]["bloqueo"]["n"], no_bloqueo, "bloqueo"),
+        _svg_decision(D2["cx"], D2["cy"], D2["hw"], D2["hh"], "¿Alguna alerta?", "d2-si", "d2-no", alerta, clean, "alerta"),
     ]
 
     # Etiquetas de los ramales de decisión.
-    x_si_bloqueo = (D1["x"] + D1["hw"] + RECHAZO["x"]) / 2
-    x_si_alerta = (D2["x"] + D2["hw"] + ALERTA_OUT["x"]) / 2
-    partes.append(f'<text class="etq-flujo" x="{x_si_bloqueo:.0f}" y="{D1["y"] - 10}" text-anchor="middle">Sí · bloqueo</text>')
-    partes.append(f'<text class="etq-flujo" x="{EJE + 12}" y="{(D1["y"] + D1["hh"] + D2["y"] - D2["hh"]) / 2 + 4}">No</text>')
-    partes.append(f'<text class="etq-flujo" x="{x_si_alerta:.0f}" y="{D2["y"] - 11}" text-anchor="middle">Sí</text>')
-    partes.append(f'<text class="etq-flujo" x="{EJE + 12}" y="{(D2["y"] + D2["hh"] + LIMPIA_OUT["y"]) / 2 + 4}">No</text>')
+    x_no_bloqueo = (D1["cx"] + D1["hw"] + D2["cx"] - D2["hw"]) / 2
+    y_no_alerta = (D2["cx"] + D2["hw"] + LIMPIA_OUT["x"]) / 2
+    partes.append(f'<text class="etq-flujo" x="{D1["cx"] + 10}" y="{(D1["cy"] + D1["hh"] + RECHAZO["y"]) / 2 + 4}">Sí · bloqueo</text>')
+    partes.append(f'<text class="etq-flujo" x="{x_no_bloqueo:.0f}" y="{EJE - 10}" text-anchor="middle">No</text>')
+    partes.append(f'<text class="etq-flujo" x="{D2["cx"] + 10}" y="{(D2["cy"] + D2["hh"] + CODO_Y) / 2 + 4}">Sí</text>')
+    partes.append(f'<text class="etq-flujo" x="{y_no_alerta:.0f}" y="{EJE - 10}" text-anchor="middle">No</text>')
 
-    # Salidas.
+    # Salidas, en el mismo orden de siempre para conservar los cortes de prueba.
     partes.append(
         _svg_salida(
             datos,
             "alerta",
             ALERTA_OUT,
             columnas=4,
-            x0=ALERTA_OUT["x"] + 16,
-            chips_y=ALERTA_OUT["y"] + 78,
+            x0=ALERTA_OUT["x"] + 48,
+            chips_y=ALERTA_OUT["y"] + 72,
             pie=["La alerta no detiene el proceso:", "el aviso ya salió al responsable."],
-            pie_y=ALERTA_OUT["y"] + 117,
+            pie_y=ALERTA_OUT["y"] + 105,
         )
     )
     partes.append(
@@ -696,10 +766,11 @@ def construir_svg(datos: dict) -> str:
             datos,
             "limpia",
             LIMPIA_OUT,
-            columnas=7,
-            x0=LIMPIA_OUT["x"] + 12,
+            columnas=4,
+            x0=LIMPIA_OUT["x"] + 34,
             chips_y=LIMPIA_OUT["y"] + 76,
-            pie=[],
+            pie=["Sin avisos: se contabiliza directo."],
+            pie_y=LIMPIA_OUT["y"] + 131,
         )
     )
     partes.append(
@@ -709,13 +780,13 @@ def construir_svg(datos: dict) -> str:
             RECHAZO,
             columnas=8,
             x0=RECHAZO["x"] + 22,
-            chips_y=RECHAZO["y"] + 74,
+            chips_y=RECHAZO["y"] + 76,
             pie=["D05 y M04: ajuste pendiente marcado en ámbar."],
-            pie_y=RECHAZO["y"] + 164,
+            pie_y=RECHAZO["y"] + 174,
         )
     )
 
-    # 3. Columna derecha: reparto, bandejas y veredicto.
+    # 3. Franja inferior: reparto, bandejas en fila y veredicto a lo ancho.
     partes.append(_svg_reparto(datos))
     for clave in CLAVES_AGENTE:
         partes.append(_svg_bandeja(clave, datos))

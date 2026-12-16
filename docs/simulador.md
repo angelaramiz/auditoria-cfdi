@@ -139,15 +139,17 @@ python panel_simulador.py
 python pruebas_panel.py
 ```
 
-- **Diagrama de flujo de cajas y nodos.** El inicio es el simulador; sigue una
-  columna con las 6 puertas del motor (`gates.py`) en orden; cada puerta tiene un
-  ramal de avisos que va al reparto y de ahí a la bandeja del responsable
-  (Proveedor, Tesorería, Fiscalista o Sistema). Al final, dos diamantes separan
-  las salidas: pasa limpia, pasa con alerta o cae en la bandeja de rechazados.
-- **La factura sigue aunque falle.** Cada ficha recorre las 6 puertas. Cuando
-  una puerta encuentra un hallazgo, el aviso se desvía a su bandeja y la ficha
-  continúa a la siguiente puerta, igual que en `gates.auditar()`. Los avisos
-  llevan el color del responsable y vuelan de la puerta a su bandeja.
+- **Diagrama de flujo horizontal de cajas y nodos.** Todo corre de izquierda a
+  derecha: el inicio (el simulador), las 6 puertas del motor (`gates.py`) en fila
+  y, al final, dos diamantes que separan las salidas: pasa limpia, pasa con
+  alerta o cae en la bandeja de rechazados. Debajo de las puertas está el reparto
+  de avisos y, en una fila, las cuatro bandejas de los responsables (Proveedor,
+  Tesorería, Fiscalista o Sistema). El veredicto cierra a lo ancho.
+- **La factura sigue aunque falle.** Cada ficha avanza por el carril horizontal
+  y recorre las 6 puertas. Cuando una puerta encuentra un hallazgo, el aviso baja
+  en curva hasta la bandeja de su responsable y la ficha continúa a la siguiente
+  puerta, igual que en `gates.auditar()`. Los avisos llevan el color del
+  responsable.
 - **Recorrido en vivo.** Cada ficha es una factura con su ID; cambia de color
   cuando ya trae una alerta (ámbar) o un bloqueo (rojo). Los contadores de cada
   puerta, los diamantes, las salidas, las bandejas, el feed y el detalle se
@@ -168,9 +170,11 @@ python pruebas_panel.py
   En pantallas angostas el diagrama se desliza de lado a lado y arranca por el
   inicio del flujo.
 - **Ancho completo.** El panel ocupa toda la pantalla de izquierda a derecha,
-  sin encajonarse en 1500 px. El relleno lateral crece un poco en monitores
-  anchos y la sala de seguimiento se ensancha con la pantalla (de 344 a 440 px),
-  así el diagrama y el detalle aprovechan el espacio sin desbordar de lado.
+  sin encajonarse en 1500 px. El diagrama horizontal va a lo ancho y el
+  seguimiento (detalle y clasificación en vivo) queda debajo en dos columnas, así
+  el flujo aprovecha el espacio sin desbordar de lado. El lienzo conserva un
+  ancho mínimo de 1340 px para que el texto siga siendo legible: en pantallas más
+  angostas el diagrama se desliza de lado a lado.
 
 El panel es una reproducción paso a paso de la corrida, no una conexión en vivo
 al motor en producción. Para conectarlo a una ejecución real haría falta un

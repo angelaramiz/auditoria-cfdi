@@ -114,13 +114,12 @@ body { margin: 0; }
 .panel .tick-hora { font-variant-numeric: tabular-nums; color: var(--tenue); font-size: 11.5px; }
 .panel .tick-txt b { font-weight: 750; }
 
-/* Rejilla principal */
-.panel .rejilla { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+/* Rejilla principal: el diagrama va a lo ancho y el seguimiento debajo, en dos columnas */
+.panel .rejilla { display: flex; flex-direction: column; gap: 12px; }
 .panel .mapa-col { min-width: 0; }
-.panel .sala { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
-@media (min-width: 1320px) {
-  .panel .rejilla { grid-template-columns: minmax(0, 1fr) clamp(344px, 21vw, 440px); align-items: start; }
-  .panel .sala { position: sticky; top: 10px; }
+.panel .sala { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: start; min-width: 0; }
+@media (max-width: 980px) {
+  .panel .sala { grid-template-columns: minmax(0, 1fr); }
 }
 
 /* Leyenda */
@@ -140,12 +139,12 @@ body { margin: 0; }
   border-radius: 16px; padding: 4px 3px 2px; overflow: hidden;
 }
 .panel .mapa-scroll { overflow-x: auto; overflow-y: hidden; -webkit-overflow-scrolling: touch; border-radius: 12px; }
-.panel .mapa-scroll svg { display: block; width: 100%; height: auto; min-width: 1020px; }
+.panel .mapa-scroll svg { display: block; width: 100%; height: auto; min-width: 1340px; }
 .panel .mapa-ayuda { margin: 6px 4px 0; font-size: 11px; color: var(--tenue); }
 .panel .mapa text { font-family: var(--font-sans, system-ui, -apple-system, "Segoe UI", sans-serif); }
 
 /* SVG: trazos y etiquetas */
-.mapa .trazo { stroke: #8a97ab; stroke-width: 2; fill: none; stroke-linecap: round; }
+.mapa .trazo { stroke: #8a97ab; stroke-width: 2; fill: none; stroke-linecap: round; stroke-linejoin: round; }
 .mapa .trazo-punta { fill: #8a97ab; }
 .mapa .ramal { stroke: #94a3b8; stroke-width: 1.6; fill: none; stroke-dasharray: 4 4; stroke-linecap: round; }
 .mapa .ramal-punta { fill: #94a3b8; }
@@ -155,18 +154,15 @@ body { margin: 0; }
 
 /* SVG: inicio */
 .mapa .inicio-caja { fill: var(--tinta); stroke: var(--tinta); stroke-width: 1; }
-.mapa .inicio-carril { fill: rgba(255, 255, 255, 0.08); }
-.mapa .inicio-divisor { stroke: var(--tarjeta); stroke-width: 1; stroke-dasharray: 3 3; opacity: 0.3; }
-.mapa .inicio-etq { font-size: 10.5px; font-weight: 760; letter-spacing: 0.11em; fill: var(--tarjeta); opacity: 0.78; }
-.mapa .inicio-tit { font-size: 16.5px; font-weight: 790; fill: var(--tarjeta); letter-spacing: -0.01em; }
-.mapa .inicio-sub { font-size: 11px; fill: var(--tarjeta); opacity: 0.74; }
+.mapa .inicio-carril { fill: rgba(255, 255, 255, 0.09); }
+.mapa .inicio-etq { font-size: 8.6px; font-weight: 760; letter-spacing: 0.09em; fill: var(--tarjeta); opacity: 0.78; }
+.mapa .inicio-tit { font-size: 14px; font-weight: 790; fill: var(--tarjeta); letter-spacing: -0.01em; }
+.mapa .inicio-sub { font-size: 9.8px; fill: var(--tarjeta); opacity: 0.78; pointer-events: none; }
 
 /* SVG: puertas */
 .mapa .gate { cursor: pointer; outline: none; }
 .mapa .gate-caja { fill: var(--tarjeta); stroke: var(--borde); stroke-width: 1.2; }
-.mapa .gate-carril { fill: rgba(125, 135, 155, 0.09); }
-.mapa .gate-divisor { stroke: var(--borde); stroke-width: 1; stroke-dasharray: 3 3; }
-.mapa .gate:hover .gate-divisor { stroke: #8a97ab; }
+.mapa .gate-carril { fill: rgba(125, 135, 155, 0.10); }
 .mapa .gate:hover .gate-caja { stroke: #8a97ab; }
 .mapa .gate:focus-visible .gate-caja { stroke: var(--tinta); stroke-width: 2; }
 .mapa .gate.golpe .gate-caja { animation: golpe 0.45s ease-out; }
@@ -175,11 +171,11 @@ body { margin: 0; }
   100% { stroke: var(--borde); stroke-width: 1.2; }
 }
 .mapa .gate-badge { fill: var(--tinta); }
-.mapa .gate-badge-t { font-size: 13px; font-weight: 800; fill: var(--tarjeta); letter-spacing: 0.02em; }
-.mapa .gate-tit { font-size: 17px; font-weight: 780; fill: var(--tinta); letter-spacing: -0.01em; pointer-events: none; }
-.mapa .gate-sub { font-size: 11.5px; font-weight: 500; fill: var(--tenue); pointer-events: none; }
-.mapa .gate-cuenta { font-size: 11.5px; font-weight: 600; fill: var(--tenue); pointer-events: none; }
-.mapa .gate-cuenta tspan { font-weight: 780; fill: var(--tinta); }
+.mapa .gate-badge-t { font-size: 11px; font-weight: 800; fill: var(--tarjeta); letter-spacing: 0.02em; }
+.mapa .gate-tit { font-size: 16.5px; font-weight: 780; fill: var(--tinta); letter-spacing: -0.01em; pointer-events: none; }
+.mapa .gate-sub { font-size: 11.2px; font-weight: 500; fill: var(--tenue); pointer-events: none; }
+.mapa .gate-num { font-size: 17px; font-weight: 800; fill: var(--tinta); font-variant-numeric: tabular-nums; pointer-events: none; }
+.mapa .gate-etq { font-size: 9.2px; font-weight: 650; fill: var(--tenue); pointer-events: none; }
 
 /* SVG: reparto */
 .mapa .reparto-caja { fill: var(--tarjeta); stroke: var(--borde); stroke-width: 1.2; stroke-dasharray: 5 4; }
@@ -187,7 +183,7 @@ body { margin: 0; }
 .mapa .reparto-tit { font-size: 14.5px; font-weight: 780; fill: var(--tinta); letter-spacing: -0.01em; }
 .mapa .reparto-sub { font-size: 10.5px; fill: var(--tenue); }
 .mapa .reparto-pie { font-size: 10.5px; font-weight: 650; fill: var(--tenue); }
-.mapa .reparto-pie tspan { font-weight: 800; fill: var(--tinta); }
+.mapa .reparto-pie tspan { font-size: 15px; font-weight: 820; fill: var(--tinta); }
 
 /* SVG: bandejas de responsables */
 .mapa .bandeja { cursor: pointer; outline: none; }
@@ -195,23 +191,24 @@ body { margin: 0; }
 .mapa .bandeja:hover .bandeja-caja { stroke: #8a97ab; }
 .mapa .bandeja:focus-visible .bandeja-caja { stroke: var(--tinta); stroke-width: 2; }
 .mapa .bandeja.recibe .bandeja-caja { animation: golpe 0.5s ease-out; }
-.mapa .bandeja-nombre { font-size: 13.5px; font-weight: 780; fill: var(--tinta); }
+.mapa .bandeja-nombre { font-size: 13px; font-weight: 780; fill: var(--tinta); }
 .mapa .bandeja-cuenta { font-size: 22px; font-weight: 800; fill: var(--tinta); font-variant-numeric: tabular-nums; }
-.mapa .bandeja-total { font-size: 9.5px; font-weight: 600; fill: var(--tenue); }
-.mapa .bandeja-sub { font-size: 10.5px; fill: var(--tenue); }
+.mapa .bandeja-total { font-size: 9.3px; font-weight: 600; fill: var(--tenue); }
+.mapa .bandeja-sub { font-size: 9.8px; fill: var(--tenue); pointer-events: none; }
 .mapa .bandeja-badge { fill: rgba(22, 160, 107, 0.15); }
-.mapa .bandeja-badge-t { font-size: 10px; font-weight: 740; fill: var(--tinta); }
-.mapa .bandeja-pend { font-size: 9.5px; font-weight: 650; fill: var(--tenue); }
+.mapa .bandeja-badge-t { font-size: 9.8px; font-weight: 740; fill: var(--tinta); }
+.mapa .bandeja-pend { font-size: 9px; font-weight: 650; fill: var(--tenue); }
 .mapa .bandeja-barra { fill: rgba(125, 135, 155, 0.2); }
 .mapa .bandeja-avance { transition: width 0.25s linear; }
 
 /* SVG: veredicto */
 .mapa .veredicto-caja { fill: rgba(125, 135, 155, 0.08); stroke: var(--borde); stroke-width: 1.2; }
-.mapa .veredicto-etq { font-size: 10px; font-weight: 760; letter-spacing: 0.11em; fill: var(--tenue); }
+.mapa .veredicto-etq { font-size: 9.5px; font-weight: 760; letter-spacing: 0.11em; fill: var(--tenue); }
 .mapa .veredicto-big { font-size: 25px; font-weight: 820; fill: var(--tinta); letter-spacing: -0.02em; }
-.mapa .veredicto-mid { font-size: 12.5px; font-weight: 720; fill: var(--tinta); }
+.mapa .veredicto-mid { font-size: 12px; font-weight: 720; fill: var(--tinta); }
 .mapa .veredicto-linea { font-size: 11px; font-weight: 550; fill: var(--tenue); }
 .mapa .veredicto-nota { font-size: 10px; fill: var(--tenue); opacity: 0.9; }
+.mapa .veredicto-sep { stroke: var(--borde); stroke-width: 1; }
 
 /* SVG: decisiones y salidas */
 .mapa .diamante { fill: var(--tarjeta); stroke: var(--borde); stroke-width: 1.4; }
@@ -366,7 +363,7 @@ body { margin: 0; }
 .panel .det-bloque b { color: var(--tinta); }
 
 /* Feed */
-.panel .feed-lista { display: flex; flex-direction: column; max-height: 280px; overflow-y: auto; padding-right: 2px; }
+.panel .feed-lista { display: flex; flex-direction: column; max-height: 560px; overflow-y: auto; padding-right: 2px; }
 .panel .feed-item {
   appearance: none; display: grid; grid-template-columns: 40px minmax(0, 1fr); gap: 1px 6px;
   width: 100%; text-align: left; padding: 6px 4px; border: 0; border-bottom: 1px solid var(--borde);

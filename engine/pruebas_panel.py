@@ -248,6 +248,34 @@ def test_svg() -> None:
         revisar(svg.index(f'id="gate-{gid}-rec"') < svg.index(f'id="gate-{gid}-hall"') < svg.index(f'id="gate-{gid}-av"'), f"{gid}: contadores en orden")
 
 
+def test_diagrama_horizontal() -> None:
+    print("Diagrama horizontal")
+    geom = DATOS["geom"]
+    puertas = [geom["puertas"][g] for g in IDS_GATES]
+    revisar(all(a["x"] + a["ancho"] < b["x"] for a, b in zip(puertas, puertas[1:])), "las 6 puertas están en fila de izquierda a derecha")
+    revisar(len({p["y"] for p in puertas}) == 1, "las 6 puertas comparten la misma altura")
+    revisar(geom["d1_x"] > puertas[-1]["x"] + puertas[-1]["ancho"], "la decisión de bloqueo va a la derecha de la última puerta")
+    revisar(geom["d2_x"] > geom["d1_x"], "la decisión de alerta va a la derecha de la de bloqueo")
+    bandejas = [geom["bandejas"][k] for k in ("prov", "teso", "fisc", "sist")]
+    revisar(len({b["y"] for b in bandejas}) == 1, "las 4 bandejas están en una sola fila")
+    revisar(all(a["x"] + a["w"] < b["x"] for a, b in zip(bandejas, bandejas[1:])), "las bandejas van de izquierda a derecha sin traslaparse")
+    revisar(geom["reparto"]["y"] > puertas[0]["y"] + puertas[0]["alto"], "el reparto va debajo de las puertas")
+    revisar(all(b["y"] > geom["reparto"]["y"] + geom["reparto"]["h"] for b in bandejas), "las bandejas van debajo del reparto")
+    revisar(geom["rutas"]["limpia"][0][1] == geom["rutas"]["limpia"][-1][1] == geom["eje"], "la ruta limpia es horizontal de principio a fin")
+    revisar(
+        geom["rutas"]["bloqueo"][1][0] > geom["rutas"]["bloqueo"][0][0]
+        and geom["rutas"]["bloqueo"][-1][1] > geom["rutas"]["bloqueo"][0][1],
+        "la ruta de bloqueo avanza a la derecha y baja a rechazados",
+    )
+    revisar(geom["rutas"]["alerta"][-1][1] > geom["rutas"]["alerta"][0][1], "la ruta de alerta baja a su salida")
+    revisar(
+        all(" ".join(g["titulo_lineas"]) == g["nombre"] and " ".join(g["sub_lineas"]) == g["sub"] for g in DATOS["gates"]),
+        "los textos de cada puerta se parten sin perder palabras",
+    )
+    svg = construir_svg(DATOS)
+    revisar('id="capa-fichas"' in svg and "translate" not in svg.split('id="capa-fichas"')[1].split("</svg>")[0], "las fichas móviles arrancan vacías y las coloca el JS")
+
+
 def test_html() -> None:
     print("HTML generado")
     revisar(len(HTML) > 50_000, f"el HTML es autocontenido ({len(HTML)} caracteres)")
@@ -286,7 +314,9 @@ def test_html() -> None:
     revisar("width: 100%" in HTML and "max-width: none" in HTML, "el panel ocupa todo el ancho de la pantalla")
     revisar("max-width: 1500px" not in HTML, "el panel ya no se encajona en 1500 px")
     revisar("box-sizing: border-box" in HTML, "el relleno del panel no desborda la pantalla")
-    revisar("clamp(344px, 21vw, 440px)" in HTML, "la sala de seguimiento acompaña el ancho en pantallas grandes")
+    revisar("grid-template-columns: repeat(2, minmax(0, 1fr))" in HTML, "detalle y feed van debajo del diagrama en dos columnas")
+    revisar("min-width: 1340px" in HTML, "el diagrama horizontal conserva su legibilidad mínima")
+    revisar("El flujo corre de izquierda a derecha" in HTML, "la ayuda explica que el flujo es horizontal")
 
 
 def test_salida() -> None:
@@ -307,6 +337,7 @@ def main_pruebas() -> int:
     test_flujo_por_puertas()
     test_avisos_por_gate()
     test_svg()
+    test_diagrama_horizontal()
     test_html()
     test_salida()
 
