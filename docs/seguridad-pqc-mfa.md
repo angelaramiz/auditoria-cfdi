@@ -89,7 +89,10 @@ un **token de autorización temporal**, parecido a la confirmación de un banco:
 
 ## Estado real
 
-Nada de esto está implementado todavía en el repositorio. Hoy existen el
-aislamiento por empresa en PostgreSQL, el modo local del lector y los secretos
-fuera de git. Este documento fija el diseño para que la API real nazca con
-estos controles y no como parche posterior.
+La autorización temporal con MFA (TOTP) y la bitácora ya funcionan en la API
+(`engine/api.py`, ver [api-identidad.md](api-identidad.md)); las sesiones usan
+tokens opacos y las contraseñas scrypt. La criptografía post-cuántica, la bóveda
+con cifrado del secreto TOTP y el segundo factor con passkeys siguen pendientes.
+Antes existían el aislamiento por empresa en PostgreSQL, el modo local del lector
+y los secretos fuera de git. Este documento fija el diseño para que la API real
+nazca con estos controles y no como parche posterior.

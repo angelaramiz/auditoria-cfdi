@@ -2,3 +2,8 @@ psycopg[binary]>=3.2
 # Solo para validar contra los XSD oficiales del SAT. Sin lxml el parser sigue
 # funcionando, pero la validación de esquema queda como "no disponible".
 lxml>=5
+# Fase 1: API de identidad, MFA y autorizaciones temporales.
+fastapi>=0.110
+uvicorn[standard]>=0.30
+# Solo para las pruebas de la API (cliente HTTP de FastAPI).
+httpx>=0.27

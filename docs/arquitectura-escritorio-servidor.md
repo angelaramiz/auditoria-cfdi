@@ -102,6 +102,7 @@ archivos, y prueba de restauración antes de venderlo como respaldo.
 | PostgreSQL con tablas y RLS por empresa | Hecho |
 | `Containerfile` y `compose.yaml` con base y contenedor del motor | Hecho, sirve de base |
 | `engine/servidor.py` | Demostración con datos en memoria y sin login; se reemplaza |
+| `engine/api.py` | API FastAPI real: identidad, MFA, autorizaciones y bitácora hechas; faltan facturas, trabajos y canales |
 | API real sobre PostgreSQL con auth, empresas y permisos | Por hacer |
 | Cola de trabajos y almacenamiento de archivos | Por hacer |
 | App de escritorio | Por hacer |
