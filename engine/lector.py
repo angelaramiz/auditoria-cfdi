@@ -32,6 +32,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from decimal import Decimal
+from urllib.parse import urlsplit
 
 import documentos
 from dominio import Hallazgo, d
@@ -39,10 +40,28 @@ from parser_cfdi import ResultadoCFDI, parsear
 
 BASE = "https://opencode.ai/inference/go/openai/v1"
 VAR_LLAVE = "OPENCODE_API_KEY"
+VAR_BASE = "OPENCODE_BASE_URL"
+VAR_MODELO_PDF = "OPENCODE_MODELO_PDF"
+VAR_MODELO_IMAGEN = "OPENCODE_MODELO_IMAGEN"
 MODELO_PDF = "gpt-6-luna"
 MODELO_IMAGEN = "hy4-flash"
+HOSTS_LOCALES = {"localhost", "127.0.0.1", "::1"}
 TIEMPO_LIMITE = 90
 MAXIMO_BYTES = 20 * 1024 * 1024
+
+
+def _host(base: str) -> str:
+    return (urlsplit(base).hostname or "").lower()
+
+
+def es_destino_local(base: str) -> bool:
+    """True si el endpoint apunta a la misma máquina: nada sale a la red."""
+    return _host(base) in HOSTS_LOCALES
+
+
+def destino_por_omision() -> str:
+    """Endpoint efectivo según el entorno. Útil para avisos antes de leer."""
+    return (os.environ.get(VAR_BASE) or BASE).strip()
 
 # USD por millón de tokens: (entrada, salida). Del catálogo, no de la factura.
 PRECIOS = {
@@ -85,6 +104,7 @@ class Lectura:
     salida_tokens: int = 0
     latencia_ms: int = 0
     crudo: str = ""
+    destino: str = ""
 
     @property
     def costo(self) -> Decimal:
@@ -94,7 +114,8 @@ class Lectura:
 
     @property
     def resumen(self) -> str:
-        return f"{self.modelo}, {self.entrada_tokens} de entrada y {self.salida_tokens} de salida, ${self.costo}"
+        lugar = f"{self.modelo} en {self.destino}" if self.destino else self.modelo
+        return f"{lugar}, {self.entrada_tokens} de entrada y {self.salida_tokens} de salida, ${self.costo}"
 
 
 # --- transporte -----------------------------------------------------------
@@ -122,21 +143,41 @@ class LectorOpenCode:
         self,
         llave: str | None = None,
         *,
-        base: str = BASE,
-        modelo_pdf: str = MODELO_PDF,
-        modelo_imagen: str = MODELO_IMAGEN,
+        base: str | None = None,
+        modelo_pdf: str | None = None,
+        modelo_imagen: str | None = None,
         transporte=None,
     ):
         self.llave = llave if llave is not None else os.environ.get(VAR_LLAVE, "")
-        self.base = base.rstrip("/")
-        self.modelo_pdf = modelo_pdf
-        self.modelo_imagen = modelo_imagen
+        self.base = (base or os.environ.get(VAR_BASE) or BASE).strip().rstrip("/")
+        self.modelo_pdf = modelo_pdf or os.environ.get(VAR_MODELO_PDF) or MODELO_PDF
+        self.modelo_imagen = modelo_imagen or os.environ.get(VAR_MODELO_IMAGEN) or MODELO_IMAGEN
         self.transporte = transporte or _http
         self._formato_pdf: int | None = None
 
     @property
+    def es_local(self) -> bool:
+        """El endpoint vive en este mismo equipo: el documento no sale a red."""
+        return es_destino_local(self.base)
+
+    @property
+    def destino(self) -> str:
+        return _host(self.base) or self.base
+
+    @property
     def disponible(self) -> bool:
-        return bool(self.llave.strip())
+        # Un servidor local (Ollama, vLLM, etc.) no siempre pide llave.
+        return self.es_local or bool(self.llave.strip())
+
+    def _validar_base(self) -> None:
+        partes = urlsplit(self.base)
+        if partes.scheme not in ("http", "https") or not partes.hostname:
+            raise ErrorLector("DESTINO_INVALIDO", f"Endpoint de IA inválido: {self.base!r}")
+        if partes.scheme != "https" and not self.es_local:
+            raise ErrorLector(
+                "DESTINO_INSEGURO",
+                "Solo se permite http en localhost. Un destino externo debe usar https.",
+            )
 
     # -- piezas de contenido --
     def _partes_pdf(self, nombre: str, contenido: bytes) -> list[dict]:
@@ -153,6 +194,7 @@ class LectorOpenCode:
 
     # -- llamada --
     def _llamar(self, modelo: str, partes: list[dict]) -> tuple[dict, int, int, str]:
+        self._validar_base()
         if not self.disponible:
             raise ErrorLector(
                 "SIN_LLAVE",
@@ -172,10 +214,9 @@ class LectorOpenCode:
                 ],
             }
         ).encode("utf-8")
-        cabeceras = {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {self.llave.strip()}",
-        }
+        cabeceras = {"Content-Type": "application/json"}
+        if self.llave.strip():
+            cabeceras["Authorization"] = f"Bearer {self.llave.strip()}"
         estado, datos = self.transporte(f"{self.base}/chat/completions", cabeceras, cuerpo)
 
         if estado == 401:
@@ -218,6 +259,7 @@ class LectorOpenCode:
                 salida_tokens=salida,
                 latencia_ms=int((time.monotonic() - inicio) * 1000),
                 crudo=crudo[:4000],
+                destino=self.destino,
             )
         raise ErrorLector(
             "FORMATO_RECHAZADO",

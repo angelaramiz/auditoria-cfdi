@@ -271,6 +271,25 @@ def main(argv: list[str]) -> int:
         print(f"SETUP INVALIDO: {exc}")
         return 2
 
+    if "--ia" in argv:
+        from lector import destino_por_omision, es_destino_local
+
+        destino = destino_por_omision()
+        if es_destino_local(destino):
+            print(
+                f"IA LOCAL  los escaneos y fotos se leen en {destino}; no salen de este equipo.",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"AVISO IA EXTERNA  los escaneos y fotos se envían a {destino}.",
+                file=sys.stderr,
+            )
+            print(
+                "  Para confidencialidad estricta, configure OPENCODE_BASE_URL a un modelo local.",
+                file=sys.stderr,
+            )
+
     lote = cargar(
         ruta,
         tenant_rfc=tenant,

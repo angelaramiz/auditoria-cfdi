@@ -99,8 +99,24 @@ python engine/cfdi.py lote/ --tenant RFC
 python engine/cfdi.py lote/ --ia --tenant RFC
 ```
 
-El endpoint es `https://opencode.ai/inference/go/openai/v1`, compatible con la
-API de chat de OpenAI. El módulo usa sólo la biblioteca estándar.
+El endpoint por omisión es `https://opencode.ai/inference/go/openai/v1`,
+compatible con la API de chat de OpenAI. Se puede cambiar sin tocar código:
+
+| Variable | Para qué |
+|---|---|
+| `OPENCODE_API_KEY` | Llave del proveedor. No hace falta si el endpoint es local |
+| `OPENCODE_BASE_URL` | Endpoint compatible con OpenAI (p. ej. `http://127.0.0.1:11434/v1`) |
+| `OPENCODE_MODELO_PDF` | Modelo para PDF escaneado |
+| `OPENCODE_MODELO_IMAGEN` | Modelo para imágenes |
+
+- **Destino local** (`localhost`, `127.0.0.1`, `::1`): no requiere llave, no
+  manda cabecera de autorización y el documento no sale del equipo.
+- **Destino externo**: debe ser `https`; en `http` el lector responde
+  `IA_DESTINO_INSEGURO` sin enviar nada.
+- Antes de correr con `--ia`, la consola avisa si el destino es local o externo.
+- Detalle de manejo de datos en [confidencialidad.md](confidencialidad.md).
+
+El módulo usa sólo la biblioteca estándar.
 
 ## Límites, dichos sin adornos
 

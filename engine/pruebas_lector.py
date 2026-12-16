@@ -200,6 +200,61 @@ def test_sin_llave() -> None:
     revisar(resultados[0].factura is None, "no inventó una factura")
 
 
+def test_destino_local_sin_llave() -> None:
+    print("Endpoint local: lee sin llave y no manda Authorization")
+    transporte = TransporteFalso(respuesta(campos_completos()))
+    motor = L.LectorOpenCode(
+        llave="",
+        base="http://127.0.0.1:11434/v1",
+        modelo_imagen="modelo-local",
+        transporte=transporte,
+    )
+    revisar(motor.es_local, "reconoce el destino como local")
+    revisar(motor.disponible, "está disponible sin llave")
+    resultados = L.leer("foto.png", imagen(), "imagen", TENANT, lector=motor)
+    revisar(resultados[0].factura is not None, "leyA3 la imagen con el modelo local")
+    revisar(len(transporte.llamadas) == 1, "hizo una sola llamada")
+    llamada = transporte.llamadas[0]
+    revisar(llamada["url"] == "http://127.0.0.1:11434/v1/chat/completions", "usa el endpoint configurado")
+    revisar(llamada["cuerpo"]["model"] == "modelo-local", "usa el modelo configurado")
+    revisar("Authorization" not in llamada["cabeceras"], "no inventa cabecera de autorizaciA3n")
+    rastro = [h for h in resultados[0].hallazgos if h.codigo == "DOC_LEIDO_POR_MODELO"][0]
+    revisar("127.0.0.1" in rastro.encontrado, "el rastro dice a quA� destino se enviA3")
+
+
+def test_destino_externo_exige_https() -> None:
+    print("Endpoint externo por http: rechazo antes de mandar nada")
+    transporte = TransporteProhibido()
+    motor = L.LectorOpenCode(llave="llave-de-prueba", base="http://api.ejemplo.mx/v1", transporte=transporte)
+    resultados = L.leer("foto.png", imagen(), "imagen", TENANT, lector=motor)
+    revisar("IA_DESTINO_INSEGURO" in codigos(resultados[0]), "el cA3digo es IA_DESTINO_INSEGURO")
+    revisar(resultados[0].factura is None, "no inventA3 una factura")
+
+
+def test_entorno_configura_endpoint_y_modelos() -> None:
+    print("Variables de entorno: endpoint y modelos configurables")
+    claves = (L.VAR_BASE, L.VAR_MODELO_PDF, L.VAR_MODELO_IMAGEN, L.VAR_LLAVE)
+    previas = {clave: os.environ.get(clave) for clave in claves}
+    try:
+        os.environ[L.VAR_BASE] = "http://localhost:8000/v1"
+        os.environ[L.VAR_MODELO_PDF] = "mi-modelo-pdf"
+        os.environ[L.VAR_MODELO_IMAGEN] = "mi-modelo-img"
+        os.environ.pop(L.VAR_LLAVE, None)
+        motor = L.LectorOpenCode(transporte=TransporteProhibido())
+        revisar(motor.base == "http://localhost:8000/v1", "toma el endpoint del entorno")
+        revisar(
+            motor.modelo_pdf == "mi-modelo-pdf" and motor.modelo_imagen == "mi-modelo-img",
+            "toma los modelos del entorno",
+        )
+        revisar(motor.es_local and motor.disponible, "localhost queda como local y disponible sin llave")
+    finally:
+        for clave, valor in previas.items():
+            if valor is None:
+                os.environ.pop(clave, None)
+            else:
+                os.environ[clave] = valor
+
+
 def test_json_con_cercas() -> None:
     print("Respuesta con ```json alrededor")
     contenido = "```json\n" + json.dumps(campos_completos()) + "\n```"
@@ -274,6 +329,9 @@ def main() -> int:
     test_reintento_de_formato()
     test_costo()
     test_lote_con_ia_apagada()
+    test_destino_local_sin_llave()
+    test_destino_externo_exige_https()
+    test_entorno_configura_endpoint_y_modelos()
 
     print()
     if fallos:
