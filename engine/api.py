@@ -14,6 +14,7 @@ Variables de entorno:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from contextlib import contextmanager
@@ -33,6 +34,7 @@ except ImportError as error:  # pragma: no cover
 
 import webauthn as W
 from boveda import cifrar_secreto, descifrar_secreto, es_sobre
+from cripto import firmar_hibrido, generar_llave_firma, verificar_firma_hibrida
 from seguridad import (
     ACCIONES_SENSIBLES,
     MAX_INTENTOS_LOGIN,
@@ -55,7 +57,7 @@ from seguridad import (
 )
 
 DSN_POR_OMISION = "postgresql://auditoria:auditoria@127.0.0.1:5433/auditoria"
-VERSION = "0.4.0"
+VERSION = "0.6.0"
 
 
 def _max_intentos() -> int:
@@ -115,10 +117,48 @@ def conexion(tenant_id: str | UUID | None = None) -> Iterator[dict]:
         yield con
 
 
+def _hash_bitacora(hash_previo: str, tenant_id, usuario_id, evento: str, detalle: dict) -> str:
+    payload = json.dumps(
+        {
+            "tenant": str(tenant_id),
+            "usuario": str(usuario_id) if usuario_id else None,
+            "evento": evento,
+            "detalle": detalle or {},
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256((hash_previo + "|" + payload).encode("utf-8")).hexdigest()
+
+
 def _bitacora(con, tenant_id, usuario_id, evento: str, detalle: dict | None = None) -> None:
+    """Registra un evento encadenado por hash y firmado en híbrido Ed25519+ML-DSA-65."""
+    datos = detalle or {}
+    con.execute("SELECT pg_advisory_xact_lock(hashtext(%s)::bigint)", (f"bitacora:{tenant_id}",))
+    fila = con.execute(
+        "SELECT hash FROM bitacora WHERE tenant_id = %s ORDER BY id DESC LIMIT 1", (str(tenant_id),)
+    ).fetchone()
+    hash_previo = (fila["hash"] if fila and fila["hash"] else "0" * 64)
+    hash_actual = _hash_bitacora(hash_previo, tenant_id, usuario_id, evento, datos)
+    try:
+        firma = json.dumps(firmar_hibrido(hash_actual.encode("utf-8")), ensure_ascii=False, separators=(",", ":"))
+    except Exception:  # noqa: BLE001
+        firma = None
     con.execute(
-        "INSERT INTO bitacora (tenant_id, usuario_id, evento, detalle) VALUES (%s, %s, %s, %s::jsonb)",
-        (str(tenant_id), str(usuario_id) if usuario_id else None, evento, json.dumps(detalle or {}, ensure_ascii=False)),
+        """
+        INSERT INTO bitacora (tenant_id, usuario_id, evento, detalle, hash_previo, hash, firma)
+        VALUES (%s, %s, %s, %s::jsonb, %s, %s, %s)
+        """,
+        (
+            str(tenant_id),
+            str(usuario_id) if usuario_id else None,
+            evento,
+            json.dumps(datos, ensure_ascii=False),
+            hash_previo,
+            hash_actual,
+            firma,
+        ),
     )
 
 
@@ -914,7 +954,7 @@ def ver_bitacora(sesion: dict = Depends(sesion_actual), limite: int = 100) -> di
     with conexion(sesion["tenant_id"]) as con:
         filas = con.execute(
             """
-            SELECT b.id, b.evento, b.detalle, b.creado_en, b.usuario_id, u.email
+            SELECT b.id, b.evento, b.detalle, b.creado_en, b.usuario_id, b.hash, u.email
             FROM bitacora b LEFT JOIN usuarios u ON u.id = b.usuario_id
             ORDER BY b.id DESC LIMIT %s
             """,
@@ -927,10 +967,47 @@ def ver_bitacora(sesion: dict = Depends(sesion_actual), limite: int = 100) -> di
                 "evento": fila["evento"],
                 "detalle": fila["detalle"],
                 "usuario": fila["email"],
+                "hash": fila["hash"],
                 "creado_en": fila["creado_en"].isoformat(),
             }
             for fila in filas
         ]
+    }
+
+
+@aplicacion.get("/api/v1/bitacora/verificar")
+def verificar_bitacora(sesion: dict = Depends(sesion_actual)) -> dict:
+    """Verifica la cadena de hashes y la firma híbrida de cada evento."""
+    if sesion["rol"] not in ("administrador", "auditor"):
+        raise HTTPException(status_code=403, detail="Solo administradores y auditores pueden verificar la bitácora.")
+    with conexion(sesion["tenant_id"]) as con:
+        filas = con.execute(
+            "SELECT id, usuario_id, evento, detalle, hash_previo, hash, firma FROM bitacora WHERE hash IS NOT NULL ORDER BY id"
+        ).fetchall()
+    privada_ed, privada_ml = generar_llave_firma()
+    publica_ed, publica_ml = privada_ed.public_key(), privada_ml.public_key()
+    previo = "0" * 64
+    errores: list[str] = []
+    verificadas = 0
+    for fila in filas:
+        if fila["hash_previo"] != previo:
+            errores.append(f"id {fila['id']}: el hash previo no encadena")
+        esperado = _hash_bitacora(fila["hash_previo"], sesion["tenant_id"], fila["usuario_id"], fila["evento"], fila["detalle"])
+        if esperado != fila["hash"]:
+            errores.append(f"id {fila['id']}: el hash no coincide con el contenido")
+        try:
+            firma = json.loads(fila["firma"] or "")
+        except (TypeError, ValueError):
+            firma = None
+        if not isinstance(firma, dict) or not verificar_firma_hibrida(fila["hash"].encode("utf-8"), firma, publica_ed, publica_ml):
+            errores.append(f"id {fila['id']}: firma híbrida inválida")
+        previo = fila["hash"]
+        verificadas += 1
+    return {
+        "valida": not errores,
+        "verificadas": verificadas,
+        "ultima_hash": previo if verificadas else None,
+        "errores": errores[:20],
     }
 
 
@@ -952,6 +1029,8 @@ def listar_acciones(sesion: dict = Depends(sesion_actual)) -> dict:
 # --- Fase 2: facturas, hallazgos, excepciones, carga y trabajos ------------
 from api_negocio import crear_router as _crear_router_negocio  # noqa: E402
 from api_canales import crear_router as _crear_router_canales  # noqa: E402
+from api_boveda import crear_router as _crear_router_boveda  # noqa: E402
 
 aplicacion.include_router(_crear_router_negocio(conexion, _bitacora, sesion_actual))
 aplicacion.include_router(_crear_router_canales(conexion, _bitacora, sesion_actual))
+aplicacion.include_router(_crear_router_boveda(conexion, _bitacora, sesion_actual, _consumir_token))

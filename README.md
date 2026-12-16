@@ -29,6 +29,7 @@ Prototipo funcional del núcleo. Corre y pasa sus pruebas, todavía con datos de
 | Respaldos cifrados y restauración (M3) | Hecho y probado en local: `scripts/respaldo.py` y `scripts/restaurar.py` con sobre híbrido post-cuántico |
 | Render / VPS | Blueprint y guías listos; falta desplegar en esas cuentas |
 | Canales API y webhook firmado (M4) | Hecho primera rebanada: claves por empresa, firma HMAC, deduplicación, cuarentena y configuración cifrada; faltan correo/IMAP y mapeo de Excel |
+| Bóveda y bitácora firmada (M5) | Hecho primera rebanada: FIEL/CIEC/PAC cifradas con sobre híbrido y autorización de cuatro ojos; bitácora encadenada y firmada Ed25519+ML-DSA-65; faltan KMS externo y TLS híbrido verificado |
 | Conector SAT / PAC | Pendiente (M6) |
 | Bóveda de secretos FIEL/CIEC | Pendiente (M5); bóveda híbrida base y secreto TOTP ya cifrados |
 | Aprobación y envío de requerimientos | Pendiente |

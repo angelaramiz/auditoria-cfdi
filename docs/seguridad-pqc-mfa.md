@@ -94,11 +94,19 @@ por intentos fallidos, la recuperación de contraseña y la bitácora ya funcion
 en la API (`engine/api.py`, ver [api-identidad.md](api-identidad.md)). Las
 sesiones usan tokens opacos y las contraseñas scrypt.
 
-La criptografía híbrida post-cuántica está implementada en `engine/cripto.py`:
-X25519 + ML-KEM-768 con AES-256-GCM para la bóveda que cifra el secreto TOTP en
-reposo, y Ed25519 + ML-DSA-65 para firmas (probada en `pruebas_cripto.py`). Los
-sobres llevan algoritmo y `kid` para rotar llaves. Falta llevar esa firma a la
-cadena completa de la bitácora, la bóveda de FIEL/CIEC, TLS híbrido en el proxy
-y la integración de passkeys en la interfaz de escritorio; eso corresponde a M5
-y a la app de la Fase 2. Antes existían el aislamiento por empresa en
-PostgreSQL, el modo local del lector y los secretos fuera de git.
+Avance de M5 ya implementado y probado (`engine/pruebas_boveda.py`):
+
+- **Bóveda de secretos** (`/api/v1/boveda/secretos`): e.firma, CIEC y llaves
+  del PAC se guardan cifradas con el sobre híbrido X25519+ML-KEM-768 /
+  AES-256-GCM. La API solo devuelve metadatos y huella SHA-256; guardar o
+  borrar exige token temporal `X-Autorizacion` atado a `boveda:<tipo>` y regla
+  de cuatro ojos.
+- **Bitácora encadenada y firmada**: cada evento nuevo guarda `hash_previo`,
+  `hash` y firma híbrida Ed25519+ML-DSA-65; `GET /api/v1/bitacora/verificar`
+  recalcula la cadena y detecta alteraciones.
+- Configuración de canales cifrada con la misma bóveda (M4).
+
+Falta de M5: TLS híbrido verificado en el proxy real, rotación de llaves con
+re-cifrado masivo, llave maestra en KMS/HSM externo al servidor y firma de los
+instaladores de escritorio. La bóveda usa la llave de `AUDITORIA_BOVEDA_LLAVE`
+(o la derivada local en desarrollo).
