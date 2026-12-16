@@ -55,7 +55,7 @@ from seguridad import (
 )
 
 DSN_POR_OMISION = "postgresql://auditoria:auditoria@127.0.0.1:5433/auditoria"
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 
 
 def _max_intentos() -> int:
@@ -76,7 +76,13 @@ aplicacion = FastAPI(
     version=VERSION,
     description="Identidad, MFA y autorizaciones temporales sobre PostgreSQL con aislamiento por empresa.",
 )
-_origenes = [o.strip() for o in os.environ.get("AUDITORIA_ORIGENES", "").split(",") if o.strip()]
+_origenes = [
+    o.strip()
+    for o in os.environ.get(
+        "AUDITORIA_ORIGENES", "null,http://localhost:5173,http://127.0.0.1:5173"
+    ).split(",")
+    if o.strip()
+]
 if _origenes:
     aplicacion.add_middleware(
         CORSMiddleware,
@@ -941,3 +947,9 @@ def listar_acciones(sesion: dict = Depends(sesion_actual)) -> dict:
             for a in ACCIONES_SENSIBLES.values()
         ]
     }
+
+
+# --- Fase 2: facturas, hallazgos, excepciones, carga y trabajos ------------
+from api_negocio import crear_router as _crear_router_negocio  # noqa: E402
+
+aplicacion.include_router(_crear_router_negocio(conexion, _bitacora, sesion_actual))

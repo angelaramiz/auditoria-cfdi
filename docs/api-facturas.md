@@ -1,0 +1,93 @@
+# API de facturas, excepciones y carga (M2)
+
+Continúa [api-identidad.md](api-identidad.md). Todos los endpoints piden
+`Authorization: Bearer <token>`; la empresa sale del token y RLS filtra el
+resto. El cliente no calcula importes ni reglas.
+
+## Endpoints
+
+| Método y ruta | Quién | Qué hace |
+|---|---|---|
+| `POST /api/v1/archivos` | administrador, fiscalista, capturista | Sube un archivo (multipart `archivo`) y crea un trabajo `pendiente`; devuelve 202 |
+| `GET /api/v1/trabajos` | todos | Lista los últimos trabajos de la empresa (`estado`, `limite`) |
+| `GET /api/v1/trabajos/{id}` | todos | Estado, progreso, resultado o error del trabajo |
+| `POST /api/v1/trabajos/{id}/reintentar` | administrador, fiscalista, capturista | Vuelve a encolar un trabajo `fallido` |
+| `GET /api/v1/facturas` | todos | Bandeja con última auditoría, cuenta, hallazgos y bloqueos abiertos (`estado`, `texto`, `limite`, `offset`) |
+| `GET /api/v1/facturas/{uuid}` | todos | Detalle: factura, conceptos, seis puertas con hallazgos y trazabilidad de importación |
+| `GET /api/v1/hallazgos` | todos | Hallazgos de la última auditoría de cada factura (`gravedad`, `estado`, `causante`) |
+| `GET /api/v1/excepciones` | todos | Bloqueos y alertas de la última auditoría; por omisión `estado=abierto`; `estado=todos` los muestra todos |
+| `PATCH /api/v1/excepciones/{id}` | administrador, fiscalista | Cambia estado (`abierto`, `en_revision`, `resuelto`, `aceptado`) y guarda nota |
+| `GET /api/v1/archivos/limites` | todos | Tamaño máximo y formatos aceptados |
+
+El auditor es solo lectura: puede consultar todo, pero no cargar ni modificar
+excepciones. El capturista carga archivos y consulta; no modifica excepciones.
+
+## Flujo de carga y cola
+
+```text
+Escritorio / cliente
+   │  POST /api/v1/archivos  (multipart)
+   ▼
+API guarda el archivo en <AUDITORIA_ARCHIVOS>/<empresa>/<trabajo>/<nombre>
+   │  INSERT INTO trabajos (pendiente)
+   ▼
+Worker  python worker.py
+   │  SELECT ... FOR UPDATE SKIP LOCKED   -> procesando
+   │  cargador.cargar() -> ingesta.guardar_lote() + auditoría de 6 puertas
+   ▼
+trabajos.estado = terminado (resultado JSON)  ó  fallido (error)
+   │
+   ▼
+GET /api/v1/facturas y /api/v1/excepciones ya muestran la evidencia
+```
+
+Cada importación guarda `importaciones` e `importacion_archivos`, actualiza la
+factura por `(empresa, UUID)` y agrega una nueva foto en `auditorias` y
+`hallazgos`. Reimportar el mismo XML no duplica la factura: deja otra foto de
+auditoría, lo cual permite comparar corridas.
+
+### Worker
+
+- Corre en la misma imagen que la API con otro comando (`python worker.py`).
+- En desarrollo: `$env:DATABASE_URL=...; python worker.py` o `--una` para un
+  solo trabajo.
+- El reclamo de la cola necesita un usuario de base con `BYPASSRLS` o el dueño
+  de las tablas (en Docker Compose el usuario de `POSTGRES_USER`). El
+  procesamiento de cada empresa sí usa `rol_app` con RLS fijado.
+
+### Variables nuevas
+
+| Variable | Uso | Omisión |
+|---|---|---|
+| `AUDITORIA_ARCHIVOS` | Carpeta raíz del almacén local | `datos/archivos` en la raíz del repo |
+| `AUDITORIA_MAX_ARCHIVO_MB` | Tamaño máximo por archivo | `200` |
+
+## App de escritorio
+
+`escritorio/` es Electron + React + TypeScript (Vite). La app es vitrina:
+
+- Guarda conexiones por servidor, empresa y correo; el token se cifra con el
+  llavero del sistema cuando Electron lo permite.
+- Login contra `/api/v1/sesiones`, bandeja con filtros y búsqueda, detalle
+  trazable por factura, bandeja de excepciones con notas y cambio de estado, y
+  carga de archivos con seguimiento de trabajos.
+- No contiene reglas fiscales ni aritmética: todo lo que muestra viene del
+  backend.
+
+```powershell
+cd escritorio
+npm install
+npm run dev      # Vite en 127.0.0.1:5173 + Electron
+npm run build    # verifica TypeScript y genera dist/
+npm start        # Electron con dist/ ya compilado
+```
+
+La API debe escuchar en la dirección indicada en el login y permitir el origen
+de Electron (`null` para archivos locales, o `http://localhost:5173` en
+desarrollo); por omisión ya están permitidos.
+
+## Pruebas
+
+```powershell
+..\.venv\Scripts\python.exe pruebas_m2.py
+```

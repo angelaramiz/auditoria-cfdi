@@ -1,0 +1,500 @@
+"""Endpoints de negocio de M2: facturas, excepciones, carga y trabajos.
+
+Se registran desde ``api.py`` con ``crear_router`` para compartir la conexión
+con RLS, la bitácora y la dependencia de sesión sin importar ``api`` desde aquí
+(evita el ciclo).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from typing import Any
+from uuid import uuid4
+
+import psycopg
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from pydantic import BaseModel, Field
+
+import almacen
+
+NOMBRES_GATE = {
+    "G1": "Integridad",
+    "G2": "Vigencia",
+    "G3": "Cuadre aritmético",
+    "G4": "Conciliación y complementos",
+    "G5": "Categorización",
+    "G6": "Pre-flight",
+}
+ESTADOS_HALLAZGO = ("abierto", "en_revision", "resuelto", "aceptado")
+
+
+def _texto(v: Any) -> str | None:
+    return None if v is None else str(v)
+
+
+def _iso(v: Any) -> str | None:
+    return v.isoformat() if v is not None else None
+
+
+class ExcepcionEntrada(BaseModel):
+    estado: str = Field(pattern="^(abierto|en_revision|resuelto|aceptado)$")
+    nota: str | None = Field(default=None, max_length=1000)
+
+
+def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
+    router = APIRouter()
+
+    def _exigir_escritura(sesion: dict, roles: tuple[str, ...] = ("administrador", "fiscalista", "capturista")) -> None:
+        if sesion["rol"] not in roles:
+            raise HTTPException(status_code=403, detail="Tu rol es de solo lectura para esta operación.")
+
+    def _parametros_publicos(parametros: Any) -> dict:
+        if isinstance(parametros, str):
+            parametros = json.loads(parametros or "{}")
+        datos = dict(parametros or {})
+        datos.pop("ruta_relativa", None)
+        return datos
+
+    def _trabajo_publico(fila: dict) -> dict:
+        return {
+            "id": str(fila["id"]),
+            "tipo": fila["tipo"],
+            "estado": fila["estado"],
+            "progreso": fila["progreso"],
+            "parametros": _parametros_publicos(fila.get("parametros")),
+            "resultado": fila.get("resultado"),
+            "error": fila.get("error"),
+            "intentos": fila["intentos"],
+            "usuario_id": str(fila["usuario_id"]) if fila.get("usuario_id") else None,
+            "creado_en": _iso(fila.get("creado_en")),
+            "iniciado_en": _iso(fila.get("iniciado_en")),
+            "terminado_en": _iso(fila.get("terminado_en")),
+        }
+
+    # --- trabajos y carga ------------------------------------------------
+    @router.get("/api/v1/trabajos")
+    def listar_trabajos(
+        sesion: dict = Depends(sesion_actual),
+        estado: str | None = None,
+        limite: int = 50,
+    ) -> dict:
+        limite = max(1, min(limite, 200))
+        with conexion(sesion["tenant_id"]) as con:
+            if estado:
+                filas = con.execute(
+                    "SELECT * FROM trabajos WHERE estado = %s ORDER BY creado_en DESC LIMIT %s",
+                    (estado, limite),
+                ).fetchall()
+            else:
+                filas = con.execute(
+                    "SELECT * FROM trabajos ORDER BY creado_en DESC LIMIT %s", (limite,)
+                ).fetchall()
+        return {"trabajos": [_trabajo_publico(f) for f in filas]}
+
+    @router.get("/api/v1/trabajos/{trabajo_id}")
+    def detalle_trabajo(trabajo_id: str, sesion: dict = Depends(sesion_actual)) -> dict:
+        with conexion(sesion["tenant_id"]) as con:
+            fila = con.execute("SELECT * FROM trabajos WHERE id = %s", (trabajo_id,)).fetchone()
+        if not fila:
+            raise HTTPException(status_code=404, detail="Trabajo no encontrado.")
+        return {"trabajo": _trabajo_publico(fila)}
+
+    @router.post("/api/v1/archivos", status_code=202)
+    async def subir_archivo(
+        archivo: UploadFile = File(...),
+        usar_ia: bool = Form(False),
+        sesion: dict = Depends(sesion_actual),
+    ) -> dict:
+        _exigir_escritura(sesion)
+        nombre = archivo.filename or "archivo"
+        limite = almacen.maximo_bytes()
+        datos = await archivo.read(limite + 1)
+        if not datos:
+            raise HTTPException(status_code=400, detail="El archivo está vacío.")
+        if len(datos) > limite:
+            raise HTTPException(status_code=413, detail="El archivo supera el tamaño máximo permitido.")
+        trabajo_id = uuid4()
+        try:
+            meta = almacen.guardar(str(sesion["tenant_id"]), str(trabajo_id), nombre, datos)
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        parametros = {
+            "ruta_relativa": meta["ruta_relativa"],
+            "nombre_original": meta["nombre_original"],
+            "sha256": meta["sha256"],
+            "tamano": meta["tamano"],
+            "usar_ia": bool(usar_ia),
+        }
+        with conexion(sesion["tenant_id"]) as con:
+            fila = con.execute(
+                """
+                INSERT INTO trabajos (id, tenant_id, usuario_id, tipo, estado, parametros)
+                VALUES (%s, %s, %s, 'importacion', 'pendiente', %s::jsonb)
+                RETURNING *
+                """,
+                (
+                    str(trabajo_id),
+                    str(sesion["tenant_id"]),
+                    sesion["usuario_id"],
+                    json.dumps(parametros, ensure_ascii=False),
+                ),
+            ).fetchone()
+            bitacora(
+                con,
+                sesion["tenant_id"],
+                sesion["usuario_id"],
+                "archivo_cargado",
+                {
+                    "trabajo_id": str(trabajo_id),
+                    "nombre": meta["nombre_original"],
+                    "sha256": meta["sha256"],
+                    "bytes": meta["tamano"],
+                },
+            )
+        return {"trabajo": _trabajo_publico(fila)}
+
+    @router.post("/api/v1/trabajos/{trabajo_id}/reintentar", status_code=202)
+    def reintentar_trabajo(trabajo_id: str, sesion: dict = Depends(sesion_actual)) -> dict:
+        _exigir_escritura(sesion)
+        with conexion(sesion["tenant_id"]) as con:
+            fila = con.execute(
+                """
+                UPDATE trabajos
+                   SET estado = 'pendiente', progreso = 0, error = NULL, resultado = NULL,
+                       iniciado_en = NULL, terminado_en = NULL
+                 WHERE id = %s AND estado = 'fallido'
+                RETURNING *
+                """,
+                (trabajo_id,),
+            ).fetchone()
+            if not fila:
+                raise HTTPException(status_code=409, detail="Solo se pueden reintentar trabajos fallidos.")
+            bitacora(con, sesion["tenant_id"], sesion["usuario_id"], "trabajo_reintentado", {"trabajo_id": trabajo_id})
+        return {"trabajo": _trabajo_publico(fila)}
+
+    # --- facturas --------------------------------------------------------
+    _SQL_FACTURA = """
+        SELECT f.*,
+               a.id AS auditoria_id, a.estado AS estado_auditoria, a.cuenta, a.ejecutada_en,
+               (SELECT count(*) FROM hallazgos h WHERE h.auditoria_id = a.id) AS total_hallazgos,
+               (SELECT count(*) FROM hallazgos h WHERE h.auditoria_id = a.id AND h.gravedad = 'BLOQUEO') AS bloqueos,
+               (SELECT count(*) FROM hallazgos h WHERE h.auditoria_id = a.id AND h.gravedad = 'ALERTA') AS alertas,
+               (SELECT count(*) FROM hallazgos h WHERE h.auditoria_id = a.id
+                  AND h.gravedad = 'BLOQUEO' AND h.estado IN ('abierto', 'en_revision')) AS bloqueos_abiertos
+        FROM facturas f
+        LEFT JOIN LATERAL (
+            SELECT id, estado, cuenta, ejecutada_en
+            FROM auditorias au
+            WHERE au.factura_id = f.id
+            ORDER BY au.ejecutada_en DESC, au.id DESC
+            LIMIT 1
+        ) a ON TRUE
+    """
+
+    def _factura_lista(f: dict) -> dict:
+        return {
+            "id": str(f["id"]),
+            "uuid_cfdi": f["uuid_cfdi"],
+            "tipo": f["tipo"],
+            "rfc_emisor": f["rfc_emisor"],
+            "nombre_emisor": f["nombre_emisor"],
+            "rfc_receptor": f["rfc_receptor"],
+            "fecha": f["fecha"].isoformat(),
+            "moneda": f["moneda"],
+            "tipo_cambio": _texto(f["tipo_cambio"]),
+            "metodo_pago": f["metodo_pago"],
+            "forma_pago": f["forma_pago"],
+            "subtotal": _texto(f["subtotal"]),
+            "descuento": _texto(f["descuento"]),
+            "total": _texto(f["total"]),
+            "iva_trasladado": _texto(f["iva_trasladado"]),
+            "iva_retenido": _texto(f["iva_retenido"]),
+            "isr_retenido": _texto(f["isr_retenido"]),
+            "ieps": _texto(f["ieps"]),
+            "estatus_sat": f["estatus_sat"],
+            "estado_auditoria": f["estado_auditoria"] or "SIN_AUDITORIA",
+            "cuenta": f["cuenta"],
+            "ejecutada_en": _iso(f["ejecutada_en"]),
+            "hallazgos": f["total_hallazgos"],
+            "bloqueos": f["bloqueos"],
+            "alertas": f["alertas"],
+            "bloqueos_abiertos": f["bloqueos_abiertos"],
+        }
+
+    @router.get("/api/v1/facturas")
+    def listar_facturas(
+        sesion: dict = Depends(sesion_actual),
+        estado: str | None = None,
+        texto: str | None = None,
+        limite: int = 100,
+        offset: int = 0,
+    ) -> dict:
+        limite = max(1, min(limite, 500))
+        offset = max(0, offset)
+        condiciones: list[str] = []
+        valores: list[Any] = []
+        if estado:
+            condiciones.append("COALESCE(a.estado, 'SIN_AUDITORIA') = %s")
+            valores.append(estado.strip().upper())
+        if texto and texto.strip():
+            patron = f"%{texto.strip()}%"
+            condiciones.append(
+                "(f.uuid_cfdi ILIKE %s OR f.nombre_emisor ILIKE %s OR f.rfc_emisor ILIKE %s OR f.rfc_receptor ILIKE %s)"
+            )
+            valores.extend([patron, patron, patron, patron])
+        donde = (" WHERE " + " AND ".join(condiciones)) if condiciones else ""
+        sql = _SQL_FACTURA + donde + " ORDER BY f.fecha DESC, f.creado_en DESC LIMIT %s OFFSET %s"
+        with conexion(sesion["tenant_id"]) as con:
+            filas = con.execute(sql, (*valores, limite, offset)).fetchall()
+            total = con.execute(
+                "SELECT count(*) AS n FROM facturas f LEFT JOIN LATERAL ("
+                " SELECT estado FROM auditorias au WHERE au.factura_id = f.id"
+                " ORDER BY au.ejecutada_en DESC, au.id DESC LIMIT 1) a ON TRUE" + donde,
+                valores,
+            ).fetchone()["n"]
+        return {"facturas": [_factura_lista(f) for f in filas], "total": total, "limite": limite, "offset": offset}
+
+    @router.get("/api/v1/facturas/{uuid_cfdi}")
+    def detalle_factura(uuid_cfdi: str, sesion: dict = Depends(sesion_actual)) -> dict:
+        with conexion(sesion["tenant_id"]) as con:
+            f = con.execute(_SQL_FACTURA + " WHERE f.uuid_cfdi = %s LIMIT 1", (uuid_cfdi,)).fetchone()
+            if not f:
+                raise HTTPException(status_code=404, detail="Factura no encontrada.")
+            conceptos = con.execute(
+                """
+                SELECT clave_prod_serv, descripcion, cantidad, valor_unitario, descuento,
+                       tasa_iva, iva_exento, tasa_ieps, importe
+                FROM conceptos WHERE factura_id = %s ORDER BY id
+                """,
+                (f["id"],),
+            ).fetchall()
+            auditoria = None
+            if f["auditoria_id"]:
+                hallazgos = con.execute(
+                    """
+                    SELECT id, gate, codigo, gravedad, mensaje, esperado, encontrado, causante, accion,
+                           estado, nota, actualizado_en
+                    FROM hallazgos WHERE auditoria_id = %s ORDER BY id
+                    """,
+                    (f["auditoria_id"],),
+                ).fetchall()
+                por_gate: dict[str, list[dict]] = {}
+                for h in hallazgos:
+                    por_gate.setdefault(h["gate"], []).append(
+                        {
+                            "id": h["id"],
+                            "gravedad": h["gravedad"],
+                            "codigo": h["codigo"],
+                            "mensaje": h["mensaje"],
+                            "esperado": h["esperado"],
+                            "encontrado": h["encontrado"],
+                            "causante": h["causante"],
+                            "accion": h["accion"],
+                            "estado": h["estado"],
+                            "nota": h["nota"],
+                            "actualizado_en": _iso(h["actualizado_en"]),
+                        }
+                    )
+                gates = [
+                    {
+                        "codigo": codigo,
+                        "nombre": nombre,
+                        "estado": "FALLA" if any(x["gravedad"] == "BLOQUEO" for x in por_gate.get(codigo, [])) else "PASA",
+                        "hallazgos": por_gate.get(codigo, []),
+                    }
+                    for codigo, nombre in sorted(NOMBRES_GATE.items())
+                ]
+                auditoria = {
+                    "id": str(f["auditoria_id"]),
+                    "estado": f["estado_auditoria"],
+                    "cuenta": f["cuenta"],
+                    "ejecutada_en": _iso(f["ejecutada_en"]),
+                    "gates": gates,
+                }
+            importaciones = con.execute(
+                """
+                SELECT i.id AS importacion_id, i.origen, i.creado_en, ia.nombre, ia.estado, ia.motivo
+                FROM importacion_archivos ia
+                JOIN importaciones i ON i.id = ia.importacion_id
+                WHERE ia.uuid_cfdi = %s
+                ORDER BY ia.creado_en DESC, ia.id DESC
+                LIMIT 10
+                """,
+                (uuid_cfdi,),
+            ).fetchall()
+        return {
+            "factura": _factura_lista(f),
+            "conceptos": [
+                {
+                    "clave_prod_serv": c["clave_prod_serv"],
+                    "descripcion": c["descripcion"],
+                    "cantidad": _texto(c["cantidad"]),
+                    "valor_unitario": _texto(c["valor_unitario"]),
+                    "descuento": _texto(c["descuento"]),
+                    "tasa_iva": _texto(c["tasa_iva"]),
+                    "iva_exento": c["iva_exento"],
+                    "tasa_ieps": _texto(c["tasa_ieps"]),
+                    "importe": _texto(c["importe"]),
+                }
+                for c in conceptos
+            ],
+            "auditoria": auditoria,
+            "trazabilidad": [
+                {
+                    "importacion_id": str(i["importacion_id"]),
+                    "origen": i["origen"],
+                    "creado_en": _iso(i["creado_en"]),
+                    "nombre": i["nombre"],
+                    "estado": i["estado"],
+                    "motivo": i["motivo"],
+                }
+                for i in importaciones
+            ],
+        }
+
+    # --- hallazgos y excepciones ----------------------------------------
+    _SQL_HALLAZGO = """
+        SELECT h.id, h.gate, h.codigo, h.gravedad, h.mensaje, h.esperado, h.encontrado,
+               h.causante, h.accion, h.estado, h.nota, h.actualizado_en,
+               a.id AS auditoria_id, f.id AS factura_id, f.uuid_cfdi, f.rfc_emisor,
+               f.nombre_emisor, f.fecha, f.total, f.moneda
+        FROM hallazgos h
+        JOIN auditorias a ON a.id = h.auditoria_id
+        JOIN facturas f ON f.id = a.factura_id
+        WHERE a.id = (
+            SELECT au.id FROM auditorias au
+            WHERE au.factura_id = f.id
+            ORDER BY au.ejecutada_en DESC, au.id DESC
+            LIMIT 1
+        )
+    """
+
+    def _hallazgo_publico(h: dict) -> dict:
+        return {
+            "id": h["id"],
+            "gate": h["gate"],
+            "codigo": h["codigo"],
+            "gravedad": h["gravedad"],
+            "mensaje": h["mensaje"],
+            "esperado": h["esperado"],
+            "encontrado": h["encontrado"],
+            "causante": h["causante"],
+            "accion": h["accion"],
+            "estado": h["estado"],
+            "nota": h["nota"],
+            "actualizado_en": _iso(h["actualizado_en"]),
+            "auditoria_id": str(h["auditoria_id"]),
+            "factura": {
+                "uuid_cfdi": h["uuid_cfdi"],
+                "rfc_emisor": h["rfc_emisor"],
+                "nombre_emisor": h["nombre_emisor"],
+                "fecha": h["fecha"].isoformat(),
+                "total": _texto(h["total"]),
+                "moneda": h["moneda"],
+            },
+        }
+
+    @router.get("/api/v1/hallazgos")
+    def listar_hallazgos(
+        sesion: dict = Depends(sesion_actual),
+        gravedad: str | None = None,
+        estado: str | None = None,
+        causante: str | None = None,
+        limite: int = 200,
+    ) -> dict:
+        limite = max(1, min(limite, 1000))
+        condiciones: list[str] = []
+        valores: list[Any] = []
+        if gravedad:
+            condiciones.append("h.gravedad = %s")
+            valores.append(gravedad.strip().upper())
+        if estado and estado != "todos":
+            condiciones.append("h.estado = %s")
+            valores.append(estado.strip())
+        if causante:
+            condiciones.append("h.causante = %s")
+            valores.append(causante.strip())
+        donde = (" AND " + " AND ".join(condiciones)) if condiciones else ""
+        sql = _SQL_HALLAZGO + donde + " ORDER BY f.fecha DESC, h.id DESC LIMIT %s"
+        with conexion(sesion["tenant_id"]) as con:
+            filas = con.execute(sql, (*valores, limite)).fetchall()
+        return {"hallazgos": [_hallazgo_publico(h) for h in filas]}
+
+    @router.get("/api/v1/excepciones")
+    def listar_excepciones(
+        sesion: dict = Depends(sesion_actual),
+        estado: str = "abierto",
+        gravedad: str | None = None,
+        causante: str | None = None,
+        limite: int = 200,
+    ) -> dict:
+        limite = max(1, min(limite, 1000))
+        condiciones = ["h.gravedad IN ('BLOQUEO', 'ALERTA')"]
+        valores: list[Any] = []
+        if estado and estado != "todos":
+            condiciones.append("h.estado = %s")
+            valores.append(estado.strip())
+        if gravedad:
+            condiciones.append("h.gravedad = %s")
+            valores.append(gravedad.strip().upper())
+        if causante:
+            condiciones.append("h.causante = %s")
+            valores.append(causante.strip())
+        sql = _SQL_HALLAZGO + " AND " + " AND ".join(condiciones) + " ORDER BY h.gravedad, f.fecha DESC, h.id DESC LIMIT %s"
+        with conexion(sesion["tenant_id"]) as con:
+            filas = con.execute(sql, (*valores, limite)).fetchall()
+        return {"excepciones": [_hallazgo_publico(h) for h in filas]}
+
+    @router.patch("/api/v1/excepciones/{hallazgo_id}")
+    def actualizar_excepcion(hallazgo_id: int, entrada: ExcepcionEntrada, sesion: dict = Depends(sesion_actual)) -> dict:
+        _exigir_escritura(sesion, ("administrador", "fiscalista"))
+        with conexion(sesion["tenant_id"]) as con:
+            actual = con.execute(
+                "SELECT id, estado, nota FROM hallazgos WHERE id = %s FOR UPDATE", (hallazgo_id,)
+            ).fetchone()
+            if not actual:
+                raise HTTPException(status_code=404, detail="Excepción no encontrada.")
+            fila = con.execute(
+                """
+                UPDATE hallazgos
+                   SET estado = %s, nota = %s, actualizado_en = now(), actualizado_por = %s
+                 WHERE id = %s
+                RETURNING id, gate, codigo, gravedad, mensaje, esperado, encontrado, causante, accion,
+                          estado, nota, actualizado_en
+                """,
+                (entrada.estado, (entrada.nota or "").strip() or actual["nota"], sesion["usuario_id"], hallazgo_id),
+            ).fetchone()
+            bitacora(
+                con,
+                sesion["tenant_id"],
+                sesion["usuario_id"],
+                "excepcion_actualizada",
+                {
+                    "hallazgo_id": hallazgo_id,
+                    "estado_anterior": actual["estado"],
+                    "estado_nuevo": entrada.estado,
+                    "nota": entrada.nota,
+                },
+            )
+        return {
+            "id": fila["id"],
+            "gate": fila["gate"],
+            "codigo": fila["codigo"],
+            "gravedad": fila["gravedad"],
+            "mensaje": fila["mensaje"],
+            "esperado": fila["esperado"],
+            "encontrado": fila["encontrado"],
+            "causante": fila["causante"],
+            "accion": fila["accion"],
+            "estado": fila["estado"],
+            "nota": fila["nota"],
+            "actualizado_en": _iso(fila["actualizado_en"]),
+        }
+
+    # --- opciones de archivo para la app ---------------------------------
+    @router.get("/api/v1/archivos/limites")
+    def limites_archivo(sesion: dict = Depends(sesion_actual)) -> dict:
+        return {"maximo_bytes": almacen.maximo_bytes(), "formatos": ["XML", "ZIP", "PDF", "XLSX", "CSV"]}
+
+    return router

@@ -1,0 +1,199 @@
+"""Worker de la cola de trabajos: lee la tabla ``trabajos`` y procesa la ingesta.
+
+Corre en la misma imagen que la API con otro comando:
+
+    python worker.py            # bucle continuo
+    python worker.py --una      # procesa un trabajo pendiente y sale
+    python worker.py --bucle --intervalo 2
+
+Para reclamar trabajos de todas las empresas usa la conexión de base configurada
+en ``DATABASE_URL`` (en Docker Compose es el dueño de las tablas; en producción
+ese rol debe poder saltar RLS o ser el dueño con BYPASSRLS).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from typing import Any
+
+import psycopg
+from psycopg.rows import dict_row
+
+from almacen import resolver
+from cargador import cargar
+from configuracion import Setup
+from ingesta import guardar_lote
+from repositorio import Repositorio
+
+DSN_POR_OMISION = "postgresql://auditoria:auditoria@127.0.0.1:5433/auditoria"
+
+
+def _dsn(dsn: str | None = None) -> str:
+    return dsn or os.environ.get("DATABASE_URL", DSN_POR_OMISION)
+
+
+def _conectar_cola(dsn: str) -> psycopg.Connection:
+    """Conexión para reclamar de la cola. No cambia a rol_app: necesita ver todo."""
+    return psycopg.connect(dsn, row_factory=dict_row)
+
+
+def reclamar_trabajo(dsn: str | None = None, tenant_id: str | None = None) -> dict | None:
+    """Toma un trabajo pendiente con FOR UPDATE SKIP LOCKED y lo marca procesando."""
+    dsn = _dsn(dsn)
+    with _conectar_cola(dsn) as con:
+        if tenant_id:
+            con.execute("SELECT set_config('app.tenant_id', %s, true)", (str(tenant_id),))
+        fila = con.execute(
+            """
+            SELECT * FROM trabajos
+            WHERE estado = 'pendiente'
+              AND (%s::uuid IS NULL OR tenant_id = %s::uuid)
+            ORDER BY creado_en
+            FOR UPDATE SKIP LOCKED
+            LIMIT 1
+            """,
+            (tenant_id, tenant_id),
+        ).fetchone()
+        if not fila:
+            return None
+        con.execute(
+            """
+            UPDATE trabajos
+               SET estado = 'procesando', progreso = 5, iniciado_en = now(), intentos = intentos + 1
+             WHERE id = %s
+            """,
+            (fila["id"],),
+        )
+        con.commit()
+        return dict(fila)
+
+
+def _marcar(dsn: str, tenant_id: str, trabajo_id: str, estado: str, *, progreso: int, resultado: dict | None, error: str | None) -> None:
+    with psycopg.connect(dsn, row_factory=dict_row) as con:
+        con.execute("SET ROLE rol_app")
+        con.execute("SELECT set_config('app.tenant_id', %s, true)", (str(tenant_id),))
+        con.execute(
+            """
+            UPDATE trabajos
+               SET estado = %s, progreso = %s, resultado = %s::jsonb, error = %s, terminado_en = now()
+             WHERE id = %s
+            """,
+            (
+                estado,
+                progreso,
+                json.dumps(resultado, ensure_ascii=False, default=str) if resultado is not None else None,
+                error,
+                trabajo_id,
+            ),
+        )
+
+
+def procesar_trabajo(trabajo: dict, dsn: str | None = None) -> dict:
+    """Procesa un trabajo ya reclamado. Nunca lanza: marca ``fallido`` y devuelve el detalle."""
+    dsn = _dsn(dsn)
+    tenant_id = str(trabajo["tenant_id"])
+    trabajo_id = str(trabajo["id"])
+    parametros = trabajo.get("parametros") or {}
+    if isinstance(parametros, str):
+        parametros = json.loads(parametros)
+    try:
+        ruta = resolver(parametros.get("ruta_relativa", ""))
+        with psycopg.connect(dsn, row_factory=dict_row) as con:
+            con.execute("SET ROLE rol_app")
+            con.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
+            empresa = con.execute("SELECT rfc FROM tenants WHERE id = %s", (tenant_id,)).fetchone()
+        if not empresa:
+            raise ValueError("La empresa del trabajo ya no existe.")
+        lote = cargar(
+            str(ruta),
+            tenant_rfc=empresa["rfc"],
+            usar_ia=bool(parametros.get("usar_ia", False)),
+        )
+        lote.origen = parametros.get("nombre_original") or str(ruta)
+        repo = Repositorio(dsn)
+        resumen = guardar_lote(repo, tenant_id, lote, setup=Setup())
+        resultado: dict[str, Any] = {
+            "importacion_id": resumen["importacion_id"],
+            "archivos": resumen["archivos"],
+            "aceptados": resumen["aceptados"],
+            "observados": resumen["observados"],
+            "bloqueados": resumen["bloqueados"],
+            "rechazados": resumen["rechazados"],
+            "descartados": resumen["descartados"],
+            "facturas_guardadas": resumen["facturas_guardadas"],
+            "auditorias_guardadas": resumen["auditorias_guardadas"],
+            "hallazgos_guardados": resumen["hallazgos_guardados"],
+            "omitidos": lote.omitidos[:100],
+            "sha256": parametros.get("sha256"),
+        }
+        _marcar(dsn, tenant_id, trabajo_id, "terminado", progreso=100, resultado=resultado, error=None)
+        return {"id": trabajo_id, "tenant_id": tenant_id, "estado": "terminado", "resultado": resultado, "error": None}
+    except Exception as error:  # noqa: BLE001
+        mensaje = f"{type(error).__name__}: {error}"[:1000]
+        _marcar(dsn, tenant_id, trabajo_id, "fallido", progreso=0, resultado=None, error=mensaje)
+        return {"id": trabajo_id, "tenant_id": tenant_id, "estado": "fallido", "resultado": None, "error": mensaje}
+
+
+def procesar_siguiente(dsn: str | None = None, tenant_id: str | None = None) -> dict | None:
+    """Reclama y procesa un trabajo pendiente. Devuelve None si la cola está vacía."""
+    trabajo = reclamar_trabajo(dsn=dsn, tenant_id=tenant_id)
+    if trabajo is None:
+        return None
+    return procesar_trabajo(trabajo, dsn=dsn)
+
+
+def procesar_todos(dsn: str | None = None, tenant_id: str | None = None, limite: int = 100) -> list[dict]:
+    resultados: list[dict] = []
+    for _ in range(max(1, limite)):
+        resultado = procesar_siguiente(dsn=dsn, tenant_id=tenant_id)
+        if resultado is None:
+            break
+        resultados.append(resultado)
+    return resultados
+
+
+def bucle(intervalo: float = 2.0, dsn: str | None = None) -> None:
+    print("Worker de auditoría CFDI escuchando trabajos...", flush=True)
+    while True:
+        try:
+            resultado = procesar_siguiente(dsn=dsn)
+            if resultado is None:
+                time.sleep(intervalo)
+            else:
+                print(
+                    f"trabajo {resultado['id']} -> {resultado['estado']}"
+                    + (f" ({resultado['error']})" if resultado.get("error") else ""),
+                    flush=True,
+                )
+        except KeyboardInterrupt:
+            print("Worker detenido.", flush=True)
+            return
+        except Exception as error:  # noqa: BLE001
+            print(f"Worker: error inesperado: {error}", file=sys.stderr, flush=True)
+            time.sleep(intervalo)
+
+
+def main(argv: list[str] | None = None) -> int:
+    analizador = argparse.ArgumentParser(description="Worker de la cola de trabajos de auditoría CFDI.")
+    analizador.add_argument("--una", action="store_true", help="Procesa un trabajo pendiente y termina")
+    analizador.add_argument("--bucle", action="store_true", help="Corre en bucle (por omisión)")
+    analizador.add_argument("--intervalo", type=float, default=float(os.environ.get("AUDITORIA_WORKER_INTERVALO", "2")))
+    analizador.add_argument("--tenant", default=None, help="Limita a una empresa (UUID) para diagnóstico")
+    opciones = analizador.parse_args(argv)
+    if opciones.una:
+        resultado = procesar_siguiente(tenant_id=opciones.tenant)
+        if resultado is None:
+            print("No hay trabajos pendientes.")
+            return 0
+        print(json.dumps(resultado, ensure_ascii=False, indent=2, default=str))
+        return 0 if resultado["estado"] == "terminado" else 1
+    bucle(max(0.2, opciones.intervalo))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

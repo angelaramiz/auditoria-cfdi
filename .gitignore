@@ -21,6 +21,8 @@ vault/
 
 # Datos de clientes
 data/
+datos/
+node_modules/
 facturas/
 xml/
 *.sqlite
@@ -36,6 +38,8 @@ Thumbs.db
 dist/
 build/
 *.zip
+node_modules/
+datos/
 
 # Esquemas oficiales del SAT: se descargan con engine/esquemas.py
 engine/esquemas/

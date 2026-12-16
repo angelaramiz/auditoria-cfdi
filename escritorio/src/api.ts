@@ -1,0 +1,203 @@
+export type Usuario = { id: string; email: string; nombre: string; rol: string; mfa_activo: boolean };
+export type Empresa = { id: string; nombre: string; rfc: string };
+
+export type Factura = {
+  id: string;
+  uuid_cfdi: string;
+  tipo: string;
+  rfc_emisor: string;
+  nombre_emisor: string;
+  rfc_receptor: string;
+  fecha: string;
+  moneda: string;
+  metodo_pago: string;
+  total: string;
+  estado_auditoria: "LISTO" | "EXCEPCION" | "SIN_AUDITORIA";
+  cuenta: string | null;
+  hallazgos: number;
+  bloqueos: number;
+  alertas: number;
+  bloqueos_abiertos: number;
+  estatus_sat: string;
+};
+
+export type HallazgoFactura = {
+  id: number;
+  gravedad: string;
+  codigo: string;
+  mensaje: string;
+  esperado: string | null;
+  encontrado: string | null;
+  causante: string | null;
+  accion: string | null;
+  estado: string;
+  nota: string | null;
+};
+
+export type Gate = { codigo: string; nombre: string; estado: "PASA" | "FALLA"; hallazgos: HallazgoFactura[] };
+
+export type DetalleFactura = {
+  factura: Factura;
+  conceptos: Array<{
+    clave_prod_serv: string;
+    descripcion: string;
+    cantidad: string;
+    valor_unitario: string;
+    descuento: string;
+    tasa_iva: string;
+    iva_exento: boolean;
+    importe: string;
+  }>;
+  auditoria: null | {
+    id: string;
+    estado: string;
+    cuenta: string | null;
+    ejecutada_en: string | null;
+    gates: Gate[];
+  };
+  trazabilidad: Array<{ importacion_id: string; origen: string; creado_en: string | null; nombre: string; estado: string; motivo: string | null }>;
+};
+
+export type Excepcion = {
+  id: number;
+  gate: string;
+  codigo: string;
+  gravedad: string;
+  mensaje: string;
+  esperado: string | null;
+  encontrado: string | null;
+  causante: string | null;
+  accion: string | null;
+  estado: string;
+  nota: string | null;
+  actualizado_en: string | null;
+  factura: { uuid_cfdi: string; rfc_emisor: string; nombre_emisor: string; fecha: string; total: string; moneda: string };
+};
+
+export type Trabajo = {
+  id: string;
+  estado: "pendiente" | "procesando" | "terminado" | "fallido";
+  progreso: number;
+  parametros: { nombre_original?: string; bytes?: number };
+  resultado: null | {
+    importacion_id: string;
+    archivos: number;
+    aceptados: number;
+    observados: number;
+    bloqueados: number;
+    rechazados: number;
+    facturas_guardadas: number;
+    auditorias_guardadas: number;
+    hallazgos_guardados: number;
+    omitidos: string[];
+  };
+  error: string | null;
+  creado_en: string | null;
+  terminado_en: string | null;
+};
+
+export type Config = {
+  servidor: string;
+  conexiones: Array<{ servidor: string; empresa: string; email: string; alias: string }>;
+  token: string | null;
+};
+
+declare global {
+  interface Window {
+    escritorio?: {
+      esElectron: boolean;
+      leerConfig: () => Promise<Config>;
+      guardarConfig: (datos: Config) => Promise<boolean>;
+    };
+  }
+}
+
+export class ErrorApi extends Error {
+  status: number;
+  constructor(status: number, mensaje: string) {
+    super(mensaje);
+    this.status = status;
+  }
+}
+
+function normalizar(servidor: string): string {
+  return servidor.trim().replace(/\/+$/, "");
+}
+
+export async function pedir<T>(
+  servidor: string,
+  token: string | null,
+  ruta: string,
+  opciones: RequestInit = {},
+): Promise<T> {
+  const cabeceras = new Headers(opciones.headers || {});
+  if (token) cabeceras.set("Authorization", `Bearer ${token}`);
+  if (opciones.body && !(opciones.body instanceof FormData) && !cabeceras.has("Content-Type")) {
+    cabeceras.set("Content-Type", "application/json");
+  }
+  let respuesta: Response;
+  try {
+    respuesta = await fetch(`${normalizar(servidor)}${ruta}`, { ...opciones, headers: cabeceras });
+  } catch {
+    throw new ErrorApi(0, "No se pudo conectar con el servidor. Revisa la dirección y que el servicio esté encendido.");
+  }
+  const texto = await respuesta.text();
+  let datos: unknown = null;
+  try {
+    datos = texto ? JSON.parse(texto) : null;
+  } catch {
+    datos = null;
+  }
+  if (!respuesta.ok) {
+    const detalle =
+      datos && typeof datos === "object" && "detail" in datos
+        ? typeof (datos as { detail: unknown }).detail === "string"
+          ? String((datos as { detail: unknown }).detail)
+          : JSON.stringify((datos as { detail: unknown }).detail)
+        : `Error ${respuesta.status}`;
+    throw new ErrorApi(respuesta.status, detalle);
+  }
+  return datos as T;
+}
+
+export async function leerConfig(): Promise<Config> {
+  if (window.escritorio) {
+    try {
+      return await window.escritorio.leerConfig();
+    } catch {
+      /* cae a localStorage */
+    }
+  }
+  try {
+    const crudo = JSON.parse(localStorage.getItem("auditoria.config") || "{}");
+    return {
+      servidor: typeof crudo.servidor === "string" ? crudo.servidor : "http://127.0.0.1:8000",
+      conexiones: Array.isArray(crudo.conexiones) ? crudo.conexiones : [],
+      token: typeof crudo.token === "string" ? crudo.token : null,
+    };
+  } catch {
+    return { servidor: "http://127.0.0.1:8000", conexiones: [], token: null };
+  }
+}
+
+export async function guardarConfig(config: Config): Promise<void> {
+  if (window.escritorio) {
+    await window.escritorio.guardarConfig(config);
+    return;
+  }
+  localStorage.setItem("auditoria.config", JSON.stringify(config));
+}
+
+export function fechaCorta(iso: string | null | undefined): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso.slice(0, 10);
+  return d.toLocaleDateString("es-MX", { year: "numeric", month: "short", day: "2-digit" });
+}
+
+export function fechaHora(iso: string | null | undefined): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString("es-MX", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
+}

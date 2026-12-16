@@ -18,7 +18,9 @@ except ImportError as error:  # pragma: no cover
     raise SystemExit('Falta el conector. Instala con: pip install "psycopg[binary]"') from error
 
 from cargador import Lote
+from configuracion import Setup
 from dominio import Factura
+from gates import auditar
 from repositorio import Repositorio
 
 
@@ -158,12 +160,58 @@ def _guardar_complementos(cursor, tenant_id, resultado) -> int:
     return guardados
 
 
-def guardar_lote(repo: Repositorio, tenant_id: str | UUID, lote: Lote) -> dict[str, object]:
-    """Escribe el lote y devuelve un resumen de lo que quedó en la base."""
+def _guardar_auditoria(cursor, tenant_id, factura_id, revision) -> int:
+    """Guarda la foto de la última auditoría de la factura con sus hallazgos."""
+    auditoria_id = cursor.execute(
+        """
+        INSERT INTO auditorias (tenant_id, factura_id, estado, cuenta, total)
+        VALUES (%s, %s, %s, %s, %s)
+        RETURNING id
+        """,
+        (str(tenant_id), str(factura_id), revision.estado, revision.cuenta, revision.total),
+    ).fetchone()[0]
+    guardados = 0
+    for gate in revision.gates:
+        for h in gate.hallazgos:
+            cursor.execute(
+                """
+                INSERT INTO hallazgos (
+                    tenant_id, auditoria_id, gate, codigo, gravedad, mensaje,
+                    esperado, encontrado, causante, accion
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    str(tenant_id),
+                    str(auditoria_id),
+                    gate.codigo,
+                    h.codigo,
+                    h.gravedad,
+                    h.mensaje,
+                    h.esperado,
+                    h.encontrado,
+                    h.causante,
+                    h.accion,
+                ),
+            )
+            guardados += 1
+    return guardados
+
+
+def guardar_lote(repo: Repositorio, tenant_id: str | UUID, lote: Lote, setup: Setup | None = None) -> dict[str, object]:
+    """Escribe el lote y devuelve un resumen de lo que quedó en la base.
+
+    Además de facturas y conceptos guarda la auditoría de la cadena de seis
+    puertas y sus hallazgos, para que la API pueda mostrar la bandeja y el
+    detalle trazable sin recalcular nada.
+    """
     resumen = lote.resumen
+    contexto = lote.contexto()
+    setup = setup or Setup()
     facturas = 0
     conceptos = 0
     complementos = 0
+    auditorias = 0
+    hallazgos = 0
 
     with repo.sesion(tenant_id) as conexion:
         with conexion.cursor() as cursor:
@@ -216,6 +264,9 @@ def guardar_lote(repo: Repositorio, tenant_id: str | UUID, lote: Lote) -> dict[s
                             factura_id = _insertar_factura(cursor, tenant_id, resultado.factura)
                             conceptos += _guardar_conceptos(cursor, tenant_id, factura_id, resultado.factura)
                             facturas += 1
+                            revision = auditar(resultado.factura, contexto, setup=setup)
+                            hallazgos += _guardar_auditoria(cursor, tenant_id, factura_id, revision)
+                            auditorias += 1
                         complementos += _guardar_complementos(cursor, tenant_id, resultado)
                 except psycopg.Error as error:
                     # Un archivo que la base rechaza no tumba el lote completo.
@@ -234,4 +285,6 @@ def guardar_lote(repo: Repositorio, tenant_id: str | UUID, lote: Lote) -> dict[s
         "facturas_guardadas": facturas,
         "conceptos_guardados": conceptos,
         "complementos_guardados": complementos,
+        "auditorias_guardadas": auditorias,
+        "hallazgos_guardados": hallazgos,
     }
