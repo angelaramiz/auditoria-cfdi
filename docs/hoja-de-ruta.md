@@ -1,7 +1,7 @@
 # Hoja de ruta: hitos y fases
 
 **Fecha de partida:** 16 de diciembre de 2026.
-**Avance al 16 de diciembre de 2026:** M1 cerrado (passkeys, bloqueo por
+**Avance al 17 de diciembre de 2026:** M1 cerrado (passkeys, bloqueo por
 intentos, recuperación, bóveda híbrida y firma post-cuántica). M2 entregado en
 código: API de facturas, excepciones, carga y cola con worker; app Electron v1.
 M3 en local: imagen única API+worker, Compose con TLS interno opcional,

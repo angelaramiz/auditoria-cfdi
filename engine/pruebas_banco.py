@@ -1,10 +1,12 @@
-"""Pruebas de la conciliación bancaria (M7): lectura, saldos, cruce y reporte.
+"""Pruebas de la conciliación bancaria (M7): lectura, saldos, cruce, reparto y PDF.
 
 Nivel 1, sin base de datos:
 - fechas de banco, importes con formato mexicano y mapeo de columnas;
-- lectura de CSV (cargo/abono y monto/tipo) y de un .xlsx mínimo;
+- lectura de CSV (cargo/abono y monto/tipo), de un .xlsx mínimo y de un PDF
+  con capa de texto y tabla de columnas;
 - cuadre de saldos: cadena correcta y cadena rota con la fila señalada;
-- deduplicación por huella, rechazo de PDF/.xls y errores de mapeo.
+- deduplicación por huella, rechazo de .xls, PDF sin capa de texto, PDF con
+  texto corrido sin columnas y errores de mapeo.
 
 Nivel 2, con PostgreSQL, la API y los XML/REP de ejemplo:
 - alta de cuentas, mapeo guardado y aislamiento entre empresas;
@@ -14,6 +16,9 @@ Nivel 2, con PostgreSQL, la API y los XML/REP de ejemplo:
   concilia sola; diferencia de un centavo que no concilia;
 - conciliación manual (factura PUE y REP), diferencia registrada, desconciliación,
   rechazo de PPD directa, dirección o moneda incorrectas y roles;
+- reparto 1:N manual de un movimiento entre varios documentos con suma exacta,
+  sugerencias de reparto, rechazos y desconciliación de todos los enlaces;
+- importación de un estado de cuenta en PDF con capa de texto;
 - reporte del mes por moneda, sugerencias, facturas PUE y REP sin respaldo,
   estado de cuenta con saldo que no cuadra;
 - libro de IVA con y sin respaldo bancario del pago PPD.

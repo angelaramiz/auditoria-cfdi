@@ -29,7 +29,6 @@ from tabular import Hoja, normalizar
 from estado_bancario import ALIAS_BANCO, INDICE_ALIAS_BANCO  # noqa: F401 - se reexporta el indice
 
 RE_NUMERO = re.compile(rb"[+-]?(?:\d+\.\d*|\.\d+|\d+)")
-RE_ESPACIOS_DOBLES = re.compile(r"\s{2,}")
 RE_FECHA_CORTA = re.compile(r"\d{1,2}\s*[/.-]\s*\d{1,2}\s*[/.-]\s*\d{2,4}")
 RE_FECHA_ISO = re.compile(r"\d{4}\s*-\s*\d{1,2}\s*-\s*\d{1,2}")
 
@@ -184,27 +183,7 @@ def _runs_de_flujo(datos: bytes) -> list[dict]:
                         partes.append(" ")
                 agregar("".join(partes))
         pila.clear()
-    return _expandir_runs(runs)
-
-
-def _expandir_runs(runs: list[dict]) -> list[dict]:
-    """Si un mismo fragmento trae varias columnas separadas por 2+ espacios, las separa."""
-    salida: list[dict] = []
-    for run in runs:
-        texto = run["texto"]
-        partes = [p for p in RE_ESPACIOS_DOBLES.split(texto) if p.strip()]
-        if len(partes) <= 1:
-            salida.append(run)
-            continue
-        ancho = max(1.0, run["tamano"] * 0.5)
-        posicion = 0
-        for parte in partes:
-            indice = texto.find(parte, posicion)
-            if indice < 0:
-                indice = posicion
-            salida.append({**run, "x": round(run["x"] + indice * ancho, 2), "texto": " ".join(parte.split())})
-            posicion = indice + len(parte)
-    return [r for r in salida if r["texto"]]
+    return runs
 
 
 def _lineas_de_runs(runs: list[dict]) -> list[dict]:
