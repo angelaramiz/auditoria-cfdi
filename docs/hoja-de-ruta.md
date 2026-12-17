@@ -6,7 +6,8 @@ intentos, recuperación, bóveda híbrida y firma post-cuántica). M2 entregado 
 código: API de facturas, excepciones, carga y cola con worker; app Electron v1.
 M3 en local: imagen única API+worker, Compose con TLS interno opcional,
 blueprint de Render, guía de VPS y respaldo cifrado con restauración probada.
-Faltan las pruebas en Render y VPS reales y los hitos M6 y M9. De M4 ya están
+Faltan las pruebas en Render y VPS reales y cerrar M6 (adaptador real del SAT)
+y M9 (piloto). De M4 ya están
 dos rebanadas: claves de canal, API y webhook firmados, deduplicación,
 cuarentena y configuración cifrada; plantillas de mapeo para Excel/CSV con
 vista previa; y worker de correo IMAP/OAuth2 (Gmail y Microsoft 365) que
@@ -23,8 +24,15 @@ clasificación y contexto de vehículo, estado de resultados con detalle hasta
 factura y concepto, exportación de pólizas y balanza, y alertas fiscales con
 evidencia (no deducibles sin justificar, presupuesto, combustible, horario,
 consumo atípico, vigilancia y RFC genérico). M8 queda en API, base de datos,
-pruebas y documentación, sin pantallas de escritorio. Faltan el conector SAT
-(M6), el piloto con cliente real (M9) y las pruebas en Render y VPS.
+pruebas y documentación, sin pantallas de escritorio. De M6 está la primera
+rebanada en código: solicitudes de descarga de emitidas y recibidas por mes
+persistidas por empresa y encoladas con reintentos y espera exponencial,
+descarga de paquetes ZIP e ingesta por el contrato único (facturas, REP y XML
+rechazados con motivo), cancelación, reintento manual y consulta de estatus
+con historial y actualización de la factura. Usa un PAC simulado; falta el
+adaptador real del SAT con e.firma o CIEC y la prueba con credenciales reales.
+Faltan el cierre de M6, el piloto con cliente real (M9) y las pruebas en
+Render y VPS.
 **Supuesto:** un desarrollador con agentes de IA, sin bloqueos externos. Las
 fechas son estimadas y se recalculan al cerrar cada hito. Un mes de calendario
 equivale a unas cuatro semanas de trabajo efectivo.

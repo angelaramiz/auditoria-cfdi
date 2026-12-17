@@ -32,6 +32,7 @@ from cargador import cargar
 from configuracion import Setup
 from ingesta import guardar_lote
 from repositorio import Repositorio
+import sat
 
 DSN_POR_OMISION = "postgresql://auditoria:auditoria@127.0.0.1:5433/auditoria"
 
@@ -213,11 +214,90 @@ def encolar_correos(dsn: str | None = None, ahora: datetime | None = None) -> in
     return encolados
 
 
+def _procesar_sat(trabajo: dict, dsn: str) -> dict:
+    """Avanza un paso de una solicitud de descarga SAT/PAC."""
+    tenant_id = str(trabajo["tenant_id"])
+    trabajo_id = str(trabajo["id"])
+    parametros = trabajo.get("parametros") or {}
+    if isinstance(parametros, str):
+        parametros = json.loads(parametros)
+    solicitud_id = parametros.get("solicitud_id")
+    try:
+        if not solicitud_id:
+            raise ValueError("El trabajo SAT no indica la solicitud.")
+        paso = sat.avanzar_solicitud(dsn, tenant_id, str(solicitud_id))
+        estado = paso["job_estado"]
+        _marcar(
+            dsn, tenant_id, trabajo_id, estado,
+            progreso=100 if estado == "terminado" else 0,
+            resultado=paso.get("resultado"),
+            error=paso.get("error"),
+        )
+        return {
+            "id": trabajo_id,
+            "tenant_id": tenant_id,
+            "estado": estado,
+            "resultado": paso.get("resultado"),
+            "error": paso.get("error"),
+        }
+    except Exception as error:  # noqa: BLE001
+        mensaje = f"{type(error).__name__}: {error}"[:1000]
+        _marcar(dsn, tenant_id, trabajo_id, "fallido", progreso=0, resultado=None, error=mensaje)
+        return {"id": trabajo_id, "tenant_id": tenant_id, "estado": "fallido", "resultado": None, "error": mensaje}
+
+
+def encolar_sat(dsn: str | None = None, ahora: datetime | None = None) -> int:
+    """Encola las solicitudes SAT activas cuya próxima revisión ya venció."""
+    dsn = _dsn(dsn)
+    momento = ahora or datetime.now(timezone.utc)
+    encolados = 0
+    with psycopg.connect(dsn, row_factory=dict_row) as con:
+        filas = con.execute(
+            """
+            SELECT id, tenant_id, creado_por
+              FROM sat_solicitudes
+             WHERE estado IN ('pendiente', 'en_proceso')
+               AND (proxima_revision_en IS NULL OR proxima_revision_en <= %s)
+             ORDER BY proxima_revision_en NULLS FIRST, creado_en
+               FOR UPDATE SKIP LOCKED
+            """,
+            (momento,),
+        ).fetchall()
+        for fila in filas:
+            pendiente = con.execute(
+                """
+                SELECT 1 FROM trabajos
+                 WHERE tenant_id = %s AND tipo = 'sat_descarga'
+                   AND estado IN ('pendiente', 'procesando')
+                   AND parametros->>'solicitud_id' = %s
+                 LIMIT 1
+                """,
+                (str(fila["tenant_id"]), str(fila["id"])),
+            ).fetchone()
+            if pendiente:
+                continue
+            con.execute(
+                """
+                INSERT INTO trabajos (tenant_id, usuario_id, tipo, origen, estado, parametros)
+                VALUES (%s, %s, 'sat_descarga', 'sat', 'pendiente', %s::jsonb)
+                """,
+                (
+                    str(fila["tenant_id"]),
+                    str(fila["creado_por"]) if fila.get("creado_por") else None,
+                    json.dumps({"solicitud_id": str(fila["id"])}, ensure_ascii=False),
+                ),
+            )
+            encolados += 1
+    return encolados
+
+
 def procesar_trabajo(trabajo: dict, dsn: str | None = None) -> dict:
     """Procesa un trabajo ya reclamado. Nunca lanza: marca ``fallido`` y devuelve el detalle."""
     dsn = _dsn(dsn)
     if trabajo.get("tipo") == "correo":
         return _procesar_correo(trabajo, dsn)
+    if trabajo.get("tipo") == "sat_descarga":
+        return _procesar_sat(trabajo, dsn)
     tenant_id = str(trabajo["tenant_id"])
     trabajo_id = str(trabajo["id"])
     parametros = trabajo.get("parametros") or {}
@@ -300,6 +380,12 @@ def bucle(intervalo: float = 2.0, dsn: str | None = None) -> None:
                         print(f"correo: {encolados} buzón(es) encolado(s) para revisión", flush=True)
                 except Exception as error:  # noqa: BLE001
                     print(f"Worker: no se pudieron encolar correos: {error}", file=sys.stderr, flush=True)
+                try:
+                    encolados_sat = encolar_sat(dsn=dsn)
+                    if encolados_sat:
+                        print(f"sat: {encolados_sat} solicitud(es) de descarga encolada(s)", flush=True)
+                except Exception as error:  # noqa: BLE001
+                    print(f"Worker: no se pudieron encolar solicitudes SAT: {error}", file=sys.stderr, flush=True)
             resultado = procesar_siguiente(dsn=dsn)
             if resultado is None:
                 time.sleep(intervalo)

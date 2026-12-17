@@ -40,7 +40,7 @@ WhatsApp ─────┘
 | Carpeta compartida o SFTP | Lotes de XML/PDF del ERP o del proveedor | El servidor vigila la carpeta en red; o un agente local mínimo sube lo nuevo | Fase 2 |
 | Drive, OneDrive, SharePoint | Archivos en una carpeta en la nube | OAuth con permisos mínimos, lectura de la carpeta elegida | Fase 2 |
 | WhatsApp Business | Fotos o PDF de facturas | API oficial con webhook | Fase 3 |
-| Conector SAT | CFDI emitidos y recibidos, estatus y complementos | Descarga masiva con e.firma o CIEC de la empresa | Módulo aparte |
+| Conector SAT | CFDI emitidos y recibidos, estatus y complementos | Descarga masiva con e.firma o CIEC de la empresa | Módulo aparte: primera rebanada con PAC simulado, ver [modulo-sat.md](modulo-sat.md); falta el adaptador real del SAT |
 
 Detalles de correo:
 
