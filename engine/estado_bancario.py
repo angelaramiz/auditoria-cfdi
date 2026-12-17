@@ -1,4 +1,4 @@
-"""Lectura de estados de cuenta bancarios (Excel .xlsx o CSV), sin base de datos.
+"""Lectura de estados de cuenta bancarios (Excel .xlsx, CSV o PDF con texto), sin base de datos.
 
 Reconoce las columnas por su encabezado (fecha, descripción, referencia, cargo,
 abono, saldo; o bien monto + tipo) o con un mapeo guardado por cuenta, normaliza
@@ -6,8 +6,10 @@ cada movimiento y verifica la cadena de saldos al centavo.
 
 Reglas de lectura:
 
-- **Formatos**: .xlsx y CSV (cualquier separador común, UTF-8 o Windows-1252).
-  Un PDF o un .xls antiguo se rechazan con un mensaje que dice qué hacer.
+- **Formatos**: .xlsx, CSV (cualquier separador común, UTF-8 o Windows-1252) y
+  PDF con capa de texto y tabla de columnas reconocible. Un PDF escaneado, sin
+  capa de texto o con la tabla como texto corrido se rechaza con un mensaje que
+  dice qué hacer; un .xls antiguo también se rechaza.
 - **Fecha**: ISO, dd/mm/aaaa (o mm/dd/aaaa con ``formato_fecha: "mdy"``), mes en
   letra y número de serie de Excel.
 - **Importes**: formato mexicano ($1,234.56), europeo (1.234,56), paréntesis o
@@ -623,14 +625,18 @@ def _interpretar_hoja(
 
 
 def leer_hojas_estado(datos: bytes) -> tuple[str, list[Hoja]]:
-    """Devuelve ('xlsx'|'csv', hojas). Rechaza PDF y .xls con mensaje claro."""
+    """Devuelve ('xlsx'|'csv'|'pdf', hojas). Rechaza .xls con mensaje claro."""
     if not datos:
         raise ErrorBanco("El archivo está vacío.")
     if datos[:5] == b"%PDF-":
-        raise ErrorBanco(
-            "El estado de cuenta viene en PDF; por ahora solo se leen Excel (.xlsx) y CSV. "
-            "Descarga el estado de cuenta en Excel o CSV desde tu banca en línea."
-        )
+        try:
+            from pdf_bancario import ErrorPdf, leer_hojas_pdf
+        except ImportError as error:  # pragma: no cover - módulo siempre presente
+            raise ErrorBanco("No se pudo cargar el lector de estados de cuenta en PDF.") from error
+        try:
+            return "pdf", leer_hojas_pdf(datos)
+        except ErrorPdf as error:
+            raise ErrorBanco(str(error)) from error
     if datos[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
         raise ErrorBanco("El archivo es un Excel antiguo (.xls); ábrelo y guárdalo como .xlsx o CSV.")
     if zipfile.is_zipfile(io.BytesIO(datos)):
@@ -648,7 +654,7 @@ def leer_hojas_estado(datos: bytes) -> tuple[str, list[Hoja]]:
 
 
 def leer_estado_bancario(nombre: str, datos: bytes, mapeo: object | None = None) -> dict:
-    """Lee un estado de cuenta (xlsx o csv) y devuelve movimientos normalizados.
+    """Lee un estado de cuenta (xlsx, csv o pdf con capa de texto) y devuelve movimientos normalizados.
 
     No toca la base de datos. ``mapeo`` es opcional; si falta se detectan las
     columnas por alias.

@@ -382,7 +382,7 @@ export default function BancoVista({
   async function importarEstado(evento: FormEvent) {
     evento.preventDefault();
     if (!archivo) {
-      informar("Elige un estado de cuenta en Excel o CSV.", "error");
+      informar("Elige un estado de cuenta en Excel, CSV o PDF con capa de texto.", "error");
       return;
     }
     if (!cuentaImportar) {
@@ -597,7 +597,7 @@ export default function BancoVista({
         <div className="rejilla-dos espacio-arriba">
           <form className="tarjeta-form" onSubmit={importarEstado}>
             <h4 className="subtitulo">Importar estado de cuenta</h4>
-            <p className="nota">Excel (.xlsx) o CSV del banco. El PDF bancario todavía no se interpreta. Se concilia automáticamente al guardar.</p>
+            <p className="nota">Excel (.xlsx), CSV o PDF con capa de texto y tabla de columnas del banco. Un PDF escaneado o sin columnas reconocibles se rechaza con explicación. Se concilia automáticamente al guardar.</p>
             <div className="fila-tres">
               <label>
                 Cuenta
@@ -610,7 +610,7 @@ export default function BancoVista({
               </label>
               <label>
                 Archivo
-                <input type="file" accept=".xlsx,.csv,.tsv,.txt" disabled={!puedeEditar || importando} onChange={(e) => setArchivo(e.target.files?.[0] || null)} />
+                <input type="file" accept=".xlsx,.csv,.tsv,.txt,.pdf,application/pdf" disabled={!puedeEditar || importando} onChange={(e) => setArchivo(e.target.files?.[0] || null)} />
               </label>
             </div>
             <button className="boton boton-primario" type="submit" disabled={!puedeEditar || importando || cuentas.length === 0}>
@@ -676,7 +676,7 @@ export default function BancoVista({
               })}
             </tbody>
           </table>
-          {extractos.length === 0 && <div className="vacio"><strong>Sin extractos importados.</strong><span>Sube un Excel o CSV del banco.</span></div>}
+          {extractos.length === 0 && <div className="vacio"><strong>Sin extractos importados.</strong><span>Sube un Excel, CSV o PDF con texto del banco.</span></div>}
         </div>
       </section>
 

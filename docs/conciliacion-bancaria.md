@@ -1,9 +1,9 @@
 # Conciliación bancaria (M7, segunda rebanada)
 
-Lee estados de cuenta bancarios en Excel (`.xlsx`) o CSV, guarda sus
-movimientos y los cruza contra las facturas PUE y los complementos de pago
-(REP) de la empresa. Todo con aritmética exacta en centavos y aislamiento por
-empresa con RLS de PostgreSQL.
+Lee estados de cuenta bancarios en Excel (`.xlsx`), CSV o PDF con capa de
+texto, guarda sus movimientos y los cruza contra las facturas PUE y los
+complementos de pago (REP) de la empresa. Todo con aritmética exacta en
+centavos y aislamiento por empresa con RLS de PostgreSQL.
 
 ## Endpoints
 
@@ -33,11 +33,20 @@ movimientos es la de la cuenta.
 
 ## Lectura del estado de cuenta
 
-- **Formatos soportados:** `.xlsx` y CSV (coma, punto y coma, tabulador o barra
-  vertical; UTF-8 o Windows-1252). Se detecta por contenido, no por extensión.
-- **PDF y `.xls` antiguo:** se rechazan con un mensaje que pide descargar el
-  estado en Excel o CSV desde la banca en línea. El PDF del banco no se
-  interpreta en esta rebanada.
+- **Formatos soportados:** `.xlsx`, CSV (coma, punto y coma, tabulador o barra
+  vertical; UTF-8 o Windows-1252) y PDF con capa de texto. Se detecta por
+  contenido, no por extensión.
+- **PDF bancario:** se leen los fragmentos de texto con su posición aproximada
+  del flujo PDF, se reconoce la fila de encabezados con los mismos alias
+  (fecha, descripción, referencia, cargo, abono, monto, tipo, saldo) y cada
+  fragmento se asigna a la columna más cercana. El resultado es una hoja más
+  que pasa por el mismo cuadre de saldos, deduplicación y normalización que
+  Excel/CSV. Un PDF escaneado (sin capa de texto), con fuentes CID no
+  interpretables o con la tabla como texto corrido sin columnas separadas se
+  rechaza con explicación; no hay OCR ni se parte el texto a ciegas. Después
+  del PDF se puede seguir guardando un mapeo de columnas por cuenta.
+- **`.xls` antiguo:** se rechaza con un mensaje que pide guardarlo como `.xlsx`
+  o CSV.
 - **Detección de columnas:** se buscan los encabezados en las primeras filas de
   cada hoja. Se necesita `fecha` y, además, `cargo` + `abono`, o bien `monto` +
   `tipo`. `descripcion`, `referencia`, `saldo` y `fecha_valor` son opcionales.
@@ -317,7 +326,10 @@ Las acciones de escritura quedan en la bitácora firmada:
 
 ## Limitaciones de esta rebanada
 
-- No se leen estados de cuenta en PDF: se pide Excel o CSV.
+- Los estados de cuenta en PDF solo se leen si tienen capa de texto y una
+  tabla con encabezados y columnas reconocibles; un PDF escaneado, con fuentes
+  no interpretables o con la tabla como texto corrido se rechaza con
+  explicación. No hay OCR.
 - El reparto 1:N es manual y solo con suma exacta al centavo. No se reparten
   movimientos con diferencia (aunque sea de un centavo), no se sugiere un
   reparto que mezcle terceros distintos y la búsqueda de sugerencias se acota a
@@ -330,9 +342,9 @@ Las acciones de escritura quedan en la bitácora firmada:
 - La coincidencia automática no usa el texto de la referencia para enlazar,
   solo para sugerir; la referencia sirve como pista en el reporte.
 - La interfaz de escritorio incluye pantalla de banco con cuentas, importación
-  Excel/CSV, mapeo de columnas por cuenta, reporte, conciliación automática,
-  sugerencias, conciliación manual y reparto 1:N (sugerido o escrito a mano);
-  el PDF bancario sigue sin soportarse.
+  Excel/CSV/PDF con texto, mapeo de columnas por cuenta, reporte, conciliación
+  automática, sugerencias, conciliación manual y reparto 1:N (sugerido o
+  escrito a mano); el PDF escaneado sin capa de texto sigue sin soportarse.
 - Un extracto importado no se borra ni se recalcula su cuadre desde la API.
 
 ## Pruebas y migración
@@ -343,8 +355,10 @@ Las acciones de escritura quedan en la bitácora firmada:
   (permite varios enlaces por movimiento con unicidad por movimiento y
   objetivo, para el reparto 1:N).
 - Código: `engine/estado_bancario.py` (lectura y cuadre de saldos, sin base),
+  `engine/pdf_bancario.py` (tabla bancaria en PDF con capa de texto),
   `engine/banco.py` (persistencia, coincidencia, reparto y reporte),
   `engine/api_banco.py` (endpoints) y el respaldo bancario en `engine/iva.py`.
 - Pruebas: `python engine/pruebas_banco.py` (unitarias y de integración con
-  PostgreSQL, API y los XML/REP de ejemplo, incluido el reparto 1:N con suma
+  PostgreSQL, API y los XML/REP de ejemplo, incluidos lectura de PDF bancario
+  con cuadre, rechazo de PDF sin texto o sin columnas, reparto 1:N con suma
   exacta, rechazos y desconciliación de todos los enlaces).

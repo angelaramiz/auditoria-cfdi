@@ -208,6 +208,61 @@ def _xlsx(filas: list[list[str]], hoja: str = "Movimientos") -> bytes:
     return salida.getvalue()
 
 
+def _pdf_bancario(celdas: list[tuple[float, float, str]]) -> bytes:
+    """PDF mínimo con una capa de texto de celdas posicionadas (x, y, texto)."""
+
+    def escapar_pdf(texto: str) -> str:
+        return texto.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+    operaciones = [
+        f"BT /F1 9 Tf {x} {y} Td ({escapar_pdf(texto)}) Tj ET"
+        for x, y, texto in celdas
+    ]
+    contenido = ("\n".join(operaciones) + "\n").encode("cp1252", "replace")
+    return (
+        b"%PDF-1.4\n1 0 obj\n<< /Length " + str(len(contenido)).encode("ascii") + b" >>\nstream\n"
+        + contenido + b"endstream\nendobj\n%%EOF\n"
+    )
+
+
+COLUMNAS_PDF_BANCO = {
+    "fecha": (40.0, "FECHA"),
+    "descripcion": (100.0, "DESCRIPCION"),
+    "referencia": (250.0, "REFERENCIA"),
+    "cargo": (360.0, "CARGO"),
+    "abono": (440.0, "ABONO"),
+    "saldo": (520.0, "SALDO"),
+}
+
+
+def _pdf_estado_bancario(saldo_anterior: str, filas: list[dict[str, str]]) -> bytes:
+    celdas: list[tuple[float, float, str]] = []
+    y = 760.0
+    for campo, (x, titulo) in COLUMNAS_PDF_BANCO.items():
+        celdas.append((x, y, titulo))
+    y -= 16
+    celdas.append((COLUMNAS_PDF_BANCO["descripcion"][0], y, "SALDO ANTERIOR"))
+    celdas.append((COLUMNAS_PDF_BANCO["saldo"][0], y, saldo_anterior))
+    for fila in filas:
+        y -= 16
+        for campo, valor in fila.items():
+            celdas.append((COLUMNAS_PDF_BANCO[campo][0], y, valor))
+    return _pdf_bancario(celdas)
+
+
+ESTADO_PDF_NOV = _pdf_estado_bancario("50,000.00", [
+    {"fecha": "20/11/2026", "descripcion": "PAGO PROVEEDOR NDI", "referencia": "SPEI 001", "cargo": "1,160.00", "saldo": "48,840.00"},
+    {"fecha": "28/11/2026", "descripcion": "COBRO CLIENTE", "referencia": "TRF-900", "abono": "12,000.00", "saldo": "60,840.00"},
+    {"fecha": "30/11/2026", "descripcion": "PAGO PROVEEDOR NDI", "referencia": "SPEI 010", "cargo": "1,160.00", "saldo": "59,680.00"},
+])
+
+ESTADO_PDF_ENE = _pdf_estado_bancario("10,000.00", [
+    {"fecha": "05/01/2027", "descripcion": "PAGO PROVEEDOR NDI", "referencia": "SPEI 100", "cargo": "1,160.00", "saldo": "8,840.00"},
+    {"fecha": "10/01/2027", "descripcion": "COBRO CLIENTE", "referencia": "TRF-100", "abono": "12,000.00", "saldo": "20,840.00"},
+    {"fecha": "20/01/2027", "descripcion": "PAGO PROVEEDOR NDI", "referencia": "SPEI 101", "cargo": "1,160.00", "saldo": "19,680.00"},
+])
+
+
 # --- nivel 1: sin base de datos ---------------------------------------------
 
 def probar_unidad() -> None:
@@ -355,6 +410,35 @@ def probar_unidad() -> None:
     revisar([m["huella"] for m in otra_vez["movimientos"]] == [m["huella"] for m in dos["movimientos"]], "releer el mismo archivo da las mismas huellas")
     vista = banco.vista_previa(leido, limite=3)
     revisar(len(vista["movimientos"]) == 3 and vista["total_movimientos"] == 10 and vista["saldo_final"] == "32246.66", "la vista previa limita movimientos y conserva totales")
+
+    print("Estados de cuenta bancarios en PDF con capa de texto")
+    leido_pdf = banco.leer_estado_bancario("ESTADO_NOV.pdf", ESTADO_PDF_NOV)
+    revisar(leido_pdf["formato"] == "pdf" and len(leido_pdf["movimientos"]) == 3, "lee 3 movimientos de un PDF bancario con capa de texto")
+    revisar(leido_pdf["cuadre_saldo"]["verificable"] is True and leido_pdf["cuadre_saldo"]["cuadra"] is True and leido_pdf["saldo_inicial"] == Decimal("50000.00") and leido_pdf["saldo_final"] == Decimal("59680.00"), "el PDF cuadra la cadena de saldos al centavo")
+    revisar([m["tipo"] for m in leido_pdf["movimientos"]] == ["cargo", "abono", "cargo"] and leido_pdf["total_cargos"] == Decimal("2320.00") and leido_pdf["total_abonos"] == Decimal("12000.00"), "el PDF separa cargos y abonos por columna")
+    revisar(leido_pdf["movimientos"][0]["descripcion"] == "PAGO PROVEEDOR NDI" and leido_pdf["movimientos"][0]["referencia"] == "SPEI 001", "el PDF conserva descripción y referencia")
+    vista_pdf = banco.vista_previa(leido_pdf, limite=2)
+    revisar(vista_pdf["formato"] == "pdf" and vista_pdf["total_movimientos"] == 3 and len(vista_pdf["movimientos"]) == 2, "la vista previa del PDF informa formato pdf y total")
+    escaneo = b"%PDF-1.4\n1 0 obj\n<< /Length 3 >>\nstream\nq Q\nendstream\nendobj\n%%EOF\n"
+    try:
+        banco.leer_estado_bancario("escaneo.pdf", escaneo)
+        revisar(False, "un PDF escaneado se rechaza")
+    except banco.ErrorBanco as error:
+        revisar("PDF" in str(error) and "capa de texto" in str(error), "un PDF sin capa de texto se rechaza con explicación")
+    try:
+        corrido = _pdf_bancario([
+            (40.0, 760.0, "FECHA DESCRIPCION CARGO ABONO SALDO"),
+            (40.0, 744.0, "20/11/2026 PAGO 1160.00 12000.00 48840.00"),
+        ])
+        banco.leer_estado_bancario("corrido.pdf", corrido)
+        revisar(False, "un PDF de texto corrido se rechaza")
+    except banco.ErrorBanco as error:
+        revisar("No se reconoció una tabla" in str(error), "un PDF con texto corrido sin columnas se rechaza y no inventa movimientos")
+    roto = _pdf_estado_bancario("50,000.00", [
+        {"fecha": "20/11/2026", "descripcion": "PAGO PROVEEDOR NDI", "cargo": "1,160.00", "saldo": "48,000.00"},
+    ])
+    leido_roto = banco.leer_estado_bancario("roto.pdf", roto)
+    revisar(leido_roto["cuadre_saldo"]["verificable"] is True and leido_roto["cuadre_saldo"]["cuadra"] is False and leido_roto["cuadre_saldo"]["diferencias"][0]["diferencia"] == "-840.00", "un PDF con saldo que no cuadra se marca con la diferencia")
 
 
 # --- nivel 2: con base de datos ---------------------------------------------
@@ -894,6 +978,35 @@ def probar_con_base() -> None:
         revisar(mov_libre["conciliacion"] is None and mov_libre["conciliaciones"] == [], "el movimiento vuelve a quedar sin enlaces")
         eventos = cliente.get("/api/v1/bitacora", params={"limite": 800}, headers=cab(tok_admin)).json()["eventos"]
         revisar("banco_reparto_manual" in {e["evento"] for e in eventos}, "la bitácora registra el reparto manual")
+
+        print("Importación de estado de cuenta bancario en PDF")
+        r = cliente.post(
+            "/api/v1/banco/cuentas",
+            json={"banco": "BBVA", "nombre": "PDF", "cuenta": "5555666677", "moneda": "MXN"},
+            headers=cab(tok_admin),
+        )
+        revisar(r.status_code == 201, "el administrador crea una cuenta para el estado en PDF")
+        cuenta_pdf = r.json()["cuenta"]["id"]
+        r = analizar(tok_fiscal, "ESTADO_ENE.pdf", ESTADO_PDF_ENE, cuenta_id=cuenta_pdf, tipo="application/pdf")
+        vp_pdf = r.json().get("vista_previa", {}) if r.status_code == 200 else {}
+        revisar(r.status_code == 200 and vp_pdf.get("formato") == "pdf" and vp_pdf.get("total_movimientos") == 3 and vp_pdf.get("cuadre_saldo", {}).get("cuadra") is True, "la vista previa del PDF muestra 3 movimientos y el cuadre de saldos")
+        r = analizar(tok_captura, "ESTADO_ENE.pdf", ESTADO_PDF_ENE, cuenta_id=cuenta_pdf, tipo="application/pdf")
+        revisar(r.status_code == 403, "un capturista no analiza el PDF")
+        r = importar(tok_b, "ESTADO_ENE.pdf", ESTADO_PDF_ENE, cuenta_pdf, tipo="application/pdf")
+        revisar(r.status_code == 404, "otra empresa no importa el PDF en una cuenta ajena")
+        r = importar(tok_fiscal, "ESTADO_ENE.pdf", ESTADO_PDF_ENE, cuenta_pdf, tipo="application/pdf")
+        imp_pdf = r.json() if r.status_code == 201 else {}
+        revisar(r.status_code == 201 and imp_pdf.get("extracto", {}).get("movimientos_nuevos") == 3 and imp_pdf.get("duplicado") is False, "el estado de cuenta en PDF se importa con 3 movimientos nuevos")
+        revisar(imp_pdf.get("extracto", {}).get("cuadre_saldo", {}).get("cuadra") is True and imp_pdf.get("extracto", {}).get("saldo_inicial") == "10000.00" and imp_pdf.get("extracto", {}).get("saldo_final") == "19680.00", "el extracto PDF guarda saldos y cuadre")
+        revisar(imp_pdf.get("auto_conciliacion", {}).get("conciliados") == 0, "enero 2027 no tiene coincidencias automáticas con las facturas de noviembre")
+        rep_ene = reporte(tok_admin, 1, 2027, cuenta_pdf)
+        revisar(rep_ene["resumen"]["movimientos"] == 3 and rep_ene["resumen"]["conciliados"] == 0 and rep_ene["resumen"]["sin_conciliar"] == 3 and len(rep_ene["estados"]) == 1, "el reporte de enero 2027 lista los 3 movimientos del PDF")
+        mxn_ene = rep_ene["resumen"]["por_moneda"]["MXN"]
+        revisar(mxn_ene["cargos"] == {"count": 2, "importe": "2320.00"} and mxn_ene["abonos"] == {"count": 1, "importe": "12000.00"}, "el reporte suma cargos y abonos del PDF al centavo")
+        r = importar(tok_fiscal, "ESTADO_ENE.pdf", ESTADO_PDF_ENE, cuenta_pdf, tipo="application/pdf")
+        revisar(r.status_code == 201 and r.json().get("duplicado") is True, "reimportar el mismo PDF devuelve el extracto como duplicado")
+        movs_pdf = movimientos(tok_admin, cuenta_id=cuenta_pdf)
+        revisar(movs_pdf["total"] == 3 and {m["tipo"] for m in movs_pdf["movimientos"]} == {"cargo", "abono"}, "los movimientos del PDF quedan normalizados en la cuenta")
     finally:
         limpiar()
         shutil.rmtree(tmp, ignore_errors=True)

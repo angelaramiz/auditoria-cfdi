@@ -74,9 +74,11 @@ Pantalla `Banco` (`escritorio/src/BancoVista.tsx`):
   `PUT /api/v1/banco/cuentas/{id}/mapeo`; **Quitar mapeo** lo borra. El cliente
   valida que sea JSON antes de enviar y muestra el error del servidor si el
   mapeo no cumple la estructura.
-- **Importar estado de cuenta:** elige cuenta y archivo Excel (`.xlsx`) o CSV y
-  lo envía por `POST /api/v1/banco/estados`; al guardar corre la conciliación
-  automática y se muestra cuántos movimientos nuevos y conciliados hubo.
+- **Importar estado de cuenta:** elige cuenta y archivo Excel (`.xlsx`), CSV o
+  PDF con capa de texto y tabla de columnas y lo envía por
+  `POST /api/v1/banco/estados`; al guardar corre la conciliación automática y
+  se muestra cuántos movimientos nuevos y conciliados hubo. Un PDF escaneado o
+  sin columnas reconocibles se rechaza con el mensaje del servidor.
 - **Nueva cuenta bancaria:** formulario con banco, nombre, cuenta y moneda
   (`POST /api/v1/banco/cuentas`).
 - **Conciliación del mes:** botón **Conciliar automática**
@@ -163,9 +165,10 @@ los roles la consulta en modo lectura.
   cambio de tipo de una cuenta con reglas o clasificaciones se rechaza con el
   mensaje del servidor. No hay edición masiva de varias filas a la vez.
 - No hay plantillas de mapeo bancario compartidas por banco; el editor JSON es
-  por cuenta. La carga de estados de cuenta bancarios en PDF sigue sin
-  soportarse. El reparto 1:N solo se guarda con suma exacta al centavo y su
-  búsqueda de sugerencias se acota a 12 candidatos por tercero.
+  por cuenta. Los estados de cuenta en PDF solo se leen cuando tienen capa de
+  texto y una tabla de columnas reconocible; un escaneo se rechaza. El reparto
+  1:N solo se guarda con suma exacta al centavo y su búsqueda de sugerencias se
+  acota a 12 candidatos por tercero.
 - La exportación desde la app es CSV de pólizas y balanza; no genera formatos
   propietarios de ERP ni descarga JSON desde la pantalla.
 - La pantalla SAT solo habilita altas y consulta de estatus cuando
