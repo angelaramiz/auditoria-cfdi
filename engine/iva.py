@@ -19,6 +19,10 @@ Reglas que implementa este módulo, con aritmética exacta en centavos:
 - **Evidencia**: cada fila trae factura, concepto (cuando aplica) y pago REP
   (cuando es PPD). El cuadre compara el libro contra los importes declarados en
   las facturas y contra los pagos del periodo.
+- **Respaldo bancario**: si un REP ya se concilió contra un movimiento del
+  estado de cuenta (ver ``banco.py``), la fila de pago PPD lo muestra en
+  ``pago.respaldo_bancario`` y el cuadre cuenta cuántos pagos del periodo
+  tienen respaldo y cuántos no. No cambia el IVA acreditable: es evidencia.
 """
 
 from __future__ import annotations
@@ -255,7 +259,7 @@ _SQL_FACTURA = """
 """
 
 
-def _pago_publico(docto: dict) -> dict:
+def _pago_publico(docto: dict, respaldo_bancario: dict | None = None) -> dict:
     return {
         "uuid_rep": docto["uuid_rep"],
         "fecha_pago": docto["fecha_pago"].isoformat(),
@@ -264,7 +268,42 @@ def _pago_publico(docto: dict) -> dict:
         "imp_pagado": format(q(Decimal(docto["imp_pagado"])), "f"),
         "moneda_dr": docto["moneda_dr"],
         "saldo_insoluto": format(q(Decimal(docto["saldo_insoluto"])), "f"),
+        "respaldo_bancario": respaldo_bancario,
     }
+
+
+def _respaldo_bancario_por_rep(con) -> dict[str, dict]:
+    """Movimientos bancarios conciliados contra cada REP, para colgarlos del pago."""
+    respaldo: dict[str, dict] = {}
+    for fila in con.execute(
+        """
+        SELECT cp.uuid_rep, cb.id AS conciliacion_id, cb.origen, cb.conciliado_en,
+               m.id AS movimiento_id, m.fecha, m.tipo, m.importe, m.moneda, m.referencia,
+               m.descripcion, cu.banco, cu.nombre AS cuenta_nombre, cu.cuenta
+          FROM conciliaciones_bancarias cb
+          JOIN movimientos_bancarios m ON m.id = cb.movimiento_id
+          JOIN cuentas_bancarias cu ON cu.id = m.cuenta_id
+          JOIN complementos_pago cp ON cp.id = cb.objetivo_id
+         WHERE cb.tipo_objetivo = 'rep'
+        """
+    ).fetchall():
+        respaldo[fila["uuid_rep"]] = {
+            "conciliado": True,
+            "conciliacion_id": str(fila["conciliacion_id"]),
+            "origen": fila["origen"],
+            "movimiento_id": str(fila["movimiento_id"]),
+            "fecha_movimiento": fila["fecha"].isoformat(),
+            "tipo_movimiento": fila["tipo"],
+            "importe_movimiento": _fmt(_cargos(Decimal(fila["importe"]))),
+            "moneda": fila["moneda"],
+            "referencia": fila["referencia"],
+            "descripcion": (fila["descripcion"] or "")[:200],
+            "banco": fila["banco"],
+            "cuenta_nombre": fila["cuenta_nombre"],
+            "cuenta": fila["cuenta"],
+            "conciliado_en": fila["conciliado_en"].isoformat(),
+        }
+    return respaldo
 
 
 def _asignacion_acumulada(
@@ -308,6 +347,7 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
         if fila["tratamiento"] == "no_acreditable":
             tratamientos[fila["uuid_cfdi"]] = (fila["tratamiento"], fila["motivo"] or "")
 
+    respaldo_bancario = _respaldo_bancario_por_rep(con)
     excluidas: dict[str, dict] = {}
     conceptos_no_cuadran: list[dict] = []
 
@@ -432,6 +472,7 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
     ppd_esperado_iva = 0
     libro_ppd_iva = 0
     pagos_ppd_periodo = 0
+    pagos_ppd_con_respaldo = 0
     pendiente_ppd: list[dict] = []
     for factura in ppd_facturas:
         uuid = factura["uuid_cfdi"]
@@ -479,7 +520,7 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
                 continue
             acumulado_pagado += Decimal(pago["imp_pagado"])
             base_actual, iva_actual = _asignacion_acumulada(acumulado_pagado, total, base_decl, iva_decl, base_pesos, iva_pesos)
-            evidencia = _pago_publico(pago)
+            evidencia = _pago_publico(pago, respaldo_bancario.get(pago["uuid_rep"]))
             for grupo in base_pesos:
                 delta_base = base_actual.get(grupo, 0) - base_prev.get(grupo, 0)
                 delta_iva = iva_actual.get(grupo, 0) - iva_prev.get(grupo, 0)
@@ -506,6 +547,8 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
             ppd_esperado_iva += sum(iva_actual.values()) - sum(iva_prev.values())
             base_prev, iva_prev = base_actual, iva_actual
             pagos_ppd_periodo += 1
+            if respaldo_bancario.get(pago["uuid_rep"]) is not None:
+                pagos_ppd_con_respaldo += 1
 
         if tratamiento != "no_acreditable":
             acum_iva = sum(iva_prev.values())
@@ -551,6 +594,8 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
         "facturas_causado": facturas_causado,
         "facturas_recibidas_pue": facturas_pue,
         "pagos_ppd_periodo": pagos_ppd_periodo,
+        "ppd_pagos_con_respaldo_bancario": pagos_ppd_con_respaldo,
+        "ppd_pagos_sin_respaldo_bancario": pagos_ppd_periodo - pagos_ppd_con_respaldo,
         "conceptos_no_cuadran": conceptos_no_cuadran,
     }
     pendiente_total = sum((_cargos(Decimal(p["iva_pendiente"])) for p in pendiente_ppd), 0)

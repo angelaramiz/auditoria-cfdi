@@ -57,7 +57,7 @@ from seguridad import (
 )
 
 DSN_POR_OMISION = "postgresql://auditoria:auditoria@127.0.0.1:5433/auditoria"
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 
 
 def _max_intentos() -> int:
@@ -986,8 +986,10 @@ from api_negocio import crear_router as _crear_router_negocio  # noqa: E402
 from api_canales import crear_router as _crear_router_canales  # noqa: E402
 from api_boveda import crear_router as _crear_router_boveda  # noqa: E402
 from api_iva import crear_router as _crear_router_iva  # noqa: E402
+from api_banco import crear_router as _crear_router_banco  # noqa: E402
 
 aplicacion.include_router(_crear_router_negocio(conexion, _bitacora, sesion_actual))
 aplicacion.include_router(_crear_router_canales(conexion, _bitacora, sesion_actual))
 aplicacion.include_router(_crear_router_boveda(conexion, _bitacora, sesion_actual, _consumir_token))
 aplicacion.include_router(_crear_router_iva(conexion, _bitacora, sesion_actual))
+aplicacion.include_router(_crear_router_banco(conexion, _bitacora, sesion_actual))

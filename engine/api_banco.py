@@ -1,0 +1,261 @@
+"""Endpoints de M7: conciliación bancaria (cuentas, estados, movimientos y cruce)."""
+
+from __future__ import annotations
+
+import json
+from datetime import date
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from pydantic import BaseModel, Field
+
+import almacen
+import banco
+
+
+class CuentaEntrada(BaseModel):
+    banco: str = Field(min_length=1, max_length=80)
+    nombre: str = Field(default="", max_length=120)
+    cuenta: str = Field(min_length=4, max_length=34)
+    clabe: str = Field(default="", max_length=18)
+    moneda: str = Field(default="MXN", pattern="^[A-Za-z]{3}$")
+    mapeo: dict | None = None
+
+
+class MapeoEntrada(BaseModel):
+    mapeo: dict | None = None
+
+
+class ConciliacionEntrada(BaseModel):
+    tipo_objetivo: str = Field(pattern="^(factura|rep)$")
+    objetivo_uuid: str = Field(min_length=8, max_length=64)
+
+
+def _cortar(error: banco.ErrorBanco) -> HTTPException:
+    if isinstance(error, banco.NoEncontrado):
+        return HTTPException(status_code=404, detail=str(error))
+    if isinstance(error, banco.ConflictoBanco):
+        return HTTPException(status_code=409, detail=str(error))
+    return HTTPException(status_code=400, detail=str(error))
+
+
+def _mapeo_de_texto(texto: str | None):
+    if texto is None or not texto.strip():
+        return None
+    if len(texto) > 20000:
+        raise HTTPException(status_code=400, detail="El mapeo es demasiado grande.")
+    try:
+        return json.loads(texto)
+    except json.JSONDecodeError as error:
+        raise HTTPException(status_code=400, detail=f"El mapeo no es JSON válido: {error.msg}.") from error
+
+
+def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
+    router = APIRouter(prefix="/api/v1/banco")
+
+    def _exigir_edicion(sesion: dict, mensaje: str) -> None:
+        if sesion["rol"] not in ("administrador", "fiscalista"):
+            raise HTTPException(status_code=403, detail=mensaje)
+
+    async def _leer_archivo(archivo: UploadFile) -> tuple[str, bytes]:
+        nombre = archivo.filename or "estado"
+        limite = almacen.maximo_bytes()
+        datos = await archivo.read(limite + 1)
+        if not datos:
+            raise HTTPException(status_code=400, detail="El archivo está vacío.")
+        if len(datos) > limite:
+            raise HTTPException(status_code=413, detail="El archivo supera el tamaño máximo permitido.")
+        return nombre, datos
+
+    # --- cuentas ------------------------------------------------------------
+    @router.get("/cuentas")
+    def listar_cuentas(sesion: dict = Depends(sesion_actual)) -> dict:
+        with conexion(sesion["tenant_id"]) as con:
+            return {"cuentas": banco.listar_cuentas(con)}
+
+    @router.post("/cuentas", status_code=201)
+    def crear_cuenta(entrada: CuentaEntrada, sesion: dict = Depends(sesion_actual)) -> dict:
+        _exigir_edicion(sesion, "Solo administrador o fiscalista dan de alta cuentas bancarias.")
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                cuenta = banco.crear_cuenta(con, sesion["tenant_id"], entrada.model_dump())
+                bitacora(
+                    con, sesion["tenant_id"], sesion["usuario_id"], "banco_cuenta_creada",
+                    {"cuenta_id": cuenta["id"], "banco": cuenta["banco"], "cuenta": cuenta["cuenta"], "moneda": cuenta["moneda"]},
+                )
+        except banco.ErrorBanco as error:
+            raise _cortar(error) from error
+        return {"cuenta": cuenta}
+
+    @router.put("/cuentas/{cuenta_id}/mapeo")
+    def guardar_mapeo(cuenta_id: str, entrada: MapeoEntrada, sesion: dict = Depends(sesion_actual)) -> dict:
+        _exigir_edicion(sesion, "Solo administrador o fiscalista guardan el mapeo de una cuenta.")
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                cuenta = banco.guardar_mapeo(con, cuenta_id, entrada.mapeo)
+                bitacora(
+                    con, sesion["tenant_id"], sesion["usuario_id"], "banco_mapeo_guardado",
+                    {"cuenta_id": cuenta["id"], "con_mapeo": cuenta["mapeo"] is not None},
+                )
+        except banco.ErrorBanco as error:
+            raise _cortar(error) from error
+        return {"cuenta": cuenta}
+
+    # --- estados de cuenta --------------------------------------------------
+    @router.post("/estados/analizar")
+    async def analizar_estado(
+        archivo: UploadFile = File(...),
+        cuenta_id: str | None = Form(None),
+        mapeo: str | None = Form(None),
+        sesion: dict = Depends(sesion_actual),
+    ) -> dict:
+        """Vista previa de un estado de cuenta: no guarda nada."""
+        _exigir_edicion(sesion, "Solo administrador o fiscalista analizan estados de cuenta.")
+        nombre, datos = await _leer_archivo(archivo)
+        mapeo_entrada = _mapeo_de_texto(mapeo)
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                if cuenta_id:
+                    cuenta = banco.obtener_cuenta(con, cuenta_id)
+                    if mapeo_entrada is None:
+                        mapeo_entrada = cuenta.get("mapeo")
+            resultado = banco.leer_estado_bancario(nombre, datos, mapeo_entrada)
+        except banco.ErrorBanco as error:
+            raise _cortar(error) from error
+        return {"vista_previa": banco.vista_previa(resultado, limite=50)}
+
+    @router.post("/estados", status_code=201)
+    async def importar_estado(
+        archivo: UploadFile = File(...),
+        cuenta_id: str = Form(...),
+        mapeo: str | None = Form(None),
+        sesion: dict = Depends(sesion_actual),
+    ) -> dict:
+        """Importa el estado, guarda los movimientos y corre la conciliación automática."""
+        _exigir_edicion(sesion, "Solo administrador o fiscalista importan estados de cuenta.")
+        nombre, datos = await _leer_archivo(archivo)
+        mapeo_entrada = _mapeo_de_texto(mapeo)
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                resultado = banco.importar_estado(
+                    con, sesion["tenant_id"], sesion["usuario_id"], nombre, datos, cuenta_id, mapeo_entrada
+                )
+                extracto = resultado["extracto"]
+                if not resultado["duplicado"]:
+                    bitacora(
+                        con, sesion["tenant_id"], sesion["usuario_id"], "banco_estado_importado",
+                        {
+                            "extracto_id": extracto["id"], "cuenta_id": extracto["cuenta_id"],
+                            "archivo": extracto["archivo"],
+                            "periodo_desde": extracto["periodo_desde"], "periodo_hasta": extracto["periodo_hasta"],
+                            "movimientos_nuevos": extracto["movimientos_nuevos"],
+                            "movimientos_duplicados": extracto["movimientos_duplicados"],
+                            "saldo_cuadra": (extracto.get("cuadre_saldo") or {}).get("cuadra"),
+                        },
+                    )
+                auto = resultado["auto_conciliacion"]
+                if auto["conciliados"]:
+                    bitacora(
+                        con, sesion["tenant_id"], sesion["usuario_id"], "banco_conciliacion_automatica",
+                        {"origen": "importacion", "extracto_id": extracto["id"], "conciliados": auto["conciliados"], "ambiguos": auto["ambiguos"]},
+                    )
+        except banco.ErrorBanco as error:
+            raise _cortar(error) from error
+        return resultado
+
+    @router.get("/estados")
+    def listar_estados(
+        cuenta_id: str | None = None,
+        sesion: dict = Depends(sesion_actual),
+    ) -> dict:
+        with conexion(sesion["tenant_id"]) as con:
+            return {"extractos": banco.listar_extractos(con, cuenta_id)}
+
+    # --- movimientos y conciliación -----------------------------------------
+    @router.get("/movimientos")
+    def listar_movimientos(
+        cuenta_id: str | None = None,
+        desde: date | None = None,
+        hasta: date | None = None,
+        estado: str | None = None,
+        limite: int = Query(200, ge=1, le=1000),
+        offset: int = Query(0, ge=0),
+        sesion: dict = Depends(sesion_actual),
+    ) -> dict:
+        if estado not in (None, "", "conciliado", "sin_conciliar"):
+            raise HTTPException(status_code=400, detail="estado debe ser 'conciliado' o 'sin_conciliar'.")
+        with conexion(sesion["tenant_id"]) as con:
+            return banco.listar_movimientos(
+                con, sesion["tenant_id"], cuenta_id=cuenta_id, desde=desde, hasta=hasta,
+                estado=estado or None, limite=limite, offset=offset,
+            )
+
+    @router.get("/conciliacion")
+    def obtener_conciliacion(
+        anio: int = Query(..., ge=2000, le=2100),
+        mes: int = Query(..., ge=1, le=12),
+        cuenta_id: str | None = None,
+        sesion: dict = Depends(sesion_actual),
+    ) -> dict:
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                return banco.reporte_conciliacion(con, sesion["tenant_id"], anio, mes, cuenta_id)
+        except banco.ErrorBanco as error:
+            raise _cortar(error) from error
+
+    @router.post("/conciliacion/automatica")
+    def conciliar_automatico(sesion: dict = Depends(sesion_actual)) -> dict:
+        _exigir_edicion(sesion, "Solo administrador o fiscalista concilian movimientos bancarios.")
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                resultado = banco.conciliar_automatico(con, sesion["tenant_id"])
+                if resultado["conciliados"]:
+                    bitacora(
+                        con, sesion["tenant_id"], sesion["usuario_id"], "banco_conciliacion_automatica",
+                        {"origen": "solicitud", "conciliados": resultado["conciliados"], "ambiguos": resultado["ambiguos"]},
+                    )
+        except banco.ErrorBanco as error:
+            raise _cortar(error) from error
+        return resultado
+
+    @router.post("/movimientos/{movimiento_id}/conciliar")
+    def conciliar_manual(
+        movimiento_id: str,
+        entrada: ConciliacionEntrada,
+        sesion: dict = Depends(sesion_actual),
+    ) -> dict:
+        _exigir_edicion(sesion, "Solo administrador o fiscalista concilian movimientos bancarios.")
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                resultado = banco.conciliar_manual(
+                    con, sesion["tenant_id"], sesion["usuario_id"], movimiento_id,
+                    entrada.tipo_objetivo, entrada.objetivo_uuid,
+                )
+                bitacora(
+                    con, sesion["tenant_id"], sesion["usuario_id"], "banco_conciliacion_manual",
+                    {
+                        "movimiento_id": resultado["movimiento_id"], "tipo_objetivo": resultado["tipo_objetivo"],
+                        "objetivo_uuid": resultado["objetivo_uuid"], "diferencia": resultado["diferencia"],
+                    },
+                )
+        except banco.ErrorBanco as error:
+            raise _cortar(error) from error
+        return {"conciliacion": resultado}
+
+    @router.delete("/movimientos/{movimiento_id}/conciliar")
+    def quitar_conciliacion(movimiento_id: str, sesion: dict = Depends(sesion_actual)) -> dict:
+        _exigir_edicion(sesion, "Solo administrador o fiscalista desconcilian movimientos bancarios.")
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                resultado = banco.desconciliar(con, movimiento_id)
+                bitacora(
+                    con, sesion["tenant_id"], sesion["usuario_id"], "banco_conciliacion_eliminada",
+                    {
+                        "movimiento_id": resultado["movimiento_id"], "tipo_objetivo": resultado["tipo_objetivo"],
+                        "objetivo_id": resultado["objetivo_id"], "origen": resultado["origen"],
+                    },
+                )
+        except banco.ErrorBanco as error:
+            raise _cortar(error) from error
+        return {"ok": True, "conciliacion_eliminada": resultado}
+
+    return router

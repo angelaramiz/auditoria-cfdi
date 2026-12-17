@@ -2,7 +2,8 @@
 
 Calcula el IVA **causado** y el IVA **acreditable** de una empresa para un mes
 del calendario, con aritmética exacta en centavos y evidencia hasta factura,
-concepto y pago. Todavía no incluye conciliación bancaria ni estados de cuenta.
+concepto y pago. El respaldo bancario de los pagos PPD se documenta en
+[conciliacion-bancaria.md](conciliacion-bancaria.md).
 
 ## Endpoints
 
@@ -55,7 +56,16 @@ Cada fila trae `factura_uuid`, `factura_id`, `tipo`, `signo`, `fecha_factura`,
 `sin_desglose`, `ajuste_cabecera` o `pago_ppd`), `revisar`, `motivo`,
 `momento` (`factura` o `pago`), `tratamiento` y `pago` (con `uuid_rep`,
 `fecha_pago`, `forma_pago`, `num_parcialidad`, `imp_pagado`, `moneda_dr`,
-`saldo_insoluto` cuando es PPD).
+`saldo_insoluto` y `respaldo_bancario` cuando es PPD).
+
+`pago.respaldo_bancario` es `null` si el REP todavía no está conciliado contra
+un movimiento del estado de cuenta. Si ya lo está, trae `conciliado: true`,
+`origen` (`automatica` o `manual`), `movimiento_id`, `fecha_movimiento`,
+`tipo_movimiento`, `importe_movimiento`, `moneda`, `banco`, `cuenta_nombre`,
+`cuenta`, `referencia`, `descripcion` y `conciliado_en`. El `cuadre` agrega
+`ppd_pagos_con_respaldo_bancario` y `ppd_pagos_sin_respaldo_bancario`, contados
+sobre los pagos PPD del periodo. El respaldo no cambia el IVA acreditable: es
+evidencia trazable.
 
 ## Limitaciones de esta rebanada
 
@@ -65,8 +75,12 @@ Cada fila trae `factura_uuid`, `factura_id`, `tipo`, `signo`, `fecha_factura`,
   M8.
 - En PPD con IEPS o retenciones, la base y el IVA se reparten en proporción al
   total pagado; el IEPS y las retenciones no forman parte de este libro.
-- Falta leer estados de cuenta bancarios y conciliarlos contra facturas y REP.
+- La conciliación bancaria está en su propia rebanada
+  ([conciliacion-bancaria.md](conciliacion-bancaria.md)): lee estados de cuenta
+  en Excel y CSV (no PDF), cruza facturas PUE y REP al centavo y enlaza el
+  respaldo de los pagos PPD en `pago.respaldo_bancario`.
 
-Pruebas: `python engine/pruebas_iva.py` (unitarias y de integración con
-PostgreSQL usando los XML y REP de ejemplo). La migración es
-`db/migraciones/014_iva_tratamiento.sql`.
+Pruebas: `python engine/pruebas_iva.py` y `python engine/pruebas_banco.py`
+(unitarias y de integración con PostgreSQL usando los XML y REP de ejemplo). Las
+migraciones son `db/migraciones/014_iva_tratamiento.sql` y
+`db/migraciones/015_banco.sql`.

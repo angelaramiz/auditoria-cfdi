@@ -1,0 +1,939 @@
+"""Conciliación bancaria (M7, segunda rebanada): cuentas, extractos y cruce.
+
+La lectura de los estados de cuenta (Excel/CSV, mapeo de columnas y cuadre de
+saldos) vive en ``estado_bancario.py``. Este módulo guarda cuentas, extractos y
+movimientos, y los cruza contra facturas y complementos de pago (REP) con
+aritmética exacta en centavos.
+
+Reglas
+------
+
+- **Dirección**: en un REP el emisor es quien cobra (emitió la factura) y el
+  receptor quien paga. Un ``abono`` (dinero que entra) se cruza con facturas
+  emitidas PUE y con REP cobrados por la empresa (donde la empresa es emisora
+  del REP); un ``cargo`` (dinero que sale) con facturas recibidas PUE y con
+  REP pagados por la empresa (donde la empresa es receptora del REP).
+- **Coincidencia automática**: solo se concilia cuando hay **un único**
+  candidato sin conciliar con la misma dirección, moneda e importe al centavo,
+  dentro de una ventana de fechas (15 días antes a 3 después para facturas PUE;
+  10 antes a 2 después para REP). Con dos o más candidatos se deja como
+  sugerencia para que decida el fiscalista. Si no hay ninguno, el movimiento
+  queda sin conciliar.
+- **Parcialidades**: las facturas PPD no se enlazan directo al banco; se
+  enlazan a través de su REP. Cada movimiento respalda a lo sumo un objetivo y
+  cada objetivo a lo sumo un movimiento.
+- **Conciliación manual**: el administrador o fiscalista puede enlazar un
+  movimiento con una factura PUE o un REP de su empresa en la dirección y
+  moneda correctas, y también desconciliar. Una diferencia de importe se guarda
+  en ``diferencia`` y se ve en el reporte.
+- **Importes por moneda**: el reporte nunca suma pesos con dólares.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import date, timedelta
+
+import psycopg
+from tabular import normalizar
+
+from estado_bancario import (  # noqa: F401 - se reexportan para api_banco y pruebas
+    ALIAS_BANCO, DIAS_PARA_PARECIDOS, VENTANA_FACTURA_PUE, VENTANA_REP,
+    ConflictoBanco, ErrorBanco, NoEncontrado, _centavos, _fecha_banco,
+    _fmt, _intervalo_mes, _numero_banco, _texto_plano, leer_estado_bancario,
+    normalizar_mapeo_banco, vista_previa,
+)
+
+
+# ---------------------------------------------------------------------------
+# Cuentas, extractos y movimientos (base de datos)
+# ---------------------------------------------------------------------------
+
+def _cuenta_publica(fila: dict) -> dict:
+    return {
+        "id": str(fila["id"]),
+        "banco": fila["banco"],
+        "nombre": fila["nombre"],
+        "cuenta": fila["cuenta"],
+        "clabe": fila["clabe"],
+        "moneda": (fila["moneda"] or "").strip(),
+        "mapeo": fila.get("mapeo"),
+        "activa": fila["activa"],
+        "creado_en": fila["creado_en"].isoformat(),
+    }
+
+
+def crear_cuenta(con, tenant_id, datos: dict) -> dict:
+    banco = _texto_plano(datos.get("banco"))
+    if len(banco) < 2 or len(banco) > 80:
+        raise ErrorBanco("Indica el nombre del banco (entre 2 y 80 caracteres).")
+    nombre = _texto_plano(datos.get("nombre"))[:120]
+    cuenta = " ".join(str(datos.get("cuenta") or "").split())
+    if not (4 <= len(cuenta) <= 34):
+        raise ErrorBanco("El número o identificador de cuenta debe tener entre 4 y 34 caracteres.")
+    clabe = " ".join(str(datos.get("clabe") or "").split())
+    if clabe and (len(clabe) != 18 or not clabe.isdigit()):
+        raise ErrorBanco("La CLABE debe tener 18 dígitos (o déjala vacía).")
+    moneda = str(datos.get("moneda") or "MXN").strip().upper()
+    if len(moneda) != 3 or not moneda.isalpha():
+        raise ErrorBanco("La moneda debe ser un código de tres letras, por ejemplo MXN o USD.")
+    mapeo = datos.get("mapeo")
+    mapeo_normalizado = normalizar_mapeo_banco(mapeo) if mapeo is not None else None
+    try:
+        fila = con.execute(
+            """
+            INSERT INTO cuentas_bancarias (tenant_id, banco, nombre, cuenta, clabe, moneda, mapeo)
+            VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb)
+            RETURNING *
+            """,
+            (
+                str(tenant_id), banco, nombre, cuenta, clabe, moneda,
+                json.dumps(mapeo_normalizado, ensure_ascii=False) if mapeo_normalizado is not None else None,
+            ),
+        ).fetchone()
+    except psycopg.errors.UniqueViolation as error:
+        raise ConflictoBanco("Ya existe una cuenta con ese banco y número.") from error
+    return _cuenta_publica(fila)
+
+
+def listar_cuentas(con) -> list[dict]:
+    return [_cuenta_publica(f) for f in con.execute("SELECT * FROM cuentas_bancarias ORDER BY banco, nombre, cuenta").fetchall()]
+
+
+def obtener_cuenta(con, cuenta_id) -> dict:
+    fila = con.execute("SELECT * FROM cuentas_bancarias WHERE id = %s", (str(cuenta_id),)).fetchone()
+    if not fila:
+        raise NoEncontrado("Cuenta bancaria no encontrada.")
+    return fila
+
+
+def guardar_mapeo(con, cuenta_id, mapeo: object | None) -> dict:
+    obtener_cuenta(con, cuenta_id)
+    normalizado = normalizar_mapeo_banco(mapeo) if mapeo is not None else None
+    fila = con.execute(
+        "UPDATE cuentas_bancarias SET mapeo = %s::jsonb, actualizado_en = now() WHERE id = %s RETURNING *",
+        (json.dumps(normalizado, ensure_ascii=False) if normalizado is not None else None, str(cuenta_id)),
+    ).fetchone()
+    return _cuenta_publica(fila)
+
+
+def _decimal_o_none(valor) -> str | None:
+    return _fmt(_centavos(valor)) if valor is not None else None
+
+
+def _extracto_publico(fila: dict) -> dict:
+    return {
+        "id": str(fila["id"]),
+        "cuenta_id": str(fila["cuenta_id"]),
+        "archivo": fila["archivo"],
+        "sha256": fila["sha256"],
+        "moneda": (fila["moneda"] or "").strip(),
+        "periodo_desde": fila["periodo_desde"].isoformat(),
+        "periodo_hasta": fila["periodo_hasta"].isoformat(),
+        "saldo_inicial": _decimal_o_none(fila["saldo_inicial"]),
+        "saldo_final": _decimal_o_none(fila["saldo_final"]),
+        "total_abonos": _fmt(_centavos(fila["total_abonos"])),
+        "total_cargos": _fmt(_centavos(fila["total_cargos"])),
+        "filas_leidas": fila["filas_leidas"],
+        "movimientos_nuevos": fila["movimientos_nuevos"],
+        "movimientos_duplicados": fila["movimientos_duplicados"],
+        "filas_ignoradas": fila["filas_ignoradas"] or [],
+        "cuadre_saldo": fila["cuadre_saldo"],
+        "importado_en": fila["importado_en"].isoformat(),
+    }
+
+
+def listar_extractos(con, cuenta_id=None) -> list[dict]:
+    filtro = "WHERE e.cuenta_id = %s" if cuenta_id else ""
+    parametros = (str(cuenta_id),) if cuenta_id else ()
+    filas = con.execute(
+        f"""
+        SELECT e.*, c.banco, c.cuenta, c.nombre AS cuenta_nombre
+          FROM extractos_bancarios e JOIN cuentas_bancarias c ON c.id = e.cuenta_id
+          {filtro}
+         ORDER BY e.periodo_desde DESC, e.importado_en DESC
+        """,
+        parametros,
+    ).fetchall()
+    return [
+        {**_extracto_publico(f), "banco": f["banco"], "cuenta": f["cuenta"], "cuenta_nombre": f["cuenta_nombre"]}
+        for f in filas
+    ]
+
+
+def importar_estado(con, tenant_id, usuario_id, nombre_original: str, datos: bytes, cuenta_id, mapeo_override=None) -> dict:
+    """Guarda un estado de cuenta y corre la conciliación automática exacta.
+
+    Si el mismo archivo (mismo sha256) ya se importó en la cuenta, no lo vuelve
+    a guardar: devuelve el extracto existente con ``duplicado: True``.
+    """
+    cuenta = obtener_cuenta(con, cuenta_id)
+    mapeo = mapeo_override if mapeo_override is not None else cuenta.get("mapeo")
+    if isinstance(mapeo, str):
+        mapeo = json.loads(mapeo)
+    resultado = leer_estado_bancario(nombre_original, datos, mapeo)
+    sha = hashlib.sha256(datos).hexdigest()
+    existente = con.execute(
+        "SELECT * FROM extractos_bancarios WHERE cuenta_id = %s AND sha256 = %s",
+        (cuenta["id"], sha),
+    ).fetchone()
+    if existente:
+        auto = conciliar_automatico(con, tenant_id)
+        return {
+            "extracto": _extracto_publico(existente),
+            "cuenta": _cuenta_publica(cuenta),
+            "duplicado": True,
+            "auto_conciliacion": auto,
+        }
+    extracto = con.execute(
+        """
+        INSERT INTO extractos_bancarios (
+            tenant_id, cuenta_id, archivo, sha256, moneda, periodo_desde, periodo_hasta,
+            saldo_inicial, saldo_final, total_abonos, total_cargos, filas_leidas,
+            filas_ignoradas, cuadre_saldo, importado_por
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s)
+        RETURNING id
+        """,
+        (
+            str(tenant_id), str(cuenta["id"]), (nombre_original or "estado")[:300], sha,
+            (cuenta["moneda"] or "MXN").strip(), resultado["periodo_desde"], resultado["periodo_hasta"],
+            resultado["saldo_inicial"], resultado["saldo_final"], resultado["total_abonos"],
+            resultado["total_cargos"], resultado["filas_leidas"],
+            json.dumps(resultado["filas_ignoradas"], ensure_ascii=False),
+            json.dumps(resultado["cuadre_saldo"], ensure_ascii=False),
+            usuario_id,
+        ),
+    ).fetchone()
+    nuevos = 0
+    for mov in resultado["movimientos"]:
+        insertado = con.execute(
+            """
+            INSERT INTO movimientos_bancarios (
+                tenant_id, cuenta_id, extracto_id, fecha, fecha_valor, tipo, importe,
+                moneda, descripcion, referencia, saldo, huella
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (tenant_id, cuenta_id, huella) DO NOTHING
+            RETURNING id
+            """,
+            (
+                str(tenant_id), str(cuenta["id"]), str(extracto["id"]), mov["fecha"], mov["fecha_valor"],
+                mov["tipo"], mov["importe"], (cuenta["moneda"] or "MXN").strip(), mov["descripcion"],
+                mov["referencia"], mov["saldo"], mov["huella"],
+            ),
+        ).fetchone()
+        if insertado:
+            nuevos += 1
+    duplicados = len(resultado["movimientos"]) - nuevos
+    fila = con.execute(
+        """
+        UPDATE extractos_bancarios
+           SET movimientos_nuevos = %s, movimientos_duplicados = %s
+         WHERE id = %s
+        RETURNING *
+        """,
+        (nuevos, duplicados, str(extracto["id"])),
+    ).fetchone()
+    auto = conciliar_automatico(con, tenant_id)
+    return {
+        "extracto": _extracto_publico(fila),
+        "cuenta": _cuenta_publica(cuenta),
+        "duplicado": False,
+        "auto_conciliacion": auto,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Objetivos de conciliación (facturas PUE y REP) y coincidencia automática
+# ---------------------------------------------------------------------------
+
+def _vinculados(con) -> set[tuple[str, str]]:
+    return {
+        (f["tipo_objetivo"], str(f["objetivo_id"]))
+        for f in con.execute("SELECT tipo_objetivo, objetivo_id FROM conciliaciones_bancarias").fetchall()
+    }
+
+
+def _objetivos_candidatos(con, rfc: str) -> list[dict]:
+    """Facturas PUE y REP de la empresa que podrían respaldarse con un movimiento."""
+    objetivos: list[dict] = []
+    for f in con.execute(
+        """
+        SELECT id, uuid_cfdi, rfc_emisor, nombre_emisor, rfc_receptor, fecha, moneda, metodo_pago, total
+          FROM facturas
+         WHERE tipo = 'I' AND estatus_sat <> 'cancelada' AND metodo_pago = 'PUE'
+           AND (rfc_emisor = %s OR rfc_receptor = %s)
+        """,
+        (rfc, rfc),
+    ).fetchall():
+        if _centavos(f["total"]) <= 0:
+            continue
+        if f["rfc_emisor"] == rfc:
+            direccion, contraparte, nombre = "cobro", f["rfc_receptor"], None
+        else:
+            direccion, contraparte, nombre = "pago", f["rfc_emisor"], f["nombre_emisor"]
+        objetivos.append({
+            "id": str(f["id"]), "tipo": "factura", "uuid": f["uuid_cfdi"], "direccion": direccion,
+            "moneda": (f["moneda"] or "").strip(), "importe_c": _centavos(f["total"]), "fecha": f["fecha"],
+            "contraparte_rfc": contraparte, "contraparte_nombre": nombre,
+            "referencias": [f["uuid_cfdi"]], "metodo_pago": "PUE",
+        })
+
+    reps = con.execute(
+        """
+        SELECT id, uuid_rep, rfc_emisor, rfc_receptor, fecha_pago, moneda, monto_total
+          FROM complementos_pago
+         WHERE rfc_emisor = %s OR rfc_receptor = %s
+        """,
+        (rfc, rfc),
+    ).fetchall()
+    if not reps:
+        return objetivos
+    doctos_por_rep: dict = {}
+    for d in con.execute(
+        "SELECT complemento_id, uuid_factura FROM doctos_pago WHERE complemento_id = ANY(%s) ORDER BY id",
+        ([r["id"] for r in reps],),
+    ).fetchall():
+        doctos_por_rep.setdefault(d["complemento_id"], []).append(d["uuid_factura"])
+    uuids = [u for lista in doctos_por_rep.values() for u in lista]
+    nombres: dict[str, str] = {}
+    if uuids:
+        for f in con.execute(
+            "SELECT uuid_cfdi, nombre_emisor FROM facturas WHERE uuid_cfdi = ANY(%s)", (uuids,)
+        ).fetchall():
+            nombres.setdefault(f["uuid_cfdi"], f["nombre_emisor"])
+    for cp in reps:
+        # En un REP el emisor es quien cobra (emitió la factura) y el receptor quien paga.
+        facturas_rep = doctos_por_rep.get(cp["id"], [])
+        if cp["rfc_emisor"] == rfc:
+            direccion, contraparte, nombre = "cobro", cp["rfc_receptor"], None
+        else:
+            direccion, contraparte = "pago", cp["rfc_emisor"]
+            nombre = next((nombres[u] for u in facturas_rep if nombres.get(u)), None)
+        objetivos.append({
+            "id": str(cp["id"]), "tipo": "rep", "uuid": cp["uuid_rep"], "direccion": direccion,
+            "moneda": (cp["moneda"] or "").strip(), "importe_c": _centavos(cp["monto_total"]),
+            "fecha": cp["fecha_pago"], "contraparte_rfc": contraparte, "contraparte_nombre": nombre,
+            "referencias": [cp["uuid_rep"], *facturas_rep], "metodo_pago": None,
+        })
+    return objetivos
+
+
+def _en_ventana(objetivo: dict, fecha_mov: date) -> bool:
+    antes, despues = VENTANA_FACTURA_PUE if objetivo["tipo"] == "factura" else VENTANA_REP
+    return fecha_mov - timedelta(days=antes) <= objetivo["fecha"] <= fecha_mov + timedelta(days=despues)
+
+
+def conciliar_automatico(con, tenant_id) -> dict:
+    """Enlaza movimientos sin conciliar cuando hay un único candidato exacto.
+
+    No adivina: con dos o más candidatos el movimiento queda pendiente y se
+    reporta como ambiguo para que lo resuelva una persona.
+    """
+    empresa = con.execute("SELECT rfc FROM tenants WHERE id = %s", (str(tenant_id),)).fetchone()
+    if not empresa:
+        raise NoEncontrado("La empresa no existe.")
+    rfc = empresa["rfc"]
+    objetivos = _objetivos_candidatos(con, rfc)
+    vinculados = _vinculados(con)
+    pendientes = con.execute(
+        """
+        SELECT m.* FROM movimientos_bancarios m
+        LEFT JOIN conciliaciones_bancarias c ON c.movimiento_id = m.id
+        WHERE c.id IS NULL
+        ORDER BY m.fecha, m.creado_en, m.id
+        """
+    ).fetchall()
+    detalle: list[dict] = []
+    conciliados = 0
+    ambiguos = 0
+    for mov in pendientes:
+        direccion = "cobro" if mov["tipo"] == "abono" else "pago"
+        importe = _centavos(mov["importe"])
+        moneda = (mov["moneda"] or "").strip()
+        candidatos = [
+            o for o in objetivos
+            if (o["tipo"], o["id"]) not in vinculados
+            and o["direccion"] == direccion and o["moneda"] == moneda
+            and o["importe_c"] == importe and _en_ventana(o, mov["fecha"])
+        ]
+        if len(candidatos) == 1:
+            objetivo = candidatos[0]
+            con.execute(
+                """
+                INSERT INTO conciliaciones_bancarias (
+                    tenant_id, movimiento_id, tipo_objetivo, objetivo_id, origen, importe_objetivo, diferencia
+                ) VALUES (%s, %s, %s, %s, 'automatica', %s, 0)
+                """,
+                (str(tenant_id), str(mov["id"]), objetivo["tipo"], objetivo["id"], _fmt(objetivo["importe_c"])),
+            )
+            vinculados.add((objetivo["tipo"], objetivo["id"]))
+            conciliados += 1
+            if len(detalle) < 100:
+                detalle.append({
+                    "movimiento_id": str(mov["id"]), "fecha": mov["fecha"].isoformat(), "tipo": mov["tipo"],
+                    "importe": _fmt(importe), "moneda": moneda, "tipo_objetivo": objetivo["tipo"],
+                    "objetivo_uuid": objetivo["uuid"], "contraparte_rfc": objetivo["contraparte_rfc"],
+                })
+        elif len(candidatos) > 1:
+            ambiguos += 1
+    return {"conciliados": conciliados, "ambiguos": ambiguos, "detalle": detalle}
+
+
+def _movimiento_publico(mov: dict, cuenta: dict) -> dict:
+    return {
+        "id": str(mov["id"]),
+        "cuenta_id": str(mov["cuenta_id"]),
+        "banco": cuenta["banco"],
+        "cuenta": cuenta["cuenta"],
+        "cuenta_nombre": cuenta["nombre"],
+        "fecha": mov["fecha"].isoformat(),
+        "fecha_valor": mov["fecha_valor"].isoformat() if mov.get("fecha_valor") else None,
+        "tipo": mov["tipo"],
+        "importe": _fmt(_centavos(mov["importe"])),
+        "moneda": (mov["moneda"] or "").strip(),
+        "descripcion": mov["descripcion"],
+        "referencia": mov["referencia"],
+        "saldo": _fmt(_centavos(mov["saldo"])) if mov.get("saldo") is not None else None,
+    }
+
+
+def _cargar_objetivos(con, rfc: str, enlaces: list[dict]) -> dict:
+    """Resuelve los objetivos (factura o REP) de una lista de conciliaciones."""
+    if not enlaces:
+        return {}
+    fact_ids = list({e["objetivo_id"] for e in enlaces if e["tipo_objetivo"] == "factura"})
+    rep_ids = list({e["objetivo_id"] for e in enlaces if e["tipo_objetivo"] == "rep"})
+    facturas: dict[str, dict] = {}
+    if fact_ids:
+        for f in con.execute(
+            """
+            SELECT id, uuid_cfdi, rfc_emisor, nombre_emisor, rfc_receptor, fecha, moneda,
+                   metodo_pago, total, estatus_sat
+              FROM facturas WHERE id = ANY(%s)
+            """,
+            (fact_ids,),
+        ).fetchall():
+            cobro = f["rfc_emisor"] == rfc
+            facturas[str(f["id"])] = {
+                "tipo": "factura", "uuid": f["uuid_cfdi"],
+                "direccion": "cobro" if cobro else "pago",
+                "contraparte_rfc": f["rfc_receptor"] if cobro else f["rfc_emisor"],
+                "contraparte_nombre": None if cobro else f["nombre_emisor"],
+                "fecha": f["fecha"].isoformat(), "moneda": (f["moneda"] or "").strip(),
+                "importe": _fmt(_centavos(f["total"])), "metodo_pago": f["metodo_pago"],
+                "estado": f["estatus_sat"],
+            }
+    reps: dict[str, dict] = {}
+    if rep_ids:
+        doctos: dict = {}
+        for d in con.execute(
+            """
+            SELECT complemento_id, uuid_factura, num_parcialidad, imp_pagado
+              FROM doctos_pago WHERE complemento_id = ANY(%s)
+             ORDER BY complemento_id, num_parcialidad, id
+            """,
+            (rep_ids,),
+        ).fetchall():
+            doctos.setdefault(d["complemento_id"], []).append({
+                "factura_uuid": d["uuid_factura"], "num_parcialidad": d["num_parcialidad"],
+                "imp_pagado": _fmt(_centavos(d["imp_pagado"])),
+            })
+        uuids = [d["factura_uuid"] for lista in doctos.values() for d in lista]
+        nombres: dict[str, str] = {}
+        if uuids:
+            for f in con.execute(
+                "SELECT uuid_cfdi, nombre_emisor FROM facturas WHERE uuid_cfdi = ANY(%s)", (uuids,)
+            ).fetchall():
+                nombres.setdefault(f["uuid_cfdi"], f["nombre_emisor"])
+        for cp in con.execute(
+            """
+            SELECT id, uuid_rep, rfc_emisor, rfc_receptor, fecha_pago, forma_pago, moneda, monto_total
+              FROM complementos_pago WHERE id = ANY(%s)
+            """,
+            (rep_ids,),
+        ).fetchall():
+            cobro = cp["rfc_emisor"] == rfc
+            lista = doctos.get(cp["id"], [])
+            nombre = None
+            if not cobro:
+                nombre = next((nombres[d["factura_uuid"]] for d in lista if nombres.get(d["factura_uuid"])), None)
+            reps[str(cp["id"])] = {
+                "tipo": "rep", "uuid": cp["uuid_rep"], "direccion": "cobro" if cobro else "pago",
+                "contraparte_rfc": cp["rfc_receptor"] if cobro else cp["rfc_emisor"],
+                "contraparte_nombre": nombre, "fecha": cp["fecha_pago"].isoformat(),
+                "moneda": (cp["moneda"] or "").strip(), "importe": _fmt(_centavos(cp["monto_total"])),
+                "forma_pago": cp["forma_pago"], "facturas": lista,
+            }
+    salida: dict[str, dict] = {}
+    for e in enlaces:
+        origen = facturas if e["tipo_objetivo"] == "factura" else reps
+        objetivo = origen.get(str(e["objetivo_id"]))
+        if objetivo is not None:
+            salida[str(e["id"])] = objetivo
+    return salida
+
+
+def listar_movimientos(
+    con, tenant_id, cuenta_id=None, desde: date | None = None, hasta: date | None = None,
+    estado: str | None = None, limite: int = 200, offset: int = 0,
+) -> dict:
+    limite = max(1, min(int(limite), 1000))
+    offset = max(0, int(offset))
+    empresa = con.execute("SELECT rfc FROM tenants WHERE id = %s", (str(tenant_id),)).fetchone()
+    rfc = empresa["rfc"] if empresa else ""
+    condiciones: list[str] = []
+    valores: list = []
+    if cuenta_id:
+        condiciones.append("m.cuenta_id = %s")
+        valores.append(str(cuenta_id))
+    if desde:
+        condiciones.append("m.fecha >= %s")
+        valores.append(desde)
+    if hasta:
+        condiciones.append("m.fecha <= %s")
+        valores.append(hasta)
+    if estado == "conciliado":
+        condiciones.append("c.id IS NOT NULL")
+    elif estado == "sin_conciliar":
+        condiciones.append("c.id IS NULL")
+    where = ("WHERE " + " AND ".join(condiciones)) if condiciones else ""
+    total = con.execute(
+        f"SELECT count(*) AS n FROM movimientos_bancarios m LEFT JOIN conciliaciones_bancarias c ON c.movimiento_id = m.id {where}",
+        valores,
+    ).fetchone()["n"]
+    filas = con.execute(
+        f"""
+        SELECT m.*, c.id AS enlace_id, c.tipo_objetivo, c.objetivo_id, c.origen,
+               c.importe_objetivo, c.diferencia, c.conciliado_en
+          FROM movimientos_bancarios m
+          LEFT JOIN conciliaciones_bancarias c ON c.movimiento_id = m.id
+          {where}
+         ORDER BY m.fecha DESC, m.creado_en DESC, m.id DESC
+         LIMIT %s OFFSET %s
+        """,
+        [*valores, limite, offset],
+    ).fetchall()
+    cuentas = {c["id"]: c for c in listar_cuentas(con)}
+    enlaces = [
+        {"id": f["enlace_id"], "tipo_objetivo": f["tipo_objetivo"], "objetivo_id": f["objetivo_id"]}
+        for f in filas if f["enlace_id"]
+    ]
+    objetivos = _cargar_objetivos(con, rfc, enlaces)
+    salida: list[dict] = []
+    for f in filas:
+        mov = _movimiento_publico(f, cuentas[str(f["cuenta_id"])])
+        if f["enlace_id"]:
+            mov["conciliacion"] = {
+                "id": str(f["enlace_id"]), "tipo_objetivo": f["tipo_objetivo"], "origen": f["origen"],
+                "importe_objetivo": _fmt(_centavos(f["importe_objetivo"])),
+                "diferencia": _fmt(_centavos(f["diferencia"])),
+                "conciliado_en": f["conciliado_en"].isoformat(),
+                "objetivo": objetivos.get(str(f["enlace_id"])),
+            }
+        else:
+            mov["conciliacion"] = None
+        salida.append(mov)
+    return {"total": total, "limite": limite, "offset": offset, "movimientos": salida}
+
+
+def conciliar_manual(con, tenant_id, usuario_id, movimiento_id, tipo_objetivo: str, objetivo_uuid: str) -> dict:
+    """Enlaza a mano un movimiento con una factura PUE o un REP de la empresa."""
+    if tipo_objetivo not in ("factura", "rep"):
+        raise ErrorBanco("tipo_objetivo debe ser 'factura' o 'rep'.")
+    uuid = str(objetivo_uuid or "").strip()
+    if not uuid:
+        raise ErrorBanco("Indica el UUID de la factura o del complemento de pago.")
+    empresa = con.execute("SELECT rfc FROM tenants WHERE id = %s", (str(tenant_id),)).fetchone()
+    if not empresa:
+        raise NoEncontrado("La empresa no existe.")
+    rfc = empresa["rfc"]
+    mov = con.execute("SELECT * FROM movimientos_bancarios WHERE id = %s", (str(movimiento_id),)).fetchone()
+    if not mov:
+        raise NoEncontrado("Movimiento bancario no encontrado.")
+    if con.execute(
+        "SELECT 1 FROM conciliaciones_bancarias WHERE movimiento_id = %s", (str(mov["id"]),)
+    ).fetchone():
+        raise ConflictoBanco("El movimiento ya está conciliado; desconcílialo antes de reasignarlo.")
+    direccion = "cobro" if mov["tipo"] == "abono" else "pago"
+    moneda_mov = (mov["moneda"] or "").strip()
+
+    if tipo_objetivo == "factura":
+        objetivo = con.execute(
+            """
+            SELECT id, uuid_cfdi, tipo, rfc_emisor, rfc_receptor, fecha, moneda, metodo_pago, total, estatus_sat
+              FROM facturas WHERE uuid_cfdi = %s
+            """,
+            (uuid,),
+        ).fetchone()
+        if not objetivo:
+            raise NoEncontrado("Factura no encontrada.")
+        if objetivo["tipo"] != "I":
+            raise ErrorBanco("Solo las facturas de ingreso se concilian contra pagos o cobros.")
+        if objetivo["estatus_sat"] == "cancelada":
+            raise ConflictoBanco("La factura está cancelada y no se puede conciliar.")
+        if objetivo["metodo_pago"] == "PPD":
+            raise ConflictoBanco("La factura es PPD: conciliala a través de su complemento de pago (REP).")
+        if objetivo["rfc_emisor"] == rfc:
+            direccion_objetivo, etiqueta = "cobro", "emitida"
+        elif objetivo["rfc_receptor"] == rfc:
+            direccion_objetivo, etiqueta = "pago", "recibida"
+        else:
+            raise ErrorBanco("La factura no pertenece a la empresa.")
+        if direccion_objetivo != direccion:
+            raise ErrorBanco(
+                f"El movimiento es un {mov['tipo']} y la factura es {etiqueta}; no corresponden."
+            )
+        moneda_objetivo = (objetivo["moneda"] or "").strip()
+        importe_objetivo = _centavos(objetivo["total"])
+        objetivo_id = objetivo["id"]
+        etiqueta_objetivo = {"tipo": "factura", "uuid": objetivo["uuid_cfdi"]}
+        fecha_objetivo = objetivo["fecha"]
+    else:
+        objetivo = con.execute(
+            "SELECT id, uuid_rep, rfc_emisor, rfc_receptor, fecha_pago, moneda, monto_total FROM complementos_pago WHERE uuid_rep = %s",
+            (uuid,),
+        ).fetchone()
+        if not objetivo:
+            raise NoEncontrado("Complemento de pago no encontrado.")
+        if objetivo["rfc_emisor"] == rfc:
+            direccion_objetivo = "cobro"
+        elif objetivo["rfc_receptor"] == rfc:
+            direccion_objetivo = "pago"
+        else:
+            raise ErrorBanco("El complemento de pago no pertenece a la empresa.")
+        if direccion_objetivo != direccion:
+            raise ErrorBanco(
+                f"El movimiento es un {mov['tipo']} y el complemento de pago es de {direccion_objetivo}; no corresponden."
+            )
+        moneda_objetivo = (objetivo["moneda"] or "").strip()
+        importe_objetivo = _centavos(objetivo["monto_total"])
+        objetivo_id = objetivo["id"]
+        etiqueta_objetivo = {"tipo": "rep", "uuid": objetivo["uuid_rep"]}
+        fecha_objetivo = objetivo["fecha_pago"]
+
+    if moneda_objetivo != moneda_mov:
+        raise ErrorBanco(
+            f"El documento está en {moneda_objetivo} y el movimiento en {moneda_mov}; no se comparan importes de distinta moneda."
+        )
+    if con.execute(
+        "SELECT 1 FROM conciliaciones_bancarias WHERE tipo_objetivo = %s AND objetivo_id = %s",
+        (tipo_objetivo, objetivo_id),
+    ).fetchone():
+        raise ConflictoBanco("Ese documento ya está respaldado por otro movimiento bancario.")
+    importe_mov = _centavos(mov["importe"])
+    diferencia = importe_objetivo - importe_mov
+    fila = con.execute(
+        """
+        INSERT INTO conciliaciones_bancarias (
+            tenant_id, movimiento_id, tipo_objetivo, objetivo_id, origen, importe_objetivo,
+            diferencia, conciliado_por
+        ) VALUES (%s, %s, %s, %s, 'manual', %s, %s, %s)
+        RETURNING id, conciliado_en
+        """,
+        (
+            str(tenant_id), str(mov["id"]), tipo_objetivo, objetivo_id,
+            _fmt(importe_objetivo), _fmt(diferencia), usuario_id,
+        ),
+    ).fetchone()
+    return {
+        "id": str(fila["id"]),
+        "movimiento_id": str(mov["id"]),
+        "tipo_objetivo": tipo_objetivo,
+        "objetivo_uuid": uuid,
+        "objetivo": etiqueta_objetivo,
+        "origen": "manual",
+        "importe_objetivo": _fmt(importe_objetivo),
+        "importe_movimiento": _fmt(importe_mov),
+        "moneda": moneda_mov,
+        "diferencia": _fmt(diferencia),
+        "fecha_objetivo": fecha_objetivo.isoformat(),
+        "conciliado_en": fila["conciliado_en"].isoformat(),
+    }
+
+
+def desconciliar(con, movimiento_id) -> dict:
+    fila = con.execute(
+        """
+        DELETE FROM conciliaciones_bancarias WHERE movimiento_id = %s
+        RETURNING id, movimiento_id, tipo_objetivo, objetivo_id, origen, importe_objetivo, diferencia
+        """,
+        (str(movimiento_id),),
+    ).fetchone()
+    if not fila:
+        raise NoEncontrado("El movimiento no tiene una conciliación que quitar.")
+    return {
+        "id": str(fila["id"]),
+        "movimiento_id": str(fila["movimiento_id"]),
+        "tipo_objetivo": fila["tipo_objetivo"],
+        "objetivo_id": str(fila["objetivo_id"]),
+        "origen": fila["origen"],
+        "importe_objetivo": _fmt(_centavos(fila["importe_objetivo"])),
+        "diferencia": _fmt(_centavos(fila["diferencia"])),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Reporte de conciliación del periodo
+# ---------------------------------------------------------------------------
+
+def _pista_por_referencia(mov: dict, objetivo: dict) -> bool:
+    texto = normalizar(f"{mov.get('descripcion', '')} {mov.get('referencia', '')}").upper()
+    if not texto:
+        return False
+    for ref in objetivo.get("referencias", []):
+        limpio = str(ref or "").strip().upper()
+        if not limpio:
+            continue
+        if limpio in texto:
+            return True
+        con_espacios = limpio.replace("-", " ")
+        if con_espacios != limpio and con_espacios in texto:
+            return True
+        prefijo = limpio[:8]
+        if len(prefijo) == 8 and prefijo in texto:
+            return True
+    return False
+
+
+def _sugerencias_para(mov: dict, candidatos: list[dict], vinculados: set[tuple[str, str]]) -> list[dict]:
+    direccion = "cobro" if mov["tipo"] == "abono" else "pago"
+    importe = _centavos(mov["importe"])
+    moneda = (mov["moneda"] or "").strip()
+    salida: list[dict] = []
+    for objetivo in candidatos:
+        if (objetivo["tipo"], objetivo["id"]) in vinculados:
+            continue
+        if objetivo["direccion"] != direccion or objetivo["moneda"] != moneda:
+            continue
+        motivos: list[str] = []
+        if objetivo["importe_c"] == importe and _en_ventana(objetivo, mov["fecha"]):
+            motivos.append("importe_y_fecha")
+        if _pista_por_referencia(mov, objetivo):
+            motivos.append("referencia")
+        if not motivos:
+            continue
+        salida.append({
+            "tipo_objetivo": objetivo["tipo"],
+            "objetivo_uuid": objetivo["uuid"],
+            "contraparte_rfc": objetivo["contraparte_rfc"],
+            "contraparte_nombre": objetivo["contraparte_nombre"],
+            "fecha": objetivo["fecha"].isoformat(),
+            "importe": _fmt(objetivo["importe_c"]),
+            "moneda": objetivo["moneda"],
+            "coincide_importe": objetivo["importe_c"] == importe,
+            "motivos": motivos,
+        })
+        if len(salida) >= 10:
+            break
+    return salida
+
+
+def reporte_conciliacion(con, tenant_id, anio: int, mes: int, cuenta_id=None) -> dict:
+    """Reporte del mes: qué está conciliado, qué no y qué documentos no tienen respaldo."""
+    inicio, fin = _intervalo_mes(anio, mes)
+    empresa = con.execute("SELECT rfc, nombre FROM tenants WHERE id = %s", (str(tenant_id),)).fetchone()
+    if not empresa:
+        raise NoEncontrado("La empresa no existe.")
+    rfc = empresa["rfc"]
+    if cuenta_id:
+        cuenta = obtener_cuenta(con, cuenta_id)
+        cuentas_filas = [cuenta]
+    else:
+        cuentas_filas = con.execute("SELECT * FROM cuentas_bancarias ORDER BY banco, nombre, cuenta").fetchall()
+    cuentas = {str(c["id"]): c for c in cuentas_filas}
+
+    filtro_cuenta = "AND m.cuenta_id = %s" if cuenta_id else ""
+    parametros: list = [inicio, fin] + ([str(cuenta_id)] if cuenta_id else [])
+    filas = con.execute(
+        f"""
+        SELECT m.*, c.id AS enlace_id, c.tipo_objetivo, c.objetivo_id, c.origen,
+               c.importe_objetivo, c.diferencia, c.conciliado_en
+          FROM movimientos_bancarios m
+          LEFT JOIN conciliaciones_bancarias c ON c.movimiento_id = m.id
+         WHERE m.fecha BETWEEN %s AND %s {filtro_cuenta}
+         ORDER BY m.fecha, m.id
+        """,
+        parametros,
+    ).fetchall()
+    enlaces = [
+        {"id": f["enlace_id"], "tipo_objetivo": f["tipo_objetivo"], "objetivo_id": f["objetivo_id"]}
+        for f in filas if f["enlace_id"]
+    ]
+    objetivos = _cargar_objetivos(con, rfc, enlaces)
+    candidatos = _objetivos_candidatos(con, rfc)
+    vinculados = _vinculados(con)
+
+    conciliados: list[dict] = []
+    sin_conciliar: list[dict] = []
+    # Los importes se acumulan por moneda: nunca se suman pesos con dólares.
+    totales: dict[str, dict] = {}
+    for f in filas:
+        mov = _movimiento_publico(f, cuentas[str(f["cuenta_id"])])
+        importe = _centavos(f["importe"])
+        moneda = (f["moneda"] or "").strip()
+        t = totales.setdefault(moneda, {
+            "abonos": [0, 0], "cargos": [0, 0], "conciliados": 0, "sin_conciliar": 0,
+            "conciliados_importe": 0, "sin_conciliar_importe": 0, "diferencia_absoluta": 0,
+        })
+        t["abonos" if f["tipo"] == "abono" else "cargos"][0] += 1
+        t["abonos" if f["tipo"] == "abono" else "cargos"][1] += importe
+        if f["enlace_id"]:
+            t["conciliados"] += 1
+            t["conciliados_importe"] += importe
+            t["diferencia_absoluta"] += abs(_centavos(f["diferencia"]))
+            conciliados.append({
+                "movimiento": mov,
+                "conciliacion": {
+                    "id": str(f["enlace_id"]), "tipo_objetivo": f["tipo_objetivo"], "origen": f["origen"],
+                    "importe_objetivo": _fmt(_centavos(f["importe_objetivo"])),
+                    "diferencia": _fmt(_centavos(f["diferencia"])),
+                    "conciliado_en": f["conciliado_en"].isoformat(),
+                    "objetivo": objetivos.get(str(f["enlace_id"])),
+                },
+            })
+        else:
+            t["sin_conciliar"] += 1
+            t["sin_conciliar_importe"] += importe
+            sin_conciliar.append({
+                "movimiento": mov,
+                "sugerencias": _sugerencias_para(f, candidatos, vinculados),
+            })
+
+    # Movimientos sin conciliar de una ventana más amplia, para señalar posibles pagos de un REP o factura sin respaldo.
+    margen = timedelta(days=DIAS_PARA_PARECIDOS)
+    sin_conciliar_cercanos = con.execute(
+        f"""
+        SELECT m.*, cu.banco, cu.nombre AS cuenta_nombre, cu.cuenta AS cuenta_numero
+          FROM movimientos_bancarios m
+          JOIN cuentas_bancarias cu ON cu.id = m.cuenta_id
+          LEFT JOIN conciliaciones_bancarias c ON c.movimiento_id = m.id
+         WHERE c.id IS NULL AND m.fecha BETWEEN %s AND %s {filtro_cuenta}
+         ORDER BY m.fecha, m.id
+        """,
+        [inicio - margen, fin + margen] + ([str(cuenta_id)] if cuenta_id else []),
+    ).fetchall()
+
+    def parecidos(direccion: str, moneda: str, importe_c: int) -> list[dict]:
+        return [
+            {
+                "movimiento_id": str(m["id"]), "fecha": m["fecha"].isoformat(), "tipo": m["tipo"],
+                "importe": _fmt(_centavos(m["importe"])), "moneda": (m["moneda"] or "").strip(),
+                "banco": m["banco"], "cuenta": m["cuenta_numero"], "cuenta_nombre": m["cuenta_nombre"],
+                "descripcion": m["descripcion"],
+            }
+            for m in sin_conciliar_cercanos
+            if ("cobro" if m["tipo"] == "abono" else "pago") == direccion
+            and (m["moneda"] or "").strip() == moneda
+            and _centavos(m["importe"]) == importe_c
+        ][:5]
+
+    rep_sin_respaldo: list[dict] = []
+    for cp in con.execute(
+        """
+        SELECT id, uuid_rep, rfc_emisor, rfc_receptor, fecha_pago, forma_pago, moneda, monto_total
+          FROM complementos_pago
+         WHERE fecha_pago BETWEEN %s AND %s AND (rfc_emisor = %s OR rfc_receptor = %s)
+         ORDER BY fecha_pago, uuid_rep
+        """,
+        (inicio, fin, rfc, rfc),
+    ).fetchall():
+        if ("rep", str(cp["id"])) in vinculados:
+            continue
+        if cp["rfc_emisor"] == rfc:
+            direccion, contraparte = "cobro", cp["rfc_receptor"]
+        else:
+            direccion, contraparte = "pago", cp["rfc_emisor"]
+        importe_c = _centavos(cp["monto_total"])
+        moneda = (cp["moneda"] or "").strip()
+        rep_sin_respaldo.append({
+            "tipo_objetivo": "rep", "uuid": cp["uuid_rep"], "direccion": direccion,
+            "fecha": cp["fecha_pago"].isoformat(), "importe": _fmt(importe_c), "moneda": moneda,
+            "contraparte_rfc": contraparte, "forma_pago": cp["forma_pago"],
+            "movimientos_parecidos": parecidos(direccion, moneda, importe_c),
+        })
+
+    facturas_sin_respaldo: list[dict] = []
+    for f in con.execute(
+        """
+        SELECT id, uuid_cfdi, rfc_emisor, nombre_emisor, rfc_receptor, fecha, moneda, total, metodo_pago
+          FROM facturas
+         WHERE fecha BETWEEN %s AND %s AND tipo = 'I' AND estatus_sat <> 'cancelada'
+           AND metodo_pago = 'PUE' AND (rfc_emisor = %s OR rfc_receptor = %s)
+         ORDER BY fecha, uuid_cfdi
+        """,
+        (inicio, fin, rfc, rfc),
+    ).fetchall():
+        if ("factura", str(f["id"])) in vinculados:
+            continue
+        importe_c = _centavos(f["total"])
+        if importe_c <= 0:
+            continue
+        if f["rfc_emisor"] == rfc:
+            direccion, contraparte, nombre = "cobro", f["rfc_receptor"], None
+        else:
+            direccion, contraparte, nombre = "pago", f["rfc_emisor"], f["nombre_emisor"]
+        moneda = (f["moneda"] or "").strip()
+        facturas_sin_respaldo.append({
+            "tipo_objetivo": "factura", "uuid": f["uuid_cfdi"], "direccion": direccion,
+            "fecha": f["fecha"].isoformat(), "importe": _fmt(importe_c), "moneda": moneda,
+            "contraparte_rfc": contraparte, "contraparte_nombre": nombre, "metodo_pago": "PUE",
+            "movimientos_parecidos": parecidos(direccion, moneda, importe_c),
+        })
+
+    estados: list[dict] = []
+    filtro_estado = "AND e.cuenta_id = %s" if cuenta_id else ""
+    parametros_estado: list = [fin, inicio] + ([str(cuenta_id)] if cuenta_id else [])
+    for e in con.execute(
+        f"""
+        SELECT e.*, c.banco, c.cuenta, c.nombre AS cuenta_nombre
+          FROM extractos_bancarios e JOIN cuentas_bancarias c ON c.id = e.cuenta_id
+         WHERE e.periodo_desde <= %s AND e.periodo_hasta >= %s {filtro_estado}
+         ORDER BY e.periodo_desde, e.importado_en
+        """,
+        parametros_estado,
+    ).fetchall():
+        estados.append({**_extracto_publico(e), "banco": e["banco"], "cuenta": e["cuenta"], "cuenta_nombre": e["cuenta_nombre"]})
+    estados_con_diferencia = [
+        e["id"] for e in estados
+        if isinstance(e.get("cuadre_saldo"), dict) and e["cuadre_saldo"].get("cuadra") is False
+    ]
+
+    return {
+        "periodo": {
+            "anio": anio, "mes": mes, "desde": inicio.isoformat(), "hasta": fin.isoformat(),
+            "empresa_rfc": rfc, "empresa_nombre": empresa["nombre"],
+        },
+        "cuentas": [
+            {"id": str(c["id"]), "banco": c["banco"], "nombre": c["nombre"], "cuenta": c["cuenta"], "moneda": (c["moneda"] or "").strip()}
+            for c in cuentas_filas
+        ],
+        "resumen": {
+            "movimientos": len(filas),
+            "conciliados": len(conciliados),
+            "sin_conciliar": len(sin_conciliar),
+            "por_moneda": {
+                moneda: {
+                    "abonos": {"count": t["abonos"][0], "importe": _fmt(t["abonos"][1])},
+                    "cargos": {"count": t["cargos"][0], "importe": _fmt(t["cargos"][1])},
+                    "conciliados": t["conciliados"],
+                    "sin_conciliar": t["sin_conciliar"],
+                    "conciliados_importe": _fmt(t["conciliados_importe"]),
+                    "sin_conciliar_importe": _fmt(t["sin_conciliar_importe"]),
+                    "diferencia_absoluta": _fmt(t["diferencia_absoluta"]),
+                    "conciliado_al_centavo": t["diferencia_absoluta"] == 0,
+                }
+                for moneda, t in sorted(totales.items())
+            },
+        },
+        "conciliados": conciliados,
+        "sin_conciliar": sin_conciliar,
+        "rep_sin_respaldo": rep_sin_respaldo,
+        "facturas_pue_sin_respaldo": facturas_sin_respaldo,
+        "nota_facturas_pue": (
+            "Las facturas PUE sin movimiento bancario pueden haberse pagado por un medio que no está en los estados "
+            "cargados (efectivo, tarjeta, otra cuenta o banco). Es una señal para revisar, no un error."
+        ),
+        "estados": estados,
+        "estados_con_diferencia_saldo": estados_con_diferencia,
+    }
