@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, Fragment, useEffect, useState } from "react";
 import { fechaHora, pedir } from "./api";
 import { mensajeDe } from "./comun";
 
@@ -44,6 +44,26 @@ type ProveedorVigilancia = {
   motivo: string;
   fuente: string;
   agregado_en: string;
+};
+
+type CuentaEdicion = {
+  codigo: string;
+  nombre: string;
+  tipo: string;
+  deducible: boolean;
+  contexto: string;
+  presupuesto_mensual: string;
+  activa: boolean;
+};
+
+type ReglaEdicion = {
+  ambito: string;
+  tipo: string;
+  patron: string;
+  cuenta_id: string;
+  prioridad: number;
+  nota: string;
+  activa: boolean;
 };
 
 const DIAS_SEMANA: Array<[number, string]> = [
@@ -100,6 +120,10 @@ export default function ContabilidadConfig({
   const [reglaNota, setReglaNota] = useState("");
 
   const [paramEdit, setParamEdit] = useState<ParametrosContables | null>(null);
+  const [cuentaEditId, setCuentaEditId] = useState("");
+  const [cuentaEdit, setCuentaEdit] = useState<CuentaEdicion | null>(null);
+  const [reglaEditId, setReglaEditId] = useState("");
+  const [reglaEdit, setReglaEdit] = useState<ReglaEdicion | null>(null);
 
   const [vigRfc, setVigRfc] = useState("");
   const [vigMotivo, setVigMotivo] = useState("");
@@ -185,6 +209,50 @@ export default function ContabilidadConfig({
     }
   }
 
+  function abrirEdicionCuenta(cuenta: CuentaContable) {
+    setCuentaEditId(cuenta.id);
+    setCuentaEdit({
+      codigo: cuenta.codigo,
+      nombre: cuenta.nombre,
+      tipo: cuenta.tipo,
+      deducible: cuenta.deducible,
+      contexto: cuenta.contexto || "",
+      presupuesto_mensual: cuenta.presupuesto_mensual || "",
+      activa: cuenta.activa,
+    });
+    setMensaje("");
+  }
+
+  async function guardarCuenta(evento: FormEvent) {
+    evento.preventDefault();
+    if (!cuentaEdit || !cuentaEditId) return;
+    const esIngreso = cuentaEdit.tipo === "ingreso";
+    setOcupado(`cuenta-${cuentaEditId}-guardar`);
+    setMensaje("");
+    try {
+      await pedir(servidor, token, `/api/v1/contabilidad/cuentas/${cuentaEditId}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          codigo: cuentaEdit.codigo.trim(),
+          nombre: cuentaEdit.nombre.trim(),
+          tipo: cuentaEdit.tipo,
+          deducible: esIngreso ? true : cuentaEdit.deducible,
+          contexto: esIngreso || !cuentaEdit.contexto ? null : cuentaEdit.contexto,
+          presupuesto_mensual: esIngreso || !cuentaEdit.presupuesto_mensual.trim() ? null : cuentaEdit.presupuesto_mensual.trim(),
+          activa: cuentaEdit.activa,
+        }),
+      });
+      informar(`Cuenta ${cuentaEdit.codigo.trim().toUpperCase()} actualizada.`);
+      setCuentaEditId("");
+      setCuentaEdit(null);
+      setVersion((v) => v + 1);
+    } catch (e) {
+      informar(mensajeDe(e), "error");
+    } finally {
+      setOcupado("");
+    }
+  }
+
   async function alternarCuenta(cuenta: CuentaContable) {
     setOcupado(`cuenta-${cuenta.id}`);
     setMensaje("");
@@ -226,6 +294,57 @@ export default function ContabilidadConfig({
       informar("Regla contable creada.");
       setReglaPatron("");
       setReglaNota("");
+      setVersion((v) => v + 1);
+    } catch (e) {
+      informar(mensajeDe(e), "error");
+    } finally {
+      setOcupado("");
+    }
+  }
+
+  function abrirEdicionRegla(regla: ReglaContable) {
+    setReglaEditId(regla.id);
+    setReglaEdit({
+      ambito: regla.ambito,
+      tipo: regla.tipo,
+      patron: regla.patron,
+      cuenta_id: regla.cuenta_id,
+      prioridad: regla.prioridad,
+      nota: regla.nota || "",
+      activa: regla.activa,
+    });
+    setMensaje("");
+  }
+
+  async function guardarRegla(evento: FormEvent) {
+    evento.preventDefault();
+    if (!reglaEdit || !reglaEditId) return;
+    if (!reglaEdit.cuenta_id) {
+      informar("Elige la cuenta contable de la regla.", "error");
+      return;
+    }
+    if (!Number.isFinite(Number(reglaEdit.prioridad))) {
+      informar("La prioridad debe ser un número entero entre 0 y 1000.", "error");
+      return;
+    }
+    setOcupado(`regla-${reglaEditId}-guardar`);
+    setMensaje("");
+    try {
+      await pedir(servidor, token, `/api/v1/contabilidad/reglas/${reglaEditId}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          ambito: reglaEdit.ambito,
+          tipo: reglaEdit.tipo,
+          patron: reglaEdit.patron.trim(),
+          cuenta_id: reglaEdit.cuenta_id,
+          prioridad: Number(reglaEdit.prioridad),
+          activa: reglaEdit.activa,
+          nota: reglaEdit.nota.trim(),
+        }),
+      });
+      informar(`Regla ${reglaEdit.patron.trim()} actualizada.`);
+      setReglaEditId("");
+      setReglaEdit(null);
       setVersion((v) => v + 1);
     } catch (e) {
       informar(mensajeDe(e), "error");
@@ -337,6 +456,12 @@ export default function ContabilidadConfig({
   }
 
   const cuentasRegla = cuentasParaAmbito(reglaAmbito);
+  const cuentaReglaActual = reglaEdit ? cuentas.find((c) => c.id === reglaEdit.cuenta_id) : undefined;
+  const cuentasReglaEdicion = reglaEdit
+    ? cuentasParaAmbito(reglaEdit.ambito).some((c) => c.id === reglaEdit.cuenta_id) || !cuentaReglaActual
+      ? cuentasParaAmbito(reglaEdit.ambito)
+      : [cuentaReglaActual, ...cuentasParaAmbito(reglaEdit.ambito)]
+    : [];
 
   return (
     <>
@@ -390,24 +515,95 @@ export default function ContabilidadConfig({
             </thead>
             <tbody>
               {cuentas.map((c) => (
-                <tr key={c.id}>
-                  <td className="mono"><strong>{c.codigo}</strong></td>
-                  <td>{c.nombre}</td>
-                  <td>{c.tipo}</td>
-                  <td>
-                    {c.deducible ? <span className="chip chip-muted">deducible</span> : <span className="chip chip-warn">no deducible</span>}{" "}
-                    {c.contexto && <span className="chip chip-muted">contexto {c.contexto}</span>}{" "}
-                    {c.presupuesto_mensual && <span className="chip chip-muted">presupuesto {c.presupuesto_mensual}</span>}
-                  </td>
-                  <td><span className={c.activa ? "chip chip-ok" : "chip chip-muted"}>{c.activa ? "activa" : "inactiva"}</span></td>
-                  <td>
-                    {puedeEditar && (
-                      <button className="boton boton-fantasma" disabled={ocupado !== ""} onClick={() => void alternarCuenta(c)}>
-                        {ocupado === `cuenta-${c.id}` ? "Guardando." : c.activa ? "Desactivar" : "Activar"}
-                      </button>
-                    )}
-                  </td>
-                </tr>
+                <Fragment key={c.id}>
+                  <tr>
+                    <td className="mono"><strong>{c.codigo}</strong></td>
+                    <td>{c.nombre}</td>
+                    <td>{c.tipo}</td>
+                    <td>
+                      {c.deducible ? <span className="chip chip-muted">deducible</span> : <span className="chip chip-warn">no deducible</span>}{" "}
+                      {c.contexto && <span className="chip chip-muted">contexto {c.contexto}</span>}{" "}
+                      {c.presupuesto_mensual && <span className="chip chip-muted">presupuesto {c.presupuesto_mensual}</span>}
+                    </td>
+                    <td><span className={c.activa ? "chip chip-ok" : "chip chip-muted"}>{c.activa ? "activa" : "inactiva"}</span></td>
+                    <td>
+                      {puedeEditar && (
+                        <div className="acciones-fila">
+                          <button className="boton boton-fantasma" disabled={ocupado !== ""} onClick={() => abrirEdicionCuenta(c)}>
+                            {cuentaEditId === c.id ? "Editando" : "Editar"}
+                          </button>
+                          <button className="boton boton-fantasma" disabled={ocupado !== ""} onClick={() => void alternarCuenta(c)}>
+                            {ocupado === `cuenta-${c.id}` ? "Guardando." : c.activa ? "Desactivar" : "Activar"}
+                          </button>
+                        </div>
+                      )}
+                    </td>
+                  </tr>
+                  {puedeEditar && cuentaEditId === c.id && cuentaEdit && (
+                    <tr className="fila-edicion">
+                      <td colSpan={6}>
+                        <form className="tarjeta-form" onSubmit={guardarCuenta}>
+                          <div className="fila-cuatro">
+                            <label>
+                              Código
+                              <input value={cuentaEdit.codigo} onChange={(e) => setCuentaEdit({ ...cuentaEdit, codigo: e.target.value.toUpperCase() })} disabled={ocupado !== ""} />
+                            </label>
+                            <label>
+                              Nombre
+                              <input value={cuentaEdit.nombre} onChange={(e) => setCuentaEdit({ ...cuentaEdit, nombre: e.target.value })} disabled={ocupado !== ""} />
+                            </label>
+                            <label>
+                              Tipo
+                              <select
+                                value={cuentaEdit.tipo}
+                                onChange={(e) => {
+                                  const tipo = e.target.value;
+                                  setCuentaEdit({
+                                    ...cuentaEdit,
+                                    tipo,
+                                    contexto: tipo === "ingreso" ? "" : cuentaEdit.contexto,
+                                    deducible: tipo === "ingreso" ? true : cuentaEdit.deducible,
+                                    presupuesto_mensual: tipo === "ingreso" ? "" : cuentaEdit.presupuesto_mensual,
+                                  });
+                                }}
+                                disabled={ocupado !== ""}
+                              >
+                                {TIPOS_CUENTA.map(([valor, etiqueta]) => <option key={valor} value={valor}>{etiqueta}</option>)}
+                              </select>
+                            </label>
+                            <label>
+                              Contexto
+                              <select value={cuentaEdit.contexto} onChange={(e) => setCuentaEdit({ ...cuentaEdit, contexto: e.target.value })} disabled={ocupado !== "" || cuentaEdit.tipo === "ingreso"}>
+                                <option value="">Ninguno</option>
+                                <option value="vehiculo">Vehículo</option>
+                              </select>
+                            </label>
+                            <label>
+                              Presupuesto mensual
+                              <input value={cuentaEdit.presupuesto_mensual} onChange={(e) => setCuentaEdit({ ...cuentaEdit, presupuesto_mensual: e.target.value })} placeholder="Opcional, ej. 800.00" disabled={ocupado !== "" || cuentaEdit.tipo === "ingreso"} />
+                            </label>
+                            <label className="campo-check">
+                              <input type="checkbox" checked={cuentaEdit.deducible} onChange={(e) => setCuentaEdit({ ...cuentaEdit, deducible: e.target.checked })} disabled={ocupado !== "" || cuentaEdit.tipo === "ingreso"} />
+                              Deducible
+                            </label>
+                            <label className="campo-check">
+                              <input type="checkbox" checked={cuentaEdit.activa} onChange={(e) => setCuentaEdit({ ...cuentaEdit, activa: e.target.checked })} disabled={ocupado !== ""} />
+                              Activa
+                            </label>
+                          </div>
+                          <div className="acciones-fila">
+                            <button className="boton boton-primario" type="submit" disabled={ocupado !== ""}>
+                              {ocupado === `cuenta-${c.id}-guardar` ? "Guardando." : "Guardar cuenta"}
+                            </button>
+                            <button className="boton boton-secundario" type="button" disabled={ocupado !== ""} onClick={() => { setCuentaEditId(""); setCuentaEdit(null); }}>
+                              Cancelar
+                            </button>
+                          </div>
+                        </form>
+                      </td>
+                    </tr>
+                  )}
+                </Fragment>
               ))}
             </tbody>
           </table>
@@ -462,25 +658,88 @@ export default function ContabilidadConfig({
             </thead>
             <tbody>
               {reglas.map((r) => (
-                <tr key={r.id}>
-                  <td>{r.ambito}</td>
-                  <td>{r.tipo}</td>
-                  <td className="mono">{r.patron}</td>
-                  <td>{r.cuenta_codigo || "-"}<div className="subtexto">{r.cuenta_nombre || ""}</div></td>
-                  <td className="der">{r.prioridad}</td>
-                  <td><span className={r.activa ? "chip chip-ok" : "chip chip-muted"}>{r.activa ? "activa" : "inactiva"}</span></td>
-                  <td>{r.nota || "-"}</td>
-                  <td>
-                    {puedeEditar && (
-                      <div className="acciones-fila">
-                        <button className="boton boton-fantasma" disabled={ocupado !== ""} onClick={() => void alternarRegla(r)}>
-                          {ocupado === `regla-${r.id}` ? "Guardando." : r.activa ? "Desactivar" : "Activar"}
-                        </button>
-                        <button className="boton boton-fantasma" disabled={ocupado !== ""} onClick={() => void eliminarRegla(r)}>Eliminar</button>
-                      </div>
-                    )}
-                  </td>
-                </tr>
+                <Fragment key={r.id}>
+                  <tr>
+                    <td>{r.ambito}</td>
+                    <td>{r.tipo}</td>
+                    <td className="mono">{r.patron}</td>
+                    <td>{r.cuenta_codigo || "-"}<div className="subtexto">{r.cuenta_nombre || ""}</div></td>
+                    <td className="der">{r.prioridad}</td>
+                    <td><span className={r.activa ? "chip chip-ok" : "chip chip-muted"}>{r.activa ? "activa" : "inactiva"}</span></td>
+                    <td>{r.nota || "-"}</td>
+                    <td>
+                      {puedeEditar && (
+                        <div className="acciones-fila">
+                          <button className="boton boton-fantasma" disabled={ocupado !== ""} onClick={() => abrirEdicionRegla(r)}>
+                            {reglaEditId === r.id ? "Editando" : "Editar"}
+                          </button>
+                          <button className="boton boton-fantasma" disabled={ocupado !== ""} onClick={() => void alternarRegla(r)}>
+                            {ocupado === `regla-${r.id}` ? "Guardando." : r.activa ? "Desactivar" : "Activar"}
+                          </button>
+                          <button className="boton boton-fantasma" disabled={ocupado !== ""} onClick={() => void eliminarRegla(r)}>Eliminar</button>
+                        </div>
+                      )}
+                    </td>
+                  </tr>
+                  {puedeEditar && reglaEditId === r.id && reglaEdit && (
+                    <tr className="fila-edicion">
+                      <td colSpan={8}>
+                        <form className="tarjeta-form" onSubmit={guardarRegla}>
+                          <div className="fila-cuatro">
+                            <label>
+                              Ámbito
+                              <select value={reglaEdit.ambito} onChange={(e) => setReglaEdit({ ...reglaEdit, ambito: e.target.value, cuenta_id: "" })} disabled={ocupado !== ""}>
+                                <option value="recibida">Recibida (costos y gastos)</option>
+                                <option value="emitida">Emitida (ingresos)</option>
+                              </select>
+                            </label>
+                            <label>
+                              Tipo
+                              <select value={reglaEdit.tipo} onChange={(e) => setReglaEdit({ ...reglaEdit, tipo: e.target.value })} disabled={ocupado !== ""}>
+                                {TIPOS_REGLA.map(([valor, etiqueta]) => <option key={valor} value={valor}>{etiqueta}</option>)}
+                              </select>
+                            </label>
+                            <label>
+                              Patrón
+                              <input value={reglaEdit.patron} onChange={(e) => setReglaEdit({ ...reglaEdit, patron: e.target.value })} disabled={ocupado !== ""} />
+                            </label>
+                            <label>
+                              Cuenta
+                              <select value={reglaEdit.cuenta_id} onChange={(e) => setReglaEdit({ ...reglaEdit, cuenta_id: e.target.value })} disabled={ocupado !== ""}>
+                                <option value="">Elige una cuenta</option>
+                                {cuentasReglaEdicion.map((c) => (
+                                  <option key={c.id} value={c.id}>
+                                    {c.codigo} · {c.nombre}{c.activa ? "" : " (inactiva)"}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                            <label>
+                              Prioridad
+                              <input type="number" min={0} max={1000} value={reglaEdit.prioridad} onChange={(e) => setReglaEdit({ ...reglaEdit, prioridad: Number(e.target.value) })} disabled={ocupado !== ""} />
+                            </label>
+                            <label>
+                              Nota
+                              <input value={reglaEdit.nota} onChange={(e) => setReglaEdit({ ...reglaEdit, nota: e.target.value })} placeholder="Opcional" disabled={ocupado !== ""} />
+                            </label>
+                            <label className="campo-check">
+                              <input type="checkbox" checked={reglaEdit.activa} onChange={(e) => setReglaEdit({ ...reglaEdit, activa: e.target.checked })} disabled={ocupado !== ""} />
+                              Activa
+                            </label>
+                          </div>
+                          <div className="acciones-fila">
+                            <button className="boton boton-primario" type="submit" disabled={ocupado !== ""}>
+                              {ocupado === `regla-${r.id}-guardar` ? "Guardando." : "Guardar regla"}
+                            </button>
+                            <button className="boton boton-secundario" type="button" disabled={ocupado !== ""} onClick={() => { setReglaEditId(""); setReglaEdit(null); }}>
+                              Cancelar
+                            </button>
+                          </div>
+                        </form>
+                      </td>
+                    </tr>
+                  )}
+                </Fragment>
               ))}
             </tbody>
           </table>

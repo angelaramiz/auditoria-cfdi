@@ -134,9 +134,18 @@ Pantalla `Contabilidad` (`escritorio/src/ContabilidadVista.tsx` y
   cuenta (código, nombre, tipo, contexto de vehículo, presupuesto mensual y
   deducible) y tabla con todas las cuentas; administrador y fiscalista pueden
   activar o desactivar una cuenta con `PUT /api/v1/contabilidad/cuentas/{id}`.
+  El botón **Editar** abre un formulario en sitio debajo de la cuenta para
+  cambiar código, nombre, tipo, contexto, presupuesto, deducible y el estado
+  activa, con **Guardar cuenta** (`PUT` con todos los campos) y **Cancelar**;
+  un cambio de tipo rechazado por tener reglas o clasificaciones (409) se
+  muestra con el mensaje del servidor.
 - **Reglas contables:** formulario para crear una regla (ámbito, tipo de
   coincidencia, patrón, cuenta compatible, prioridad, nota y activa), tabla de
-  reglas y acciones para activar/desactivar o eliminar con confirmación.
+  reglas y acciones para activar/desactivar o eliminar con confirmación. El
+  botón **Editar** abre un formulario en sitio debajo de la regla para cambiar
+  ámbito, tipo, patrón, cuenta, prioridad, nota y activa, con **Guardar regla**
+  (`PUT /api/v1/contabilidad/reglas/{id}`) y **Cancelar**; al cambiar el ámbito
+  se elige de nuevo la cuenta para no mezclar ingresos con costos o gastos.
 - **Parámetros de alertas:** edición de hora de inicio y fin, días laborales
   (lunes a domingo), factor atípico, meses de historial y mínimo de facturas
   del historial; **Guardar parámetros** hace `PUT` parcial con todos los campos
@@ -149,10 +158,10 @@ los roles la consulta en modo lectura.
 
 ## Limitaciones de estas pantallas
 
-- Las reglas contables no se editan en sitio más allá de activar/desactivar y
-  eliminar; para cambiar patrón, cuenta o prioridad se elimina y se crea otra.
-  Las cuentas contables no se renombran ni se borran desde la pantalla, solo se
-  crean y se activan/desactivan.
+- Las cuentas contables y las reglas se editan en sitio con su formulario
+  desplegable; las cuentas no se borran desde la pantalla (se desactivan) y el
+  cambio de tipo de una cuenta con reglas o clasificaciones se rechaza con el
+  mensaje del servidor. No hay edición masiva de varias filas a la vez.
 - No hay plantillas de mapeo bancario compartidas por banco; el editor JSON es
   por cuenta. La carga de estados de cuenta bancarios en PDF sigue sin
   soportarse. El reparto 1:N solo se guarda con suma exacta al centavo y su

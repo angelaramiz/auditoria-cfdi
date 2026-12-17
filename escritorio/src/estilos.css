@@ -964,6 +964,17 @@ select:focus {
   align-items: end;
 }
 
+.fila-edicion > td {
+  background: rgba(14, 111, 102, 0.04);
+  padding-top: 10px;
+  padding-bottom: 10px;
+}
+
+.fila-edicion .tarjeta-form {
+  margin: 0;
+  box-shadow: none;
+}
+
 .textarea-json {
   width: 100%;
   min-height: 150px;
