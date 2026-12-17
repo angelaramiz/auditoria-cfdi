@@ -6,7 +6,7 @@ intentos, recuperación, bóveda híbrida y firma post-cuántica). M2 entregado 
 código: API de facturas, excepciones, carga y cola con worker; app Electron v1.
 M3 en local: imagen única API+worker, Compose con TLS interno opcional,
 blueprint de Render, guía de VPS y respaldo cifrado con restauración probada.
-Faltan las pruebas en Render y VPS reales y los hitos M6 a M9. De M4 ya están
+Faltan las pruebas en Render y VPS reales y los hitos M6 y M9. De M4 ya están
 dos rebanadas: claves de canal, API y webhook firmados, deduplicación,
 cuarentena y configuración cifrada; plantillas de mapeo para Excel/CSV con
 vista previa; y worker de correo IMAP/OAuth2 (Gmail y Microsoft 365) que
@@ -17,8 +17,14 @@ por tasa, PUE y PPD con pagos REP al centavo, tratamiento no acreditable con
 motivo y cuadre con evidencia) y la conciliación bancaria (lectura de estados
 de cuenta en Excel y CSV con cuadre de saldos, cruce exacto contra facturas PUE
 y REP, conciliación manual con diferencia visible y respaldo bancario del pago
-PPD en el libro). Faltan M6 (conector SAT), M8 (resultados y alertas) y M9
-(piloto).
+PPD en el libro). De M8 está entregada en código la clasificación contable por
+empresa: catálogo de cuentas, reglas con prioridad, cola de dudas de
+clasificación y contexto de vehículo, estado de resultados con detalle hasta
+factura y concepto, exportación de pólizas y balanza, y alertas fiscales con
+evidencia (no deducibles sin justificar, presupuesto, combustible, horario,
+consumo atípico, vigilancia y RFC genérico). M8 queda en API, base de datos,
+pruebas y documentación, sin pantallas de escritorio. Faltan el conector SAT
+(M6), el piloto con cliente real (M9) y las pruebas en Render y VPS.
 **Supuesto:** un desarrollador con agentes de IA, sin bloqueos externos. Las
 fechas son estimadas y se recalculan al cerrar cada hito. Un mes de calendario
 equivale a unas cuatro semanas de trabajo efectivo.

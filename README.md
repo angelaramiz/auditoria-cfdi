@@ -33,6 +33,8 @@ Prototipo funcional del núcleo. Corre y pasa sus pruebas, todavía con datos de
 | Módulo SAT / PAC | Pendiente (M6) |
 | Libro de IVA (M7) | Hecho: causado y acreditable por tasa, PUE/PPD con pagos REP al centavo, pendiente por acreditar, tratamiento no acreditable con motivo, excluidas por moneda, cuadre con evidencia y respaldo bancario del pago PPD |
 | Conciliación bancaria (M7) | Hecho en API: cuentas por empresa, lectura de estados de cuenta en Excel y CSV con mapeo por cuenta y cuadre de saldos, cruce exacto contra facturas PUE y REP, conciliación manual con diferencia visible, reporte del mes y sugerencias; no lee PDF del banco ni reparte un pago entre varias facturas |
+| Contabilidad y resultados (M8) | Hecho en API: catálogo de cuentas y reglas por empresa con prioridad, cola de dudas de clasificación y contexto de vehículo con reglas recordadas, estado de resultados con detalle hasta factura y concepto, justificaciones escritas y exportación de pólizas y balanza en CSV/JSON; faltan pantallas de escritorio y formatos propietarios de ERP |
+| Alertas fiscales (M8) | Hecho en API: no deducibles sin justificar, presupuesto excedido, combustible sin contexto de vehículo, facturas fuera de horario, consumo atípico por proveedor, proveedores en lista de vigilancia y RFC genérico; son señales con evidencia para revisar, con parámetros por empresa |
 | Aprobación y envío de requerimientos | Pendiente |
 
 ## Empezar
@@ -331,6 +333,8 @@ compose.yaml                    Motor y base de datos
 
 El plan de proyecto, con fases, supuestos, riesgos y el modelo de aprobación y envío, está en [docs/plan-auditoria-facturas.md](docs/plan-auditoria-facturas.md).
 
+Las guías de M7 y M8 están en [docs/libro-iva.md](docs/libro-iva.md), [docs/conciliacion-bancaria.md](docs/conciliacion-bancaria.md) y [docs/contabilidad-resultados.md](docs/contabilidad-resultados.md).
+
 ## Siguiente paso
 
-Conectar el PAC en modo lectura y correr el parser con 50 facturas reales. Cada caso que rompa el motor es una regla que falta.
+El siguiente hito es M6 (conector SAT/PAC), que necesita un RFC de prueba con su e.firma o CIEC; después, el piloto M9 con un cliente real y un mes de operación. El parser ya está listo para recibir los XML reales que descargue el conector.

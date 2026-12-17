@@ -29,12 +29,12 @@ def _insertar_factura(cursor, tenant_id, factura: Factura) -> UUID:
         """
         INSERT INTO facturas (
             tenant_id, uuid_cfdi, tipo, rfc_emisor, nombre_emisor, rfc_receptor,
-            fecha, moneda, tipo_cambio, metodo_pago, forma_pago, subtotal,
+            fecha, fecha_hora, moneda, tipo_cambio, metodo_pago, forma_pago, subtotal,
             descuento, total, iva_trasladado, iva_retenido, isr_retenido, ieps,
             estatus_sat, uuid_relacionado, xml_hash
         ) VALUES (
             %(tenant_id)s, %(uuid_cfdi)s, %(tipo)s, %(rfc_emisor)s, %(nombre_emisor)s,
-            %(rfc_receptor)s, %(fecha)s, %(moneda)s, %(tipo_cambio)s, %(metodo_pago)s,
+            %(rfc_receptor)s, %(fecha)s, %(fecha_hora)s, %(moneda)s, %(tipo_cambio)s, %(metodo_pago)s,
             %(forma_pago)s, %(subtotal)s, %(descuento)s, %(total)s, %(iva_trasladado)s,
             %(iva_retenido)s, %(isr_retenido)s, %(ieps)s, %(estatus_sat)s,
             %(uuid_relacionado)s, %(xml_hash)s
@@ -48,7 +48,8 @@ def _insertar_factura(cursor, tenant_id, factura: Factura) -> UUID:
             isr_retenido    = EXCLUDED.isr_retenido,
             ieps            = EXCLUDED.ieps,
             estatus_sat     = EXCLUDED.estatus_sat,
-            xml_hash        = EXCLUDED.xml_hash
+            xml_hash        = EXCLUDED.xml_hash,
+            fecha_hora      = COALESCE(EXCLUDED.fecha_hora, facturas.fecha_hora)
         RETURNING id
         """,
         {
@@ -59,6 +60,7 @@ def _insertar_factura(cursor, tenant_id, factura: Factura) -> UUID:
             "nombre_emisor": factura.nombre_emisor,
             "rfc_receptor": factura.rfc_receptor,
             "fecha": factura.fecha,
+            "fecha_hora": factura.fecha_hora,
             "moneda": factura.moneda or "MXN",
             "tipo_cambio": factura.tipo_cambio,
             "metodo_pago": factura.metodo_pago or "PUE",

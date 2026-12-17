@@ -7,7 +7,7 @@ Todo importe es Decimal, nunca float.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 
 from dinero import CERO, CENTAVO, d, q
@@ -69,6 +69,9 @@ class Factura:
     tipo: str = "I"
     estatus_sat: str = "vigente"
     uuid_relacionado: str | None = None
+    # Hora local del atributo Fecha del CFDI (sin zona horaria). Se usa para
+    # alertas de horario; los XML que no la traen quedan con None.
+    fecha_hora: datetime | None = None
     conceptos: list[Concepto] = field(default_factory=list)
     hash_xml: str = ""
     procedencia: str = "xml"     # xml, excel, csv, pdf: de dónde salieron los datos

@@ -17,7 +17,7 @@ import hashlib
 import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 
 from dinero import q
@@ -132,6 +132,16 @@ def _fecha(valor: str) -> date | None:
         return None
     try:
         return date.fromisoformat(valor[:10])
+    except ValueError:
+        return None
+
+
+def _fecha_hora(valor: str) -> datetime | None:
+    """Hora local del CFDI (``AAAA-MM-DDTHH:MM:SS``), sin zona horaria."""
+    if not valor or "T" not in valor:
+        return None
+    try:
+        return datetime.fromisoformat(valor.strip()).replace(tzinfo=None)
     except ValueError:
         return None
 
@@ -392,6 +402,7 @@ def parsear(
     meta.lugar_expedicion = _texto(root, "LugarExpedicion")
 
     fecha = _fecha(_texto(root, "Fecha"))
+    fecha_hora = _fecha_hora(_texto(root, "Fecha"))
     if fecha is None:
         lector.falta("Fecha", "Comprobante")
         fecha = date(1970, 1, 1)
@@ -698,6 +709,7 @@ def parsear(
             nombre_emisor=nombre_emisor,
             rfc_receptor=rfc_receptor,
             fecha=fecha,
+            fecha_hora=fecha_hora,
             sub_total=_num(_texto(root, "SubTotal")),
             descuento=_num(_texto(root, "Descuento")),
             total=_num(_texto(root, "Total")),
