@@ -99,7 +99,7 @@ archivos, y prueba de restauración antes de venderlo como respaldo.
 | Pieza | Estado |
 |---|---|
 | Motor de auditoría, gating y pruebas | Hecho |
-| PostgreSQL con tablas y RLS por empresa (migraciones 001 a 019) | Hecho |
+| PostgreSQL con tablas y RLS por empresa (migraciones 001 a 020) | Hecho |
 | `Containerfile` y `compose.yaml` con base, API y worker | Hecho; TLS interno opcional en Compose |
 | `engine/servidor.py` | Demostración histórica con datos en memoria y sin login; la API real es `engine/api.py` |
 | `engine/api.py` | Hecho: FastAPI sobre PostgreSQL con identidad, MFA, autorizaciones, bitácora, facturas, canales, bóveda, IVA, banco, contabilidad y descarga SAT directa con e.firma (pendiente de validar con el SAT real) o simulada |
@@ -107,6 +107,7 @@ archivos, y prueba de restauración antes de venderlo como respaldo.
 | App de escritorio | Hecho: bandeja, detalle, carga, excepciones y pantallas de SAT/PAC, IVA, banco y contabilidad (configuración y exportación incluidas) |
 | Recetas de despliegue para los tres modos | Blueprint de Render, Compose con TLS y guía de VPS listos; faltan pruebas en Render y VPS reales |
 | Conector SAT directo con e.firma | Implementado en código (`sat_directo.py`, `fiel.py`): descarga masiva v1.5, firma XMLDSig y consulta de estatus; probado con un SAT falso. Falta validarlo con un RFC y una e.firma reales |
+| Fuente de verdad y evidencia | Hecho en código (`verdad.py`, `api_verdad.py`): expediente por factura con jerarquía de fuentes, veredictos, descarte de falsos positivos con motivo y resumen mensual; integrado al worker, al estatus SAT y a la conciliación bancaria. Faltan verificación criptográfica de sellos, pantalla de escritorio y cruce con IVA/contabilidad |
 | Formatos propietarios de ERP y OCR de PDF bancario escaneado | Pendientes; la exportación actual es CSV/JSON documentada y el PDF bancario se lee solo con capa de texto y tabla de columnas |
 
 ## Orden propuesto

@@ -176,5 +176,8 @@ los roles la consulta en modo lectura.
 - La pantalla SAT habilita altas y consulta de estatus cuando `pac_modo` es
   `simulado` o `sat`. No incluye pantalla para cargar la e.firma ni otros
   secretos de la bóveda, que se administran por API con autorización temporal.
+- La fuente de verdad por factura (`/api/v1/verdad`) todavía no tiene pantalla
+  en el escritorio: se consulta por API y el worker mantiene los expedientes al
+  importar, consultar estatus SAT y conciliar banco.
 - La app se validó con `npm run build` (TypeScript y Vite); no tiene pruebas
   automáticas de interfaz en este repositorio.

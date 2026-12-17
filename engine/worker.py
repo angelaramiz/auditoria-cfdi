@@ -33,6 +33,7 @@ from configuracion import Setup
 from ingesta import guardar_lote
 from repositorio import Repositorio
 import sat
+import verdad
 
 DSN_POR_OMISION = "postgresql://auditoria:auditoria@127.0.0.1:5433/auditoria"
 
@@ -420,6 +421,15 @@ def procesar_trabajo(trabajo: dict, dsn: str | None = None) -> dict:
         }
         if parametros.get("mapeo"):
             resultado["mapeo"] = parametros.get("mapeo")
+        # Fuente de verdad: cada factura importada estrena su expediente con el
+        # XML original, el recálculo, el estatus SAT y los pagos disponibles. Un
+        # fallo aquí no debe tumbar la importación ya guardada.
+        try:
+            verificadas = verdad.verificar_importacion(dsn, tenant_id, resumen.get("importacion_id"))
+            if verificadas:
+                resultado["verdad_expedientes"] = verificadas
+        except Exception as error:  # noqa: BLE001
+            resultado["verdad_error"] = f"{type(error).__name__}: {error}"[:300]
         _marcar(dsn, tenant_id, trabajo_id, "terminado", progreso=100, resultado=resultado, error=None)
         return {"id": trabajo_id, "tenant_id": tenant_id, "estado": "terminado", "resultado": resultado, "error": None}
     except Exception as error:  # noqa: BLE001

@@ -17,6 +17,7 @@ from pydantic import BaseModel
 
 import pac
 import sat
+import verdad
 
 
 class SolicitudDescargaEntrada(BaseModel):
@@ -336,6 +337,9 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                     "codigo": codigo,
                 },
             )
+            # El SAT acaba de hablar: se refresca el hecho de estatus en el
+            # expediente de verdad para que no quede como no verificado.
+            verdad.refrescar_objetivo(con, sesion["tenant_id"], "estatus", factura["uuid_cfdi"])
         return {
             "uuid_cfdi": factura["uuid_cfdi"],
             "estado": estado,

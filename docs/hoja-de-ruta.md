@@ -41,8 +41,14 @@ bancaria y contabilidad con cola de dudas y alertas. La descarga masiva directa
 del SAT con la e.firma de la bóveda está implementada en modo
 `AUDITORIA_PAC_MODO=sat` y probada contra un SAT falso con firmas XMLDSig; falta
 validarla con un RFC y una e.firma reales. El PAC simulado sigue disponible para
-pruebas. Faltan el cierre de M6 (prueba real), el piloto con cliente real (M9) y
-las pruebas en Render y VPS.
+pruebas. Además hay una capa de fuente de verdad y evidencia por factura
+(`engine/verdad.py`, `/api/v1/verdad`): contrasta el XML original con la copia
+local, el recálculo, el XSD, el estatus SAT (con vigencia de 30 días), los REP,
+la conciliación bancaria y la orden de compra; distingue contradicción real de
+dato faltante y permite descartar falsos positivos con motivo, venciendo el
+descarte si cambia la evidencia. Faltan el cierre de M6 (prueba real), el piloto
+con cliente real (M9), las pruebas en Render y VPS, la verificación
+criptográfica de sellos y el cruce de la verdad con libro de IVA y contabilidad.
 **Supuesto:** un desarrollador con agentes de IA, sin bloqueos externos. Las
 fechas son estimadas y se recalculan al cerrar cada hito. Un mes de calendario
 equivale a unas cuatro semanas de trabajo efectivo.

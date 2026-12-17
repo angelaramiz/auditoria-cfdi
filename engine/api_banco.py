@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 import almacen
 import banco
+import verdad
 
 
 class CuentaEntrada(BaseModel):
@@ -167,6 +168,8 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                         con, sesion["tenant_id"], sesion["usuario_id"], "banco_conciliacion_automatica",
                         {"origen": "importacion", "extracto_id": extracto["id"], "conciliados": auto["conciliados"], "ambiguos": auto["ambiguos"]},
                     )
+                for enlace in auto.get("detalle", []):
+                    verdad.refrescar_objetivo(con, sesion["tenant_id"], enlace["tipo_objetivo"], enlace["objetivo_uuid"])
         except banco.ErrorBanco as error:
             raise _cortar(error) from error
         return resultado
@@ -222,6 +225,8 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                         con, sesion["tenant_id"], sesion["usuario_id"], "banco_conciliacion_automatica",
                         {"origen": "solicitud", "conciliados": resultado["conciliados"], "ambiguos": resultado["ambiguos"]},
                     )
+                for enlace in resultado.get("detalle", []):
+                    verdad.refrescar_objetivo(con, sesion["tenant_id"], enlace["tipo_objetivo"], enlace["objetivo_uuid"])
         except banco.ErrorBanco as error:
             raise _cortar(error) from error
         return resultado
@@ -246,6 +251,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                         "objetivo_uuid": resultado["objetivo_uuid"], "diferencia": resultado["diferencia"],
                     },
                 )
+                verdad.refrescar_objetivo(con, sesion["tenant_id"], resultado["tipo_objetivo"], resultado["objetivo_uuid"])
         except banco.ErrorBanco as error:
             raise _cortar(error) from error
         return {"conciliacion": resultado}
@@ -273,6 +279,8 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                         "objetivos": [e["objetivo"]["uuid"] for e in resultado["enlaces"]],
                     },
                 )
+                for enlace in resultado["enlaces"]:
+                    verdad.refrescar_objetivo(con, sesion["tenant_id"], enlace["tipo_objetivo"], enlace["objetivo_uuid"])
         except banco.ErrorBanco as error:
             raise _cortar(error) from error
         return {"reparto": resultado}
@@ -290,6 +298,8 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                         "objetivo_id": resultado["objetivo_id"], "origen": resultado["origen"],
                     },
                 )
+                for enlace in resultado.get("enlaces_eliminados", []):
+                    verdad.refrescar_objetivo(con, sesion["tenant_id"], enlace["tipo_objetivo"], enlace["objetivo_id"])
         except banco.ErrorBanco as error:
             raise _cortar(error) from error
         return {"ok": True, "conciliacion_eliminada": resultado}
