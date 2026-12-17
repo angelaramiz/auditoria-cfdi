@@ -34,6 +34,7 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import date, timedelta
+from itertools import combinations
 
 import psycopg
 from tabular import normalizar
@@ -474,6 +475,35 @@ def _cargar_objetivos(con, rfc: str, enlaces: list[dict]) -> dict:
     return salida
 
 
+def _enlaces_por_movimiento(con, rfc: str, movimiento_ids: list[str]) -> dict[str, list[dict]]:
+    """Devuelve, por movimiento, sus enlaces (uno o varios si es un reparto)."""
+    if not movimiento_ids:
+        return {}
+    filas = con.execute(
+        """
+        SELECT * FROM conciliaciones_bancarias
+         WHERE movimiento_id = ANY(%s)
+         ORDER BY conciliado_en, id
+        """,
+        (movimiento_ids,),
+    ).fetchall()
+    enlaces = [
+        {"id": f["id"], "tipo_objetivo": f["tipo_objetivo"], "objetivo_id": f["objetivo_id"]}
+        for f in filas
+    ]
+    objetivos = _cargar_objetivos(con, rfc, enlaces)
+    salida: dict[str, list[dict]] = {}
+    for f in filas:
+        salida.setdefault(str(f["movimiento_id"]), []).append({
+            "id": str(f["id"]), "tipo_objetivo": f["tipo_objetivo"], "origen": f["origen"],
+            "importe_objetivo": _fmt(_centavos(f["importe_objetivo"])),
+            "diferencia": _fmt(_centavos(f["diferencia"])),
+            "conciliado_en": f["conciliado_en"].isoformat(),
+            "objetivo": objetivos.get(str(f["id"])),
+        })
+    return salida
+
+
 def listar_movimientos(
     con, tenant_id, cuenta_id=None, desde: date | None = None, hasta: date | None = None,
     estado: str | None = None, limite: int = 200, offset: int = 0,
@@ -494,20 +524,18 @@ def listar_movimientos(
         condiciones.append("m.fecha <= %s")
         valores.append(hasta)
     if estado == "conciliado":
-        condiciones.append("c.id IS NOT NULL")
+        condiciones.append("EXISTS (SELECT 1 FROM conciliaciones_bancarias c WHERE c.movimiento_id = m.id)")
     elif estado == "sin_conciliar":
-        condiciones.append("c.id IS NULL")
+        condiciones.append("NOT EXISTS (SELECT 1 FROM conciliaciones_bancarias c WHERE c.movimiento_id = m.id)")
     where = ("WHERE " + " AND ".join(condiciones)) if condiciones else ""
     total = con.execute(
-        f"SELECT count(*) AS n FROM movimientos_bancarios m LEFT JOIN conciliaciones_bancarias c ON c.movimiento_id = m.id {where}",
+        f"SELECT count(*) AS n FROM movimientos_bancarios m {where}",
         valores,
     ).fetchone()["n"]
     filas = con.execute(
         f"""
-        SELECT m.*, c.id AS enlace_id, c.tipo_objetivo, c.objetivo_id, c.origen,
-               c.importe_objetivo, c.diferencia, c.conciliado_en
+        SELECT m.*
           FROM movimientos_bancarios m
-          LEFT JOIN conciliaciones_bancarias c ON c.movimiento_id = m.id
           {where}
          ORDER BY m.fecha DESC, m.creado_en DESC, m.id DESC
          LIMIT %s OFFSET %s
@@ -515,49 +543,22 @@ def listar_movimientos(
         [*valores, limite, offset],
     ).fetchall()
     cuentas = {c["id"]: c for c in listar_cuentas(con)}
-    enlaces = [
-        {"id": f["enlace_id"], "tipo_objetivo": f["tipo_objetivo"], "objetivo_id": f["objetivo_id"]}
-        for f in filas if f["enlace_id"]
-    ]
-    objetivos = _cargar_objetivos(con, rfc, enlaces)
+    enlaces_por_mov = _enlaces_por_movimiento(con, rfc, [str(f["id"]) for f in filas])
     salida: list[dict] = []
     for f in filas:
         mov = _movimiento_publico(f, cuentas[str(f["cuenta_id"])])
-        if f["enlace_id"]:
-            mov["conciliacion"] = {
-                "id": str(f["enlace_id"]), "tipo_objetivo": f["tipo_objetivo"], "origen": f["origen"],
-                "importe_objetivo": _fmt(_centavos(f["importe_objetivo"])),
-                "diferencia": _fmt(_centavos(f["diferencia"])),
-                "conciliado_en": f["conciliado_en"].isoformat(),
-                "objetivo": objetivos.get(str(f["enlace_id"])),
-            }
-        else:
-            mov["conciliacion"] = None
+        enlaces = enlaces_por_mov.get(str(f["id"]), [])
+        mov["conciliacion"] = enlaces[0] if len(enlaces) == 1 else None
+        mov["conciliaciones"] = enlaces
         salida.append(mov)
     return {"total": total, "limite": limite, "offset": offset, "movimientos": salida}
 
 
-def conciliar_manual(con, tenant_id, usuario_id, movimiento_id, tipo_objetivo: str, objetivo_uuid: str) -> dict:
-    """Enlaza a mano un movimiento con una factura PUE o un REP de la empresa."""
-    if tipo_objetivo not in ("factura", "rep"):
-        raise ErrorBanco("tipo_objetivo debe ser 'factura' o 'rep'.")
+def _resolver_objetivo(con, rfc: str, mov: dict, tipo_objetivo: str, objetivo_uuid: str) -> dict:
+    """Valida que una factura PUE o un REP de la empresa pueda respaldarse con el movimiento."""
     uuid = str(objetivo_uuid or "").strip()
-    if not uuid:
-        raise ErrorBanco("Indica el UUID de la factura o del complemento de pago.")
-    empresa = con.execute("SELECT rfc FROM tenants WHERE id = %s", (str(tenant_id),)).fetchone()
-    if not empresa:
-        raise NoEncontrado("La empresa no existe.")
-    rfc = empresa["rfc"]
-    mov = con.execute("SELECT * FROM movimientos_bancarios WHERE id = %s", (str(movimiento_id),)).fetchone()
-    if not mov:
-        raise NoEncontrado("Movimiento bancario no encontrado.")
-    if con.execute(
-        "SELECT 1 FROM conciliaciones_bancarias WHERE movimiento_id = %s", (str(mov["id"]),)
-    ).fetchone():
-        raise ConflictoBanco("El movimiento ya está conciliado; desconcílialo antes de reasignarlo.")
     direccion = "cobro" if mov["tipo"] == "abono" else "pago"
     moneda_mov = (mov["moneda"] or "").strip()
-
     if tipo_objetivo == "factura":
         objetivo = con.execute(
             """
@@ -611,7 +612,6 @@ def conciliar_manual(con, tenant_id, usuario_id, movimiento_id, tipo_objetivo: s
         objetivo_id = objetivo["id"]
         etiqueta_objetivo = {"tipo": "rep", "uuid": objetivo["uuid_rep"]}
         fecha_objetivo = objetivo["fecha_pago"]
-
     if moneda_objetivo != moneda_mov:
         raise ErrorBanco(
             f"El documento está en {moneda_objetivo} y el movimiento en {moneda_mov}; no se comparan importes de distinta moneda."
@@ -621,6 +621,37 @@ def conciliar_manual(con, tenant_id, usuario_id, movimiento_id, tipo_objetivo: s
         (tipo_objetivo, objetivo_id),
     ).fetchone():
         raise ConflictoBanco("Ese documento ya está respaldado por otro movimiento bancario.")
+    return {
+        "tipo_objetivo": tipo_objetivo,
+        "objetivo_id": objetivo_id,
+        "objetivo_uuid": uuid,
+        "importe_c": importe_objetivo,
+        "moneda": moneda_mov,
+        "etiqueta": etiqueta_objetivo,
+        "fecha": fecha_objetivo,
+    }
+
+
+def conciliar_manual(con, tenant_id, usuario_id, movimiento_id, tipo_objetivo: str, objetivo_uuid: str) -> dict:
+    """Enlaza a mano un movimiento con una factura PUE o un REP de la empresa."""
+    if tipo_objetivo not in ("factura", "rep"):
+        raise ErrorBanco("tipo_objetivo debe ser 'factura' o 'rep'.")
+    uuid = str(objetivo_uuid or "").strip()
+    if not uuid:
+        raise ErrorBanco("Indica el UUID de la factura o del complemento de pago.")
+    empresa = con.execute("SELECT rfc FROM tenants WHERE id = %s", (str(tenant_id),)).fetchone()
+    if not empresa:
+        raise NoEncontrado("La empresa no existe.")
+    rfc = empresa["rfc"]
+    mov = con.execute("SELECT * FROM movimientos_bancarios WHERE id = %s", (str(movimiento_id),)).fetchone()
+    if not mov:
+        raise NoEncontrado("Movimiento bancario no encontrado.")
+    if con.execute(
+        "SELECT 1 FROM conciliaciones_bancarias WHERE movimiento_id = %s", (str(mov["id"]),)
+    ).fetchone():
+        raise ConflictoBanco("El movimiento ya está conciliado; desconcílialo antes de reasignarlo.")
+    resuelto = _resolver_objetivo(con, rfc, mov, tipo_objetivo, uuid)
+    importe_objetivo = resuelto["importe_c"]
     importe_mov = _centavos(mov["importe"])
     diferencia = importe_objetivo - importe_mov
     fila = con.execute(
@@ -632,7 +663,7 @@ def conciliar_manual(con, tenant_id, usuario_id, movimiento_id, tipo_objetivo: s
         RETURNING id, conciliado_en
         """,
         (
-            str(tenant_id), str(mov["id"]), tipo_objetivo, objetivo_id,
+            str(tenant_id), str(mov["id"]), tipo_objetivo, resuelto["objetivo_id"],
             _fmt(importe_objetivo), _fmt(diferencia), usuario_id,
         ),
     ).fetchone()
@@ -641,35 +672,120 @@ def conciliar_manual(con, tenant_id, usuario_id, movimiento_id, tipo_objetivo: s
         "movimiento_id": str(mov["id"]),
         "tipo_objetivo": tipo_objetivo,
         "objetivo_uuid": uuid,
-        "objetivo": etiqueta_objetivo,
+        "objetivo": resuelto["etiqueta"],
         "origen": "manual",
         "importe_objetivo": _fmt(importe_objetivo),
         "importe_movimiento": _fmt(importe_mov),
-        "moneda": moneda_mov,
+        "moneda": resuelto["moneda"],
         "diferencia": _fmt(diferencia),
-        "fecha_objetivo": fecha_objetivo.isoformat(),
+        "fecha_objetivo": resuelto["fecha"].isoformat(),
         "conciliado_en": fila["conciliado_en"].isoformat(),
     }
 
 
+def repartir_manual(con, tenant_id, usuario_id, movimiento_id, objetivos: list[dict]) -> dict:
+    """Reparte un movimiento entre varios documentos cuando la suma cuadra al centavo."""
+    empresa = con.execute("SELECT rfc FROM tenants WHERE id = %s", (str(tenant_id),)).fetchone()
+    if not empresa:
+        raise NoEncontrado("La empresa no existe.")
+    rfc = empresa["rfc"]
+    mov = con.execute("SELECT * FROM movimientos_bancarios WHERE id = %s", (str(movimiento_id),)).fetchone()
+    if not mov:
+        raise NoEncontrado("Movimiento bancario no encontrado.")
+    if con.execute(
+        "SELECT 1 FROM conciliaciones_bancarias WHERE movimiento_id = %s", (str(mov["id"]),)
+    ).fetchone():
+        raise ConflictoBanco("El movimiento ya está conciliado; desconcílialo antes de repartirlo.")
+    if not isinstance(objetivos, list) or len(objetivos) < 2:
+        raise ErrorBanco("Indica al menos dos documentos distintos para repartir el movimiento.")
+    if len(objetivos) > 50:
+        raise ErrorBanco("El reparto admite como máximo 50 documentos.")
+    resueltos: list[dict] = []
+    vistos: set[tuple[str, str]] = set()
+    for item in objetivos:
+        tipo = str((item or {}).get("tipo_objetivo") or "")
+        uuid = str((item or {}).get("objetivo_uuid") or "").strip()
+        if tipo not in ("factura", "rep"):
+            raise ErrorBanco("tipo_objetivo debe ser 'factura' o 'rep'.")
+        if not uuid:
+            raise ErrorBanco("Indica el UUID de cada factura o complemento de pago.")
+        clave = (tipo, uuid.lower())
+        if clave in vistos:
+            raise ErrorBanco(f"El documento {uuid} aparece repetido en el reparto.")
+        vistos.add(clave)
+        resueltos.append(_resolver_objetivo(con, rfc, mov, tipo, uuid))
+    importe_mov = _centavos(mov["importe"])
+    suma = sum(o["importe_c"] for o in resueltos)
+    if suma != importe_mov:
+        raise ErrorBanco(
+            f"La suma de los documentos es {_fmt(suma)} y el movimiento es {_fmt(importe_mov)}; "
+            f"diferencia {_fmt(suma - importe_mov)}. El reparto solo se guarda cuando cuadra al centavo."
+        )
+    enlaces: list[dict] = []
+    for o in resueltos:
+        fila = con.execute(
+            """
+            INSERT INTO conciliaciones_bancarias (
+                tenant_id, movimiento_id, tipo_objetivo, objetivo_id, origen, importe_objetivo,
+                diferencia, conciliado_por
+            ) VALUES (%s, %s, %s, %s, 'manual', %s, 0, %s)
+            RETURNING id, conciliado_en
+            """,
+            (
+                str(tenant_id), str(mov["id"]), o["tipo_objetivo"], o["objetivo_id"],
+                _fmt(o["importe_c"]), usuario_id,
+            ),
+        ).fetchone()
+        enlaces.append({
+            "id": str(fila["id"]),
+            "tipo_objetivo": o["tipo_objetivo"],
+            "objetivo_uuid": o["objetivo_uuid"],
+            "objetivo": o["etiqueta"],
+            "origen": "manual",
+            "importe_objetivo": _fmt(o["importe_c"]),
+            "diferencia": "0.00",
+            "fecha_objetivo": o["fecha"].isoformat(),
+            "conciliado_en": fila["conciliado_en"].isoformat(),
+        })
+    return {
+        "movimiento_id": str(mov["id"]),
+        "importe_movimiento": _fmt(importe_mov),
+        "importe_objetivo_total": _fmt(suma),
+        "moneda": (mov["moneda"] or "").strip(),
+        "diferencia": "0.00",
+        "origen": "manual",
+        "enlaces": enlaces,
+    }
+
+
 def desconciliar(con, movimiento_id) -> dict:
-    fila = con.execute(
+    filas = con.execute(
         """
         DELETE FROM conciliaciones_bancarias WHERE movimiento_id = %s
         RETURNING id, movimiento_id, tipo_objetivo, objetivo_id, origen, importe_objetivo, diferencia
         """,
         (str(movimiento_id),),
-    ).fetchone()
-    if not fila:
+    ).fetchall()
+    if not filas:
         raise NoEncontrado("El movimiento no tiene una conciliación que quitar.")
+    primera = filas[0]
     return {
-        "id": str(fila["id"]),
-        "movimiento_id": str(fila["movimiento_id"]),
-        "tipo_objetivo": fila["tipo_objetivo"],
-        "objetivo_id": str(fila["objetivo_id"]),
-        "origen": fila["origen"],
-        "importe_objetivo": _fmt(_centavos(fila["importe_objetivo"])),
-        "diferencia": _fmt(_centavos(fila["diferencia"])),
+        "id": str(primera["id"]),
+        "movimiento_id": str(primera["movimiento_id"]),
+        "tipo_objetivo": primera["tipo_objetivo"],
+        "objetivo_id": str(primera["objetivo_id"]),
+        "origen": primera["origen"],
+        "importe_objetivo": _fmt(_centavos(primera["importe_objetivo"])),
+        "diferencia": _fmt(_centavos(primera["diferencia"])),
+        "total_enlaces": len(filas),
+        "enlaces_eliminados": [
+            {
+                "id": str(f["id"]), "tipo_objetivo": f["tipo_objetivo"], "objetivo_id": str(f["objetivo_id"]),
+                "origen": f["origen"], "importe_objetivo": _fmt(_centavos(f["importe_objetivo"])),
+                "diferencia": _fmt(_centavos(f["diferencia"])),
+            }
+            for f in filas
+        ],
     }
 
 
@@ -729,6 +845,75 @@ def _sugerencias_para(mov: dict, candidatos: list[dict], vinculados: set[tuple[s
     return salida
 
 
+MAX_CANDIDATOS_REPARTO = 12
+MAX_REPARTOS_SUGERIDOS = 3
+
+
+def _repartos_sugeridos_para(mov: dict, candidatos: list[dict], vinculados: set[tuple[str, str]]) -> list[dict]:
+    """Busca conjuntos de 2 o más documentos del mismo tercero que sumen exacto al movimiento.
+
+    Es una sugerencia para que una persona confirme el reparto; no se guarda sola.
+    """
+    direccion = "cobro" if mov["tipo"] == "abono" else "pago"
+    importe = _centavos(mov["importe"])
+    moneda = (mov["moneda"] or "").strip()
+    if importe <= 0:
+        return []
+    grupos: dict[str, list[dict]] = {}
+    for o in candidatos:
+        if (o["tipo"], o["id"]) in vinculados:
+            continue
+        if o["direccion"] != direccion or o["moneda"] != moneda:
+            continue
+        if not _en_ventana(o, mov["fecha"]):
+            continue
+        if o["importe_c"] <= 0 or o["importe_c"] >= importe:
+            continue
+        grupos.setdefault(o["contraparte_rfc"] or "", []).append(o)
+    salida: list[dict] = []
+    for rfc, grupo in sorted(grupos.items()):
+        if len(grupo) < 2:
+            continue
+        # Se acota el número de candidatos por tercero para que la búsqueda sea corta y determinista.
+        grupo = sorted(
+            grupo,
+            key=lambda o: (abs((o["fecha"] - mov["fecha"]).days), o["importe_c"], o["uuid"]),
+        )[:MAX_CANDIDATOS_REPARTO]
+        propuestas: dict[tuple[tuple[str, str], ...], dict] = {}
+        for tamano in range(2, len(grupo) + 1):
+            for combo in combinations(grupo, tamano):
+                if sum(o["importe_c"] for o in combo) != importe:
+                    continue
+                clave = tuple(sorted((o["tipo"], o["uuid"]) for o in combo))
+                if clave in propuestas:
+                    continue
+                propuestas[clave] = {
+                    "importe_total": _fmt(importe),
+                    "moneda": moneda,
+                    "contraparte_rfc": rfc,
+                    "contraparte_nombre": next(
+                        (o["contraparte_nombre"] for o in combo if o.get("contraparte_nombre")), None
+                    ),
+                    "objetivos": [
+                        {
+                            "tipo_objetivo": o["tipo"],
+                            "objetivo_uuid": o["uuid"],
+                            "importe": _fmt(o["importe_c"]),
+                            "fecha": o["fecha"].isoformat(),
+                            "contraparte_rfc": o["contraparte_rfc"],
+                            "contraparte_nombre": o["contraparte_nombre"],
+                        }
+                        for o in sorted(combo, key=lambda o: (o["fecha"], o["uuid"]))
+                    ],
+                }
+            if len(propuestas) >= MAX_REPARTOS_SUGERIDOS:
+                break
+        salida.extend(propuestas.values())
+        if len(salida) >= 10:
+            break
+    return salida[:10]
+
+
 def reporte_conciliacion(con, tenant_id, anio: int, mes: int, cuenta_id=None) -> dict:
     """Reporte del mes: qué está conciliado, qué no y qué documentos no tienen respaldo."""
     inicio, fin = _intervalo_mes(anio, mes)
@@ -747,20 +932,14 @@ def reporte_conciliacion(con, tenant_id, anio: int, mes: int, cuenta_id=None) ->
     parametros: list = [inicio, fin] + ([str(cuenta_id)] if cuenta_id else [])
     filas = con.execute(
         f"""
-        SELECT m.*, c.id AS enlace_id, c.tipo_objetivo, c.objetivo_id, c.origen,
-               c.importe_objetivo, c.diferencia, c.conciliado_en
+        SELECT m.*
           FROM movimientos_bancarios m
-          LEFT JOIN conciliaciones_bancarias c ON c.movimiento_id = m.id
          WHERE m.fecha BETWEEN %s AND %s {filtro_cuenta}
          ORDER BY m.fecha, m.id
         """,
         parametros,
     ).fetchall()
-    enlaces = [
-        {"id": f["enlace_id"], "tipo_objetivo": f["tipo_objetivo"], "objetivo_id": f["objetivo_id"]}
-        for f in filas if f["enlace_id"]
-    ]
-    objetivos = _cargar_objetivos(con, rfc, enlaces)
+    enlaces_por_mov = _enlaces_por_movimiento(con, rfc, [str(f["id"]) for f in filas])
     candidatos = _objetivos_candidatos(con, rfc)
     vinculados = _vinculados(con)
 
@@ -778,19 +957,16 @@ def reporte_conciliacion(con, tenant_id, anio: int, mes: int, cuenta_id=None) ->
         })
         t["abonos" if f["tipo"] == "abono" else "cargos"][0] += 1
         t["abonos" if f["tipo"] == "abono" else "cargos"][1] += importe
-        if f["enlace_id"]:
+        enlaces = enlaces_por_mov.get(str(f["id"]), [])
+        if enlaces:
             t["conciliados"] += 1
             t["conciliados_importe"] += importe
-            t["diferencia_absoluta"] += abs(_centavos(f["diferencia"]))
+            t["diferencia_absoluta"] += sum(abs(_centavos(e["diferencia"])) for e in enlaces)
             conciliados.append({
                 "movimiento": mov,
-                "conciliacion": {
-                    "id": str(f["enlace_id"]), "tipo_objetivo": f["tipo_objetivo"], "origen": f["origen"],
-                    "importe_objetivo": _fmt(_centavos(f["importe_objetivo"])),
-                    "diferencia": _fmt(_centavos(f["diferencia"])),
-                    "conciliado_en": f["conciliado_en"].isoformat(),
-                    "objetivo": objetivos.get(str(f["enlace_id"])),
-                },
+                "conciliacion": enlaces[0] if len(enlaces) == 1 else None,
+                "conciliaciones": enlaces,
+                "reparto": len(enlaces) > 1,
             })
         else:
             t["sin_conciliar"] += 1
@@ -798,6 +974,7 @@ def reporte_conciliacion(con, tenant_id, anio: int, mes: int, cuenta_id=None) ->
             sin_conciliar.append({
                 "movimiento": mov,
                 "sugerencias": _sugerencias_para(f, candidatos, vinculados),
+                "repartos_sugeridos": _repartos_sugeridos_para(f, candidatos, vinculados),
             })
 
     # Movimientos sin conciliar de una ventana más amplia, para señalar posibles pagos de un REP o factura sin respaldo.
@@ -807,8 +984,8 @@ def reporte_conciliacion(con, tenant_id, anio: int, mes: int, cuenta_id=None) ->
         SELECT m.*, cu.banco, cu.nombre AS cuenta_nombre, cu.cuenta AS cuenta_numero
           FROM movimientos_bancarios m
           JOIN cuentas_bancarias cu ON cu.id = m.cuenta_id
-          LEFT JOIN conciliaciones_bancarias c ON c.movimiento_id = m.id
-         WHERE c.id IS NULL AND m.fecha BETWEEN %s AND %s {filtro_cuenta}
+         WHERE NOT EXISTS (SELECT 1 FROM conciliaciones_bancarias c WHERE c.movimiento_id = m.id)
+           AND m.fecha BETWEEN %s AND %s {filtro_cuenta}
          ORDER BY m.fecha, m.id
         """,
         [inicio - margen, fin + margen] + ([str(cuenta_id)] if cuenta_id else []),

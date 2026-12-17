@@ -19,11 +19,12 @@ empresa con RLS de PostgreSQL.
 | `GET /api/v1/banco/conciliacion` | cualquier sesión de la empresa | Reporte del mes: conciliados, sin conciliar, sugerencias y documentos sin respaldo |
 | `POST /api/v1/banco/conciliacion/automatica` | administrador, fiscalista | Vuelve a correr la coincidencia exacta sobre lo que sigue sin conciliar |
 | `POST /api/v1/banco/movimientos/{movimiento_id}/conciliar` | administrador, fiscalista | Enlaza a mano un movimiento con una factura PUE o un REP |
-| `DELETE /api/v1/banco/movimientos/{movimiento_id}/conciliar` | administrador, fiscalista | Quita el enlace del movimiento |
+| `POST /api/v1/banco/movimientos/{movimiento_id}/repartir` | administrador, fiscalista | Reparte un movimiento entre dos o más documentos (factura PUE o REP) si la suma cuadra al centavo |
+| `DELETE /api/v1/banco/movimientos/{movimiento_id}/conciliar` | administrador, fiscalista | Quita el enlace o todos los enlaces del reparto |
 
 La app de escritorio incluye una pantalla de banco con cuentas, importación de
-estados Excel/CSV, reporte del mes, conciliación automática y sugerencias (ver
-[escritorio-modulos.md](escritorio-modulos.md)).
+estados Excel/CSV, reporte del mes, conciliación automática, sugerencias y
+reparto 1:N guiado o manual (ver [escritorio-modulos.md](escritorio-modulos.md)).
 
 `POST /api/v1/banco/estados` y `/estados/analizar` reciben `multipart/form-data`
 con `archivo`, `cuenta_id` y, si se quiere sobrescribir el mapeo guardado,
@@ -162,6 +163,9 @@ objetivo sin conciliar que cumple todo:
 - La conciliación automática se corre al importar el estado y cuando se pide
   con `POST /api/v1/banco/conciliacion/automatica`; correrla otra vez no
   duplica enlaces.
+- No hay reparto automático: si la suma de varios documentos del mismo
+  tercero coincide exacta con el movimiento, el reporte lo propone en
+  `repartos_sugeridos` y espera confirmación humana.
 
 ### Conciliación manual y desconciliación
 
@@ -176,12 +180,44 @@ objetivo sin conciliar que cumple todo:
   `diferencia = importe_objetivo - importe_movimiento`. Por ejemplo, enlazar un
   cargo de `9,533.34` a una factura de `9,533.33` deja `diferencia: "-0.01"` y
   el reporte lo marca: `conciliado_al_centavo: false`.
-- Cada movimiento respalda a lo sumo un objetivo y cada objetivo a lo sumo un
-  movimiento (`UNIQUE` en la base).
-- `DELETE …/conciliar` quita el enlace y devuelve el movimiento a
-  `sin_conciliar`; el documento vuelve a aparecer como sin respaldo.
+- Cada documento tiene a lo sumo un movimiento que lo respalda; un movimiento
+  tiene un solo enlace o un reparto manual de varios documentos.
+- `DELETE …/conciliar` quita el enlace único o todos los enlaces del reparto y
+  devuelve el movimiento a `sin_conciliar`; los documentos vuelven a aparecer
+  como sin respaldo.
 - `tipo_objetivo: "factura"` acepta el UUID del CFDI (`uuid_cfdi`);
   `tipo_objetivo: "rep"` acepta el UUID del complemento (`uuid_rep`).
+
+### Reparto 1:N de un movimiento
+
+Un solo movimiento bancario puede pagar o cobrar varias facturas PUE (o
+complementos REP). El reparto es siempre manual y solo se guarda si la suma de
+los importes de los documentos es **exactamente** el importe del movimiento:
+
+`POST /api/v1/banco/movimientos/{id}/repartir`
+
+```json
+{
+  "objetivos": [
+    {"tipo_objetivo": "factura", "objetivo_uuid": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"},
+    {"tipo_objetivo": "factura", "objetivo_uuid": "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"}
+  ]
+}
+```
+
+- Exige al menos dos documentos distintos (máximo 50). Valida cada documento
+  igual que la conciliación manual: dirección, moneda, que no sea PPD ni
+  cancelado, que exista en la empresa y que no esté ya respaldado.
+- Si la suma no es igual al movimiento responde `400` con la suma, el importe
+  del movimiento y la diferencia; no guarda enlaces parciales.
+- Si el movimiento ya está conciliado o el documento ya está respaldado
+  responde `409`. Un capturista o auditor recibe `403`; otra empresa `404`.
+- Al guardar responde `reparto` con `importe_movimiento`,
+  `importe_objetivo_total`, `diferencia: "0.00"`, `origen: "manual"` y
+  `enlaces` (un enlace por documento, cada uno con `importe_objetivo` y
+  `diferencia: "0.00"`). La bitácora registra `banco_reparto_manual`.
+- `DELETE …/conciliar` sobre un movimiento repartido borra todos sus enlaces y
+  devuelve `total_enlaces`, `enlaces_eliminados` y los campos del primero.
 
 ### Reporte del mes
 
@@ -192,17 +228,25 @@ objetivo sin conciliar que cumple todo:
   `abonos`, `cargos`, `conciliados`, `sin_conciliar`,
   `conciliados_importe`, `sin_conciliar_importe`, `diferencia_absoluta` y
   `conciliado_al_centavo`. Los importes nunca se suman entre monedas distintas.
-- `conciliados`: cada movimiento con su conciliación (`origen` automática o
-  manual, `diferencia`, `importe_objetivo`) y el objetivo completo: factura
-  (UUID, dirección, contraparte, fecha, importe, método, estado) o REP (UUID,
-  contraparte, fecha, forma de pago, facturas con su parcialidad e importe
-  pagado).
+- `conciliados`: cada movimiento con sus enlaces (`conciliaciones`, lista con
+  `origen` automática o manual, `diferencia`, `importe_objetivo` y el objetivo
+  completo: factura con UUID, dirección, contraparte, fecha, importe, método y
+  estado; o REP con UUID, contraparte, fecha, forma de pago, facturas con su
+  parcialidad e importe pagado). En un enlace único `conciliacion` repite ese
+  objeto; en un reparto `conciliacion` es `null`, `reparto` es `true` y
+  `conciliaciones` trae todos los documentos. El movimiento cuenta una sola vez
+  en el resumen y en `conciliados_importe`.
 - `sin_conciliar`: cada movimiento con sus `sugerencias`: objetivos sin
   conciliar de la misma dirección y moneda que coinciden en importe y fecha
   (`motivos: ["importe_y_fecha"]`) o cuya referencia o UUID aparece en la
   descripción o referencia del movimiento (`motivos: ["referencia"]`, con
   `coincide_importe` para saber si además el importe es igual). Un cargo con
-  un centavo de diferencia no genera sugerencia por importe.
+  un centavo de diferencia no genera sugerencia por importe. También trae
+  `repartos_sugeridos`: conjuntos de 2 o más documentos del mismo tercero,
+  dirección, moneda y ventana de fechas cuya suma es exactamente el importe
+  del movimiento. Para acotar la búsqueda se toman hasta 12 candidatos por
+  tercero (los de fecha más cercana al movimiento) y se devuelven hasta 3
+  conjuntos por movimiento; nunca se guardan solos.
 - `rep_sin_respaldo`: REP cuya fecha de pago cae en el mes y que no tienen
   ningún movimiento conciliado; incluye `contraparte_rfc`, `direccion` y
   `movimientos_parecidos` (movimientos sin conciliar del mismo tipo, moneda e
@@ -268,15 +312,17 @@ curl "http://127.0.0.1:8080/api/v1/banco/conciliacion?anio=2026&mes=11" -H "Auth
 
 Las acciones de escritura quedan en la bitácora firmada:
 `banco_cuenta_creada`, `banco_mapeo_guardado`, `banco_estado_importado`,
-`banco_conciliacion_automatica`, `banco_conciliacion_manual` y
-`banco_conciliacion_eliminada`.
+`banco_conciliacion_automatica`, `banco_conciliacion_manual`,
+`banco_reparto_manual` y `banco_conciliacion_eliminada`.
 
 ## Limitaciones de esta rebanada
 
 - No se leen estados de cuenta en PDF: se pide Excel o CSV.
-- La conciliación es uno a uno. Un solo movimiento que pague varias facturas
-  (o un REP con varios pagos en una sola transferencia) no se reparte solo; el
-  importe del REP debe ser el de la transferencia.
+- El reparto 1:N es manual y solo con suma exacta al centavo. No se reparten
+  movimientos con diferencia (aunque sea de un centavo), no se sugiere un
+  reparto que mezcle terceros distintos y la búsqueda de sugerencias se acota a
+  12 candidatos por tercero. El reparto de un movimiento que pague varias
+  facturas más un REP también funciona si la suma cuadra.
 - No se concilian facturas PPD contra el cargo del banco sin su REP, ni
   facturas en moneda distinta a la de la cuenta. Tampoco se convierten monedas.
 - El mapeo de columnas se guarda por cuenta; no hay plantillas por banco
@@ -285,17 +331,20 @@ Las acciones de escritura quedan en la bitácora firmada:
   solo para sugerir; la referencia sirve como pista en el reporte.
 - La interfaz de escritorio incluye pantalla de banco con cuentas, importación
   Excel/CSV, mapeo de columnas por cuenta, reporte, conciliación automática,
-  sugerencias y conciliación manual por UUID; el PDF bancario y el reparto de
-  un movimiento entre varios documentos siguen sin soportarse.
+  sugerencias, conciliación manual y reparto 1:N (sugerido o escrito a mano);
+  el PDF bancario sigue sin soportarse.
 - Un extracto importado no se borra ni se recalcula su cuadre desde la API.
 
 ## Pruebas y migración
 
-- Migración: `db/migraciones/015_banco.sql` (tablas `cuentas_bancarias`,
+- Migraciones: `db/migraciones/015_banco.sql` (tablas `cuentas_bancarias`,
   `extractos_bancarios`, `movimientos_bancarios`, `conciliaciones_bancarias`,
-  todas con RLS forzado por empresa).
+  todas con RLS forzado por empresa) y `db/migraciones/019_banco_reparto.sql`
+  (permite varios enlaces por movimiento con unicidad por movimiento y
+  objetivo, para el reparto 1:N).
 - Código: `engine/estado_bancario.py` (lectura y cuadre de saldos, sin base),
-  `engine/banco.py` (persistencia, coincidencia y reporte),
+  `engine/banco.py` (persistencia, coincidencia, reparto y reporte),
   `engine/api_banco.py` (endpoints) y el respaldo bancario en `engine/iva.py`.
 - Pruebas: `python engine/pruebas_banco.py` (unitarias y de integración con
-  PostgreSQL, API y los XML/REP de ejemplo).
+  PostgreSQL, API y los XML/REP de ejemplo, incluido el reparto 1:N con suma
+  exacta, rechazos y desconciliación de todos los enlaces).

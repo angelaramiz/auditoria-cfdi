@@ -1049,6 +1049,21 @@ select:focus {
   flex: 1 1 260px;
 }
 
+.reparto-manual {
+  margin-top: 8px;
+}
+
+.reparto-manual summary {
+  cursor: pointer;
+  color: var(--acento);
+  font-weight: 600;
+}
+
+.reparto-manual textarea {
+  margin-top: 8px;
+  min-height: 90px;
+}
+
 .evidencia-json {
   margin: 8px 0 0;
   padding: 10px;

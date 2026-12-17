@@ -30,6 +30,15 @@ class ConciliacionEntrada(BaseModel):
     objetivo_uuid: str = Field(min_length=8, max_length=64)
 
 
+class ObjetivoReparto(BaseModel):
+    tipo_objetivo: str = Field(pattern="^(factura|rep)$")
+    objetivo_uuid: str = Field(min_length=8, max_length=64)
+
+
+class RepartoEntrada(BaseModel):
+    objetivos: list[ObjetivoReparto]
+
+
 def _cortar(error: banco.ErrorBanco) -> HTTPException:
     if isinstance(error, banco.NoEncontrado):
         return HTTPException(status_code=404, detail=str(error))
@@ -240,6 +249,33 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
         except banco.ErrorBanco as error:
             raise _cortar(error) from error
         return {"conciliacion": resultado}
+
+    @router.post("/movimientos/{movimiento_id}/repartir")
+    def repartir_movimiento(
+        movimiento_id: str,
+        entrada: RepartoEntrada,
+        sesion: dict = Depends(sesion_actual),
+    ) -> dict:
+        """Reparte un movimiento entre varios documentos PUE/REP si la suma cuadra al centavo."""
+        _exigir_edicion(sesion, "Solo administrador o fiscalista reparten movimientos bancarios.")
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                resultado = banco.repartir_manual(
+                    con, sesion["tenant_id"], sesion["usuario_id"], movimiento_id,
+                    [o.model_dump() for o in entrada.objetivos],
+                )
+                bitacora(
+                    con, sesion["tenant_id"], sesion["usuario_id"], "banco_reparto_manual",
+                    {
+                        "movimiento_id": resultado["movimiento_id"],
+                        "enlaces": len(resultado["enlaces"]),
+                        "importe_movimiento": resultado["importe_movimiento"],
+                        "objetivos": [e["objetivo"]["uuid"] for e in resultado["enlaces"]],
+                    },
+                )
+        except banco.ErrorBanco as error:
+            raise _cortar(error) from error
+        return {"reparto": resultado}
 
     @router.delete("/movimientos/{movimiento_id}/conciliar")
     def quitar_conciliacion(movimiento_id: str, sesion: dict = Depends(sesion_actual)) -> dict:

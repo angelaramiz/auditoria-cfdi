@@ -86,6 +86,15 @@ Pantalla `Banco` (`escritorio/src/BancoVista.tsx`):
   manual** por movimiento (tipo factura PUE o REP y UUID), tabla de conciliados
   con **Quitar enlace** (`DELETE`) y documentos sin respaldo bancario con sus
   movimientos parecidos. Solo administrador y fiscalista pueden escribir.
+- **Reparto 1:N:** cuando la suma de varios documentos del mismo tercero cuadra
+  al centavo con un movimiento, la tarjeta del movimiento sin conciliar muestra
+  una fila **Reparto exacto** con sus documentos, importes y botón **Repartir**
+  (`POST /api/v1/banco/movimientos/{id}/repartir`). También se puede abrir
+  **Repartir entre varios documentos (suma exacta)**, escribir un documento por
+  línea (`factura UUID` o `rep UUID`) y pulsar **Repartir manual**; el servidor
+  rechaza con la diferencia si la suma no cuadra. La tabla de conciliados marca
+  el chip **reparto**, lista todos los documentos con su importe y **Quitar
+  enlace** elimina todos los enlaces del movimiento.
 
 ## Contabilidad y resultados
 
@@ -146,7 +155,8 @@ los roles la consulta en modo lectura.
   crean y se activan/desactivan.
 - No hay plantillas de mapeo bancario compartidas por banco; el editor JSON es
   por cuenta. La carga de estados de cuenta bancarios en PDF sigue sin
-  soportarse.
+  soportarse. El reparto 1:N solo se guarda con suma exacta al centavo y su
+  búsqueda de sugerencias se acota a 12 candidatos por tercero.
 - La exportación desde la app es CSV de pólizas y balanza; no genera formatos
   propietarios de ERP ni descarga JSON desde la pantalla.
 - La pantalla SAT solo habilita altas y consulta de estatus cuando

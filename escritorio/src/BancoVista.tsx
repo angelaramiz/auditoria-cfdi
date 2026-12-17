@@ -59,17 +59,38 @@ type Objetivo = null | {
   estado?: string;
 };
 
+type EnlaceBanco = {
+  id: string;
+  tipo_objetivo: string;
+  origen: string;
+  importe_objetivo: string;
+  diferencia: string;
+  conciliado_en: string;
+  objetivo?: Objetivo;
+};
+
 type Conciliado = {
   movimiento: Movimiento;
-  conciliacion: {
-    id: string;
-    tipo_objetivo: string;
-    origen: string;
-    importe_objetivo: string;
-    diferencia: string;
-    conciliado_en: string;
-    objetivo?: Objetivo;
-  };
+  conciliacion: EnlaceBanco | null;
+  conciliaciones: EnlaceBanco[];
+  reparto?: boolean;
+};
+
+type RepartoObjetivo = {
+  tipo_objetivo: string;
+  objetivo_uuid: string;
+  importe: string;
+  fecha: string;
+  contraparte_rfc?: string | null;
+  contraparte_nombre?: string | null;
+};
+
+type RepartoSugerido = {
+  importe_total: string;
+  moneda: string;
+  contraparte_rfc?: string | null;
+  contraparte_nombre?: string | null;
+  objetivos: RepartoObjetivo[];
 };
 
 type Sugerencia = {
@@ -84,7 +105,7 @@ type Sugerencia = {
   motivos: string[];
 };
 
-type SinConciliar = { movimiento: Movimiento; sugerencias: Sugerencia[] };
+type SinConciliar = { movimiento: Movimiento; sugerencias: Sugerencia[]; repartos_sugeridos?: RepartoSugerido[] };
 
 type DocSinRespaldo = {
   tipo_objetivo?: string;
@@ -169,6 +190,7 @@ export default function BancoVista({
   const [guardandoMapeo, setGuardandoMapeo] = useState(false);
   const [manualTipo, setManualTipo] = useState<Record<string, string>>({});
   const [manualUuid, setManualUuid] = useState<Record<string, string>>({});
+  const [repartoTexto, setRepartoTexto] = useState<Record<string, string>>({});
 
   function informar(texto: string, tipoMensaje: "info" | "error" = "info") {
     setMensaje(texto);
@@ -252,6 +274,58 @@ export default function BancoVista({
     } finally {
       setAccionando("");
     }
+  }
+
+  async function ejecutarReparto(
+    movimientoId: string,
+    objetivos: Array<{ tipo_objetivo: string; objetivo_uuid: string }>,
+    limpiar?: () => void,
+  ) {
+    if (objetivos.length < 2) {
+      informar("Un reparto necesita al menos dos documentos.", "error");
+      return;
+    }
+    setAccionando(`${movimientoId}-reparto`);
+    setMensaje("");
+    try {
+      const datos = await pedir<{ reparto: { enlaces?: unknown[]; importe_objetivo_total?: string; importe_movimiento?: string } }>(
+        servidor,
+        token,
+        `/api/v1/banco/movimientos/${movimientoId}/repartir`,
+        { method: "POST", body: JSON.stringify({ objetivos }) },
+      );
+      informar(
+        `Movimiento repartido entre ${datos.reparto.enlaces?.length ?? objetivos.length} documento(s): ` +
+          `${datos.reparto.importe_objetivo_total ?? ""} contra ${datos.reparto.importe_movimiento ?? ""}, al centavo.`,
+      );
+      limpiar?.();
+      setVersion((v) => v + 1);
+    } catch (e) {
+      informar(mensajeDe(e), "error");
+    } finally {
+      setAccionando("");
+    }
+  }
+
+  async function repartirLibre(movimientoId: string) {
+    const lineas = (repartoTexto[movimientoId] || "")
+      .split(/\r?\n/)
+      .map((linea) => linea.trim())
+      .filter(Boolean);
+    if (lineas.length < 2) {
+      informar("Escribe al menos dos documentos, uno por línea: factura UUID o rep UUID.", "error");
+      return;
+    }
+    const objetivos = lineas.map((linea) => {
+      const partes = linea.split(/\s+/);
+      const primero = (partes[0] || "").toLowerCase();
+      const uuid = (partes[1] || partes[0] || "").replace(/[;,]/g, "");
+      if (partes.length >= 2 && (primero === "factura" || primero === "rep")) {
+        return { tipo_objetivo: primero, objetivo_uuid: uuid };
+      }
+      return { tipo_objetivo: "factura", objetivo_uuid: uuid };
+    });
+    await ejecutarReparto(movimientoId, objetivos, () => setRepartoTexto((prev) => ({ ...prev, [movimientoId]: "" })));
   }
 
   function abrirMapeo(cuenta: CuentaBanco) {
@@ -650,6 +724,35 @@ export default function BancoVista({
                           ))}
                         </div>
                       )}
+                      {(item.repartos_sugeridos ?? []).length > 0 && (
+                        <div className="lista-sugerencias">
+                          {(item.repartos_sugeridos ?? []).map((rep, i) => (
+                            <div key={`${m.id}-rep-${i}`} className="acciones-fila">
+                              <span className="subtexto">
+                                <span className="chip chip-ok">reparto exacto</span>{" "}
+                                {rep.objetivos
+                                  .map((o) => `${o.tipo_objetivo === "rep" ? "REP" : "factura"} ${o.objetivo_uuid.slice(0, 8)}. (${o.importe})`)
+                                  .join(" + ")}{" "}
+                                = {rep.importe_total} {rep.moneda} · {rep.contraparte_rfc || "-"}
+                              </span>
+                              {puedeEditar && (
+                                <button
+                                  className="boton boton-secundario"
+                                  disabled={accionando !== ""}
+                                  onClick={() =>
+                                    void ejecutarReparto(
+                                      m.id,
+                                      rep.objetivos.map((o) => ({ tipo_objetivo: o.tipo_objetivo, objetivo_uuid: o.objetivo_uuid })),
+                                    )
+                                  }
+                                >
+                                  {accionando === `${m.id}-reparto` ? "Repartiendo." : "Repartir"}
+                                </button>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
                       {puedeEditar && (
                         <div className="acciones-fila conciliacion-manual">
                           <select
@@ -672,6 +775,32 @@ export default function BancoVista({
                           </button>
                         </div>
                       )}
+                      {puedeEditar && (
+                        <details className="reparto-manual">
+                          <summary>Repartir entre varios documentos (suma exacta)</summary>
+                          <p className="nota">
+                            Un documento por línea: <code>factura UUID</code> o <code>rep UUID</code>. La suma de los importes
+                            debe ser igual al movimiento; si no cuadra al centavo, el servidor lo rechaza y explica la diferencia.
+                          </p>
+                          <textarea
+                            className="textarea-json"
+                            value={repartoTexto[m.id] || ""}
+                            onChange={(e) => setRepartoTexto((prev) => ({ ...prev, [m.id]: e.target.value }))}
+                            placeholder={"factura 11111111-1111-1111-1111-111111111111\nfactura 22222222-2222-2222-2222-222222222222"}
+                            disabled={accionando !== ""}
+                          />
+                          <div className="acciones-fila">
+                            <button
+                              className="boton boton-secundario"
+                              type="button"
+                              disabled={accionando !== ""}
+                              onClick={() => void repartirLibre(m.id)}
+                            >
+                              {accionando === `${m.id}-reparto` ? "Repartiendo." : "Repartir manual"}
+                            </button>
+                          </div>
+                        </details>
+                      )}
                     </article>
                   );
                 })}
@@ -693,21 +822,28 @@ export default function BancoVista({
                   <tbody>
                     {reporte.conciliados.map((item) => {
                       const m = item.movimiento;
-                      const c = item.conciliacion;
-                      const o = c.objetivo;
+                      const enlaces = item.conciliaciones?.length ? item.conciliaciones : item.conciliacion ? [item.conciliacion] : [];
+                      const origen = item.conciliacion ? item.conciliacion.origen : enlaces[0]?.origen || "manual";
                       return (
-                        <tr key={c.id}>
+                        <tr key={m.id}>
                           <td>{fechaCorta(m.fecha)}</td>
                           <td>{m.banco}<div className="subtexto">{m.cuenta_nombre}</div></td>
                           <td>{m.tipo} · {m.descripcion}</td>
                           <td className="der">{m.importe} {m.moneda}</td>
                           <td>
-                            <span className="chip chip-muted">{c.tipo_objetivo}</span>{" "}
-                            <span className="mono">{o?.uuid ? `${o.uuid.slice(0, 8)}.` : "-"}</span>
-                            <div className="subtexto">{o?.contraparte_nombre || o?.contraparte_rfc || o?.direccion || ""}</div>
+                            {item.reparto && <span className="chip chip-ok">reparto</span>}{" "}
+                            {enlaces.length === 0 && <span className="subtexto">sin objetivo visible</span>}
+                            {enlaces.map((e) => (
+                              <div key={e.id}>
+                                <span className="chip chip-muted">{e.tipo_objetivo}</span>{" "}
+                                <span className="mono">{e.objetivo?.uuid ? `${e.objetivo.uuid.slice(0, 8)}.` : "-"}</span>{" "}
+                                <span className="subtexto">{e.importe_objetivo} {e.objetivo?.moneda || ""}</span>
+                                <div className="subtexto">{e.objetivo?.contraparte_nombre || e.objetivo?.contraparte_rfc || e.objetivo?.direccion || ""}</div>
+                              </div>
+                            ))}
                           </td>
-                          <td className="der">{c.diferencia}</td>
-                          <td>{c.origen}</td>
+                          <td className="der">{item.conciliacion ? item.conciliacion.diferencia : "0.00"}</td>
+                          <td>{origen}</td>
                           <td>
                             {puedeEditar && (
                               <button className="boton boton-fantasma" disabled={accionando !== ""} onClick={() => void quitarEnlace(m.id)}>

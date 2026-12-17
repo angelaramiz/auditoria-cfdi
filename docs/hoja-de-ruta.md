@@ -17,8 +17,10 @@ híbrido. De M7 ya están dos rebanadas: el libro de IVA (causado y acreditable
 por tasa, PUE y PPD con pagos REP al centavo, tratamiento no acreditable con
 motivo y cuadre con evidencia) y la conciliación bancaria (lectura de estados
 de cuenta en Excel y CSV con cuadre de saldos, cruce exacto contra facturas PUE
-y REP, conciliación manual con diferencia visible y respaldo bancario del pago
-PPD en el libro). De M8 está entregada en código la clasificación contable por
+y REP, conciliación manual con diferencia visible, reparto 1:N de un movimiento
+entre varios documentos cuando la suma cuadra al centavo con sugerencias y
+confirmación humana, y respaldo bancario del pago PPD en el libro). De M8 está
+entregada en código la clasificación contable por
 empresa: catálogo de cuentas, reglas con prioridad, cola de dudas de
 clasificación y contexto de vehículo, estado de resultados con detalle hasta
 factura y concepto, exportación de pólizas y balanza, y alertas fiscales con

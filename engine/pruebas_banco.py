@@ -122,6 +122,11 @@ CSV_DIC_B = (
     "03/12/2026,AJUSTE BANCARIO,AJ-1,\"$50.00\",,\"$32,050.00\"\n"
 ).encode("utf-8")
 
+CSV_DIC_C = (
+    "Fecha,Descripción,Referencia,Cargo,Abono,Saldo\n"
+    "04/12/2026,PAGO NDI FACTURAS 13 Y 16,SPEI 777,\"$2,320.00\",,\"$29,730.00\"\n"
+).encode("utf-8")
+
 UUID_01 = "11111111-1111-1111-1111-111111111111"
 UUID_02 = "22222222-2222-2222-2222-222222222222"
 UUID_03 = "33333333-3333-3333-3333-333333333333"
@@ -803,6 +808,92 @@ def probar_con_base() -> None:
         revisar(movimientos(tok_admin, cuenta_id=cuenta_mxn)["total"] == 13, "la cuenta MXN tiene 13 movimientos en total (10 de noviembre y 3 de diciembre)")
         lista_extractos = cliente.get("/api/v1/banco/estados", params={"cuenta_id": cuenta_mxn}, headers=cab(tok_auditor))
         revisar(lista_extractos.status_code == 200 and len(lista_extractos.json()["extractos"]) == 3, "la cuenta MXN lista sus tres extractos")
+
+        print("Reparto 1:N de un movimiento entre varios documentos")
+        # Se libera la factura 13 para que el cargo de 2,320.00 pueda repartirse entre las facturas 13 y 16 (NDI).
+        r = cliente.delete(f"/api/v1/banco/movimientos/{mov_1160_30['id']}/conciliar", headers=cab(tok_fiscal))
+        revisar(r.status_code == 200, "se libera la factura 13 para probar el reparto")
+        r = importar(tok_fiscal, "ESTADO_DIC_C.csv", CSV_DIC_C, cuenta_mxn)
+        imp_dic_c = r.json() if r.status_code == 201 else {}
+        ext_dic_c = imp_dic_c.get("extracto", {})
+        revisar(r.status_code == 201 and ext_dic_c.get("movimientos_nuevos") == 1 and ext_dic_c.get("cuadre_saldo", {}).get("cuadra") is True, "importa un cargo de 2,320.00 que no coincide con un solo documento")
+        revisar(imp_dic_c.get("auto_conciliacion", {}).get("conciliados") == 0, "el cargo de 2,320.00 no se concilia automáticamente porque ningún documento vale eso")
+        rep_c = reporte(tok_admin, 12)
+        mov_2320 = next((m for m in rep_c["sin_conciliar"] if m["movimiento"]["importe"] == "2320.00"), None)
+        revisar(mov_2320 is not None and mov_2320["sugerencias"] == [], "el cargo de 2,320.00 queda sin conciliar y sin sugerencia uno a uno")
+        repartos = (mov_2320 or {}).get("repartos_sugeridos", [])
+        revisar(len(repartos) == 1 and repartos[0]["importe_total"] == "2320.00" and {o["objetivo_uuid"] for o in repartos[0]["objetivos"]} == {UUID_13, UUID_16}, "el reporte sugiere el reparto exacto entre las facturas 13 y 16")
+        revisar(repartos and repartos[0]["objetivos"][0]["contraparte_rfc"] == RFC_EMI and repartos[0]["contraparte_rfc"] == RFC_EMI, "el reparto sugerido es del mismo proveedor")
+        sin_respaldo_prev = {f["uuid"] for f in reporte(tok_admin, 11)["facturas_pue_sin_respaldo"]}
+        revisar({UUID_13, UUID_16, UUID_04} <= sin_respaldo_prev, "antes del reparto, en noviembre las facturas 13, 16 y 04 están sin respaldo")
+
+        mov_2320_id = (mov_2320 or {}).get("movimiento", {}).get("id", "")
+        url_repartir = f"/api/v1/banco/movimientos/{mov_2320_id}/repartir"
+        cuerpo_13_16 = {"objetivos": [
+            {"tipo_objetivo": "factura", "objetivo_uuid": UUID_13},
+            {"tipo_objetivo": "factura", "objetivo_uuid": UUID_16},
+        ]}
+        revisar(cliente.post(url_repartir, json=cuerpo_13_16, headers=cab(tok_captura)).status_code == 403, "un capturista no reparte movimientos")
+        revisar(cliente.post(url_repartir, json=cuerpo_13_16, headers=cab(tok_b)).status_code == 404, "otra empresa no reparte movimientos ajenos")
+        r = cliente.post(url_repartir, json={"objetivos": [{"tipo_objetivo": "factura", "objetivo_uuid": UUID_13}]}, headers=cab(tok_fiscal))
+        revisar(r.status_code == 400 and "dos documentos" in r.json().get("detail", ""), "un reparto con un solo documento se rechaza")
+        r = cliente.post(url_repartir, json={"objetivos": [
+            {"tipo_objetivo": "factura", "objetivo_uuid": UUID_13},
+            {"tipo_objetivo": "factura", "objetivo_uuid": UUID_13},
+        ]}, headers=cab(tok_fiscal))
+        revisar(r.status_code == 400 and "repetido" in r.json().get("detail", ""), "un documento repetido en el reparto se rechaza")
+        r = cliente.post(url_repartir, json={"objetivos": [
+            {"tipo_objetivo": "factura", "objetivo_uuid": UUID_13},
+            {"tipo_objetivo": "factura", "objetivo_uuid": UUID_04},
+        ]}, headers=cab(tok_fiscal))
+        revisar(r.status_code == 400 and "diferencia" in r.json().get("detail", "") and "2320.00" in r.json().get("detail", ""), "si la suma de los documentos no es el movimiento, se rechaza con la diferencia")
+        r = cliente.post(url_repartir, json={"objetivos": [
+            {"tipo_objetivo": "factura", "objetivo_uuid": UUID_13},
+            {"tipo_objetivo": "factura", "objetivo_uuid": UUID_09},
+        ]}, headers=cab(tok_fiscal))
+        revisar(r.status_code == 409 and "PPD" in r.json().get("detail", ""), "un reparto que incluye una factura PPD se rechaza: pide su REP")
+        r = cliente.post(url_repartir, json={"objetivos": [
+            {"tipo_objetivo": "factura", "objetivo_uuid": UUID_13},
+            {"tipo_objetivo": "factura", "objetivo_uuid": str(uuid4())},
+        ]}, headers=cab(tok_fiscal))
+        revisar(r.status_code == 404, "un documento inexistente en el reparto responde 404")
+        r = cliente.post(f"/api/v1/banco/movimientos/{mov_12000['id']}/repartir", json=cuerpo_13_16, headers=cab(tok_fiscal))
+        revisar(r.status_code == 400 and "recibida" in r.json().get("detail", ""), "un abono no se reparte entre facturas recibidas")
+        r = cliente.post(f"/api/v1/banco/movimientos/{mov_usd_10['id']}/repartir", json=cuerpo_13_16, headers=cab(tok_fiscal))
+        revisar(r.status_code == 400 and "moneda" in r.json().get("detail", "").lower(), "un reparto con documentos de otra moneda se rechaza")
+        mov_sin = next(m for m in movimientos(tok_admin, cuenta_id=cuenta_mxn)["movimientos"] if m["id"] == mov_2320_id)
+        revisar(mov_sin["conciliacion"] is None and mov_sin["conciliaciones"] == [], "los intentos rechazados no dejan enlaces parciales")
+
+        r = cliente.post(url_repartir, json=cuerpo_13_16, headers=cab(tok_fiscal))
+        reparto = r.json().get("reparto", {}) if r.status_code == 200 else {}
+        revisar(r.status_code == 200 and reparto.get("importe_movimiento") == "2320.00" and reparto.get("importe_objetivo_total") == "2320.00" and reparto.get("diferencia") == "0.00", "el reparto exacto de 2,320.00 entre las facturas 13 y 16 se guarda")
+        enlaces_rep = reparto.get("enlaces", [])
+        revisar(len(enlaces_rep) == 2 and {e["objetivo_uuid"] for e in enlaces_rep} == {UUID_13, UUID_16} and all(e["origen"] == "manual" and e["diferencia"] == "0.00" and e["importe_objetivo"] == "1160.00" for e in enlaces_rep), "el reparto devuelve dos enlaces manuales de 1,160.00 al centavo")
+        revisar(cliente.post(url_repartir, json=cuerpo_13_16, headers=cab(tok_fiscal)).status_code == 409, "un movimiento ya repartido no se vuelve a repartir sin desconciliar")
+        r = cliente.post(f"/api/v1/banco/movimientos/{mov_2320_id}/conciliar", json={"tipo_objetivo": "factura", "objetivo_uuid": UUID_13}, headers=cab(tok_fiscal))
+        revisar(r.status_code == 409, "un movimiento repartido no se reasigna como enlace único")
+        mov_rep = next(m for m in movimientos(tok_admin, cuenta_id=cuenta_mxn)["movimientos"] if m["id"] == mov_2320_id)
+        revisar(mov_rep["conciliacion"] is None and len(mov_rep["conciliaciones"]) == 2 and {e["objetivo"]["uuid"] for e in mov_rep["conciliaciones"]} == {UUID_13, UUID_16}, "el listado muestra el reparto con sus dos objetivos")
+        rep_c2 = reporte(tok_admin, 12)
+        revisar(rep_c2["resumen"]["conciliados"] == 1 and rep_c2["resumen"]["sin_conciliar"] == 3, "diciembre queda con 1 movimiento conciliado (reparto) y 3 sin conciliar")
+        mxn_c = rep_c2["resumen"]["por_moneda"]["MXN"]
+        revisar(mxn_c["conciliados_importe"] == "2320.00" and mxn_c["diferencia_absoluta"] == "0.00" and mxn_c["conciliado_al_centavo"] is True, "MXN cuenta el movimiento repartido una vez por 2,320.00 y queda al centavo")
+        conc_2320 = next((c for c in rep_c2["conciliados"] if c["movimiento"]["id"] == mov_2320_id), None)
+        revisar(conc_2320 is not None and conc_2320["reparto"] is True and conc_2320["conciliacion"] is None and len(conc_2320["conciliaciones"]) == 2, "el conciliado del reporte marca reparto y trae sus dos enlaces")
+        revisar({f["uuid"] for f in reporte(tok_admin, 11)["facturas_pue_sin_respaldo"]} == {UUID_04}, "tras el reparto, en noviembre solo la factura 04 queda sin respaldo bancario")
+        r = cliente.post("/api/v1/banco/conciliacion/automatica", headers=cab(tok_fiscal))
+        revisar(r.status_code == 200 and r.json().get("conciliados") == 0, "la conciliación automática no toca el movimiento repartido")
+
+        r = cliente.delete(f"/api/v1/banco/movimientos/{mov_2320_id}/conciliar", headers=cab(tok_fiscal))
+        eliminado = r.json().get("conciliacion_eliminada", {}) if r.status_code == 200 else {}
+        revisar(r.status_code == 200 and eliminado.get("total_enlaces") == 2 and len(eliminado.get("enlaces_eliminados", [])) == 2, "desconciliar un movimiento repartido quita sus dos enlaces")
+        rep_c3 = reporte(tok_admin, 12)
+        revisar(rep_c3["resumen"]["conciliados"] == 0 and rep_c3["resumen"]["sin_conciliar"] == 4, "al desconciliar el reparto, diciembre vuelve a 0 conciliados y 4 sin conciliar")
+        revisar({UUID_13, UUID_16, UUID_04} <= {f["uuid"] for f in reporte(tok_admin, 11)["facturas_pue_sin_respaldo"]}, "al quitar el reparto, las facturas 13 y 16 vuelven a quedar sin respaldo")
+        mov_libre = next(m for m in movimientos(tok_admin, cuenta_id=cuenta_mxn)["movimientos"] if m["id"] == mov_2320_id)
+        revisar(mov_libre["conciliacion"] is None and mov_libre["conciliaciones"] == [], "el movimiento vuelve a quedar sin enlaces")
+        eventos = cliente.get("/api/v1/bitacora", params={"limite": 800}, headers=cab(tok_admin)).json()["eventos"]
+        revisar("banco_reparto_manual" in {e["evento"] for e in eventos}, "la bitácora registra el reparto manual")
     finally:
         limpiar()
         shutil.rmtree(tmp, ignore_errors=True)
