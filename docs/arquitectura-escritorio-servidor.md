@@ -99,14 +99,15 @@ archivos, y prueba de restauración antes de venderlo como respaldo.
 | Pieza | Estado |
 |---|---|
 | Motor de auditoría, gating y pruebas | Hecho |
-| PostgreSQL con tablas y RLS por empresa | Hecho |
-| `Containerfile` y `compose.yaml` con base y contenedor del motor | Hecho, sirve de base |
-| `engine/servidor.py` | Demostración con datos en memoria y sin login; se reemplaza |
-| `engine/api.py` | API FastAPI real: identidad, MFA, autorizaciones y bitácora hechas; faltan facturas, trabajos y canales |
-| API real sobre PostgreSQL con auth, empresas y permisos | Por hacer |
-| Cola de trabajos y almacenamiento de archivos | Por hacer |
-| App de escritorio | Por hacer |
-| Recetas de despliegue para los tres modos | Por hacer |
+| PostgreSQL con tablas y RLS por empresa (migraciones 001 a 018) | Hecho |
+| `Containerfile` y `compose.yaml` con base, API y worker | Hecho; TLS interno opcional en Compose |
+| `engine/servidor.py` | Demostración histórica con datos en memoria y sin login; la API real es `engine/api.py` |
+| `engine/api.py` | Hecho: FastAPI sobre PostgreSQL con identidad, MFA, autorizaciones, bitácora, facturas, canales, bóveda, IVA, banco, contabilidad y SAT/PAC simulado |
+| Cola de trabajos, worker y almacenamiento de archivos | Hecho, con recuperación de trabajos atorados |
+| App de escritorio | Hecho: bandeja, detalle, carga, excepciones y pantallas de SAT/PAC, IVA, banco y contabilidad (configuración y exportación incluidas) |
+| Recetas de despliegue para los tres modos | Blueprint de Render, Compose con TLS y guía de VPS listos; faltan pruebas en Render y VPS reales |
+| Conector real del SAT | Pendiente de credenciales e.firma o CIEC de un RFC de prueba |
+| Formatos propietarios de ERP y PDF bancario | Pendientes; la exportación actual es CSV/JSON documentada |
 
 ## Orden propuesto
 

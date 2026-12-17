@@ -957,6 +957,32 @@ select:focus {
   align-items: end;
 }
 
+.fila-cuatro {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  align-items: end;
+}
+
+.textarea-json {
+  width: 100%;
+  min-height: 150px;
+  border: 1px solid var(--linea);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: #fff;
+  color: var(--tinta);
+  font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+  font-size: 12px;
+  resize: vertical;
+  outline: none;
+}
+
+.textarea-json:focus {
+  border-color: var(--acento);
+  box-shadow: 0 0 0 3px rgba(14, 111, 102, 0.14);
+}
+
 .filtro-periodo {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(140px, 190px));
@@ -1009,6 +1035,20 @@ select:focus {
   margin-top: 4px;
 }
 
+.conciliacion-manual {
+  margin-top: 4px;
+}
+
+.conciliacion-manual select {
+  width: auto;
+  min-width: 150px;
+}
+
+.conciliacion-manual input {
+  width: auto;
+  flex: 1 1 260px;
+}
+
 .evidencia-json {
   margin: 8px 0 0;
   padding: 10px;
@@ -1045,6 +1085,9 @@ select:focus {
   .rejilla-dos {
     grid-template-columns: 1fr;
   }
+  .fila-cuatro {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 @media (max-width: 760px) {
@@ -1060,7 +1103,8 @@ select:focus {
     display: none;
   }
   .fila-dos,
-  .fila-tres {
+  .fila-tres,
+  .fila-cuatro {
     grid-template-columns: 1fr;
   }
 }

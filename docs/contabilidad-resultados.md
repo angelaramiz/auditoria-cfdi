@@ -452,8 +452,11 @@ curl "http://127.0.0.1:8080/api/v1/contabilidad/alertas?anio=2026&mes=11" -H "Au
 
 ## Limitaciones de esta rebanada
 
-- No hay pantallas de contabilidad en la app de escritorio: esta entrega es API,
-  base de datos, pruebas y documentación.
+- La app de escritorio incluye pantallas de contabilidad: resultados, cola de
+  dudas, alertas, exportación CSV de pólizas y balanza, y pestaña de
+  configuración con catálogo de cuentas, reglas, parámetros de alertas y
+  vigilancia. La edición de reglas en sitio se limita a activar/desactivar,
+  eliminar y crear; las cuentas se crean y activan/desactivan.
 - El estado de resultados es de cuentas de resultados (ingresos, costos y
   gastos). No arma balance general ni pólizas de doble entrada con cuentas de
   balance (clientes, proveedores, bancos, impuestos); la póliza exportada es de

@@ -69,22 +69,30 @@ Pantalla `Banco` (`escritorio/src/BancoVista.tsx`):
   diferencia y si cuadra al centavo.
 - Lista de cuentas bancarias y tabla de extractos importados con saldos,
   movimientos nuevos/duplicados y chip de cuadre de saldo.
+- **Mapeo de columnas por cuenta:** botón **Editar mapeo** que abre un editor
+  JSON con el mapeo guardado y lo envía por
+  `PUT /api/v1/banco/cuentas/{id}/mapeo`; **Quitar mapeo** lo borra. El cliente
+  valida que sea JSON antes de enviar y muestra el error del servidor si el
+  mapeo no cumple la estructura.
 - **Importar estado de cuenta:** elige cuenta y archivo Excel (`.xlsx`) o CSV y
   lo envía por `POST /api/v1/banco/estados`; al guardar corre la conciliación
   automática y se muestra cuántos movimientos nuevos y conciliados hubo.
 - **Nueva cuenta bancaria:** formulario con banco, nombre, cuenta y moneda
-  (`POST /api/v1/banco/cuentas`). El mapeo de columnas especiales se sigue
-  administrando por API.
+  (`POST /api/v1/banco/cuentas`).
 - **Conciliación del mes:** botón **Conciliar automática**
   (`POST /api/v1/banco/conciliacion/automatica`), movimientos sin conciliar con
   sus sugerencias y botón **Conciliar** por sugerencia
-  (`POST /api/v1/banco/movimientos/{id}/conciliar`), tabla de conciliados con
-  **Quitar enlace** (`DELETE`) y documentos sin respaldo bancario con sus
+  (`POST /api/v1/banco/movimientos/{id}/conciliar`), formulario **Conciliar
+  manual** por movimiento (tipo factura PUE o REP y UUID), tabla de conciliados
+  con **Quitar enlace** (`DELETE`) y documentos sin respaldo bancario con sus
   movimientos parecidos. Solo administrador y fiscalista pueden escribir.
 
 ## Contabilidad y resultados
 
-Pantalla `Contabilidad` (`escritorio/src/ContabilidadVista.tsx`):
+Pantalla `Contabilidad` (`escritorio/src/ContabilidadVista.tsx` y
+`escritorio/src/ContabilidadConfig.tsx`) con dos pestañas:
+
+### Estado de resultados, cola y alertas
 
 - Selector de mes y año; consulta estado de resultados, preguntas abiertas,
   alertas y catálogo de cuentas.
@@ -95,6 +103,9 @@ Pantalla `Contabilidad` (`escritorio/src/ContabilidadVista.tsx`):
 - Botón **Preparar periodo** (`POST /api/v1/contabilidad/periodos/{anio}/{mes}/preparar`)
   para administrador y fiscalista; muestra el resumen de preguntas creadas,
   actualizadas, reabiertas y cerradas.
+- **Exportar:** botones **Pólizas CSV** y **Balanza CSV** que descargan con el
+  token de la sesión desde `GET /api/v1/contabilidad/exportacion` y muestran el
+  nombre y tamaño del archivo generado. Cualquier rol puede exportar.
 - Tabla de cuentas con movimiento por grupo (ingresos, costos, gastos) con
   importe, conceptos, facturas y atributos (no deducible, contexto, presupuesto).
 - **Cola de dudas:** una tarjeta por pregunta abierta. En preguntas de
@@ -107,15 +118,37 @@ Pantalla `Contabilidad` (`escritorio/src/ContabilidadVista.tsx`):
   sugerencia y evidencia JSON desplegable; recuerda que son señales para
   revisar con evidencia y no dictámenes.
 
+### Catálogo, reglas y parámetros
+
+- **Catálogo de cuentas:** botón **Cargar cuentas sugeridas**
+  (`POST /api/v1/contabilidad/cuentas/iniciales`), formulario para crear una
+  cuenta (código, nombre, tipo, contexto de vehículo, presupuesto mensual y
+  deducible) y tabla con todas las cuentas; administrador y fiscalista pueden
+  activar o desactivar una cuenta con `PUT /api/v1/contabilidad/cuentas/{id}`.
+- **Reglas contables:** formulario para crear una regla (ámbito, tipo de
+  coincidencia, patrón, cuenta compatible, prioridad, nota y activa), tabla de
+  reglas y acciones para activar/desactivar o eliminar con confirmación.
+- **Parámetros de alertas:** edición de hora de inicio y fin, días laborales
+  (lunes a domingo), factor atípico, meses de historial y mínimo de facturas
+  del historial; **Guardar parámetros** hace `PUT` parcial con todos los campos
+  y **Descartar cambios** vuelve a lo guardado.
+- **Proveedores en vigilancia:** formulario para agregar RFC con motivo y
+  fuente, tabla de la lista interna y botón para quitar cada RFC.
+
+Solo administrador y fiscalista pueden modificar la configuración; el resto de
+los roles la consulta en modo lectura.
+
 ## Limitaciones de estas pantallas
 
-- No hay pantalla de configuración de cuentas contables, reglas, parámetros de
-  alertas ni lista de vigilancia; se administran por API.
-- No hay pantalla de mapeo de columnas bancarias ni de conciliación manual
-  escribiendo un UUID libre: la pantalla usa las sugerencias y la
-  conciliación automática. La carga de estados en PDF sigue sin soportarse.
-- La exportación de pólizas/balanza y los CSV se descargan por API; la app no
-  tiene botón de exportación todavía.
+- Las reglas contables no se editan en sitio más allá de activar/desactivar y
+  eliminar; para cambiar patrón, cuenta o prioridad se elimina y se crea otra.
+  Las cuentas contables no se renombran ni se borran desde la pantalla, solo se
+  crean y se activan/desactivan.
+- No hay plantillas de mapeo bancario compartidas por banco; el editor JSON es
+  por cuenta. La carga de estados de cuenta bancarios en PDF sigue sin
+  soportarse.
+- La exportación desde la app es CSV de pólizas y balanza; no genera formatos
+  propietarios de ERP ni descarga JSON desde la pantalla.
 - La pantalla SAT solo habilita altas y consulta de estatus cuando
   `pac_modo` es `simulado`; cuando exista el adaptador real del SAT habrá que
   habilitar su modo. No incluye pantalla para configurar credenciales de la

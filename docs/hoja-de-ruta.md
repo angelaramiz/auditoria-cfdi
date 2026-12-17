@@ -23,8 +23,9 @@ empresa: catálogo de cuentas, reglas con prioridad, cola de dudas de
 clasificación y contexto de vehículo, estado de resultados con detalle hasta
 factura y concepto, exportación de pólizas y balanza, y alertas fiscales con
 evidencia (no deducibles sin justificar, presupuesto, combustible, horario,
-consumo atípico, vigilancia y RFC genérico). M8 queda en API, base de datos,
-pruebas y documentación, sin pantallas de escritorio. De M6 está la primera
+consumo atípico, vigilancia y RFC genérico). M8 tiene API, base de datos,
+pruebas, documentación y pantallas de escritorio para resultados, cola,
+alertas, catálogo, reglas, parámetros y exportación. De M6 está la primera
 rebanada en código: solicitudes de descarga de emitidas y recibidas por mes
 persistidas por empresa y encoladas con reintentos y espera exponencial,
 descarga de paquetes ZIP e ingesta por el contrato único (facturas, REP y XML

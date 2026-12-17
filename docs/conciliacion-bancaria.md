@@ -283,8 +283,10 @@ Las acciones de escritura quedan en la bitácora firmada:
   compartidas entre cuentas.
 - La coincidencia automática no usa el texto de la referencia para enlazar,
   solo para sugerir; la referencia sirve como pista en el reporte.
-- La interfaz de escritorio todavía no muestra las pantallas de banco: esta
-  rebanada es API, base de datos, pruebas y documentación.
+- La interfaz de escritorio incluye pantalla de banco con cuentas, importación
+  Excel/CSV, mapeo de columnas por cuenta, reporte, conciliación automática,
+  sugerencias y conciliación manual por UUID; el PDF bancario y el reparto de
+  un movimiento entre varios documentos siguen sin soportarse.
 - Un extracto importado no se borra ni se recalcula su cuadre desde la API.
 
 ## Pruebas y migración

@@ -1,6 +1,7 @@
 import { FormEvent, useEffect, useState } from "react";
-import { pedir } from "./api";
+import { descargarArchivo, pedir } from "./api";
 import { claseEstado, dosDigitos, mensajeDe, periodoAnterior } from "./comun";
+import ContabilidadConfig from "./ContabilidadConfig";
 
 type CuentaEstado = {
   cuenta_id: string;
@@ -150,6 +151,23 @@ export default function ContabilidadVista({
   const [clasif, setClasif] = useState<Record<string, RespuestaClasif>>({});
   const [contexto, setContexto] = useState<Record<string, RespuestaContexto>>({});
   const [guardandoId, setGuardandoId] = useState("");
+  const [pestana, setPestana] = useState<"resultados" | "configuracion">("resultados");
+  const [exportando, setExportando] = useState("");
+
+  async function exportarCsv(tipo: "polizas" | "balanza") {
+    setExportando(tipo);
+    setMensaje("");
+    try {
+      const datos = await descargarArchivo(
+        servidor, token, `/api/v1/contabilidad/exportacion?anio=${anio}&mes=${mes}&tipo=${tipo}&formato=csv`,
+      );
+      informar(`Descarga lista: ${datos.nombre} (${datos.tamano} bytes).`);
+    } catch (e) {
+      informar(mensajeDe(e), "error");
+    } finally {
+      setExportando("");
+    }
+  }
 
   function informar(texto: string, tipoMensaje: "info" | "error" = "info") {
     setMensaje(texto);
@@ -256,6 +274,18 @@ export default function ContabilidadVista({
 
   return (
     <>
+      <div className="grupo-chips espacio-abajo">
+        <button className={pestana === "resultados" ? "chip-filtro activo" : "chip-filtro"} onClick={() => setPestana("resultados")}>
+          Estado de resultados, cola y alertas
+        </button>
+        <button className={pestana === "configuracion" ? "chip-filtro activo" : "chip-filtro"} onClick={() => setPestana("configuracion")}>
+          Catálogo, reglas y parámetros
+        </button>
+      </div>
+      {pestana === "configuracion" ? (
+        <ContabilidadConfig servidor={servidor} token={token} rol={rol} recarga={recarga} />
+      ) : (
+        <>
       <section className="panel">
         <div className="filtros">
           <div className="fila-tres filtro-periodo">
@@ -279,6 +309,12 @@ export default function ContabilidadVista({
                 <span className={estado.cuadre.cuadra ? "chip chip-ok" : "chip chip-bad"}>{estado.cuadre.cuadra ? "Cuadre al centavo" : "No cuadra"}</span>
               </>
             )}
+            <button className="boton boton-secundario" onClick={() => void exportarCsv("polizas")} disabled={exportando !== ""}>
+              {exportando === "polizas" ? "Descargando." : "Pólizas CSV"}
+            </button>
+            <button className="boton boton-secundario" onClick={() => void exportarCsv("balanza")} disabled={exportando !== ""}>
+              {exportando === "balanza" ? "Descargando." : "Balanza CSV"}
+            </button>
             {puedeEditar && (
               <button className="boton boton-primario" onClick={() => void prepararPeriodo()} disabled={preparando}>
                 {preparando ? "Preparando." : "Preparar periodo"}
@@ -487,6 +523,8 @@ export default function ContabilidadVista({
           ))}
         </div>
       </section>
+        </>
+      )}
     </>
   );
 }

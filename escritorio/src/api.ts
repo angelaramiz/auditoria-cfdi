@@ -160,6 +160,50 @@ export async function pedir<T>(
   return datos as T;
 }
 
+export async function descargarArchivo(
+  servidor: string,
+  token: string | null,
+  ruta: string,
+): Promise<{ nombre: string; tamano: number }> {
+  const cabeceras = new Headers();
+  if (token) cabeceras.set("Authorization", `Bearer ${token}`);
+  let respuesta: Response;
+  try {
+    respuesta = await fetch(`${normalizar(servidor)}${ruta}`, { headers: cabeceras });
+  } catch {
+    throw new ErrorApi(0, "No se pudo conectar con el servidor. Revisa la dirección y que el servicio esté encendido.");
+  }
+  if (!respuesta.ok) {
+    const texto = await respuesta.text();
+    let datos: unknown = null;
+    try {
+      datos = texto ? JSON.parse(texto) : null;
+    } catch {
+      datos = null;
+    }
+    const detalle =
+      datos && typeof datos === "object" && "detail" in datos
+        ? typeof (datos as { detail: unknown }).detail === "string"
+          ? String((datos as { detail: unknown }).detail)
+          : JSON.stringify((datos as { detail: unknown }).detail)
+        : `Error ${respuesta.status}`;
+    throw new ErrorApi(respuesta.status, detalle);
+  }
+  const disposicion = respuesta.headers.get("Content-Disposition") || "";
+  const coincidencia = /filename="?([^";]+)"?/i.exec(disposicion);
+  const nombre = coincidencia?.[1] || "descarga.csv";
+  const blob = await respuesta.blob();
+  const url = URL.createObjectURL(blob);
+  const enlace = document.createElement("a");
+  enlace.href = url;
+  enlace.download = nombre;
+  document.body.appendChild(enlace);
+  enlace.click();
+  enlace.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+  return { nombre, tamano: blob.size };
+}
+
 export async function leerConfig(): Promise<Config> {
   if (window.escritorio) {
     try {

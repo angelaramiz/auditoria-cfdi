@@ -164,6 +164,11 @@ export default function BancoVista({
   const [nuevoCuenta, setNuevoCuenta] = useState("");
   const [nuevoMoneda, setNuevoMoneda] = useState("MXN");
   const [creandoCuenta, setCreandoCuenta] = useState(false);
+  const [mapeoCuentaId, setMapeoCuentaId] = useState("");
+  const [mapeoTexto, setMapeoTexto] = useState("");
+  const [guardandoMapeo, setGuardandoMapeo] = useState(false);
+  const [manualTipo, setManualTipo] = useState<Record<string, string>>({});
+  const [manualUuid, setManualUuid] = useState<Record<string, string>>({});
 
   function informar(texto: string, tipoMensaje: "info" | "error" = "info") {
     setMensaje(texto);
@@ -222,6 +227,67 @@ export default function BancoVista({
       informar(mensajeDe(e), "error");
     } finally {
       setAccionando("");
+    }
+  }
+
+  async function conciliarLibre(movimientoId: string) {
+    const tipoObjetivo = manualTipo[movimientoId] || "factura";
+    const uuid = (manualUuid[movimientoId] || "").trim();
+    if (!uuid) {
+      informar("Escribe el UUID de la factura o del complemento de pago para conciliar.", "error");
+      return;
+    }
+    setAccionando(`${movimientoId}-manual`);
+    setMensaje("");
+    try {
+      await pedir(servidor, token, `/api/v1/banco/movimientos/${movimientoId}/conciliar`, {
+        method: "POST",
+        body: JSON.stringify({ tipo_objetivo: tipoObjetivo, objetivo_uuid: uuid }),
+      });
+      informar("Movimiento conciliado manualmente.");
+      setManualUuid((prev) => ({ ...prev, [movimientoId]: "" }));
+      setVersion((v) => v + 1);
+    } catch (e) {
+      informar(mensajeDe(e), "error");
+    } finally {
+      setAccionando("");
+    }
+  }
+
+  function abrirMapeo(cuenta: CuentaBanco) {
+    setMapeoCuentaId(cuenta.id);
+    setMapeoTexto(cuenta.mapeo ? JSON.stringify(cuenta.mapeo, null, 2) : "");
+    setMensaje("");
+  }
+
+  async function guardarMapeo(cuentaId: string, quitar = false) {
+    let mapeo: unknown = null;
+    if (!quitar) {
+      const texto = mapeoTexto.trim();
+      if (texto) {
+        try {
+          mapeo = JSON.parse(texto);
+        } catch {
+          informar("El mapeo no es JSON válido. Corrige la sintaxis antes de guardar.", "error");
+          return;
+        }
+      }
+    }
+    setGuardandoMapeo(true);
+    setMensaje("");
+    try {
+      await pedir(servidor, token, `/api/v1/banco/cuentas/${cuentaId}/mapeo`, {
+        method: "PUT",
+        body: JSON.stringify({ mapeo }),
+      });
+      informar(quitar || mapeo === null ? "Mapeo de columnas eliminado." : "Mapeo de columnas guardado.");
+      setMapeoCuentaId("");
+      setMapeoTexto("");
+      setVersion((v) => v + 1);
+    } catch (e) {
+      informar(mensajeDe(e), "error");
+    } finally {
+      setGuardandoMapeo(false);
     }
   }
 
@@ -296,6 +362,7 @@ export default function BancoVista({
 
   const totalSinConciliar = reporte?.sin_conciliar.length ?? 0;
   const docsSinRespaldo = [...(reporte?.facturas_pue_sin_respaldo ?? []), ...(reporte?.rep_sin_respaldo ?? [])];
+  const cuentaMapeo = cuentas.find((c) => c.id === mapeoCuentaId) || null;
 
   return (
     <>
@@ -392,7 +459,7 @@ export default function BancoVista({
         <div className="tabla-envoltura">
           <table className="tabla tabla-compacta">
             <thead>
-              <tr><th>Banco</th><th>Nombre</th><th>Cuenta</th><th>Moneda</th><th>Mapeo de columnas</th></tr>
+              <tr><th>Banco</th><th>Nombre</th><th>Cuenta</th><th>Moneda</th><th>Mapeo de columnas</th><th></th></tr>
             </thead>
             <tbody>
               {cuentas.map((c) => (
@@ -402,6 +469,11 @@ export default function BancoVista({
                   <td className="mono">{c.cuenta}</td>
                   <td>{c.moneda}</td>
                   <td><span className={c.mapeo ? "chip chip-ok" : "chip chip-muted"}>{c.mapeo ? "guardado" : "sin mapeo"}</span></td>
+                  <td>
+                    {puedeEditar && (
+                      <button className="boton boton-fantasma" onClick={() => abrirMapeo(c)}>Editar mapeo</button>
+                    )}
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -413,6 +485,40 @@ export default function BancoVista({
             </div>
           )}
         </div>
+
+        {cuentaMapeo && (
+          <form
+            className="tarjeta-form espacio-arriba"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void guardarMapeo(cuentaMapeo.id);
+            }}
+          >
+            <div className="filtros">
+              <h4 className="subtitulo">Mapeo de columnas · {cuentaMapeo.banco} {cuentaMapeo.cuenta}</h4>
+              <button className="boton boton-fantasma" type="button" onClick={() => setMapeoCuentaId("")}>Cerrar</button>
+            </div>
+            <p className="nota">
+              JSON con hoja, fila_cabecera, formato_fecha y columnas (fecha, descripcion, monto o cargo/abono, tipo, saldo).
+              Déjalo vacío o usa «Quitar mapeo» para que la cuenta vuelva a detectar encabezados automáticamente.
+            </p>
+            <textarea
+              className="textarea-json"
+              value={mapeoTexto}
+              onChange={(e) => setMapeoTexto(e.target.value)}
+              placeholder={'{"columnas":{"fecha":"Día","descripcion":"Mov","monto":"Cuánto","tipo":"Naturaleza"}}'}
+              disabled={guardandoMapeo}
+            />
+            <div className="acciones-fila">
+              <button className="boton boton-primario" type="submit" disabled={guardandoMapeo}>
+                {guardandoMapeo ? "Guardando." : "Guardar mapeo"}
+              </button>
+              <button className="boton boton-secundario" type="button" disabled={guardandoMapeo} onClick={() => void guardarMapeo(cuentaMapeo.id, true)}>
+                Quitar mapeo
+              </button>
+            </div>
+          </form>
+        )}
 
         <div className="rejilla-dos espacio-arriba">
           <form className="tarjeta-form" onSubmit={importarEstado}>
@@ -523,7 +629,7 @@ export default function BancoVista({
                       </div>
                       <div className="subtexto">{m.descripcion}{m.referencia ? ` · ref. ${m.referencia}` : ""}</div>
                       {item.sugerencias.length === 0 ? (
-                        <div className="nota">Sin sugerencias exactas; revisa importe, fecha o referencia.</div>
+                        <div className="nota">Sin sugerencias exactas; revisa importe, fecha o referencia, o concilia a mano con el UUID.</div>
                       ) : (
                         <div className="lista-sugerencias">
                           {item.sugerencias.map((s) => (
@@ -542,6 +648,28 @@ export default function BancoVista({
                               )}
                             </div>
                           ))}
+                        </div>
+                      )}
+                      {puedeEditar && (
+                        <div className="acciones-fila conciliacion-manual">
+                          <select
+                            value={manualTipo[m.id] || "factura"}
+                            onChange={(e) => setManualTipo((prev) => ({ ...prev, [m.id]: e.target.value }))}
+                            disabled={accionando !== ""}
+                          >
+                            <option value="factura">Factura PUE</option>
+                            <option value="rep">Complemento REP</option>
+                          </select>
+                          <input
+                            className="mono"
+                            value={manualUuid[m.id] || ""}
+                            onChange={(e) => setManualUuid((prev) => ({ ...prev, [m.id]: e.target.value }))}
+                            placeholder="UUID de la factura o del REP"
+                            disabled={accionando !== ""}
+                          />
+                          <button className="boton boton-primario" type="button" disabled={accionando !== ""} onClick={() => void conciliarLibre(m.id)}>
+                            {accionando === `${m.id}-manual` ? "Conciliando." : "Conciliar manual"}
+                          </button>
                         </div>
                       )}
                     </article>
