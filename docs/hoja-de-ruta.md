@@ -6,8 +6,8 @@ intentos, recuperación, bóveda híbrida y firma post-cuántica). M2 entregado 
 código: API de facturas, excepciones, carga y cola con worker; app Electron v1.
 M3 en local: imagen única API+worker, Compose con TLS interno opcional,
 blueprint de Render, guía de VPS y respaldo cifrado con restauración probada.
-Faltan las pruebas en Render y VPS reales y cerrar M6 (adaptador real del SAT)
-y M9 (piloto). De M4 ya están
+Faltan las pruebas en Render y VPS reales y validar el adaptador directo del SAT
+con un RFC y una e.firma reales, además de M9 (piloto). De M4 ya están
 dos rebanadas: claves de canal, API y webhook firmados, deduplicación,
 cuarentena y configuración cifrada; plantillas de mapeo para Excel/CSV con
 vista previa; y worker de correo IMAP/OAuth2 (Gmail y Microsoft 365) que
@@ -36,11 +36,13 @@ rechazados con motivo), cancelación, reintento manual y consulta de estatus
 con historial y actualización de la factura. Además programa por empresa la
 descarga automática mensual del mes anterior (día y hora local, sin repetir
 periodo), el barrido del worker recupera trabajos atorados en `procesando` y
-la app de escritorio ya tiene pantallas de SAT/PAC, libro de IVA, conciliación
-bancaria y contabilidad con cola de dudas y alertas. Usa un PAC simulado; falta
-el adaptador real del SAT con e.firma o CIEC y la prueba con credenciales
-reales. Faltan el cierre de M6, el piloto con cliente real (M9) y las pruebas
-en Render y VPS.
+la app de escritorio ya tiene pantallas de SAT, libro de IVA, conciliación
+bancaria y contabilidad con cola de dudas y alertas. La descarga masiva directa
+del SAT con la e.firma de la bóveda está implementada en modo
+`AUDITORIA_PAC_MODO=sat` y probada contra un SAT falso con firmas XMLDSig; falta
+validarla con un RFC y una e.firma reales. El PAC simulado sigue disponible para
+pruebas. Faltan el cierre de M6 (prueba real), el piloto con cliente real (M9) y
+las pruebas en Render y VPS.
 **Supuesto:** un desarrollador con agentes de IA, sin bloqueos externos. Las
 fechas son estimadas y se recalculan al cerrar cada hito. Un mes de calendario
 equivale a unas cuatro semanas de trabajo efectivo.

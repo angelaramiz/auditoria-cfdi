@@ -145,7 +145,7 @@ export default function SatVista({
     };
   }, [hayActivas, servidor, token]);
 
-  const pacListo = pacModo === "simulado";
+  const pacListo = pacModo === "simulado" || pacModo === "sat";
 
   async function crearDescarga(evento: FormEvent) {
     evento.preventDefault();
@@ -248,12 +248,16 @@ export default function SatVista({
       <section className="panel">
         <div className="filtros">
           <div className="acciones-fila">
-            <strong>PAC</strong>
-            <span className={pacListo ? "chip chip-ok" : "chip chip-warn"}>{pacModo.replace("_", " ")}</span>
+            <strong>Descarga SAT</strong>
+            <span className={pacListo ? "chip chip-ok" : "chip chip-warn"}>
+              {pacModo === "sat" ? "SAT directo (e.firma)" : pacModo.replace("_", " ")}
+            </span>
             <span className="subtexto">
-              {pacListo
-                ? "Proveedor simulado para desarrollo y pruebas; el adaptador real del SAT está pendiente."
-                : "El PAC no está listo. Configura AUDITORIA_PAC_MODO=simulado para probar el módulo."}
+              {pacModo === "sat"
+                ? "Descarga masiva directa del SAT con la e.firma de la empresa guardada en la bóveda."
+                : pacModo === "simulado"
+                  ? "Proveedor simulado para desarrollo y pruebas; el modo real es AUDITORIA_PAC_MODO=sat."
+                  : "El servicio de descarga no está listo. Configura AUDITORIA_PAC_MODO=simulado o sat."}
             </span>
           </div>
           <button className="boton boton-secundario" onClick={() => setVersion((v) => v + 1)} disabled={cargando}>
@@ -264,7 +268,7 @@ export default function SatVista({
         <div className="rejilla-dos">
           <form className="tarjeta-form" onSubmit={crearDescarga}>
             <h3 className="subtitulo">Solicitar descarga de un mes</h3>
-            <p className="nota">Pide al PAC los CFDI emitidos o recibidos de un mes calendario. El worker consulta y descarga los paquetes.</p>
+            <p className="nota">Pide al SAT los CFDI emitidos o recibidos de un mes calendario. El worker consulta y descarga los paquetes; las facturas ya descargadas no se duplican por UUID.</p>
             <div className="fila-tres">
               <label>
                 Sentido

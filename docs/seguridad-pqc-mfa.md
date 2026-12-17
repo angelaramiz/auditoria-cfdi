@@ -100,7 +100,10 @@ Avance de M5 ya implementado y probado (`engine/pruebas_boveda.py`):
   del PAC se guardan cifradas con el sobre híbrido X25519+ML-KEM-768 /
   AES-256-GCM. La API solo devuelve metadatos y huella SHA-256; guardar o
   borrar exige token temporal `X-Autorizacion` atado a `boveda:<tipo>` y regla
-  de cuatro ojos.
+  de cuatro ojos. La e.firma que usa la descarga directa del SAT se guarda en
+  el secreto `fiel` como paquete JSON con `.cer`, `.key` y contraseña; el
+  servidor lo descifra y valida al vuelo sin exponerlo en la API ni en la
+  bitácora (ver [modulo-sat.md](modulo-sat.md)).
 - **Bitácora encadenada y firmada**: cada evento nuevo guarda `hash_previo`,
   `hash` y firma híbrida Ed25519+ML-DSA-65; `GET /api/v1/bitacora/verificar`
   recalcula la cadena y detecta alteraciones.

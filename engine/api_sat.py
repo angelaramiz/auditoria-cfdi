@@ -38,9 +38,9 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
         if sesion["rol"] not in ("administrador", "fiscalista"):
             raise HTTPException(status_code=403, detail=mensaje)
 
-    def _proveedor_o_503():
+    def _proveedor_o_503(tenant_id):
         try:
-            return pac.proveedor_pac()
+            return pac.proveedor_pac(tenant_id=tenant_id)
         except pac.PacNoConfigurado as error:
             raise HTTPException(status_code=503, detail=str(error)) from error
         except pac.ErrorPacPermanente as error:
@@ -66,7 +66,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             tipo, anio, mes = sat.validar_solicitud(entrada.tipo, entrada.anio, entrada.mes)
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
-        _proveedor_o_503()
+        _proveedor_o_503(sesion["tenant_id"])
         with conexion(sesion["tenant_id"]) as con:
             existente = con.execute(
                 """
@@ -164,7 +164,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
         """Reinicia una descarga con error, rechazada o vencida y la encola."""
         _exigir_escritura(sesion, "Solo administrador o fiscalista pueden reintentar descargas del SAT.")
         sid = _solicitud_uuid(solicitud_id)
-        _proveedor_o_503()
+        _proveedor_o_503(sesion["tenant_id"])
         with conexion(sesion["tenant_id"]) as con:
             fila = con.execute("SELECT * FROM sat_solicitudes WHERE id = %s FOR UPDATE", (sid,)).fetchone()
             if not fila:
@@ -268,7 +268,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
         """Consulta el estatus del CFDI con el PAC y actualiza la factura local."""
         _exigir_escritura(sesion, "Solo administrador o fiscalista pueden consultar el estatus con el PAC.")
         uuid_norm = _cfdi_uuid(uuid_cfdi)
-        proveedor = _proveedor_o_503()
+        proveedor = _proveedor_o_503(sesion["tenant_id"])
         with conexion(sesion["tenant_id"]) as con:
             factura = con.execute(
                 """

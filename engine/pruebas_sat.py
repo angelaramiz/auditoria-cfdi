@@ -222,12 +222,19 @@ def probar_unidad() -> None:
             revisar(True, "modo simulado sin directorio falla")
         os.environ["AUDITORIA_PAC_MODO"] = "sat"
         os.environ["AUDITORIA_PAC_SIMULADO_DIR"] = str(tmp)
+        revisar(pac.modo_pac() == "sat", "el modo sat se reconoce para la descarga directa del SAT")
+        try:
+            pac.proveedor_pac()
+            revisar(False, "modo sat sin empresa falla")
+        except pac.PacNoConfigurado as error:
+            revisar("empresa" in str(error).lower(), "modo sat sin empresa explica que falta indicar la empresa")
+        os.environ["AUDITORIA_PAC_MODO"] = "otro"
         revisar(pac.modo_pac() == "no_soportado", "un modo desconocido se reporta como no_soportado")
         try:
             pac.proveedor_pac()
             revisar(False, "modo no soportado falla")
         except pac.PacNoConfigurado as error:
-            revisar("conector real del SAT" in str(error), "modo no soportado explica que el conector real falta")
+            revisar("no existe" in str(error).lower(), "modo no soportado explica que el modo no existe")
         os.environ["AUDITORIA_PAC_MODO"] = "simulado"
         sim = pac.proveedor_pac()
         revisar(isinstance(sim, pac.PacSimulado) and sim.modo == "simulado", "modo simulado construye PacSimulado")
@@ -540,7 +547,7 @@ def probar_con_base() -> None:
         os.environ.pop("AUDITORIA_PAC_MODO", None)
         os.environ.pop("AUDITORIA_PAC_SIMULADO_DIR", None)
         respuesta = post_json("/api/v1/sat/descargas", tok_admin, {"tipo": "recibidas", "anio": 2026, "mes": 11})
-        revisar(respuesta.status_code == 503 and "PAC no está configurado" in respuesta.json()["detail"], "sin PAC configurado solicitar descarga responde 503 con motivo claro")
+        revisar(respuesta.status_code == 503 and "no está configurado" in respuesta.json()["detail"] and "AUDITORIA_PAC_MODO=sat" in respuesta.json()["detail"], "sin descarga configurada, solicitar descarga responde 503 con motivo claro")
         lista_sin_pac = json_ok(get_json("/api/v1/sat/descargas", tok_admin))
         revisar(lista_sin_pac["total"] == 0 and lista_sin_pac["pac_modo"] == "no_configurado", "sin PAC no se creó ninguna solicitud y la lista reporta no_configurado")
         revisar(post_json(f"/api/v1/sat/estatus/{UUID_01}", tok_admin).status_code == 503, "sin PAC configurado la consulta de estatus responde 503")
@@ -602,15 +609,25 @@ def probar_con_base() -> None:
         lista_gha_filtrada = json_ok(get_json("/api/v1/sat/descargas", tok_admin, {"tipo": "recibidas", "anio": 2026, "mes": 11, "estado": "terminada"}))
         revisar(lista_gha_filtrada["total"] == 1 and lista_gha_filtrada["solicitudes"][0]["id"] == sol_gha, "GHA filtra su descarga de recibidas terminada")
 
-        print("Volver a descargar el mismo periodo de NDI deduplica por huella")
+        print("Volver a descargar el mismo periodo de NDI deduplica por UUID")
+        # Se cambian los bytes de los XML con timbre (comentario nuevo, mismo UUID):
+        # la huella SHA ya no coincide, pero el UUID del CFDI sí debe evitar duplicados.
+        carpeta_ndi = pac_dir / NDI / "emitidas" / "2026-11"
+        for nombre in FIXTURES_NDI_EMITIDAS:
+            ruta_xml = carpeta_ndi / nombre
+            original = ruta_xml.read_bytes()
+            if b"TimbreFiscalDigital" in original:
+                ruta_xml.write_bytes(original + b"\n<!-- segundo paquete del SAT -->\n")
         sol_ndi2 = crear_descarga(tok_ndi, "emitidas", 2026, 11)["solicitud"]["id"]
         final_ndi2 = avanzar_hasta(ndi_id, tok_ndi, sol_ndi2)
         resumen_ndi2 = final_ndi2["resumen"]
         revisar(final_ndi2["estado"] == "terminada" and final_ndi2["id_solicitud_pac"] != final_ndi["id_solicitud_pac"], "una descarga terminada permite pedir de nuevo el periodo con nueva solicitud al PAC")
-        revisar(resumen_ndi2["archivos"] == 9 and resumen_ndi2["duplicados"] == 9 and resumen_ndi2["encolados"] == 0, "la segunda descarga reconoce los 9 XML como duplicados y no encola nada")
+        revisar(resumen_ndi2["archivos"] == 9 and resumen_ndi2["duplicados"] == 9 and resumen_ndi2["encolados"] == 0, "la segunda descarga reconoce los 9 XML como duplicados (7 por UUID con bytes distintos) y no encola nada")
         revisar(contar("SELECT count(*) FROM facturas WHERE tenant_id = %s", (ndi_id,)) == 7, "la segunda descarga no duplica facturas en NDI")
+        revisar(contar("SELECT count(*) FROM (SELECT uuid_cfdi FROM facturas WHERE tenant_id = %s GROUP BY uuid_cfdi HAVING count(*) > 1) repetidos", (ndi_id,)) == 0, "ningún UUID de factura queda repetido en NDI")
         revisar(contar("SELECT count(*) FROM trabajos WHERE tenant_id = %s AND tipo = 'importacion'", (ndi_id,)) == 9, "la segunda descarga no crea trabajos de importación nuevos")
         revisar("archivo_canal_duplicado" in bitacora_eventos(tok_ndi), "la bitácora de NDI registra los archivos duplicados del canal sat")
+        revisar(contar("SELECT count(*) FROM bitacora WHERE tenant_id = %s AND evento = 'archivo_canal_duplicado' AND detalle->>'motivo' = 'uuid_cfdi'", (ndi_id,)) == 7, "la bitácora registra 7 duplicados por UUID aunque la huella SHA cambió")
         revisar(contar("SELECT count(*) FROM trabajos WHERE tenant_id = %s AND tipo = 'sat_descarga' AND estado = 'terminado'", (ndi_id,)) == 6, "NDI acumula 6 trabajos sat_descarga terminados (2 descargas de 3 pasos)")
 
         print("Periodo sin CFDI: termina con resumen en ceros")

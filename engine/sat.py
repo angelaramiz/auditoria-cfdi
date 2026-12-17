@@ -199,9 +199,8 @@ def encolar_programadas(dsn: str | None = None, ahora: datetime | None = None) -
     programadas protege ante dos workers concurrentes. Devuelve cuántas
     solicitudes nuevas creó.
     """
-    try:
-        pac.proveedor_pac()
-    except pac.ErrorPacPermanente:
+    modo = pac.modo_pac()
+    if modo not in ("simulado", "sat"):
         return 0
     momento = ahora or datetime.now(timezone.utc)
     if momento.tzinfo is None:
@@ -215,6 +214,13 @@ def encolar_programadas(dsn: str | None = None, ahora: datetime | None = None) -
             "SELECT tenant_id, dia_mes, hora FROM sat_programacion WHERE activa ORDER BY tenant_id"
         ).fetchall()
         for fila in filas:
+            if modo == "sat":
+                tiene_fiel = con.execute(
+                    "SELECT 1 FROM secretos_boveda WHERE tenant_id = %s AND tipo = 'fiel' LIMIT 1",
+                    (str(fila["tenant_id"]),),
+                ).fetchone()
+                if not tiene_fiel:
+                    continue
             hora_h, hora_m = [int(parte) for parte in str(fila["hora"]).split(":")]
             toca = datetime(local.year, local.month, int(fila["dia_mes"]), hora_h, hora_m, tzinfo=tz)
             if local < toca:
@@ -475,7 +481,7 @@ def avanzar_solicitud(
         }
     if proveedor is None:
         try:
-            proveedor = pac.proveedor_pac()
+            proveedor = pac.proveedor_pac(tenant_id=tenant_id, dsn=dsn)
         except pac.ErrorPacPermanente as error:
             return _marcar_error_terminal(dsn, tenant_id, solicitud_id, str(error), momento)
     try:

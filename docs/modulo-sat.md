@@ -1,4 +1,4 @@
-# Módulo SAT/PAC (M6, primera rebanada)
+# Módulo SAT de descarga masiva (M6)
 
 Descarga los CFDI **emitidos** y **recibidos** de una empresa para un mes del
 calendario, consulta el estatus de una factura y alimenta el mismo contrato
@@ -6,11 +6,16 @@ calendario, consulta el estatus de una factura y alimenta el mismo contrato
 queda por empresa con RLS de PostgreSQL, cola con reintentos y bitácora.
 
 **Estado de esta rebanada:** la máquina de estados, la API, la cola, la
-ingesta, el historial de estatus y las pruebas están hechos en código, pero
-el proveedor incluido es un **PAC simulado** para desarrollo y pruebas. El
-adaptador real del SAT (descarga masiva con e.firma o CIEC) todavía no está
-implementado: hace falta un RFC de prueba con credenciales reales y validar
-contra el SAT antes de usarlo en producción.
+ingesta, el historial de estatus y las pruebas están hechos en código. La
+descarga masiva directa del SAT con la e.firma del contribuyente está
+implementada en `engine/sat_directo.py` (modo `AUDITORIA_PAC_MODO=sat`) y se
+probó contra un SAT falso que valida las firmas XMLDSig; falta validarla con un
+RFC y una e.firma reales antes de usarla en producción. El **PAC simulado**
+sigue disponible para desarrollo y pruebas sin credenciales.
+
+La descarga de facturas no requiere un PAC de timbrado: el SAT ofrece la
+descarga masiva directo con la e.firma del RFC. El nombre histórico `pac.py` y
+la variable `AUDITORIA_PAC_MODO` se conservan por compatibilidad.
 
 ## Endpoints
 
@@ -23,31 +28,32 @@ contra el SAT antes de usarlo en producción.
 | `POST /api/v1/sat/descargas/{id}/cancelar` | administrador, fiscalista | Marca `cancelada` una solicitud activa |
 | `GET /api/v1/sat/programacion` | cualquier sesión de la empresa | Devuelve la programación de la descarga automática mensual (guardada o por defecto) |
 | `PUT /api/v1/sat/programacion` | administrador, fiscalista | Guarda `activa`, `dia_mes` (1 a 28) y `hora` (`HH:MM`) de la descarga automática mensual |
-| `POST /api/v1/sat/estatus/{uuid_cfdi}` | administrador, fiscalista | Consulta el estatus del CFDI con el PAC, actualiza la factura local y guarda historial |
+| `POST /api/v1/sat/estatus/{uuid_cfdi}` | administrador, fiscalista | Consulta el estatus del CFDI con el SAT (o proveedor simulado), actualiza la factura local y guarda historial |
 | `GET /api/v1/sat/estatus/{uuid_cfdi}` | cualquier sesión de la empresa | Estatus local de la factura y últimas 20 consultas de estatus |
 
 Códigos de error:
 
 | Código | Cuándo |
 |---|---|
-| `400` | Cuerpo o filtros inválidos, UUID de CFDI mal formado, error permanente del PAC en la consulta de estatus |
+| `400` | Cuerpo o filtros inválidos, UUID de CFDI mal formado, error permanente del SAT o de la consulta de estatus |
 | `401` | Sin sesión |
 | `403` | Rol sin permiso de escritura (auditor y capturista solo leen) |
 | `404` | Solicitud o factura inexistente o de otra empresa (RLS) |
 | `409` | Ya hay una descarga activa del mismo tipo y periodo; la solicitud no está en estado válido para reintentar o cancelar |
-| `502` | El PAC devolvió una respuesta o un estatus de CFDI inválido |
-| `503` | PAC no configurado (o modo no soportado), o falla transitoria al consultar estatus |
+| `502` | El proveedor devolvió una respuesta o un estatus de CFDI inválido |
+| `503` | Descarga no configurada, falta la e.firma en la bóveda (modo `sat`), o falla transitoria al consultar estatus |
 
-La empresa sale del RFC de la sesión. La API nunca devuelve secretos: las
-credenciales reales, cuando exista el adaptador, viven cifradas en la bóveda
-(`fiel`, `ciec`, `pac_llaves`) y no en estas tablas.
+La empresa sale del RFC de la sesión. La API nunca devuelve secretos: la
+e.firma del modo `sat` vive cifrada en la bóveda (`fiel`) y no en estas tablas.
 
-## Configuración del PAC
+## Configuración de la descarga
 
 | Variable | Valor | Uso |
 |---|---|---|
-| `AUDITORIA_PAC_MODO` | vacío, `simulado` u otro | Sin definir: PAC no configurado. `simulado`: usa el PAC de pruebas. Cualquier otro valor se reporta como `no_soportado` y responde `503` |
+| `AUDITORIA_PAC_MODO` | vacío, `simulado`, `sat` u otro | Sin definir: descarga no configurada. `simulado`: PAC de pruebas. `sat`: descarga masiva directa del SAT con la e.firma de la bóveda. Cualquier otro valor se reporta como `no_soportado` y responde `503` |
 | `AUDITORIA_PAC_SIMULADO_DIR` | ruta de carpeta | Obligatoria en modo `simulado` |
+| `AUDITORIA_SAT_TIMEOUT` | segundos, por omisión `30` | Timeout de cada llamada HTTP al SAT en modo `sat` |
+| `AUDITORIA_SAT_VERIFICAR_TLS` | `1`/`0`, por omisión `1` | Verificación TLS de los servicios del SAT; no la desactives en producción |
 | `AUDITORIA_SAT_REVISION_SEGUNDOS` | entero 1 a 3600, por omisión `30` | Base de la espera exponencial entre consultas y reintentos |
 | `AUDITORIA_SAT_MAX_REINTENTOS` | entero 1 a 50, por omisión `5` | Fallas transitorias consecutivas permitidas antes de pasar a `error` |
 | `AUDITORIA_SAT_MAX_PAQUETE_MB` | entero 1 a 2048, por omisión `200` | Tamaño máximo descomprimido de un paquete ZIP |
@@ -56,9 +62,76 @@ credenciales reales, cuando exista el adaptador, viven cifradas en la bóveda
 | `AUDITORIA_TRABAJO_TIMEOUT_SEGUNDOS` | entero 1 a 86400, por omisión `900` | Segundos con los que se considera atorado un trabajo en `procesando` |
 | `AUDITORIA_TRABAJO_MAX_INTENTOS` | entero 1 a 50, por omisión `3` | Intentos máximos antes de marcar `fallido` un trabajo atorado |
 
-`GET /api/v1/sat/descargas` informa el modo en `pac_modo`: `simulado`,
-`no_configurado` o `no_soportado`. Sin un PAC listo, `POST /descargas` y
+`GET /api/v1/sat/descargas` informa el modo en `pac_modo`: `simulado`, `sat`,
+`no_configurado` o `no_soportado`. Sin descarga lista, `POST /descargas` y
 `POST /estatus/{uuid}` responden `503` con el motivo y no crean solicitudes.
+
+## Descarga directa del SAT con e.firma (modo `sat`)
+
+Implementada en `engine/sat_directo.py` y `engine/fiel.py`. No usa un PAC de
+timbrado: habla con los servicios web de Descarga Masiva v1.5 del SAT usando
+la e.firma del contribuyente.
+
+| Servicio | URL | Uso |
+|---|---|---|
+| Autenticación | `.../Autenticacion/Autenticacion.svc` | WS-Security con Timestamp, certificado y firma RSA-SHA1; devuelve un token de ~5 minutos que se manda como `Authorization: WRAP access_token="…"` |
+| Solicitud | `.../SolicitaDescargaService.svc` | `SolicitaDescargaEmitidos` o `SolicitaDescargaRecibidos` para el mes completo (día 1 00:00:00 al último día 23:59:59), `TipoSolicitud=CFDI`, `EstadoComprobante=Vigente` |
+| Verificación | `.../VerificaSolicitudDescargaService.svc` | Consulta `EstadoSolicitud` (1 aceptada, 2 en proceso, 3 terminada, 4 error, 5 rechazada, 6 vencida) y los `IdsPaquetes` |
+| Descarga | `cfdidescargamasiva.clouda.sat.gob.mx/DescargaMasivaService.svc` | Baja cada paquete en base64 y lo devuelve como ZIP en memoria |
+| Estatus CFDI | `consultaqr.facturaelectronica.sat.gob.mx/ConsultaCFDIService.svc` | Servicio público de consulta con la expresión `?re=…&rr=…&tt=…&id=…`; devuelve vigente, cancelado o no encontrado |
+
+Cada sobre SOAP de solicitud, verificación y descarga va firmado con XMLDSig
+(RSA-SHA1, SHA-1, canonicalización C14N con transformada enveloped-signature) y
+el certificado de la e.firma en `KeyInfo`. La autenticación firma el `Timestamp`
+con C14N exclusiva. Los códigos de rechazo del SAT (`5002`, `5003`, `5005`,
+`5012`, …) se guardan tal cual en la solicitud; `5004` (sin información)
+termina la descarga con cero paquetes; `404` y los HTTP 5xx, 429, timeouts y
+errores de red son reintentables con la espera exponencial existente. Si el
+SAT responde `401`/`403` con token, se renueva el token y se reintenta una vez.
+
+### Cargar la e.firma en la bóveda
+
+La bóveda guarda un solo secreto tipo `fiel` por empresa. Su contenido es un
+JSON en bytes (se guarda cifrado en sobre híbrido) con:
+
+```json
+{
+  "version": 1,
+  "rfc": "GHA180912Q34",
+  "cer_base64": "<bytes del archivo .cer en base64>",
+  "key_base64": "<bytes del archivo .key cifrado en base64>",
+  "password": "<contraseña de la llave .key>"
+}
+```
+
+Se sube con `PUT /api/v1/boveda/secretos/fiel` y un token temporal
+`X-Autorizacion` de la acción `fiel:reemplazar` (flujo de cuatro ojos de M1).
+Para armar el `contenido_base64` sin copiar la contraseña a mano se puede usar
+`fiel.cargar_fiel(cer, key, password, rfc).a_paquete()`; la función valida que
+la llave corresponda al certificado, que el RFC coincida y que la e.firma esté
+vigente. En el servidor, `fiel.cargar_fiel_boveda(tenant_id)` descifra el
+paquete, vuelve a validarlo y revisa que el RFC de la e.firma sea el de la
+empresa; nunca se registra la contraseña ni la llave en bitácora.
+
+Para activar el modo real:
+
+```bash
+AUDITORIA_PAC_MODO=sat
+# opcionales: AUDITORIA_SAT_TIMEOUT=30 y AUDITORIA_SAT_VERIFICAR_TLS=1
+```
+
+La e.firma se sube una vez por empresa con `scripts/cargar_fiel.py` (pide la
+contraseña de la llave por consola y usa `AUDITORIA_SESION` y
+`AUDITORIA_AUTORIZACION` del entorno) o armando el paquete con
+`fiel.cargar_fiel(...).a_paquete()` y enviándolo por
+`PUT /api/v1/boveda/secretos/fiel`. El script valida la pareja `.cer/.key` y
+la vigencia antes de enviarla; también acepta `--solo-validar`.
+
+Sin e.firma en la bóveda, `POST /api/v1/sat/descargas` y
+`POST /api/v1/sat/estatus/{uuid}` responden `503` con la explicación. La
+descarga automática mensual en modo `sat` solo encola empresas que tienen
+e.firma guardada. El worker lee la e.firma de la bóveda en cada paso y no la
+manda a la API ni al escritorio.
 
 ## Solicitud de descarga y máquina de estados
 
@@ -257,6 +330,15 @@ Cada paquete se descarga como ZIP, se lee en memoria y se entrega al contrato
   bitácora como `archivo_canal` y crea un trabajo de importación con
   `origen: "sat"`, igual que si hubiera llegado por escritorio, correo o API.
   Un XML repetido se registra como `archivo_canal_duplicado` y no crea trabajo.
+- **Sin duplicados por UUID:** en archivos con origen `sat`, antes de crear el
+  trabajo se extrae el UUID del timbre (`TimbreFiscalDigital`). Si ya existe
+  una factura con ese `uuid_cfdi`, un complemento con ese `uuid_rep` o un
+  trabajo de importación con ese UUID, el archivo cuenta como duplicado aunque
+  sus bytes sean distintos (otro paquete, otros espacios o comentarios). La
+  bitácora lo registra con `motivo: "uuid_cfdi"`. En la base, la llave natural
+  es el UUID por empresa: `UNIQUE (tenant_id, uuid_cfdi)` en `facturas` y
+  `UNIQUE (tenant_id, uuid_rep)` en `complementos_pago`; un mismo CFDI puede
+  existir en dos empresas distintas (emisora y receptora) sin chocar.
 - Los **complementos de pago (REP)** que vienen en los paquetes de recibidas se
   guardan en `complementos_pago` y `doctos_pago` al procesarse la importación,
   con los mismos controles que cualquier otro REP.
@@ -270,8 +352,10 @@ Cada paquete se descarga como ZIP, se lee en memoria y se entrega al contrato
 ## Consulta de estatus de un CFDI
 
 `POST /api/v1/sat/estatus/{uuid_cfdi}` busca la factura en la empresa (debe
-existir; si no, `404`) y pide al PAC el estatus usando UUID, RFC emisor, RFC
-receptor y total. Después:
+existir; si no, `404`) y pide el estatus al proveedor configurado usando UUID,
+RFC emisor, RFC receptor y total. En modo `sat` usa el servicio público
+`ConsultaCFDIService` del SAT con la expresión impresa; en modo `simulado` lee
+`estatus.json`. Después:
 
 - Actualiza `facturas.estatus_sat` con esta equivalencia:
   `vigente` → `vigente`, `cancelado` → `cancelada`, `no_encontrado` →
@@ -415,32 +499,34 @@ Migración `db/migraciones/017_sat_pac.sql`:
 
 ## Limitaciones de esta rebanada
 
-- **Sin adaptador real del SAT/PAC.** No hay llamadas SOAP/HTTP al SAT ni al
-  PAC, no se firman solicitudes con e.firma ni se usa CIEC o llaves del PAC
-  aunque estén en la bóveda. El PAC simulado sirve XML locales y un estatus de
-  archivo JSON; no sustituye una prueba contra el SAT ni valida sellos.
-- **Pantalla de escritorio SAT.** La app Electron incluye la sección `SAT / PAC`
-  con alta de descargas, tabla de solicitudes con cancelar/reintentar,
+- **Adaptador real sin validar contra el SAT.** `sat_directo.py` habla con los
+  servicios de Descarga Masiva v1.5 y de consulta de estatus, y se probó con un
+  SAT falso que valida las firmas XMLDSig; falta una prueba con un RFC y una
+  e.firma reales antes de considerarlo cerrado. No usa CIEC ni llaves de un PAC:
+  solo e.firma en la bóveda. No firma ni timbra CFDI.
+- **Solo comprobantes vigentes y por mes calendario.** La solicitud pide
+  `EstadoComprobante=Vigente` y `TipoSolicitud=CFDI` para todos los tipos de
+  comprobante; los cancelados se detectan con la consulta de estatus. No hay
+  descargas por día o rango, de retenciones, por folio ni de metadatos.
+- **Pantalla de escritorio SAT.** La app Electron incluye la sección `SAT /
+  PAC` con alta de descargas, tabla de solicitudes con cancelar/reintentar,
   programación mensual y consulta de estatus con historial (detalle en
-  [escritorio-modulos.md](escritorio-modulos.md)). La descarga automática usa
-  el horario local de `AUDITORIA_SAT_ZONA` y no avisa por correo cuando termina
-  o falla.
-- **Solo por mes calendario y sentido.** No hay descargas por día o rango, de
-  retenciones, de folios ni de «relacionados» por separado. Lo que el PAC
-  entregue como `recibidas` se ingiere completo; los REP se guardan en sus
-  tablas al importarse.
-- **Cancelación local.** Cancelar no cancela ante el SAT/PAC; los paquetes ya
+  [escritorio-modulos.md](escritorio-modulos.md)). Habilita las acciones con
+  `pac_modo` `simulado` o `sat`. La descarga automática usa el horario local
+  de `AUDITORIA_SAT_ZONA` y no avisa por correo cuando termina o falla.
+- **Cancelación local.** Cancelar no cancela ante el SAT; los paquetes ya
   procesados antes de cancelar dejan sus trabajos de importación encolados y
   esos trabajos siguen su curso.
 - **Reintento manual desde cero.** Reiniciar una solicitud pide un nuevo
-  identificador al PAC y vuelve a recorrer los paquetes; la deduplicación evita
-  duplicar facturas, pero los XML ya descargados se vuelven a entregar al
-  contrato y cuentan como `duplicados`.
+  identificador al SAT (o al simulador) y vuelve a recorrer los paquetes; la
+  deduplicación por SHA y por UUID evita duplicar facturas, pero los XML ya
+  descargados se vuelven a entregar al contrato y cuentan como `duplicados`.
 - **Recuperación acotada al proceso.** El barrido recupera trabajos atorados
-  por caída del worker, pero no repara un PAC o una base caídos: esos casos
+  por caída del worker, pero no repara el SAT o la base caídos: esos casos
   siguen la espera exponencial de la solicitud y, si se agotan los reintentos,
   requieren `POST /reintentar`. Las descargas programadas no se crean mientras
-  no haya un PAC configurado.
+  no haya descarga configurada; en modo `sat` además se omiten las empresas
+  sin e.firma en la bóveda.
 - **Estatus solo de facturas locales.** La consulta de estatus exige que el
   UUID ya exista en las facturas de la empresa; no consulta UUID ajenos no
   descargados. `no_encontrada` no se excluye de los filtros de IVA o
@@ -465,7 +551,8 @@ Migración `db/migraciones/017_sat_pac.sql`:
 - **Integración:** descarga completa de recibidas de GHA con 12 XML en 3
   paquetes (10 facturas, 2 REP con `doctos_pago`), descarga de emitidas de NDI
   con XML mal formado y sin timbre rechazados con motivo visible, segunda
-  descarga del mismo periodo con 9 duplicados y sin nuevas facturas, periodo
+  descarga del mismo periodo con los XML alterados (mismos UUID, otros bytes)
+  reconocida como 9 duplicados por UUID y sin nuevas facturas, periodo
   vacío, reintentos con espera exponencial y trabajos fallidos visibles,
   agotamiento de reintentos y reintento manual, rechazo del PAC, cancelación,
   consulta de estatus con historial y cambio de `estatus_sat`; recuperación de

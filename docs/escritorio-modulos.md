@@ -24,10 +24,12 @@ oculta o deshabilita las acciones de escritura.
 
 Pantalla `SAT / PAC` (`escritorio/src/SatVista.tsx`):
 
-- **Estado del PAC:** chip con `pac_modo` (`simulado`, `no_configurado`,
-  `no_soportado`) y aviso cuando no está listo. Con el PAC no configurado se
-  deshabilitan las altas y la consulta con el PAC; la lista y el historial se
-  siguen pudiendo leer.
+- **Estado de la descarga:** chip con `pac_modo` (`simulado`, `sat`,
+  `no_configurado`, `no_soportado`) y aviso cuando no está listo. Con `sat` se
+  usa la descarga masiva directa del SAT con la e.firma guardada en la bóveda;
+  con `simulado`, el proveedor de pruebas. Si el servicio no está configurado se
+  deshabilitan las altas y la consulta; la lista y el historial se siguen
+  pudiendo leer.
 - **Solicitar descarga de un mes:** formulario con sentido (`recibidas` o
   `emitidas`), mes y año. Crea la solicitud por `POST /api/v1/sat/descargas` y
   muestra el resultado o el motivo del error (`400`, `409`, `503`).
@@ -171,9 +173,8 @@ los roles la consulta en modo lectura.
   acota a 12 candidatos por tercero.
 - La exportación desde la app es CSV de pólizas y balanza; no genera formatos
   propietarios de ERP ni descarga JSON desde la pantalla.
-- La pantalla SAT solo habilita altas y consulta de estatus cuando
-  `pac_modo` es `simulado`; cuando exista el adaptador real del SAT habrá que
-  habilitar su modo. No incluye pantalla para configurar credenciales de la
-  bóveda, que se administran por API con autorización temporal.
+- La pantalla SAT habilita altas y consulta de estatus cuando `pac_modo` es
+  `simulado` o `sat`. No incluye pantalla para cargar la e.firma ni otros
+  secretos de la bóveda, que se administran por API con autorización temporal.
 - La app se validó con `npm run build` (TypeScript y Vite); no tiene pruebas
   automáticas de interfaz en este repositorio.

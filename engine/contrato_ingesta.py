@@ -10,9 +10,22 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from uuid import uuid4
 
 import almacen
+
+RE_UUID_TIMBRE = re.compile(
+    rb'UUID="([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})"'
+)
+
+
+def uuid_de_cfdi(datos: bytes) -> str | None:
+    """Devuelve el UUID del timbre de un XML CFDI, o None si no es un CFDI con timbre."""
+    if not datos or b"TimbreFiscalDigital" not in datos:
+        return None
+    coincidencia = RE_UUID_TIMBRE.search(datos)
+    return coincidencia.group(1).decode("ascii").lower() if coincidencia else None
 
 
 def recibir_archivo(
@@ -83,6 +96,55 @@ def recibir_archivo(
             "sha256": sha,
         }
 
+    uuid_cfdi = uuid_de_cfdi(datos) if origen == "sat" else None
+    if uuid_cfdi:
+        # En descargas del SAT el UUID del CFDI es la llave: si la factura, el
+        # REP o su trabajo ya existen, no se vuelve a encolar aunque el XML
+        # llegue con otros bytes (otro paquete, otros espacios o comentarios).
+        fila = con.execute(
+            """
+            SELECT 'factura' AS clase, id FROM facturas WHERE uuid_cfdi = %s
+            UNION ALL
+            SELECT 'rep' AS clase, id FROM complementos_pago WHERE uuid_rep = %s
+            LIMIT 1
+            """,
+            (uuid_cfdi, uuid_cfdi),
+        ).fetchone()
+        if fila:
+            existente_uuid = {"clase": fila["clase"], "trabajo_id": str(fila["id"]), "estado": "terminado"}
+        else:
+            fila = con.execute(
+                """
+                SELECT id, estado FROM trabajos
+                 WHERE tipo = 'importacion'
+                   AND estado IN ('pendiente', 'procesando', 'terminado')
+                   AND parametros->>'uuid_cfdi' = %s
+                 ORDER BY creado_en DESC LIMIT 1
+                """,
+                (uuid_cfdi,),
+            ).fetchone()
+            existente_uuid = (
+                {"clase": "trabajo", "trabajo_id": str(fila["id"]), "estado": fila["estado"]}
+                if fila else None
+            )
+        if existente_uuid:
+            if bitacora:
+                bitacora(
+                    con, tenant_id, usuario_id, "archivo_canal_duplicado",
+                    {
+                        "sha256": sha, "uuid_cfdi": uuid_cfdi, "motivo": "uuid_cfdi",
+                        "origen": origen, **ctx,
+                    },
+                )
+            return {
+                "duplicado": True,
+                "via": "uuid_cfdi",
+                "motivo": "uuid_cfdi",
+                "uuid_cfdi": uuid_cfdi,
+                "sha256": sha,
+                **existente_uuid,
+            }
+
     trabajo_id = uuid4()
     meta = almacen.guardar(str(tenant_id), str(trabajo_id), nombre, datos)
     parametros = {
@@ -94,6 +156,8 @@ def recibir_archivo(
         "canal": origen,
         **extra,
     }
+    if uuid_cfdi:
+        parametros["uuid_cfdi"] = uuid_cfdi
     fila = con.execute(
         """
         INSERT INTO trabajos

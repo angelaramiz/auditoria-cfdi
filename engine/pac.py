@@ -1,14 +1,18 @@
-"""Conector PAC/SAT (M6, primera rebanada): contrato de proveedor y PAC simulado.
+"""Conector de descarga SAT (M6): contrato de proveedor, simulador y SAT directo.
 
-El conector real del SAT (descarga masiva con e.firma o CIEC y consulta de
-estatus) todavía no está conectado. Esta rebanada fija el contrato que usa el
-worker y entrega un proveedor simulado para desarrollo y pruebas, alimentado
-con XML locales.
+El módulo conserva el nombre histórico ``pac.py``, pero la descarga masiva de
+facturas no requiere un PAC de timbrado: el SAT la ofrece directo con la
+e.firma del contribuyente. Este contrato lo cumplen dos proveedores:
+
+- ``simulado``: ``PacSimulado`` sobre XML locales, para desarrollo y pruebas.
+- ``sat``: ``ProveedorSatDirecto`` (en ``sat_directo.py``) que habla con los
+  servicios web del SAT usando la e.firma guardada en la bóveda de la empresa.
 
 Modos (variable ``AUDITORIA_PAC_MODO``):
 
-- sin definir: PAC no configurado; la API responde 503 al pedir descargas.
+- sin definir: proveedor no configurado; la API responde 503 al pedir descargas.
 - ``simulado``: ``PacSimulado`` sobre ``AUDITORIA_PAC_SIMULADO_DIR``.
+- ``sat``: descarga masiva directa del SAT con la e.firma de la bóveda.
 
 El proveedor simulado imita la descarga masiva en tres pasos (solicitar,
 consultar y descargar paquetes ZIP) y la consulta de estatus de un CFDI. Su
@@ -365,17 +369,22 @@ class PacSimulado(ProveedorPac):
 
 
 def modo_pac() -> str:
-    """Modo configurado: ``simulado``, ``no_configurado`` o ``no_soportado``."""
+    """Modo configurado: ``simulado``, ``sat``, ``no_configurado`` o ``no_soportado``."""
     modo = os.environ.get("AUDITORIA_PAC_MODO", "").strip().lower()
     if not modo:
         return "no_configurado"
-    if modo == "simulado":
-        return "simulado"
+    if modo in ("simulado", "sat"):
+        return modo
     return "no_soportado"
 
 
-def proveedor_pac() -> ProveedorPac:
-    """Construye el proveedor configurado o explica por qué no hay uno listo."""
+def proveedor_pac(tenant_id=None, dsn: str | None = None, transporte=None) -> ProveedorPac:
+    """Construye el proveedor configurado o explica por qué no hay uno listo.
+
+    En modo ``sat`` se necesita ``tenant_id`` para leer la e.firma de esa
+    empresa desde la bóveda. ``transporte`` permite inyectar un doble HTTP en
+    pruebas sin tocar la red.
+    """
     modo = modo_pac()
     if modo == "simulado":
         base = os.environ.get("AUDITORIA_PAC_SIMULADO_DIR", "").strip()
@@ -385,12 +394,31 @@ def proveedor_pac() -> ProveedorPac:
         if not ruta.is_dir():
             raise PacNoConfigurado(f"El directorio del PAC simulado no existe: {base}")
         return PacSimulado(ruta)
+    if modo == "sat":
+        if not tenant_id:
+            raise PacNoConfigurado("La descarga directa del SAT necesita indicar la empresa (tenant).")
+        import fiel as modulo_fiel
+        from sat_directo import ProveedorSatDirecto
+
+        try:
+            credencial = modulo_fiel.cargar_fiel_boveda(tenant_id, dsn=dsn)
+        except modulo_fiel.FielNoConfigurada as error:
+            raise PacNoConfigurado(str(error)) from error
+        except modulo_fiel.ErrorFiel as error:
+            raise ErrorPacPermanente(str(error)) from error
+        try:
+            timeout = float(os.environ.get("AUDITORIA_SAT_TIMEOUT", "30"))
+        except ValueError:
+            timeout = 30.0
+        verificar = os.environ.get("AUDITORIA_SAT_VERIFICAR_TLS", "1").strip().lower() not in ("0", "no", "false")
+        return ProveedorSatDirecto(
+            credencial, transporte=transporte, timeout=max(1.0, timeout), verificar_tls=verificar
+        )
     if modo == "no_configurado":
         raise PacNoConfigurado(
-            "El PAC no está configurado. Define AUDITORIA_PAC_MODO=simulado para pruebas "
-            "o conecta el SAT con credenciales reales."
+            "El servicio de descarga del SAT no está configurado. Define AUDITORIA_PAC_MODO=simulado "
+            "para pruebas o AUDITORIA_PAC_MODO=sat con la e.firma cargada en la bóveda."
         )
     raise PacNoConfigurado(
-        "El modo de PAC configurado no está disponible: el conector real del SAT "
-        "todavía no está implementado; usa AUDITORIA_PAC_MODO=simulado para pruebas."
+        "El modo configurado en AUDITORIA_PAC_MODO no existe; usa simulado o sat."
     )
