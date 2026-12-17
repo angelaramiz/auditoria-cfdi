@@ -910,6 +910,127 @@ select:focus {
   font-size: 12.5px;
 }
 
+/* ---------- módulos SAT, IVA, banco y contabilidad ---------- */
+.separado {
+  margin-top: 16px;
+}
+
+.rejilla-dos {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.tarjeta-form {
+  border: 1px solid var(--linea);
+  border-radius: 12px;
+  background: #fff;
+  padding: 14px;
+  display: grid;
+  gap: 10px;
+  align-content: start;
+}
+
+.tarjeta-form .subtitulo {
+  margin-bottom: 0;
+}
+
+.tarjeta-form .nota {
+  margin: 0;
+}
+
+.tarjeta-form label,
+.filtro-periodo label {
+  display: grid;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--tinta-suave);
+}
+
+.fila-tres {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  align-items: end;
+}
+
+.filtro-periodo {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 190px));
+  gap: 10px;
+  align-items: end;
+}
+
+.campo-check,
+.tarjeta-form .campo-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 18px;
+  text-transform: none;
+  letter-spacing: 0;
+  font-size: 12.5px;
+}
+
+.campo-check input {
+  width: auto;
+}
+
+.acciones-fila {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.aviso-mini {
+  margin-top: 6px;
+  padding: 6px 8px;
+  font-size: 12px;
+}
+
+.bloque-estatus {
+  margin-top: 12px;
+  display: grid;
+  gap: 8px;
+}
+
+.lista-tarjetas {
+  display: grid;
+  gap: 10px;
+}
+
+.lista-sugerencias {
+  display: grid;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.evidencia-json {
+  margin: 8px 0 0;
+  padding: 10px;
+  border-radius: 8px;
+  background: #f7f2e8;
+  font-size: 11.5px;
+  overflow: auto;
+  max-height: 260px;
+}
+
+.espacio-arriba {
+  margin-top: 12px;
+}
+
+.espacio-abajo {
+  margin-bottom: 12px;
+}
+
+.espacio-izq {
+  margin-left: 6px;
+}
+
 /* ---------- responsive ---------- */
 @media (max-width: 1040px) {
   .app {
@@ -920,6 +1041,9 @@ select:focus {
   }
   .resumen-factura {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .rejilla-dos {
+    grid-template-columns: 1fr;
   }
 }
 
@@ -935,7 +1059,8 @@ select:focus {
   .lateral-pie {
     display: none;
   }
-  .fila-dos {
+  .fila-dos,
+  .fila-tres {
     grid-template-columns: 1fr;
   }
 }

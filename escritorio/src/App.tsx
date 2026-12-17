@@ -3,7 +3,6 @@ import {
   Config,
   DetalleFactura,
   Empresa,
-  ErrorApi,
   Excepcion,
   Factura,
   Trabajo,
@@ -14,23 +13,15 @@ import {
   leerConfig,
   pedir,
 } from "./api";
+import { claseEstado, mensajeDe } from "./comun";
+import SatVista from "./SatVista";
+import IvaVista from "./IvaVista";
+import BancoVista from "./BancoVista";
+import ContabilidadVista from "./ContabilidadVista";
 
-type Vista = "facturas" | "excepciones" | "carga";
+type Vista = "facturas" | "excepciones" | "carga" | "sat" | "iva" | "banco" | "contabilidad";
 
 const SERVIDOR_INICIAL = "http://127.0.0.1:8000";
-
-function mensajeDe(error: unknown): string {
-  if (error instanceof ErrorApi || error instanceof Error) return error.message;
-  return "Ocurrió un error inesperado.";
-}
-
-function claseEstado(estado: string): string {
-  const e = (estado || "").toUpperCase();
-  if (["LISTO", "TERMINADO", "ACEPTADO", "RESUELTO"].includes(e)) return "chip chip-ok";
-  if (["EXCEPCION", "ALERTA", "EN_REVISION", "PENDIENTE", "PROCESANDO"].includes(e)) return "chip chip-warn";
-  if (["BLOQUEO", "FALLIDO", "RECHAZADO"].includes(e)) return "chip chip-bad";
-  return "chip chip-muted";
-}
 
 function Importe({ valor, moneda }: { valor: string; moneda: string }) {
   return (
@@ -523,6 +514,10 @@ export default function App() {
     facturas: { titulo: "Bandeja de facturas", sub: "Facturas recibidas y su resultado en las seis puertas." },
     excepciones: { titulo: "Excepciones", sub: "Bloqueos y alertas que necesitan a alguien del equipo." },
     carga: { titulo: "Cargar archivos", sub: "XML, ZIP, PDF, Excel o CSV; el servidor decide y audita." },
+    sat: { titulo: "Módulo SAT / PAC", sub: "Descargas de CFDI emitidos y recibidos, programación mensual y estatus." },
+    iva: { titulo: "Libro de IVA", sub: "IVA causado, acreditable y no acreditable del mes con evidencia." },
+    banco: { titulo: "Conciliación bancaria", sub: "Cuentas, estados de cuenta, movimientos y cruce contra facturas y REP." },
+    contabilidad: { titulo: "Contabilidad y resultados", sub: "Estado de resultados, cola de dudas y alertas fiscales del mes." },
   };
 
   return (
@@ -547,6 +542,22 @@ export default function App() {
           <button className={vista === "carga" ? "nav-item activo" : "nav-item"} onClick={() => setVista("carga")}>
             <span>Cargar archivo</span>
             <em>↑</em>
+          </button>
+          <button className={vista === "sat" ? "nav-item activo" : "nav-item"} onClick={() => setVista("sat")}>
+            <span>SAT / PAC</span>
+            <em></em>
+          </button>
+          <button className={vista === "iva" ? "nav-item activo" : "nav-item"} onClick={() => setVista("iva")}>
+            <span>Libro de IVA</span>
+            <em></em>
+          </button>
+          <button className={vista === "banco" ? "nav-item activo" : "nav-item"} onClick={() => setVista("banco")}>
+            <span>Banco</span>
+            <em></em>
+          </button>
+          <button className={vista === "contabilidad" ? "nav-item activo" : "nav-item"} onClick={() => setVista("contabilidad")}>
+            <span>Contabilidad</span>
+            <em></em>
           </button>
         </nav>
         <div className="lateral-pie">
@@ -789,6 +800,11 @@ export default function App() {
             </div>
           </section>
         )}
+
+        {vista === "sat" && <SatVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />}
+        {vista === "iva" && <IvaVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />}
+        {vista === "banco" && <BancoVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />}
+        {vista === "contabilidad" && <ContabilidadVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />}
       </main>
 
       {detalle && (

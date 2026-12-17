@@ -13,6 +13,9 @@ concepto y pago. El respaldo bancario de los pagos PPD se documenta en
 | `PUT /api/v1/iva/facturas/{uuid}/tratamiento` | administrador, fiscalista | Marca una factura como `acreditable` o `no_acreditable` (con motivo obligatorio en este último caso) |
 | `DELETE /api/v1/iva/facturas/{uuid}/tratamiento` | administrador, fiscalista | Regresa la factura al tratamiento por omisión (`acreditable`) |
 
+La app de escritorio incluye una pantalla de este libro con periodos, tasas,
+detalle por factura y tratamiento (ver [escritorio-modulos.md](escritorio-modulos.md)).
+
 La empresa sale del RFC del inquilino: se consideran emitidas las facturas
 cuyo `rfc_emisor` es la empresa y recibidas las de `rfc_receptor`. El
 aislamiento por empresa sigue siendo RLS de PostgreSQL. Cada cambio de

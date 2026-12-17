@@ -419,11 +419,12 @@ Migración `db/migraciones/017_sat_pac.sql`:
   PAC, no se firman solicitudes con e.firma ni se usa CIEC o llaves del PAC
   aunque estén en la bóveda. El PAC simulado sirve XML locales y un estatus de
   archivo JSON; no sustituye una prueba contra el SAT ni valida sellos.
-- **Sin pantalla de escritorio SAT.** Esta rebanada entrega API, worker,
-  programación automática y recuperación de trabajos; la pantalla de escritorio
-  del módulo SAT se agrega en la siguiente rebanada. La descarga automática
-  usa el horario local de `AUDITORIA_SAT_ZONA` y no avisa por correo cuando
-  termina o falla.
+- **Pantalla de escritorio SAT.** La app Electron incluye la sección `SAT / PAC`
+  con alta de descargas, tabla de solicitudes con cancelar/reintentar,
+  programación mensual y consulta de estatus con historial (detalle en
+  [escritorio-modulos.md](escritorio-modulos.md)). La descarga automática usa
+  el horario local de `AUDITORIA_SAT_ZONA` y no avisa por correo cuando termina
+  o falla.
 - **Solo por mes calendario y sentido.** No hay descargas por día o rango, de
   retenciones, de folios ni de «relacionados» por separado. Lo que el PAC
   entregue como `recibidas` se ingiere completo; los REP se guardan en sus

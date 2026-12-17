@@ -484,6 +484,13 @@ curl "http://127.0.0.1:8080/api/v1/contabilidad/alertas?anio=2026&mes=11" -H "Au
   última respuesta a una pregunta gana porque la primera la deja respondida y
   las posteriores reciben `409`.
 
+## App de escritorio
+
+La app Electron incluye la pantalla `Contabilidad` con estado de resultados,
+cuentas con movimiento, preparación del periodo, cola de preguntas para
+responder (clasificación y contexto de vehículo) y alertas con evidencia. Ver
+[escritorio-modulos.md](escritorio-modulos.md).
+
 ## Pruebas y migración
 
 - Migración: `db/migraciones/016_contabilidad.sql` (tablas `cuentas_contables`,

@@ -24,13 +24,13 @@ Prototipo funcional del núcleo. Corre y pasa sus pruebas, todavía con datos de
 | Entrada de PDF, Excel y CSV | Hecho: cabecera sin timbre, el XML manda |
 | API de identidad (Fase 1) | Hecho: login por empresa, sesiones, roles, MFA con TOTP y passkeys, bloqueo, recuperación y autorizaciones temporales con cuatro ojos |
 | API de facturas y excepciones (M2) | Hecho: carga por API, cola de trabajos, worker, bandeja, detalle trazable y gestión de excepciones |
-| App de escritorio (M2) | Hecho v1: Electron + React + TypeScript; conexiones guardadas, login, bandeja, detalle, excepciones y carga |
+| App de escritorio (M2 y módulos) | Hecho: Electron + React + TypeScript; conexiones guardadas, login, bandeja, detalle, excepciones, carga y pantallas de SAT/PAC (descargas, programación mensual y estatus), libro de IVA, conciliación bancaria y contabilidad con cola de dudas y alertas |
 | Imagen única API + worker (M3) | Hecho: `Containerfile`, `arranque.py`, migraciones con candado y Compose con TLS interno opcional |
 | Respaldos cifrados y restauración (M3) | Hecho y probado en local: `scripts/respaldo.py` y `scripts/restaurar.py` con sobre híbrido post-cuántico |
 | Render / VPS | Blueprint y guías listos; falta desplegar en esas cuentas |
 | Canales API, webhook, correo y mapeo (M4) | Hecho en código: claves por empresa, firma HMAC, deduplicación, cuarentena, configuración cifrada, plantillas de mapeo Excel/CSV y worker IMAP con contraseña de aplicación u OAuth2 (Gmail/Microsoft 365). Faltan pruebas contra buzones reales, carpetas/Drive y webhooks de salida |
 | Bóveda y bitácora firmada (M5) | Hecho primera rebanada: FIEL/CIEC/PAC cifradas con sobre híbrido y autorización de cuatro ojos; bitácora encadenada y firmada Ed25519+ML-DSA-65; faltan KMS externo y TLS híbrido verificado |
-| Módulo SAT / PAC (M6) | Hecho en API y worker: solicitudes de descarga de emitidas y recibidas por mes en cola con reintentos y espera exponencial, descarga de paquetes ZIP e ingesta por el contrato único (incluye complementos de pago), cancelación, reintento manual, consulta de estatus con historial y actualización de la factura, descarga automática mensual configurable por empresa y recuperación de trabajos atorados en `procesando`; usa PAC simulado. Faltan el adaptador real del SAT con e.firma o CIEC, la prueba con un RFC real y la pantalla SAT en el escritorio |
+| Módulo SAT / PAC (M6) | Hecho en API y worker: solicitudes de descarga de emitidas y recibidas por mes en cola con reintentos y espera exponencial, descarga de paquetes ZIP e ingesta por el contrato único (incluye complementos de pago), cancelación, reintento manual, consulta de estatus con historial y actualización de la factura, descarga automática mensual configurable por empresa, recuperación de trabajos atorados en `procesando` y pantalla SAT/PAC en la app de escritorio; usa PAC simulado. Faltan el adaptador real del SAT con e.firma o CIEC y la prueba con un RFC real |
 | Libro de IVA (M7) | Hecho: causado y acreditable por tasa, PUE/PPD con pagos REP al centavo, pendiente por acreditar, tratamiento no acreditable con motivo, excluidas por moneda, cuadre con evidencia y respaldo bancario del pago PPD |
 | Conciliación bancaria (M7) | Hecho en API: cuentas por empresa, lectura de estados de cuenta en Excel y CSV con mapeo por cuenta y cuadre de saldos, cruce exacto contra facturas PUE y REP, conciliación manual con diferencia visible, reporte del mes y sugerencias; no lee PDF del banco ni reparte un pago entre varias facturas |
 | Contabilidad y resultados (M8) | Hecho en API: catálogo de cuentas y reglas por empresa con prioridad, cola de dudas de clasificación y contexto de vehículo con reglas recordadas, estado de resultados con detalle hasta factura y concepto, justificaciones escritas y exportación de pólizas y balanza en CSV/JSON; faltan pantallas de escritorio y formatos propietarios de ERP |
@@ -333,7 +333,7 @@ compose.yaml                    Motor y base de datos
 
 El plan de proyecto, con fases, supuestos, riesgos y el modelo de aprobación y envío, está en [docs/plan-auditoria-facturas.md](docs/plan-auditoria-facturas.md).
 
-Las guías de M6, M7 y M8 están en [docs/modulo-sat.md](docs/modulo-sat.md), [docs/libro-iva.md](docs/libro-iva.md), [docs/conciliacion-bancaria.md](docs/conciliacion-bancaria.md) y [docs/contabilidad-resultados.md](docs/contabilidad-resultados.md).
+Las guías de M6, M7, M8 y las pantallas de escritorio están en [docs/modulo-sat.md](docs/modulo-sat.md), [docs/libro-iva.md](docs/libro-iva.md), [docs/conciliacion-bancaria.md](docs/conciliacion-bancaria.md), [docs/contabilidad-resultados.md](docs/contabilidad-resultados.md) y [docs/escritorio-modulos.md](docs/escritorio-modulos.md).
 
 ## Siguiente paso
 

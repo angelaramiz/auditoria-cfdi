@@ -21,6 +21,10 @@ empresa con RLS de PostgreSQL.
 | `POST /api/v1/banco/movimientos/{movimiento_id}/conciliar` | administrador, fiscalista | Enlaza a mano un movimiento con una factura PUE o un REP |
 | `DELETE /api/v1/banco/movimientos/{movimiento_id}/conciliar` | administrador, fiscalista | Quita el enlace del movimiento |
 
+La app de escritorio incluye una pantalla de banco con cuentas, importación de
+estados Excel/CSV, reporte del mes, conciliación automática y sugerencias (ver
+[escritorio-modulos.md](escritorio-modulos.md)).
+
 `POST /api/v1/banco/estados` y `/estados/analizar` reciben `multipart/form-data`
 con `archivo`, `cuenta_id` y, si se quiere sobrescribir el mapeo guardado,
 `mapeo` como texto JSON. El nombre del archivo es libre; la moneda de los
