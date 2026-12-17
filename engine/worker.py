@@ -18,7 +18,7 @@ import json
 import os
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import psycopg
@@ -291,6 +291,89 @@ def encolar_sat(dsn: str | None = None, ahora: datetime | None = None) -> int:
     return encolados
 
 
+def _entero_entorno(nombre: str, por_omision: int, minimo: int, maximo: int) -> int:
+    try:
+        valor = int(os.environ.get(nombre, str(por_omision)))
+    except (TypeError, ValueError):
+        valor = por_omision
+    return max(minimo, min(valor, maximo))
+
+
+def recuperar_trabajos_atascados(
+    dsn: str | None = None,
+    ahora: datetime | None = None,
+    timeout_segundos: int | None = None,
+    max_intentos: int | None = None,
+) -> dict:
+    """Recupera trabajos que quedaron en ``procesando`` tras morir el worker.
+
+    Un trabajo atorado más de ``timeout_segundos`` (variable
+    ``AUDITORIA_TRABAJO_TIMEOUT_SEGUNDOS``, 900 por omisión) vuelve a
+    ``pendiente`` para que otro worker lo reclame. Si ya alcanzó
+    ``max_intentos`` (``AUDITORIA_TRABAJO_MAX_INTENTOS``, 3 por omisión), pasa
+    a ``fallido`` con el motivo visible en vez de reintentarse sin fin.
+    """
+    dsn = _dsn(dsn)
+    momento = ahora or datetime.now(timezone.utc)
+    if momento.tzinfo is None:
+        momento = momento.replace(tzinfo=timezone.utc)
+    if timeout_segundos is None:
+        timeout = _entero_entorno("AUDITORIA_TRABAJO_TIMEOUT_SEGUNDOS", 900, 1, 86400)
+    else:
+        timeout = max(1, int(timeout_segundos))
+    if max_intentos is None:
+        maximo = _entero_entorno("AUDITORIA_TRABAJO_MAX_INTENTOS", 3, 1, 50)
+    else:
+        maximo = max(1, int(max_intentos))
+    corte = momento - timedelta(seconds=timeout)
+    recuperados = 0
+    fallidos = 0
+    with psycopg.connect(dsn, row_factory=dict_row) as con:
+        filas = con.execute(
+            """
+            SELECT id, tenant_id, tipo, intentos
+              FROM trabajos
+             WHERE estado = 'procesando'
+               AND iniciado_en IS NOT NULL
+               AND iniciado_en <= %s
+             ORDER BY iniciado_en
+               FOR UPDATE SKIP LOCKED
+            """,
+            (corte,),
+        ).fetchall()
+        for fila in filas:
+            if int(fila["intentos"] or 0) >= maximo:
+                con.execute(
+                    """
+                    UPDATE trabajos
+                       SET estado = 'fallido', progreso = 0, error = %s, terminado_en = %s
+                     WHERE id = %s
+                    """,
+                    (f"Trabajo abandonado: superó {maximo} intento(s) sin terminar.", momento, fila["id"]),
+                )
+                registrar_evento(
+                    con, fila["tenant_id"], None, "trabajo_abandonado",
+                    {"trabajo_id": str(fila["id"]), "tipo": fila["tipo"], "intentos": int(fila["intentos"] or 0)},
+                )
+                fallidos += 1
+            else:
+                con.execute(
+                    """
+                    UPDATE trabajos
+                       SET estado = 'pendiente', progreso = 0, iniciado_en = NULL,
+                           terminado_en = NULL, error = %s
+                     WHERE id = %s
+                    """,
+                    ("Recuperado tras interrupción del worker.", fila["id"]),
+                )
+                registrar_evento(
+                    con, fila["tenant_id"], None, "trabajo_recuperado",
+                    {"trabajo_id": str(fila["id"]), "tipo": fila["tipo"], "intentos": int(fila["intentos"] or 0)},
+                )
+                recuperados += 1
+    return {"recuperados": recuperados, "fallidos": fallidos}
+
+
 def procesar_trabajo(trabajo: dict, dsn: str | None = None) -> dict:
     """Procesa un trabajo ya reclamado. Nunca lanza: marca ``fallido`` y devuelve el detalle."""
     dsn = _dsn(dsn)
@@ -380,6 +463,22 @@ def bucle(intervalo: float = 2.0, dsn: str | None = None) -> None:
                         print(f"correo: {encolados} buzón(es) encolado(s) para revisión", flush=True)
                 except Exception as error:  # noqa: BLE001
                     print(f"Worker: no se pudieron encolar correos: {error}", file=sys.stderr, flush=True)
+                try:
+                    recuperacion = recuperar_trabajos_atascados(dsn=dsn)
+                    if recuperacion["recuperados"] or recuperacion["fallidos"]:
+                        print(
+                            f"worker: {recuperacion['recuperados']} trabajo(s) recuperado(s), "
+                            f"{recuperacion['fallidos']} fallido(s) por abandono",
+                            flush=True,
+                        )
+                except Exception as error:  # noqa: BLE001
+                    print(f"Worker: no se pudieron recuperar trabajos atorados: {error}", file=sys.stderr, flush=True)
+                try:
+                    programadas = sat.encolar_programadas(dsn=dsn)
+                    if programadas:
+                        print(f"sat: {programadas} descarga(s) mensual(es) programada(s)", flush=True)
+                except Exception as error:  # noqa: BLE001
+                    print(f"Worker: no se pudieron encolar descargas programadas: {error}", file=sys.stderr, flush=True)
                 try:
                     encolados_sat = encolar_sat(dsn=dsn)
                     if encolados_sat:

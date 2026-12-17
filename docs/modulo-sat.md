@@ -21,6 +21,8 @@ contra el SAT antes de usarlo en producción.
 | `GET /api/v1/sat/descargas/{id}` | cualquier sesión de la empresa | Detalle de una solicitud |
 | `POST /api/v1/sat/descargas/{id}/reintentar` | administrador, fiscalista | Reinicia una solicitud en `error`, `rechazada` o `vencida` y la encola de nuevo |
 | `POST /api/v1/sat/descargas/{id}/cancelar` | administrador, fiscalista | Marca `cancelada` una solicitud activa |
+| `GET /api/v1/sat/programacion` | cualquier sesión de la empresa | Devuelve la programación de la descarga automática mensual (guardada o por defecto) |
+| `PUT /api/v1/sat/programacion` | administrador, fiscalista | Guarda `activa`, `dia_mes` (1 a 28) y `hora` (`HH:MM`) de la descarga automática mensual |
 | `POST /api/v1/sat/estatus/{uuid_cfdi}` | administrador, fiscalista | Consulta el estatus del CFDI con el PAC, actualiza la factura local y guarda historial |
 | `GET /api/v1/sat/estatus/{uuid_cfdi}` | cualquier sesión de la empresa | Estatus local de la factura y últimas 20 consultas de estatus |
 
@@ -50,6 +52,9 @@ credenciales reales, cuando exista el adaptador, viven cifradas en la bóveda
 | `AUDITORIA_SAT_MAX_REINTENTOS` | entero 1 a 50, por omisión `5` | Fallas transitorias consecutivas permitidas antes de pasar a `error` |
 | `AUDITORIA_SAT_MAX_PAQUETE_MB` | entero 1 a 2048, por omisión `200` | Tamaño máximo descomprimido de un paquete ZIP |
 | `AUDITORIA_SAT_MAX_ARCHIVOS_PAQUETE` | entero 1 a 100000, por omisión `5000` | Máximo de archivos dentro de un paquete ZIP |
+| `AUDITORIA_SAT_ZONA` | zona horaria, por omisión `America/Mexico_City` | Zona para interpretar el día y la hora de la descarga automática mensual |
+| `AUDITORIA_TRABAJO_TIMEOUT_SEGUNDOS` | entero 1 a 86400, por omisión `900` | Segundos con los que se considera atorado un trabajo en `procesando` |
+| `AUDITORIA_TRABAJO_MAX_INTENTOS` | entero 1 a 50, por omisión `3` | Intentos máximos antes de marcar `fallido` un trabajo atorado |
 
 `GET /api/v1/sat/descargas` informa el modo en `pac_modo`: `simulado`,
 `no_configurado` o `no_soportado`. Sin un PAC listo, `POST /descargas` y
@@ -132,6 +137,7 @@ POST /descargas
   "anio": 2026,
   "mes": 11,
   "estado": "terminada",
+  "origen": "manual",
   "id_solicitud_pac": "SIM-R2611-0001",
   "codigo": "SAT-TERMINADA",
   "mensaje": "12 CFDI en 3 paquete(s).",
@@ -161,6 +167,79 @@ POST /descargas
   importación, `importaciones`, `importacion_archivos` y `facturas`.
 - `id_solicitud_pac` es el identificador del lado del PAC; en el simulado
   empieza con `SIM-…`. En una solicitud rechazada al pedirla puede ser `null`.
+- `origen` es `manual` cuando la pidió una persona por la API y `programada`
+  cuando la creó el barrido de la descarga automática mensual. El detalle de la
+  programación y de los trabajos atorados está en las dos secciones siguientes.
+
+## Descarga automática mensual
+
+Cada empresa puede programar que el worker pida automáticamente el mes anterior
+completo, tanto `emitidas` como `recibidas`, con día y hora local. La
+programación se guarda por empresa en `sat_programacion`; sin fila guardada
+rige la de defecto: inactiva, día 1 a las 08:00.
+
+`GET /api/v1/sat/programacion` (cualquier sesión):
+
+```json
+{
+  "programacion": {
+    "activa": true,
+    "dia_mes": 1,
+    "hora": "08:00",
+    "zona_horaria": "America/Mexico_City",
+    "origen": "guardado",
+    "actualizado_en": "2026-12-16T…",
+    "proxima_ejecucion": "2027-01-01T08:00:00-06:00"
+  },
+  "pac_modo": "simulado"
+}
+```
+
+`PUT /api/v1/sat/programacion` con `{"activa": true, "dia_mes": 1, "hora": "08:00"}`
+(administrador o fiscalista). `dia_mes` va de 1 a 28 para que exista en todos
+los meses; `hora` es `HH:MM` de 24 horas. Si está inactiva,
+`proxima_ejecucion` es `null`. Con la programación activa, al llegar el día y
+la hora (hora local de `zona_horaria`), el barrido del worker crea las
+solicitudes del mes calendario anterior. `GET` y `PUT` devuelven además
+`pac_modo` para saber si el PAC está listo.
+
+- **Cuándo toca:** el barrido compara la fecha y hora local actuales con la
+  fecha programada de ese mes; si ya pasó, el periodo objetivo es el mes
+  calendario anterior. Si el worker estaba apagado el día programado, al
+  volver retoma la descarga pendiente de ese mes.
+- **Sin duplicados:** no crea solicitud si ya existe cualquier solicitud de esa
+  empresa, tipo y periodo (manual o programada), y un índice único parcial
+  impide dos programadas del mismo periodo aunque haya dos workers. Volver a
+  programar el mismo mes no repite la descarga.
+- **PAC no configurado:** si no hay PAC listo (`AUDITORIA_PAC_MODO` vacío o no
+  soportado), el barrido no crea solicitudes programadas; se crearán cuando el
+  PAC esté configurado y el barrido vuelva a pasar.
+- **Reintentos:** cada solicitud programada sigue la misma máquina de estados
+  y reintentos que una manual. Si una programada queda en `error`, `rechazada`
+  o `vencida`, no se vuelve a crear otra del mismo periodo; se reintenta o
+  corrige desde la API con `POST /descargas/{id}/reintentar`.
+- **Pausa:** `PUT` con `activa: false` detiene las creaciones futuras; las
+  solicitudes ya creadas siguen su curso.
+
+## Recuperación de trabajos atorados
+
+Si el worker muere con un trabajo en `procesando`, el barrido periódico lo
+recupera:
+
+- Un trabajo que lleva más de `AUDITORIA_TRABAJO_TIMEOUT_SEGUNDOS` (900 por
+  omisión) en `procesando` vuelve a `pendiente` con `iniciado_en: null`,
+  `progreso: 0` y la nota `Recuperado tras interrupción del worker.` en su
+  `error`; otro worker lo reclama y lo termina. Aplica a trabajos de
+  importación, correo y `sat_descarga`.
+- Si el trabajo ya alcanzó `AUDITORIA_TRABAJO_MAX_INTENTOS` (3 por omisión),
+  pasa a `fallido` con el error `Trabajo abandonado: superó N intento(s) sin
+  terminar.` y queda visible para reintento manual. Un trabajo recién iniciado
+  no se toca.
+- Si el trabajo abandonado era `sat_descarga`, la solicitud sigue activa y el
+  siguiente barrido encola un paso nuevo, salvo que ya esté en estado terminal.
+- Cada recuperación y cada abandono deja un evento en la bitácora:
+  `trabajo_recuperado` o `trabajo_abandonado`, con `trabajo_id`, `tipo` e
+  `intentos`.
 
 ## Ingesta de los paquetes
 
@@ -296,11 +375,14 @@ curl -X POST http://127.0.0.1:8080/api/v1/sat/descargas/$SOLICITUD_ID/cancelar \
 
 | Evento | Cuándo |
 |---|---|
-| `sat_descarga_solicitada` | La API crea la solicitud y encola su primer paso |
+| `sat_descarga_solicitada` | La API crea la solicitud manual y encola su primer paso |
+| `sat_descarga_programada` | El barrido crea una solicitud automática del mes anterior (incluye día, hora y trabajo) |
+| `sat_programacion_guardada` | La API guarda la programación mensual de la empresa (activa, día y hora) |
 | `sat_descarga_actualizada` | El worker registra hitos: `solicitud_creada`, paso a `en_proceso`, `terminada` (con resumen o `sin_cfdi`), `rechazada`, `vencida`, `reintento` (con número y próxima revisión) y `error` |
 | `sat_descarga_reintentada` | La API reinicia una solicitud desde `error`, `rechazada` o `vencida` |
 | `sat_descarga_cancelada` | La API cancela una solicitud activa |
 | `sat_estatus_consultado` | La API guarda el resultado de una consulta de estatus |
+| `trabajo_recuperado` / `trabajo_abandonado` | El barrido devuelve a la cola un trabajo atorado o lo marca fallido tras agotar intentos |
 | `archivo_canal` / `archivo_canal_duplicado` | El contrato único registra cada XML entregado por el PAC |
 
 Las consultas repetidas que solo responden `en_proceso` sin cambiar de estado
@@ -312,8 +394,15 @@ bitácora se verifica con `GET /api/v1/bitacora/verificar`.
 
 Migración `db/migraciones/017_sat_pac.sql`:
 
-- `sat_solicitudes`: solicitud por empresa, tipo, año, mes, estado, id del PAC,
-  código/mensaje, `intentos`, `reintentos_error`, `ultimo_error`,
+- Migración `db/migraciones/017_sat_pac.sql`: tablas `sat_solicitudes` y
+  `sat_estatus_cfdi`.
+- Migración `db/migraciones/018_sat_programacion.sql`: columna `origen`
+  (`manual` o `programada`) en `sat_solicitudes` con índice único parcial para
+  una sola programada por empresa, tipo y periodo, y tabla `sat_programacion`
+  por empresa con RLS.
+
+- `sat_solicitudes`: solicitud por empresa, tipo, año, mes, estado, `origen`,
+  id del PAC, código/mensaje, `intentos`, `reintentos_error`, `ultimo_error`,
   `paquetes_procesados` (jsonb), `resumen` (jsonb), `proxima_revision_en`,
   `creado_por`, fechas. Índice único parcial para una sola solicitud activa
   por empresa, tipo y periodo; índice único por `(tenant_id, id_solicitud_pac)`;
@@ -321,6 +410,8 @@ Migración `db/migraciones/017_sat_pac.sql`:
 - `sat_estatus_cfdi`: historial de consultas de estatus por factura, con RFCs,
   total, estado, `estado_anterior`, código, mensaje, autor y fecha; RLS forzado
   por empresa.
+- `sat_programacion`: una fila por empresa con `activa`, `dia_mes` (1 a 28),
+  `hora` (HH:MM), quién la actualizó y cuándo; RLS forzado por empresa.
 
 ## Limitaciones de esta rebanada
 
@@ -328,9 +419,11 @@ Migración `db/migraciones/017_sat_pac.sql`:
   PAC, no se firman solicitudes con e.firma ni se usa CIEC o llaves del PAC
   aunque estén en la bóveda. El PAC simulado sirve XML locales y un estatus de
   archivo JSON; no sustituye una prueba contra el SAT ni valida sellos.
-- **Sin pantalla de escritorio ni descarga automática mensual.** Las descargas
-  se piden por API; no hay cron que solicite cada mes ni pantalla SAT en la app
-  Electron. El worker sí reencola las solicitudes activas cuando vencen.
+- **Sin pantalla de escritorio SAT.** Esta rebanada entrega API, worker,
+  programación automática y recuperación de trabajos; la pantalla de escritorio
+  del módulo SAT se agrega en la siguiente rebanada. La descarga automática
+  usa el horario local de `AUDITORIA_SAT_ZONA` y no avisa por correo cuando
+  termina o falla.
 - **Solo por mes calendario y sentido.** No hay descargas por día o rango, de
   retenciones, de folios ni de «relacionados» por separado. Lo que el PAC
   entregue como `recibidas` se ingiere completo; los REP se guardan en sus
@@ -342,9 +435,11 @@ Migración `db/migraciones/017_sat_pac.sql`:
   identificador al PAC y vuelve a recorrer los paquetes; la deduplicación evita
   duplicar facturas, pero los XML ya descargados se vuelven a entregar al
   contrato y cuentan como `duplicados`.
-- **Trabajos atorados.** Si el worker muere con un trabajo en `procesando`, no
-  hay recuperación automática de trabajos huérfanos en esta rebanada: la
-  solicitud no se reencola sola mientras exista ese trabajo activo.
+- **Recuperación acotada al proceso.** El barrido recupera trabajos atorados
+  por caída del worker, pero no repara un PAC o una base caídos: esos casos
+  siguen la espera exponencial de la solicitud y, si se agotan los reintentos,
+  requieren `POST /reintentar`. Las descargas programadas no se crean mientras
+  no haya un PAC configurado.
 - **Estatus solo de facturas locales.** La consulta de estatus exige que el
   UUID ya exista en las facturas de la empresa; no consulta UUID ajenos no
   descargados. `no_encontrada` no se excluye de los filtros de IVA o
@@ -364,13 +459,19 @@ Migración `db/migraciones/017_sat_pac.sql`:
 - **Unidad:** validación de solicitudes, espera exponencial, lectura segura de
   ZIP (solo XML, metadatos ignorados, límites de archivos y tamaño), fábrica
   del PAC, PAC simulado con paquetes múltiples, periodo vacío, rechazo,
-  vencida, fallas transitorias agotables y consulta de estatus.
+  vencida, fallas transitorias agotables, consulta de estatus, validación de
+  la programación mensual y cálculo de la próxima ejecución en hora de México.
 - **Integración:** descarga completa de recibidas de GHA con 12 XML en 3
   paquetes (10 facturas, 2 REP con `doctos_pago`), descarga de emitidas de NDI
   con XML mal formado y sin timbre rechazados con motivo visible, segunda
   descarga del mismo periodo con 9 duplicados y sin nuevas facturas, periodo
   vacío, reintentos con espera exponencial y trabajos fallidos visibles,
   agotamiento de reintentos y reintento manual, rechazo del PAC, cancelación,
-  consulta de estatus con historial y cambio de `estatus_sat`, permisos por
-  rol, aislamiento entre empresas, modo de PAC no configurado y verificación de
-  la cadena firmada de la bitácora.
+  consulta de estatus con historial y cambio de `estatus_sat`; recuperación de
+  trabajos atorados (importación reciente, importación que agota intentos,
+  trabajo recién iniciado que no se toca y `sat_descarga` atorado que termina);
+  programación mensual con permisos, validaciones, hora local, creación de
+  emitidas y recibidas del mes anterior sin repetir periodo, descarga e
+  ingesta del XML nuevo, pausa; permisos por rol, aislamiento entre empresas,
+  modo de PAC no configurado y verificación de la cadena firmada de la
+  bitácora.

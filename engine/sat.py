@@ -26,10 +26,12 @@ import io
 import json
 import os
 import pathlib
+import re
 import zipfile
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator
+from zoneinfo import ZoneInfo
 
 import psycopg
 from psycopg.rows import dict_row
@@ -39,6 +41,8 @@ import pac
 from bitacora import registrar_evento
 
 DSN_POR_OMISION = "postgresql://auditoria:auditoria@127.0.0.1:5433/auditoria"
+ZONA_SAT_POR_OMISION = "America/Mexico_City"
+PROGRAMACION_POR_OMISION = {"activa": False, "dia_mes": 1, "hora": "08:00"}
 
 TIPOS_DESCARGA = ("emitidas", "recibidas")
 ESTADOS_SOLICITUD = ("pendiente", "en_proceso", "terminada", "rechazada", "vencida", "error", "cancelada")
@@ -112,6 +116,147 @@ def validar_solicitud(tipo: Any, anio: Any, mes: Any) -> tuple[str, int, int]:
     if not 1 <= mes_n <= 12:
         raise ValueError("El mes debe estar entre 1 y 12.")
     return tipo_n, anio_n, mes_n
+
+
+def _zona_horaria() -> tuple[Any, str]:
+    nombre = os.environ.get("AUDITORIA_SAT_ZONA", ZONA_SAT_POR_OMISION).strip() or ZONA_SAT_POR_OMISION
+    try:
+        return ZoneInfo(nombre), nombre
+    except Exception:  # noqa: BLE001
+        return timezone.utc, "UTC"
+
+
+def validar_programacion(activa: Any, dia_mes: Any, hora: Any) -> tuple[bool, int, str]:
+    """Valida la programación mensual; ValueError con motivo en español."""
+    if not isinstance(activa, bool):
+        raise ValueError("activa debe ser verdadero o falso.")
+    if isinstance(dia_mes, bool):
+        raise ValueError("El día del mes debe estar entre 1 y 28.")
+    try:
+        dia = int(dia_mes)
+    except (TypeError, ValueError) as error:
+        raise ValueError("El día del mes debe estar entre 1 y 28.") from error
+    if not 1 <= dia <= 28:
+        raise ValueError("El día del mes debe estar entre 1 y 28.")
+    texto = str(hora or "").strip()
+    if not re.fullmatch(r"([01][0-9]|2[0-3]):[0-5][0-9]", texto):
+        raise ValueError("La hora debe tener formato HH:MM de 24 horas.")
+    return activa, dia, texto
+
+
+def proxima_ejecucion(dia_mes: int, hora: str, ahora: datetime | None = None) -> datetime:
+    """Próxima fecha local en que toca la descarga mensual programada."""
+    tz, _ = _zona_horaria()
+    momento = ahora or datetime.now(timezone.utc)
+    if momento.tzinfo is None:
+        momento = momento.replace(tzinfo=timezone.utc)
+    local = momento.astimezone(tz)
+    hora_h, hora_m = [int(parte) for parte in str(hora).split(":")]
+    candidato = datetime(local.year, local.month, int(dia_mes), hora_h, hora_m, tzinfo=tz)
+    if candidato <= local:
+        if local.month == 12:
+            candidato = datetime(local.year + 1, 1, int(dia_mes), hora_h, hora_m, tzinfo=tz)
+        else:
+            candidato = datetime(local.year, local.month + 1, int(dia_mes), hora_h, hora_m, tzinfo=tz)
+    return candidato
+
+
+def programacion_publica(fila: dict | None, ahora: datetime | None = None) -> dict:
+    """Vista pública de la programación mensual, guardada o por omisión."""
+    _, zona_nombre = _zona_horaria()
+    if fila:
+        datos = {
+            "activa": bool(fila["activa"]),
+            "dia_mes": int(fila["dia_mes"]),
+            "hora": fila["hora"],
+        }
+    else:
+        datos = dict(PROGRAMACION_POR_OMISION)
+    proxima = None
+    if datos["activa"]:
+        proxima = proxima_ejecucion(datos["dia_mes"], datos["hora"], ahora).isoformat()
+    return {
+        **datos,
+        "zona_horaria": zona_nombre,
+        "origen": "guardado" if fila else "defecto",
+        "actualizado_en": _iso(fila.get("actualizado_en")) if fila else None,
+        "proxima_ejecucion": proxima,
+    }
+
+
+def _periodo_anterior(local: datetime) -> tuple[int, int]:
+    if local.month == 1:
+        return local.year - 1, 12
+    return local.year, local.month - 1
+
+
+def encolar_programadas(dsn: str | None = None, ahora: datetime | None = None) -> int:
+    """Encola las descargas mensuales programadas que ya tocaron.
+
+    Descarga el mes anterior completo (emitidas y recibidas) para cada empresa
+    con programación activa y PAC configurado. No repite el periodo si ya hay
+    cualquier solicitud de ese tipo y mes, y la indexación única de solicitudes
+    programadas protege ante dos workers concurrentes. Devuelve cuántas
+    solicitudes nuevas creó.
+    """
+    try:
+        pac.proveedor_pac()
+    except pac.ErrorPacPermanente:
+        return 0
+    momento = ahora or datetime.now(timezone.utc)
+    if momento.tzinfo is None:
+        momento = momento.replace(tzinfo=timezone.utc)
+    tz, _ = _zona_horaria()
+    local = momento.astimezone(tz)
+    anio_obj, mes_obj = _periodo_anterior(local)
+    creadas = 0
+    with psycopg.connect(_dsn(dsn), row_factory=dict_row) as con:
+        filas = con.execute(
+            "SELECT tenant_id, dia_mes, hora FROM sat_programacion WHERE activa ORDER BY tenant_id"
+        ).fetchall()
+        for fila in filas:
+            hora_h, hora_m = [int(parte) for parte in str(fila["hora"]).split(":")]
+            toca = datetime(local.year, local.month, int(fila["dia_mes"]), hora_h, hora_m, tzinfo=tz)
+            if local < toca:
+                continue
+            for tipo in TIPOS_DESCARGA:
+                existe = con.execute(
+                    """
+                    SELECT 1 FROM sat_solicitudes
+                     WHERE tenant_id = %s AND tipo = %s AND anio = %s AND mes = %s
+                     LIMIT 1
+                    """,
+                    (str(fila["tenant_id"]), tipo, anio_obj, mes_obj),
+                ).fetchone()
+                if existe:
+                    continue
+                nueva = con.execute(
+                    """
+                    INSERT INTO sat_solicitudes
+                        (tenant_id, tipo, anio, mes, estado, origen, proxima_revision_en, creado_por)
+                    VALUES (%s, %s, %s, %s, 'pendiente', 'programada', %s, NULL)
+                    ON CONFLICT DO NOTHING
+                    RETURNING *
+                    """,
+                    (str(fila["tenant_id"]), tipo, anio_obj, mes_obj, momento),
+                ).fetchone()
+                if not nueva:
+                    continue
+                trabajo_id = encolar_solicitud(con, fila["tenant_id"], nueva["id"], None)
+                registrar_evento(
+                    con, fila["tenant_id"], None, "sat_descarga_programada",
+                    {
+                        "solicitud_id": str(nueva["id"]),
+                        "tipo": tipo,
+                        "anio": anio_obj,
+                        "mes": mes_obj,
+                        "dia_mes": int(fila["dia_mes"]),
+                        "hora": fila["hora"],
+                        "trabajo_id": trabajo_id,
+                    },
+                )
+                creadas += 1
+    return creadas
 
 
 def leer_paquete_zip(datos: bytes) -> tuple[list[tuple[str, bytes]], list[str]]:
@@ -211,6 +356,7 @@ def solicitud_publica(fila: dict) -> dict:
         "anio": fila["anio"],
         "mes": fila["mes"],
         "estado": fila["estado"],
+        "origen": fila.get("origen") or "manual",
         "id_solicitud_pac": fila.get("id_solicitud_pac"),
         "codigo": fila.get("codigo"),
         "mensaje": fila.get("mensaje"),

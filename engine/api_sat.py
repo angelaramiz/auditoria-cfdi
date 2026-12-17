@@ -25,6 +25,12 @@ class SolicitudDescargaEntrada(BaseModel):
     mes: int
 
 
+class ProgramacionEntrada(BaseModel):
+    activa: bool
+    dia_mes: int
+    hora: str
+
+
 def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
     router = APIRouter(prefix="/api/v1/sat")
 
@@ -217,6 +223,45 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                 {"solicitud_id": sid, "estado_anterior": estado_anterior},
             )
         return {"solicitud": sat.solicitud_publica(fila)}
+
+    @router.get("/programacion")
+    def obtener_programacion(sesion: dict = Depends(sesion_actual)) -> dict:
+        """Devuelve la programación mensual de la empresa (guardada o por defecto)."""
+        with conexion(sesion["tenant_id"]) as con:
+            fila = con.execute(
+                "SELECT * FROM sat_programacion WHERE tenant_id = %s", (str(sesion["tenant_id"]),)
+            ).fetchone()
+        return {"programacion": sat.programacion_publica(fila), "pac_modo": pac.modo_pac()}
+
+    @router.put("/programacion")
+    def guardar_programacion(entrada: ProgramacionEntrada, sesion: dict = Depends(sesion_actual)) -> dict:
+        """Activa o cambia la descarga automática mensual del mes anterior."""
+        _exigir_escritura(sesion, "Solo administrador o fiscalista pueden cambiar la descarga automática mensual.")
+        try:
+            activa, dia, hora = sat.validar_programacion(entrada.activa, entrada.dia_mes, entrada.hora)
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        with conexion(sesion["tenant_id"]) as con:
+            fila = con.execute(
+                """
+                INSERT INTO sat_programacion
+                    (tenant_id, activa, dia_mes, hora, actualizado_por, actualizado_en)
+                VALUES (%s, %s, %s, %s, %s, now())
+                ON CONFLICT (tenant_id) DO UPDATE
+                   SET activa = EXCLUDED.activa,
+                       dia_mes = EXCLUDED.dia_mes,
+                       hora = EXCLUDED.hora,
+                       actualizado_por = EXCLUDED.actualizado_por,
+                       actualizado_en = now()
+                RETURNING *
+                """,
+                (str(sesion["tenant_id"]), activa, dia, hora, str(sesion["usuario_id"])),
+            ).fetchone()
+            bitacora(
+                con, sesion["tenant_id"], sesion["usuario_id"], "sat_programacion_guardada",
+                {"activa": activa, "dia_mes": dia, "hora": hora},
+            )
+        return {"programacion": sat.programacion_publica(fila), "pac_modo": pac.modo_pac()}
 
     @router.post("/estatus/{uuid_cfdi}")
     def consultar_estatus(uuid_cfdi: str, sesion: dict = Depends(sesion_actual)) -> dict:

@@ -29,10 +29,12 @@ rebanada en código: solicitudes de descarga de emitidas y recibidas por mes
 persistidas por empresa y encoladas con reintentos y espera exponencial,
 descarga de paquetes ZIP e ingesta por el contrato único (facturas, REP y XML
 rechazados con motivo), cancelación, reintento manual y consulta de estatus
-con historial y actualización de la factura. Usa un PAC simulado; falta el
-adaptador real del SAT con e.firma o CIEC y la prueba con credenciales reales.
-Faltan el cierre de M6, el piloto con cliente real (M9) y las pruebas en
-Render y VPS.
+con historial y actualización de la factura. Además programa por empresa la
+descarga automática mensual del mes anterior (día y hora local, sin repetir
+periodo) y el barrido del worker recupera trabajos atorados en `procesando`.
+Usa un PAC simulado; falta el adaptador real del SAT con e.firma o CIEC, la
+prueba con credenciales reales y la pantalla SAT de escritorio. Faltan el
+cierre de M6, el piloto con cliente real (M9) y las pruebas en Render y VPS.
 **Supuesto:** un desarrollador con agentes de IA, sin bloqueos externos. Las
 fechas son estimadas y se recalculan al cerrar cada hito. Un mes de calendario
 equivale a unas cuatro semanas de trabajo efectivo.
