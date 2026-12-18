@@ -1,7 +1,8 @@
 """Endpoints de la fuente de verdad: expediente por factura, resumen y descartes.
 
 El expediente contrasta la copia local contra las fuentes de mayor autoridad
-(XML original, recálculo, SAT, REP, banco y orden de compra). Un hecho
+(estatus del SAT, verificación criptográfica de sellos, XML original,
+recálculo, REP, banco, orden de compra, libro de IVA y contabilidad). Un hecho
 ``contradicho`` solo puede pasar a ``descartado`` (falso positivo) con un
 motivo escrito por administrador o fiscalista; el descarte se ata a la huella
 exacta de la contradicción y vence si la evidencia cambia.
@@ -14,6 +15,7 @@ import uuid as _uuid
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
+import sellos
 import verdad
 
 
@@ -61,6 +63,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             "veredictos_hecho": list(verdad.VEREDICTOS_HECHO),
             "veredictos_expediente": list(verdad.VEREDICTOS_EXPEDIENTE),
             "dias_vigencia_estatus": verdad.dias_vigencia_estatus(),
+            "certificados_sat": sellos.estado_certificados(),
         }
 
     @router.get("/facturas/{uuid_cfdi}")

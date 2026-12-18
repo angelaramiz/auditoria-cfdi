@@ -1,0 +1,225 @@
+{
+  "descripcion": "Hojas XSLT oficiales del SAT para generar la cadena original del CFDI 4.0 y del TimbreFiscalDigital 1.1. Se descargaron el 2026-12-18 y solo se reescribieron los href de xsl:include a archivos locales.",
+  "principal_cfdi": {
+    "archivo": "cadenaoriginal_4_0.xslt",
+    "url": "http://sat.gob.mx/sitio_internet/cfd/4/cadenaoriginal_4_0/cadenaoriginal_4_0.xslt",
+    "sha256": "b0559b380e73b850ca8a3da53b077a6051a09d87068d8d98e82dfd4acfba7565"
+  },
+  "principal_tfd": {
+    "archivo": "cadenaoriginal_TFD_1_1.xslt",
+    "url": "http://sat.gob.mx/sitio_internet/cfd/TimbreFiscalDigital/cadenaoriginal_TFD_1_1.xslt",
+    "sha256": "d7807e936d5a768cec5dca7a35a8b6dd515287083ca9dd7424c1b722c4b0d5a6"
+  },
+  "incluidas": [
+    {
+      "archivo": "a6da464809_cadenaoriginal_4_0.xslt",
+      "url": "http://sat.gob.mx/sitio_internet/cfd/4/cadenaoriginal_4_0/cadenaoriginal_4_0.xslt",
+      "sha256": "b0559b380e73b850ca8a3da53b077a6051a09d87068d8d98e82dfd4acfba7565",
+      "bytes": 21324
+    },
+    {
+      "archivo": "23a6dd7290_cadenaoriginal_TFD_1_1.xslt",
+      "url": "http://sat.gob.mx/sitio_internet/cfd/TimbreFiscalDigital/cadenaoriginal_TFD_1_1.xslt",
+      "sha256": "d7807e936d5a768cec5dca7a35a8b6dd515287083ca9dd7424c1b722c4b0d5a6",
+      "bytes": 2340
+    },
+    {
+      "archivo": "094ff1db0f_utilerias.xslt",
+      "url": "http://www.sat.gob.mx/sitio_internet/cfd/2/cadenaoriginal_2_0/utilerias.xslt",
+      "sha256": "1f7e9c9c04b2239cdf0928e6471d4f48165535c4d4d3ea445ec310b65cdf6c2c",
+      "bytes": 920
+    },
+    {
+      "archivo": "5f24a92689_CartaPorte20.xslt",
+      "url": "http://www.sat.gob.mx/sitio_internet/cfd/CartaPorte/CartaPorte20.xslt",
+      "sha256": "0f8fa95e65eaf1fbfaba34ee7c0b78396dd04c920b1b54facddd178fad55add5",
+      "bytes": 27549
+    },
+    {
+      "archivo": "1804038867_CartaPorte30.xslt",
+      "url": "http://www.sat.gob.mx/sitio_internet/cfd/CartaPorte/CartaPorte30.xslt",
+      "sha256": "3da384b7797ab037c0fc37d79716e0f4eb7704c6a585353aa2d73c6f76892e35",
+      "bytes": 33207
+    },
+    {
+      "archivo": "3bf0aaeeda_CartaPorte31.xslt",
+      "url": "http://www.sat.gob.mx/sitio_internet/cfd/CartaPorte/CartaPorte31.xslt",
+      "sha256": "6ef3db6a004a7b27014bf8f03b9762f337479f0694525b193eaa9e3ff058fa0f",
+      "bytes": 34063
+    },
+    {
+      "archivo": "4772cc0700_ComercioExterior11.xslt",
+      "url": "http://www.sat.gob.mx/sitio_internet/cfd/ComercioExterior11/ComercioExterior11.xslt",
+      "sha256": "c96afd3f14e8c1802a653ffe71d7147f2f74eb4f5daf9e0b21afca0b2c80c7f7",
+      "bytes": 7293
+    },
+    {
+      "archivo": "de8d38593e_ComercioExterior20.xslt",
+      "url": "http://www.sat.gob.mx/sitio_internet/cfd/ComercioExterior20/ComercioExterior20.xslt",
+      "sha256": "b7540d6878c8d1e14b3d7f8a8bf3889dc03b0dfb6dfbfc6d6b30e27a094b8446",
+      "bytes": 7039
+    },
+    {
+      "archivo": "998f6ac9e6_ecc12.xslt",
+      "url": "http://www.sat.gob.mx/sitio_internet/cfd/EstadoDeCuentaCombustible/ecc12.xslt",
+      "sha256": "ad76f5a5c726df61fe82c1db5e3a189b1026fa0cd87518ea225498e24f4014fb",
+      "bytes": 4122
+    },
+    {
+      "archivo": "295c0d2344_GastosHidrocarburos10.xslt",
+      "url": "http://www.sat.gob.mx/sitio_internet/cfd/GastosHidrocarburos10/GastosHidrocarburos10.xslt",
+      "sha256": "dc295079d9884a2afec09d63819eb874b4bede35ca8d4fe713625d0973e78a6b",
+      "bytes": 5930
+    },
+    {
+      "archivo": "033722b51d_hidrocarburospetroliferos.xslt",
+      "url": "http://www.sat.gob.mx/sitio_internet/cfd/HidrocarburosPetro/hidrocarburospetroliferos.xslt",
+      "sha256": "b212b9df8119de4278a24d5258b27ac295746b7476cc6aef969a3ad1d6c55a4b",
+      "bytes": 1208
+    },
+    {
+      "archivo": "21a3af9225_IngresosHidrocarburos.xslt",
+      "url": "http://www.sat.gob.mx/sitio_internet/cfd/IngresosHidrocarburos10/IngresosHidrocarburos.xslt",
+      "sha256": "8dc9fb24cb47162da3d6fb831a1aa57a12571986eb123adfad2471370d56c10f",
+      "bytes": 1647
+    },
+    {
+      "archivo": "ceb18cd124_Pagos20.xslt",
+      "url": "http://www.sat.gob.mx/sitio_internet/cfd/Pagos/Pagos20.xslt",
+      "sha256": "9277a0a5049fbd56e3123e6489ffb16f6ccfbca30943aa7dbd0f969f3b70bd0f",
+      "bytes": 9827
+    },
+    {
+      "archivo": "568e3d1b0f_TuristaPasajeroExtranjero.xslt",
+      "url": "http://www.sat.gob.mx/sitio_internet/cfd/TuristaPasajeroExtranjero/TuristaPasajeroExtranjero.xslt",
+      "sha256": "5a65dd5bd8d340fdc547b92ff2797199a97674bf2c78feacb69186c91338a68b",
+      "bytes": 1931
+    },
+    {
+      "archivo": "bf849e0378_aerolineas.xslt",
+      "url": "http://www.sat.gob.mx/sitio_internet/cfd/aerolineas/aerolineas.xslt",
+      "sha256": "b197afab9535802b04d5e614a2320c10b8b67180e97f120b51d7bb60e61e028d",
+      "bytes": 1912
+    },
+    {
+      "archivo": "967ecb4c06_obrasarteantiguedades.xslt",
+      "url": "http://www.sat.gob.mx/sitio_internet/cfd/arteantiguedades/obrasarteantiguedades.xslt",
+      "sha256": "0823ab4e0ad86ffc6b674680981f4471a60c8ab72431b8dedacd08b1e61ba8e8",
+      "bytes": 1603
+    },
+    {
+      "archivo": "5c560f1b32_certificadodedestruccion.xslt",
+      "url": "http://www.sat.gob.mx/sitio_internet/cfd/certificadodestruccion/certificadodedestruccion.xslt",
+      "sha256": "e4b09099c1453b47bb286a69b05e60d5a5bccaaac466a4a2aebf788601f69349",
+      "bytes": 2882
+    },
+    {
+      "archivo": "6963bb5a48_cfdiregistrofiscal.xslt",
+      "url": "http://www.sat.gob.mx/sitio_internet/cfd/cfdiregistrofiscal/cfdiregistrofiscal.xslt",
+      "sha256": "6f47783bfeafa3920cbb452a3adee0239efd2250c13b9d91d242930416d1dee2",
+      "bytes": 823
+    },
+    {
+      "archivo": "25d0c64631_consumodeCombustibles11.xslt",
+      "url": "http://www.sat.gob.mx/sitio_internet/cfd/consumodecombustibles/consumodeCombustibles11.xslt",
+      "sha256": "f43a77f25aba6ea7ce48769a5c700d2edce78e75914fbe866eafdb816ac2a9c1",
+      "bytes": 4192
+    },
+    {
+      "archivo": "09b2c8f06d_detallista.xslt",
+      "url": "http://www.sat.gob.mx/sitio_internet/cfd/detallista/detallista.xslt",
+      "sha256": "e09906ef78afc077aa3318ca87bf2469e8570f97299d2f0237a2bc81da1e5e12",
+      "bytes": 2176
+    },
+    {
+      "archivo": "c0be666562_divisas.xslt",
+      "url": "http://www.sat.gob.mx/sitio_internet/cfd/divisas/divisas.xslt",
+      "sha256": "64e24ea80b61f6a48ab242875e66877a49449286140187a668aa88241464640e",
+      "bytes": 707
+    },
+    {
+      "archivo": "4af4fc9b02_donat11.xslt",
+      "url": "http://www.sat.gob.mx/sitio_internet/cfd/donat/donat11.xslt",
+      "sha256": "608a65b07c5841857562026c244c81f9cf3ddd32ff1d28bebab347bb4230fee3",
+      "bytes": 994
+    },
+    {
+      "archivo": "b62468de82_iedu.xslt",
+      "url": "http://www.sat.gob.mx/sitio_internet/cfd/iedu/iedu.xslt",
+      "sha256": "ef5e7e6cc0666cfc67d0c41ad865c2a044947289013ca2add0f89dea7fde667f",
+      "bytes": 1244
+    },
+    {
+      "archivo": "a5380fba7a_implocal.xslt",
+      "url": "http://www.sat.gob.mx/sitio_internet/cfd/implocal/implocal.xslt",
+      "sha256": "f99e91c983b7a43b72dc41129afca7342a30e6e45de71b34f7d4e5b6154439d4",
+      "bytes": 1827
+    },
+    {
+      "archivo": "1062ea5368_ine11.xslt",
+      "url": "http://www.sat.gob.mx/sitio_internet/cfd/ine/ine11.xslt",
+      "sha256": "4098bf77bfee89e870604b7bc96ba4bdb19df78341f5e0cbffdd094eb916bcad",
+      "bytes": 1966
+    },
+    {
+      "archivo": "e313df026a_leyendasFisc.xslt",
+      "url": "http://www.sat.gob.mx/sitio_internet/cfd/leyendasFiscales/leyendasFisc.xslt",
+      "sha256": "1588e059a3fdfc29bcca4de27f99dcf52abbaa7d815f428f2353a3105f52328c",
+      "bytes": 1410
+    },
+    {
+      "archivo": "c28827d0a4_nomina12.xslt",
+      "url": "http://www.sat.gob.mx/sitio_internet/cfd/nomina/nomina12.xslt",
+      "sha256": "4130bdb7f62d0987caa5af754ca0704c9e2693e3b454adfff02ba6146d673a08",
+      "bytes": 17105
+    },
+    {
+      "archivo": "a1ab04eb11_notariospublicos.xslt",
+      "url": "http://www.sat.gob.mx/sitio_internet/cfd/notariospublicos/notariospublicos.xslt",
+      "sha256": "7d2609b4b2977ace634d022e83f49bb20534bf137d7bdba014a40ee4b85e1d21",
+      "bytes": 11323
+    },
+    {
+      "archivo": "9fabe23973_pagoenespecie.xslt",
+      "url": "http://www.sat.gob.mx/sitio_internet/cfd/pagoenespecie/pagoenespecie.xslt",
+      "sha256": "685854e25f091ebcb95a4865a7df80630949b2f400e47676ff8dfa2f3019a404",
+      "bytes": 1484
+    },
+    {
+      "archivo": "bcacf3f0e4_pfic.xslt",
+      "url": "http://www.sat.gob.mx/sitio_internet/cfd/pfic/pfic.xslt",
+      "sha256": "5f18f835cf6007e92b156ad4cc65ab9167becdcfb1742f6cd655fd2f173e8b1b",
+      "bytes": 1010
+    },
+    {
+      "archivo": "711e0f929b_renovacionysustitucionvehiculos.xslt",
+      "url": "http://www.sat.gob.mx/sitio_internet/cfd/renovacionysustitucionvehiculos/renovacionysustitucionvehiculos.xslt",
+      "sha256": "1cda351ecbe8c4ddb4c6bb6508e7ea9c36b11627317870f04939765274979aba",
+      "bytes": 6777
+    },
+    {
+      "archivo": "b86a21e9a3_servicioparcialconstruccion.xslt",
+      "url": "http://www.sat.gob.mx/sitio_internet/cfd/servicioparcialconstruccion/servicioparcialconstruccion.xslt",
+      "sha256": "692f0470dd0fd57e4c6ea87012296b78d67c31b00c3120eaba446d29219b29e4",
+      "bytes": 2145
+    },
+    {
+      "archivo": "00d5ba206d_valesdedespensa.xslt",
+      "url": "http://www.sat.gob.mx/sitio_internet/cfd/valesdedespensa/valesdedespensa.xslt",
+      "sha256": "dff69b6c188c1332b6908936767050121571952a09b99f881c39e41773392b92",
+      "bytes": 2806
+    },
+    {
+      "archivo": "a186f2af71_vehiculousado.xslt",
+      "url": "http://www.sat.gob.mx/sitio_internet/cfd/vehiculousado/vehiculousado.xslt",
+      "sha256": "683b2a66cfd07d67f3c19c48499692e648079d663475f2f04f14d37131a29235",
+      "bytes": 3029
+    },
+    {
+      "archivo": "4361ff295c_ventavehiculos11.xslt",
+      "url": "http://www.sat.gob.mx/sitio_internet/cfd/ventavehiculos/ventavehiculos11.xslt",
+      "sha256": "77a103915ea66d6ade5a23e5db7e3c66467abf744acef5f9ac8cafdc16362c7d",
+      "bytes": 1864
+    }
+  ]
+}

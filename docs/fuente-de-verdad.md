@@ -7,12 +7,13 @@ real o un falso positivo**. Está implementada en `engine/verdad.py`, expuesta e
 (migración `020_verdad.sql`).
 
 **Una precisión honesta:** el sistema no crea verdad por sí mismo. La verdad se
-ancla fuera de él: el XML original timbrado guardado con su huella SHA-256, el
-recálculo aritmético determinista, el esquema oficial del SAT, la consulta de
-estatus ante el SAT, los complementos de pago timbrados, el estado de cuenta
-bancario y la orden de compra. Este módulo fija qué fuente manda sobre cada
-hecho, muestra la evidencia de ambas partes y se niega a acusar cuando falta la
-fuente.
+ancla fuera de él: la firma criptográfica del emisor y del timbre con las
+cadenas originales oficiales del SAT, el XML original timbrado guardado con su
+huella SHA-256, el recálculo aritmético determinista, el esquema oficial del
+SAT, la consulta de estatus ante el SAT, los complementos de pago timbrados, el
+estado de cuenta bancario, la orden de compra, el libro de IVA y la contabilidad
+del mes. Este módulo fija qué fuente manda sobre cada hecho, muestra la
+evidencia de ambas partes y se niega a acusar cuando falta la fuente.
 
 ## Jerarquía de fuentes
 
@@ -22,14 +23,19 @@ local es solo una afirmación derivada, nunca una autoridad.
 | Orden | Autoridad (`autoridad`) | Rango | Qué decide |
 |---|---|---|---|
 | 1 | `sat_estatus` | 100 | Si el CFDI está vigente, cancelado o no encontrado ante el SAT |
-| 2 | `xml_original` | 90 | Contenido del comprobante: UUID, RFC, fecha, moneda, método y forma de pago, subtotal, descuento, impuestos y total; validez del XML y del XSD |
-| 3 | `recalculo` | 80 | Cuadre aritmético desde los conceptos: subtotal, IVA, IEPS, retenciones y total |
-| 4 | `rep` | 70 | Pagos documentados en complementos de pago (parcialidades y saldo) |
-| 4 | `banco` | 70 | Movimientos bancarios conciliados que respaldan la factura PUE o el REP de una PPD |
-| 5 | `orden_compra` | 60 | Total y aprobación de la orden de compra registrada |
-| 6 | `copia_local` | 10 | Lo que la base de datos afirma; se contrasta, no decide |
+| 2 | `criptografia` | 95 | Que el XML fue sellado con la llave privada del certificado del emisor y que el timbre fue sellado por el certificado de timbrado del SAT/PAC; autenticidad e integridad |
+| 3 | `xml_original` | 90 | Contenido del comprobante: UUID, RFC, fecha, moneda, método y forma de pago, subtotal, descuento, impuestos y total; validez del XML y del XSD |
+| 4 | `recalculo` | 80 | Cuadre aritmético desde los conceptos: subtotal, IVA, IEPS, retenciones y total |
+| 5 | `rep` | 70 | Pagos documentados en complementos de pago (parcialidades y saldo) |
+| 5 | `banco` | 70 | Movimientos bancarios conciliados que respaldan la factura PUE o el REP de una PPD |
+| 6 | `orden_compra` | 60 | Total y aprobación de la orden de compra registrada |
+| 7 | `iva_libro` | 50 | Base e IVA que el libro de IVA del mes registra para la factura, contrastados con el XML |
+| 8 | `contabilidad` | 45 | Base con signo que las pólizas contables del mes registran para la factura, contrastada con el XML |
+| 9 | `copia_local` | 10 | Lo que la base de datos afirma; se contrasta, no decide |
 
-`GET /api/v1/verdad/fuentes` devuelve esta jerarquía y los causantes vigentes.
+`GET /api/v1/verdad/fuentes` devuelve esta jerarquía, los causantes vigentes y
+el estado de los certificados públicos y hojas oficiales cargadas
+(`certificados_sat`).
 
 ## Hechos y veredictos
 
@@ -65,9 +71,80 @@ no cubre el total) y `dato_faltante` (falta fuente; se usa en
 | `pagos_rep` | REP | Solo facturas PPD o con doctos: la suma de `ImpPagado` de sus REP es exactamente el total | Los REP suman más que el total (`emisor`) | Sin REP registrados (puede estar pendiente), o hay pagos en moneda distinta y no se suman sin conversión |
 | `respaldo_bancario` | Banco | PUE: lo respaldado por conciliaciones de factura es igual al total al centavo. PPD: todos los REP que abonan a la factura tienen movimiento conciliado con diferencia cero | PUE: lo respaldado cubre menos o más que el total (`interno`). PPD: algún REP tiene movimiento conciliado con diferencia (`interno`) | PUE sin conciliación bancaria (no se afirma impago). PPD sin REP o con REP sin conciliar |
 | `orden_compra` | Orden de compra | Solo si hay fila en `cotizaciones`: existe una OC aprobada con el mismo total al centavo | Ninguna OC aprobada coincide o la OC no está aprobada (`interno`) | La factura es en moneda extranjera (la OC no guarda moneda) |
+| `certificado_emisor` | Criptografía | El `Certificado` es X.509, su número coincide con `NoCertificado`, el RFC del titular coincide con el del emisor y estaba vigente a la fecha de emisión | Número, RFC o vigencia no corresponden (`emisor`) | El certificado no viene o no se puede leer como X.509 (XML de ejemplo o incompleto) |
+| `sello_emisor` | Criptografía | La firma RSA-SHA256 del `Sello` verifica sobre la cadena original oficial del CFDI 4.0 con el certificado del emisor | La firma no corresponde a la cadena original: el XML pudo alterarse después de sellarse (`emisor`) | Falta sello o certificado legible, es CFDI 3.3, o el XML trae un complemento que las hojas locales no reconocen |
+| `sello_sat` | Criptografía | El `SelloSAT` verifica con el certificado de timbrado del `NoCertificadoSAT` sobre la cadena original oficial del timbre 1.1; `SelloCFD` es igual al `Sello` del comprobante y el certificado estaba vigente al timbrado | `SelloCFD` distinto del sello del comprobante, firma inválida, certificado de timbrado vencido al timbrado (`emisor`) | Falta timbre o sello, o no está cargado el certificado público de timbrado de ese PAC/SAT |
+| `cadena_confianza` | Criptografía | El certificado del emisor fue emitido por una autoridad certificadora del SAT de los certificados raíz de producción cargados | La firma de la autoridad emisora sobre el certificado no es válida (`emisor`) | La autoridad emisora no está entre las raíces cargadas o no hay certificado legible |
+| `iva_libro` | Libro de IVA / XML | Emitida: el libro causado del mes suma la misma base e IVA firmados que declara el XML. Recibida PUE o nota: el libro acreditable o no acreditable coincide. PPD: el libro registra el IVA total a través de los pagos REP (confirmado) o una parte proporcional a los pagos con el resto pendiente (consistente) | El libro registra otra base u otro IVA, no registra la factura, o el pendiente PPD no cuadra (`sistema`) | Factura cancelada, en moneda extranjera o fuera del alcance del libro; PPD sin pagos (IVA pendiente, consistente); PPD marcada no acreditable |
+| `contabilidad` | Contabilidad / XML | Las pólizas del mes registran para la factura la misma base con signo (+ tipo I, − tipo E) que declara el XML; puede haber renglones SIN-CLASIFICAR en el borrador | Las pólizas registran otra base o no existe póliza para la factura (`sistema`) | Factura cancelada o en moneda extranjera (la contabilidad solo procesa MXN) |
 
 Para `pagos_rep`, un pago parcial con REP queda `consistente` con el saldo
-pendiente visible; no es una contradicción.
+pendiente visible; no es una contradicción. Para `iva_libro`, un PPD sin pagos
+o con pagos parciales también queda `consistente` (el IVA se acredita conforme
+se paga); no es una contradicción. Un PPD marcado como no acreditable registra
+sus pagos en el bloque no acreditable y es `consistente`.
+
+### Cómo se verifica criptográficamente un CFDI
+
+`engine/sellos.py` hace la verificación sin tocar la base de datos:
+
+1. **Certificado del emisor.** Lee `Comprobante@Certificado` (X.509 en base64
+   DER), deriva el número de certificado como lo hace el SAT (serial en
+   hexadecimal leído como ASCII), lo compara con `NoCertificado`, extrae el RFC
+   de la autoridad (`2.5.4.45`, formato `RFC / CURP`) y revisa la vigencia por
+   fecha contra `Comprobante@Fecha`.
+2. **Cadena original y sello del emisor.** Genera la cadena original con la
+   hoja XSLT oficial del SAT (`engine/xslt/cadenaoriginal_4_0.xslt` y sus
+   utilerías, descargadas de `sat.gob.mx`; la procedencia y el SHA-256 están en
+   `engine/xslt/procedencia.json`) y verifica `Comprobante@Sello` con RSA
+   PKCS#1 v1.5 y SHA-256 usando la llave pública del certificado.
+3. **Sello del SAT/PAC.** Toma el `TimbreFiscalDigital`, comprueba que
+   `SelloCFD` sea el mismo `Sello` del comprobante, genera su cadena original
+   con `cadenaoriginal_TFD_1_1.xslt` y verifica `SelloSAT` con el certificado
+   de timbrado cuyo número coincide con `NoCertificadoSAT`
+   (`engine/certificados_sat/timbrado/` más los directorios de
+   `AUDITORIA_CERTIFICADOS_SAT`).
+4. **Cadena de confianza.** Valida que el certificado del emisor esté firmado
+   por alguna de las autoridades certificadoras del SAT de producción
+   (`engine/certificados_sat/raices_prod/`, tomadas de `Cert_Prod.zip` oficial;
+   procedencia en `engine/certificados_sat/procedencia.json`).
+
+La evidencia de cada sello guarda algoritmo, sello observado, longitud y
+SHA-256 de la cadena original (y su inicio), huella del certificado y, en el
+timbre, UUID, fecha de timbrado y proveedor. No se guarda el XML ni el sello
+completo en la evidencia.
+
+**Certificado de timbrado incluido:** `30001000000400002495.crt` (PAC
+`SPR190613I52`) es público y se incluyó desde las pruebas de CfdiUtils; en las
+pruebas se comprobó que verifica un `SelloSAT` real de ejemplo público. Cada
+PAC usa su propio certificado: si un CFDI trae un `NoCertificadoSAT` que no está
+cargado, `sello_sat` queda `no_verificable` con el número exacto que falta y la
+indicación de agregar su `.cer`/`.crt` público a la carpeta de certificados, sin
+acusar al comprobante.
+
+### Cómo se cruza con el libro de IVA y la contabilidad
+
+- **Libro de IVA (`iva_libro`).** Se calcula el libro del mes de la factura con
+  el mismo módulo del libro (`iva.libro_iva`) y se suman las filas de esa
+  factura. Emitidas: bloque causado con signo (+ ingreso, − nota de crédito).
+  Recibidas PUE o notas: bloque acreditable más no acreditable con signo. PPD:
+  se recorren los meses con pagos registrados en REP y se suman las filas
+  `pago_ppd`; además se revisa que el pendiente PPD del mes de la factura
+  reporte el IVA total del XML y que acumulado más pendiente cuadren. Si la
+  factura está cancelada, en moneda extranjera o excluida por el libro, el
+  hecho es `no_verificable` con el motivo, no una contradicción.
+- **Contabilidad (`contabilidad`).** Se calcula el estado de resultados del mes
+  con `cola_contable.estado_resultados`, se generan las pólizas con
+  `resultados.generar_polizas` y se suman las líneas de la factura: los
+  ingresos nacen al haber, los costos y gastos al debe, y las notas de crédito
+  invierten la naturaleza. El resultado es la base con signo, que debe ser
+  igual a la base declarada en el XML (`SubTotal − Descuento`). Los renglones
+  sin clasificar (`SIN-CLASIFICAR`) no impiden confirmar la base, pero se
+  informan en el motivo.
+- **Caché por periodo.** Al verificar un mes completo (`POST
+  /periodo/verificar`), el libro de IVA y el estado de resultados de cada mes
+  se calculan una sola vez y se reutilizan para todas las facturas de esa
+  corrida; no se guarda caché entre peticiones.
 
 ### Veredicto del expediente
 
@@ -88,6 +165,20 @@ pendiente visible; no es una contradicción.
   muestra con su valor y su diferencia.
 - **Catálogo local desactualizado no es XML inválido.** Si el XSD local no
   reconoce una clave, el hecho queda `no_verificable`, no `contradicho`.
+- **Lo que no se puede leer no se acusa.** Un XML de ejemplo sin certificado
+  X.509 legible deja los 4 hechos criptográficos como `no_verificable`. Un
+  complemento que las hojas locales del SAT no reconocen deja el sello del
+  emisor `no_verificable` en lugar de generar una cadena incompleta y acusar en
+  falso. Un CFDI 3.3 confirma su certificado pero no su sello (la cadena local
+  es 4.0). Un PAC sin certificado cargado deja el sello del timbre
+  `no_verificable` con el número faltante.
+- **El libro manda en lo suyo, pero no tapa al XML.** Si el libro de IVA o la
+  contabilidad registran otra base u otro IVA que el XML, la contradicción tiene
+  causante `sistema` y autoridad `xml_original`: el fallo es de la copia local o
+  del registro derivado, no del emisor. Si la factura queda fuera del alcance
+  del libro o de la contabilidad (cancelada, moneda extranjera), el hecho es
+  `no_verificable` con el motivo. Un borrador contable con renglones
+  `SIN-CLASIFICAR` no contradice la base.
 - **Estatus caducado no verifica.** Una consulta al SAT con más de 30 días
   vuelve a dejar el hecho como `no_verificable` hasta actualizarla.
 - **Cada contradicción dice de quién es la culpa.** Un fallo de la copia local
@@ -109,7 +200,7 @@ sesión responden `401`.
 
 | Método y ruta | Rol | Uso |
 |---|---|---|
-| `GET /api/v1/verdad/fuentes` | cualquier rol | Jerarquía de autoridades, causantes y veredictos, y días de vigencia del estatus |
+| `GET /api/v1/verdad/fuentes` | cualquier rol | Jerarquía de autoridades, causantes y veredictos, días de vigencia del estatus y certificados públicos cargados |
 | `GET /api/v1/verdad/facturas/{uuid_cfdi}` | cualquier rol | Recalcula desde las fuentes y devuelve el expediente persistido de la factura |
 | `POST /api/v1/verdad/facturas/{uuid_cfdi}/verificar` | cualquier rol | Igual que GET, explícito para forzar la verificación |
 | `POST /api/v1/verdad/facturas/{uuid_cfdi}/hechos/{clave}/descartar` | administrador, fiscalista | Cuerpo `{"motivo": "..."}`: marca la contradicción como falso positivo revisado |
@@ -122,9 +213,9 @@ Respuesta de `GET /verdad/facturas/{uuid}`:
 ```json
 {
   "factura_id": "…", "factura_uuid": "11111111-1111-1111-1111-111111111111",
-  "veredicto": "parcial", "total_hechos": 21,
-  "confirmados": 19, "consistentes": 0, "contradictorios": 0,
-  "no_verificables": 2, "descartados": 0, "calculado_en": "2026-12-17T…",
+  "veredicto": "parcial", "total_hechos": 27,
+  "confirmados": 21, "consistentes": 0, "contradictorios": 0,
+  "no_verificables": 6, "descartados": 0, "calculado_en": "2026-12-17T…",
   "hechos": [
     {
       "clave": "total", "etiqueta": "Total", "valor_afirmado": "1160.00",
@@ -148,7 +239,8 @@ descarte inexistente o de otra empresa; `422` cuerpo inválido.
 
 El resumen del periodo devuelve `facturas`, `veredictos` (incluye
 `sin_verificar`), `hechos` (totales), `contradicciones`, `falsos_positivos`,
-`faltantes_por_clave` y `sin_verificar`.
+`faltantes_por_clave`, `sin_verificar` y `expedientes` (uuid, veredicto y
+conteos por factura, para listar el periodo en el escritorio).
 
 ## Integración automática
 
@@ -165,6 +257,12 @@ El resumen del periodo devuelve `facturas`, `veredictos` (incluye
   `respaldo_bancario` refleja el cambio de inmediato.
 - **A demanda:** `GET /facturas/{uuid}` siempre recalcula; para un mes completo
   se usa `POST /periodo/verificar`, y `GET /resumen` lee lo persistido.
+- **Escritorio:** la pantalla **Fuente de verdad** (`escritorio/src/VerdadVista.tsx`)
+  lista los expedientes del mes, muestra cada hecho con su valor afirmado, el
+  valor de la fuente, el causante, el motivo y la evidencia en JSON, permite
+  verificar una factura o el periodo completo y, para administrador o
+  fiscalista, descartar una contradicción con motivo o reabrirla. Auditor puede
+  verificar; capturista solo consulta.
 
 ## Base de datos
 
@@ -186,15 +284,32 @@ hecho deja de aplicar (por ejemplo, falta el XML original), se borra de
 | Variable | Valor | Uso |
 |---|---|---|
 | `AUDITORIA_VERDAD_DIAS_ESTATUS` | entero, por omisión `30` | Días máximos de antigüedad de la última consulta al SAT para considerarla vigente; una consulta más vieja deja el estatus como `no_verificable` |
+| `AUDITORIA_CERTIFICADOS_SAT` | rutas separadas por `;` (o el separador del sistema), opcional | Directorios adicionales con certificados públicos de timbrado (`.crt`, `.cer`, `.pem`) para verificar el `SelloSAT` de otros PAC/SAT |
+| `AUDITORIA_CERTIFICADOS_SAT_RAICES` | rutas separadas por `;`, opcional | Directorios adicionales con autoridades certificadoras del SAT para la cadena de confianza |
 
 ## Limitaciones de esta rebanada
 
-- **Sin verificación criptográfica de sellos.** El módulo confirma la huella
-  SHA-256 del XML, sus campos, el XSD y el recálculo; no valida todavía el
-  sello del emisor, el sello del SAT, la cadena original ni los certificados.
-  El estatus se consulta con el servicio público de estatus del SAT (o el PAC
-  simulado en pruebas); el adaptador directo del SAT aún no se valida con un
-  RFC y e.firma reales.
+- **Verificación criptográfica solo CFDI 4.0 y timbre 1.1.** Un CFDI 3.3
+  confirma formato, certificado y datos, pero su sello queda `no_verificable`
+  porque la cadena original local es la hoja oficial 4.0.
+- **Certificados de timbrado de PAC.** Solo se incluye el certificado público
+  `30001000000400002495` (PAC `SPR190613I52`, proveniente de las pruebas de
+  CfdiUtils y comprobado contra un `SelloSAT` real de ejemplo público). Cada PAC
+  puede usar otro número: si falta su certificado, `sello_sat` queda
+  `no_verificable` con el número faltante; hay que agregar su `.cer`/`.crt`
+  público a `engine/certificados_sat/timbrado/` o a un directorio de
+  `AUDITORIA_CERTIFICADOS_SAT`.
+- **Sin revocación ni vigencia actual.** No se consulta OCSP ni listas de
+  revocación: se valida la firma y la vigencia del certificado a la fecha de
+  emisión o timbrado, no si sigue activo hoy.
+- **Complementos no reconocidos.** Si el XML trae un complemento cuya
+  namespace no está en la hoja oficial local, el sello del emisor queda
+  `no_verificable` para no generar una cadena incompleta y acusar en falso. La
+  cadena del timbre no depende de complementos.
+- **El estatus SAT real sigue sin validarse.** El estatus se consulta con el
+  servicio público de estatus del SAT (o el PAC simulado en pruebas); el
+  adaptador directo de descarga masiva aún no se valida con un RFC y e.firma
+  reales.
 - **La verdad es la evidencia disponible.** Si el SAT no ha sido consultado o
   el banco no está conciliado, el hecho es `no_verificable`; no es una
   afirmación de que el estatus sea vigente ni de que la factura esté impaga.
@@ -207,17 +322,37 @@ hecho deja de aplicar (por ejemplo, falta el XML original), se borra de
   de la factura, el hecho es `no_verificable`; no se suman importes sin
   conversión.
 - **Facturas sin XML.** Facturas capturadas solo desde PDF o Excel no tienen
-  XML original en el almacén: sus hechos de campos y recálculo no existen y la
-  huella queda `no_verificable`.
-- **Sin pantalla de escritorio todavía.** La app de escritorio aún no muestra
-  el expediente de verdad ni permite descartes; esta rebanada entrega API,
-  persistencia, integración con worker/SAT/banco y pruebas. La bitácora firmada
-  ya registra los descartes y reaperturas.
-- **No contrasta contra libro de IVA ni contabilidad.** El cuadre del libro de
-  IVA y la clasificación contable siguen en sus módulos; integrarlos como
-  hechos de verdad es el siguiente paso natural.
+  XML original en el almacén: sus hechos de campos, recálculo, criptografía,
+  IVA y contabilidad no existen y la huella queda `no_verificable`.
+- **El cruce contable es de base, no de doble entrada.** Contrasta la base con
+  signo de las pólizas de resultados del mes contra el XML; no valida un
+  balance general ni pólizas de doble entrada con IVA y bancos, porque el módulo
+  contable actual es de resultados. En IVA, el cruce usa el mes de la factura y
+  los meses con pagos REP registrados; no inventa periodos sin pagos ni compara
+  contra declaraciones del SAT.
+- **XML de ejemplo.** Los XML sintéticos de las pruebas no traen un certificado
+  X.509 legible; sus 4 hechos criptográficos quedan `no_verificable`. Eso hace
+  que una factura de ejemplo no pueda llegar a `verificado` aunque el resto
+  confirme: es intencional y evita dar por auténtico un sello de prueba.
 
 ## Pruebas
+
+`python engine/pruebas_sellos.py` (sin base de datos) cubre la verificación
+criptográfica:
+
+- Hojas oficiales y certificados públicos cargados, con procedencia documentada.
+- Un CFDI 4.0 real de ejemplo público (`engine/fixtures_sellos/real_cfdi40_cfdiutils.xml`,
+  tomado de las pruebas de CfdiUtils): la cadena original oficial se reproduce
+  (451 caracteres), el sello del emisor y su cadena de confianza hasta
+  `AC5_SAT` confirman, y el sello de un PAC sin certificado cargado queda
+  `no_verificable`. Además, el certificado público cargado verifica un
+  `SelloSAT` real de ejemplo público.
+- Un CFDI 4.0 firmado en la prueba con certificados RSA generados: los 4 hechos
+  confirman; alterar el total contradice el sello del emisor; alterar el UUID
+  del timbre contradice el sello del SAT; un `SelloCFD` distinto, cambiar el
+  sello del comprobante, un certificado vencido, un `NoCertificado` o un RFC
+  equivocado contradicen; un PAC sin certificado, un complemento desconocido,
+  un sello ausente o un CFDI 3.3 quedan `no_verificable`.
 
 `python engine/pruebas_verdad.py` (con PostgreSQL y `DATABASE_URL` o `.env`
 con `POSTGRES_PASSWORD`; recordar detener API y worker de Compose para no
@@ -227,17 +362,28 @@ compartir la base). Cubre:
   que cambia con valor o autoridad, conteo de veredictos, normalización de
   importes y meses bisiestos.
 - **Integración:** el worker crea 11 expedientes al importar 11 facturas;
-  factura PUE correcta con 19 hechos confirmados y 2 no verificables; PPD con
-  REP completo confirmado y con pago parcial `consistente` con saldo;
-  estatus SAT sin consulta `no_verificable`, al consultarlo `confirmado`,
-  copia local contra SAT como `contradicho` con causante `sistema`, y consulta
-  de 45 días como `no_verificable`; copia local con un centavo de más como
-  contradicción real, descarte con motivo y rol autorizado, vencimiento
-  automático del descarte al cambiar la evidencia, reapertura manual y
-  bitácora firmada válida; respaldo bancario al centavo confirmado, conciliación
-  manual con diferencia como contradicción y desconciliación que la resuelve;
-  orden de compra aprobada confirma, con otro monto o sin aprobar contradice y
-  en moneda extranjera no se compara; resumen del mes (1 verificada, 6
-  parciales, 4 con contradicciones y 6 hechos contradichos), datos faltantes
-  contados, mes vacío y aislamiento por empresa y RLS; XML ausente deja el
-  hecho `no_verificable` y borra los hechos viejos de la base.
+  factura PUE correcta con 27 hechos: 21 confirmados (19 base, libro de IVA y
+  contabilidad) y 6 no verificables (estatus SAT, respaldo bancario y los 4
+  criptográficos del XML de ejemplo); PPD con REP completo confirmado y con pago
+  parcial `consistente` con saldo; el libro de IVA confirma el IVA total con REP
+  completo, queda `consistente` con pagos parciales o sin pagos (pendiente de
+  acreditar), excluye sin acusar la factura en USD o cancelada, y confirma la
+  nota de crédito con signo negativo y la factura sin conceptos por cabecera;
+  la contabilidad confirma la base, excluye sin acusar la factura en USD o
+  cancelada; si la copia local cambia IVA o base, el libro de IVA o las pólizas
+  contradicen al XML con causante `sistema` y al corregir vuelven a confirmar;
+  un PPD marcado como no acreditable registra su pago parcial como no
+  acreditable y queda `consistente`; estatus SAT sin consulta `no_verificable`,
+  al consultarlo `confirmado`, copia local contra SAT como `contradicho` con
+  causante `sistema`, y consulta de 45 días como `no_verificable`; copia local
+  con un centavo de más como contradicción real, descarte con motivo y rol
+  autorizado, vencimiento automático del descarte al cambiar la evidencia,
+  reapertura manual y bitácora firmada válida; respaldo bancario al centavo
+  confirmado, conciliación manual con diferencia como contradicción y
+  desconciliación que la resuelve; orden de compra aprobada confirma, con otro
+  monto o sin aprobar contradice y en moneda extranjera no se compara; resumen
+  del mes (0 verificadas, 7 parciales, 4 con contradicciones y 6 hechos
+  contradichos), datos faltantes contados (incluidos los 4 criptográficos en
+  las 11 facturas y libro/contabilidad solo en 2), mes vacío y aislamiento por
+  empresa y RLS; XML ausente deja el hecho `no_verificable` y borra los hechos
+  viejos de la base.

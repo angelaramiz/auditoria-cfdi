@@ -1,10 +1,11 @@
-# App de escritorio: módulos SAT, IVA, banco y contabilidad
+# App de escritorio: módulos SAT, IVA, banco, contabilidad y verdad
 
-La app Electron + React de `escritorio/` amplía su mesa de trabajo con cuatro
+La app Electron + React de `escritorio/` amplía su mesa de trabajo con cinco
 secciones nuevas además de **Facturas**, **Excepciones** y **Cargar archivos**:
-**SAT / PAC**, **Libro de IVA**, **Banco** y **Contabilidad**. Todas usan el
-servidor configurado en el login, respetan los roles de la sesión y muestran lo
-que el backend ya calculó; la app no recalcula impuestos ni conciliaciones.
+**SAT / PAC**, **Libro de IVA**, **Banco**, **Contabilidad** y **Fuente de
+verdad**. Todas usan el servidor configurado en el login, respetan los roles de
+la sesión y muestran lo que el backend ya calculó; la app no recalcula
+impuestos, conciliaciones, sellos ni cruces contables.
 
 ## Cómo se construye y corre
 
@@ -160,6 +161,36 @@ Pantalla `Contabilidad` (`escritorio/src/ContabilidadVista.tsx` y
 Solo administrador y fiscalista pueden modificar la configuración; el resto de
 los roles la consulta en modo lectura.
 
+## Fuente de verdad
+
+Pantalla `Fuente de verdad` (`escritorio/src/VerdadVista.tsx`):
+
+- Selector de mes y año. Al cambiar consulta `GET /api/v1/verdad/resumen` y
+  muestra tarjetas con facturas del mes, hechos confirmados, consistentes,
+  contradicciones abiertas, no verificables y descartados, más chips con los
+  datos que faltaron por hecho.
+- Botón **Verificar periodo** (`POST /api/v1/verdad/periodo/verificar`;
+  administrador, fiscalista o auditor). Recalcula los expedientes del mes y
+  actualiza el resumen.
+- Lista de facturas del periodo con filtro por veredicto (con contradicciones,
+  parciales, verificadas, no verificables). Al elegir una se consulta
+  `GET /api/v1/verdad/facturas/{uuid}`.
+- Expediente: veredicto, conteos, botón **Verificar factura**, filtro de hechos
+  por veredicto y una tarjeta por hecho con el valor afirmado, el valor de la
+  fuente de mayor autoridad, el causante, el motivo, la fuente y la evidencia
+  en JSON desplegable.
+- Para administrador y fiscalista: campo de motivo y botón **Descartar como
+  falso positivo** en cada hecho contradicho (`POST
+  /api/v1/verdad/facturas/{uuid}/hechos/{clave}/descartar`), y **Reabrir
+  contradicción** en los descartados (`DELETE .../descarte`). El motivo exige
+  entre 10 y 500 caracteres; la app valida el mínimo y el servidor responde con
+  el detalle si algo falla.
+- Un panel desplegable muestra la jerarquía de fuentes y el estado de los
+  certificados públicos cargados: hojas XSLT oficiales disponibles, certificados
+  de timbrado y número de autoridades raíz del SAT.
+- Auditor puede verificar; capturista solo consulta. Las acciones de escritura
+  se ocultan o deshabilitan según el rol y se indica en pantalla.
+
 ## Limitaciones de estas pantallas
 
 - Las cuentas contables y las reglas se editan en sitio con su formulario
@@ -176,8 +207,10 @@ los roles la consulta en modo lectura.
 - La pantalla SAT habilita altas y consulta de estatus cuando `pac_modo` es
   `simulado` o `sat`. No incluye pantalla para cargar la e.firma ni otros
   secretos de la bóveda, que se administran por API con autorización temporal.
-- La fuente de verdad por factura (`/api/v1/verdad`) todavía no tiene pantalla
-  en el escritorio: se consulta por API y el worker mantiene los expedientes al
-  importar, consultar estatus SAT y conciliar banco.
+- La pantalla de fuente de verdad lista expedientes del mes y permite verificar
+  y descartar o reabrir contradicciones con motivo; no edita valores ni muestra
+  el XML completo. La evidencia se presenta como JSON desplegable. Los sellos
+  del timbre de un PAC cuyo certificado público no está cargado aparecen como
+  «no verificable» con el número faltante.
 - La app se validó con `npm run build` (TypeScript y Vite); no tiene pruebas
-  automáticas de interfaz en este repositorio.
+  automáticas de clics ni ejecución de Electron en este repositorio.

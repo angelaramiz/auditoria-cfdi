@@ -1134,3 +1134,34 @@ select:focus {
     grid-template-columns: 1fr;
   }
 }
+
+/* Fuente de verdad: expedientes, hechos y descartes */
+.sin-margen { margin-bottom: 0; }
+.verdad-faltantes { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 10px; }
+.verdad-grid { display: grid; grid-template-columns: minmax(260px, 0.9fr) minmax(0, 1.5fr); gap: 16px; align-items: start; }
+.verdad-columna { min-width: 0; }
+.lista-expedientes { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; max-height: 70vh; overflow: auto; }
+.expediente-item { text-align: left; border: 1px solid var(--linea); background: #fff; border-radius: 12px; padding: 10px 12px; display: flex; flex-direction: column; gap: 4px; }
+.expediente-item:hover { border-color: var(--acento); }
+.expediente-item.activo { border-color: var(--acento); background: var(--acento-suave); }
+.expediente-item-fila { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.hechos-verdad { display: flex; flex-direction: column; gap: 10px; margin-top: 12px; }
+.hecho-verdad { border: 1px solid var(--linea); border-left: 4px solid var(--linea); border-radius: 10px; background: #fff; padding: 11px 13px; }
+.hecho-verdad.hecho-confirmado { border-left-color: var(--acento); }
+.hecho-verdad.hecho-consistente { border-left-color: var(--ambar); }
+.hecho-verdad.hecho-contradicho { border-left-color: var(--rojo); background: #fff8f6; }
+.hecho-verdad.hecho-descartado, .hecho-verdad.hecho-no_verificable { border-left-color: #b9b3a6; }
+.hecho-cabecera { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+.hecho-valores { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 8px; }
+.hecho-valores > div { border: 1px solid var(--linea); border-radius: 8px; padding: 7px 9px; background: var(--papel); min-width: 0; }
+.hecho-valores span { display: block; font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--tinta-suave); }
+.hecho-valores strong { overflow-wrap: anywhere; font-size: 13px; }
+.hecho-motivo { margin: 8px 0 6px; font-size: 13px; }
+.hecho-pie { display: flex; flex-wrap: wrap; gap: 6px; }
+.hecho-descarte { margin-top: 8px; padding: 8px 10px; border-radius: 8px; background: var(--ambar-suave); color: var(--ambar); font-size: 12.5px; }
+.hecho-evidencia { margin-top: 8px; font-size: 12.5px; }
+.hecho-evidencia summary { cursor: pointer; color: var(--acento); font-weight: 600; }
+.hecho-evidencia pre { margin: 6px 0 0; padding: 10px; border-radius: 8px; background: #1f2a2e; color: #f3efe6; font-size: 11.5px; overflow: auto; max-height: 320px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.verdad-descarte { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+.verdad-descarte input { flex: 1 1 240px; min-width: 200px; border: 1px solid var(--linea); border-radius: 9px; padding: 8px 10px; background: #fff; }
+@media (max-width: 1100px) { .verdad-grid { grid-template-columns: 1fr; } .hecho-valores { grid-template-columns: 1fr; } }

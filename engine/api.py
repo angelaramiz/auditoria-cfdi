@@ -57,7 +57,7 @@ from seguridad import (
 )
 
 DSN_POR_OMISION = "postgresql://auditoria:auditoria@127.0.0.1:5433/auditoria"
-VERSION = "0.15.0"
+VERSION = "0.16.0"
 
 
 def _max_intentos() -> int:

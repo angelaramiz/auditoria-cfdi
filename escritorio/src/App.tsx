@@ -18,8 +18,9 @@ import SatVista from "./SatVista";
 import IvaVista from "./IvaVista";
 import BancoVista from "./BancoVista";
 import ContabilidadVista from "./ContabilidadVista";
+import VerdadVista from "./VerdadVista";
 
-type Vista = "facturas" | "excepciones" | "carga" | "sat" | "iva" | "banco" | "contabilidad";
+type Vista = "facturas" | "excepciones" | "carga" | "sat" | "iva" | "banco" | "contabilidad" | "verdad";
 
 const SERVIDOR_INICIAL = "http://127.0.0.1:8000";
 
@@ -518,6 +519,7 @@ export default function App() {
     iva: { titulo: "Libro de IVA", sub: "IVA causado, acreditable y no acreditable del mes con evidencia." },
     banco: { titulo: "Conciliación bancaria", sub: "Cuentas, estados de cuenta, movimientos y cruce contra facturas y REP." },
     contabilidad: { titulo: "Contabilidad y resultados", sub: "Estado de resultados, cola de dudas y alertas fiscales del mes." },
+    verdad: { titulo: "Fuente de verdad", sub: "Expediente por factura: sello, XML, SAT, pagos, banco, IVA y contabilidad; descarta falsos positivos con motivo." },
   };
 
   return (
@@ -557,6 +559,10 @@ export default function App() {
           </button>
           <button className={vista === "contabilidad" ? "nav-item activo" : "nav-item"} onClick={() => setVista("contabilidad")}>
             <span>Contabilidad</span>
+            <em></em>
+          </button>
+          <button className={vista === "verdad" ? "nav-item activo" : "nav-item"} onClick={() => setVista("verdad")}>
+            <span>Fuente de verdad</span>
             <em></em>
           </button>
         </nav>
@@ -805,6 +811,7 @@ export default function App() {
         {vista === "iva" && <IvaVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />}
         {vista === "banco" && <BancoVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />}
         {vista === "contabilidad" && <ContabilidadVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />}
+        {vista === "verdad" && <VerdadVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />}
       </main>
 
       {detalle && (

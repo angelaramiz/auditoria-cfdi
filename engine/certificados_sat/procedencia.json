@@ -1,0 +1,139 @@
+{
+  "descripcion": "Certificados públicos del SAT usados como anclas de confianza. No contienen llaves privadas.",
+  "timbrado": [
+    {
+      "archivo": "timbrado/30001000000400002495.crt",
+      "no_certificado": "30001000000400002495",
+      "subject": "SAT PRUEBAS / SPR190613I52",
+      "url": "https://raw.githubusercontent.com/eclipxe13/CfdiUtils/v2.19.0/tests/assets/certs/30001000000400002495.cer",
+      "sha256_der_original": "3f7f759e3c0c8d48672b0e4b0a77e432308397bf9aee2ef3091a9685a482ea8c",
+      "nota": "Certificado público de timbrado distribuido en las pruebas de CfdiUtils. Verificado contra un SelloSAT real de ejemplo público (PAC SPR190613I52)."
+    }
+  ],
+  "raices_prod": {
+    "url": "http://omawww.sat.gob.mx/tramitesyservicios/paginas/documentos/Cert_Prod.zip",
+    "sha256_zip": "c58f3fe92e23d1c82cee46e8b2356b69b0e216b23bbec86eefdc280822ad6af7",
+    "certificados": [
+      {
+        "archivo": "AC0_SAT.crt",
+        "origen": "Cert_Prod/AC0_SAT.cer",
+        "serial": "3030303030303030303030303030303031303232",
+        "sha256": "23952c1a4aeb8e1ff6c4df9016bf6f599b0a6f32eeea7fbed6f9ce2245a84e8e"
+      },
+      {
+        "archivo": "AC1_SAT.crt",
+        "origen": "Cert_Prod/AC1_SAT.cer",
+        "serial": "3030303030303030303030303030303031303433",
+        "sha256": "94bda1051d48706b73c427e0c5c990771cece1d3b061c8bca278be686908a2e6"
+      },
+      {
+        "archivo": "AC2_SAT.crt",
+        "origen": "Cert_Prod/AC2_SAT.cer",
+        "serial": "3030303030303030303030303030303031303636",
+        "sha256": "52d0ab4c981c04b68d6c4d1d796d7f5529a2e6f9107dd27507ef14a89a0a3e19"
+      },
+      {
+        "archivo": "AC3_SAT.crt",
+        "origen": "Cert_Prod/AC3_SAT.cer",
+        "serial": "3030303030303030303030303030303031303730",
+        "sha256": "317ac6c8d0ba568a38c28cffa6361367272a9ae6654c75d8bfce3348dad5e58c"
+      },
+      {
+        "archivo": "AC4_SAT.crt",
+        "origen": "Cert_Prod/AC4_SAT.cer",
+        "serial": "3030303030303030303030303030303031303833",
+        "sha256": "b4e8ff01bfef78652bc701a5c3497f7ecbfa14b1aa1a58b650753cfc7ccaaa30"
+      },
+      {
+        "archivo": "AC5_SAT.crt",
+        "origen": "Cert_Prod/AC5_SAT.cer",
+        "serial": "3030303030303030303030303030303031313036",
+        "sha256": "6c92fce873aedb3601a84b0d3043a744ece4db85e1297a6086cdf11571e0b400"
+      },
+      {
+        "archivo": "AC5_SAT.crt",
+        "origen": "Cert_Prod/AC5_SAT.crt",
+        "serial": "3030303030303030303030303030303031313036",
+        "sha256": "6c92fce873aedb3601a84b0d3043a744ece4db85e1297a6086cdf11571e0b400"
+      },
+      {
+        "archivo": "AC7.crt",
+        "origen": "Cert_Prod/AC7.crt",
+        "serial": "3030303030303030303030303030303031313930",
+        "sha256": "07cd4acabcf42b817d106997533fb368f4fa371c247c85d526e9fd54f15b0f24"
+      },
+      {
+        "archivo": "ARC0_IES.crt",
+        "origen": "Cert_Prod/ARC0_IES.cer",
+        "serial": "303030303030303030303030303030303030303030",
+        "sha256": "f547b3393f80e55271d3d1a25aa90c3d249e133f238efe6dec705dbe3b996f3f"
+      },
+      {
+        "archivo": "ARC1_IES.crt",
+        "origen": "Cert_Prod/ARC1_IES.cer",
+        "serial": "3030303030303030303030303030303030303031",
+        "sha256": "fa86a35f970a6707146c3976f303c2e13eee1258aa38afaa638f092969f90f10"
+      },
+      {
+        "archivo": "ARC2_IES.crt",
+        "origen": "Cert_Prod/ARC2_IES.crt",
+        "serial": "3030303030303030303030303030303030303032",
+        "sha256": "065c577268841d93ce91786adb7faebc597db9d9f91c227059f27c476812dd63"
+      },
+      {
+        "archivo": "ARC3_IES.crt",
+        "origen": "Cert_Prod/ARC3_IES.crt",
+        "serial": "3030303030303030303030303030303030303032",
+        "sha256": "065c577268841d93ce91786adb7faebc597db9d9f91c227059f27c476812dd63"
+      },
+      {
+        "archivo": "ARC4_IES.crt",
+        "origen": "Cert_Prod/ARC4_IES.crt",
+        "serial": "3030303030303030303030303030303030303032",
+        "sha256": "065c577268841d93ce91786adb7faebc597db9d9f91c227059f27c476812dd63"
+      },
+      {
+        "archivo": "ARC5_IES.crt",
+        "origen": "Cert_Prod/ARC5_IES.cer",
+        "serial": "3030303030303030303030303030303030303034",
+        "sha256": "93a84a887fc3cae4ef1fcc95d4af079e12aa6b6f55ced1dc63ad593ac80933bb"
+      },
+      {
+        "archivo": "ARC5_IES.crt",
+        "origen": "Cert_Prod/ARC5_IES.crt",
+        "serial": "3030303030303030303030303030303030303034",
+        "sha256": "93a84a887fc3cae4ef1fcc95d4af079e12aa6b6f55ced1dc63ad593ac80933bb"
+      },
+      {
+        "archivo": "ARC6_IES.crt",
+        "origen": "Cert_Prod/ARC6_IES.crt",
+        "serial": "3030303030303030303030303030303030303035",
+        "sha256": "84df5a91a7ffc3e287e4ced95d82ac2d315c68e2ab7df3cb5c13cbe4652c82dd"
+      },
+      {
+        "archivo": "ARC7_IES.crt",
+        "origen": "Cert_Prod/ARC7_IES.crt",
+        "serial": "3030303030303030303030303030303030303035",
+        "sha256": "84df5a91a7ffc3e287e4ced95d82ac2d315c68e2ab7df3cb5c13cbe4652c82dd"
+      },
+      {
+        "archivo": "ocsp.ac4_sat.crt",
+        "origen": "Cert_Prod/ocsp.ac4_sat.cer",
+        "serial": "3030303031303838383838383030303030303232",
+        "sha256": "941e80081850c4e1c47cc7f8a18ba675a86f3b358cead903d2b238c3f0afc314"
+      },
+      {
+        "archivo": "ocsp.ac5_sat.crt",
+        "origen": "Cert_Prod/ocsp.ac5_sat.cer",
+        "serial": "3030303031303838383838383030303030303339",
+        "sha256": "7ed1547967f6027e2089439368f1c264258c54b642b67c375abdff29bc81310b"
+      },
+      {
+        "archivo": "OCSP7.crt",
+        "origen": "Cert_Prod/OCSP7.crt",
+        "serial": "3030303031303838383838383030303032303235",
+        "sha256": "79f2a5c21395b672600c96dd9f1a3d339f23c6f6c2860f0d126a2aa912a8571f"
+      }
+    ]
+  }
+}
