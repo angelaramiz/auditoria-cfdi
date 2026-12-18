@@ -36,6 +36,9 @@ xml/
 .DS_Store
 Thumbs.db
 
+# Resultados de pruebas E2E del escritorio
+escritorio/e2e/resultados/
+
 # Artefactos
 dist/
 build/

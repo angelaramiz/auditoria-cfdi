@@ -24,7 +24,7 @@ Prototipo funcional del núcleo. Corre y pasa sus pruebas, todavía con datos de
 | Entrada de PDF, Excel y CSV | Hecho: cabecera sin timbre, el XML manda |
 | API de identidad (Fase 1) | Hecho: login por empresa, sesiones, roles, MFA con TOTP y passkeys, bloqueo, recuperación y autorizaciones temporales con cuatro ojos |
 | API de facturas y excepciones (M2) | Hecho: carga por API, cola de trabajos, worker, bandeja, detalle trazable y gestión de excepciones |
-| App de escritorio (M2 y módulos) | Hecho: Electron + React + TypeScript; conexiones guardadas, login, bandeja, detalle, excepciones, carga y pantallas de SAT/PAC (descargas, programación mensual y estatus), libro de IVA, conciliación bancaria (mapeo de columnas, conciliación manual y reparto 1:N), contabilidad con cola de dudas, alertas, catálogo, reglas, parámetros y exportación CSV, y fuente de verdad (expedientes del mes, hechos con evidencia y descarte o reapertura de falsos positivos) |
+| App de escritorio (M2 y módulos) | Hecho: Electron + React + TypeScript; conexiones guardadas, login, bandeja, detalle, excepciones, carga y pantallas de SAT/PAC (descargas, programación mensual y estatus), libro de IVA, conciliación bancaria (mapeo de columnas, conciliación manual y reparto 1:N), contabilidad con cola de dudas, alertas, catálogo, reglas, parámetros y exportación CSV, y fuente de verdad (expedientes del mes, hechos con evidencia y descarte o reapertura de falsos positivos); tema inspirado en Odoo con paleta corporativa (ciruela profunda, petróleo y champagne) y pruebas E2E en Electron con Playwright |
 | Imagen única API + worker (M3) | Hecho: `Containerfile`, `arranque.py`, migraciones con candado y Compose con TLS interno opcional |
 | Respaldos cifrados y restauración (M3) | Hecho y probado en local: `scripts/respaldo.py` y `scripts/restaurar.py` con sobre híbrido post-cuántico |
 | Render / VPS | Blueprint y guías listos; falta desplegar en esas cuentas |
@@ -47,6 +47,17 @@ python pruebas.py   # pruebas de las reglas fiscales
 ```
 
 Sin dependencias externas para el motor. Python 3.10 o superior.
+
+## Escritorio
+
+```bash
+cd escritorio
+npm install
+npm run build    # TypeScript y Vite
+npm run e2e      # compila y prueba Electron de extremo a extremo con Playwright
+```
+
+Las pruebas E2E necesitan la API y el worker levantados (`docker compose up -d api worker`); crean su propia empresa aislada y la borran al terminar.
 
 ## Facturas reales
 

@@ -1,0 +1,365 @@
+import { test, expect } from "@playwright/test";
+import { _electron as electron, type ElectronApplication, type Page } from "playwright";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const ESCRITORIO = path.resolve(__dirname, "..");
+const REPO = path.resolve(ESCRITORIO, "..");
+const SERVIDOR = process.env.AUDITORIA_E2E_SERVIDOR || "http://127.0.0.1:8080";
+const PYTHON =
+  process.env.AUDITORIA_PYTHON ||
+  (process.platform === "win32"
+    ? path.join(REPO, ".venv", "Scripts", "python.exe")
+    : path.join(REPO, ".venv", "bin", "python"));
+const CONSERVAR = process.env.AUDITORIA_E2E_CONSERVAR === "1";
+
+type DatosPrueba = {
+  rfc: string;
+  empresa: string;
+  password: string;
+  usuarios: Record<string, string>;
+  fixture: { ruta: string; nombre: string; uuid: string; anio: number; mes: number };
+};
+
+const MESES = [
+  "enero", "febrero", "marzo", "abril", "mayo", "junio",
+  "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre",
+];
+
+let datos: DatosPrueba;
+let perfilTemporal: string;
+let appAdmin: ElectronApplication | null = null;
+let paginaAdmin: Page | null = null;
+let paginaActual: Page | null = null;
+
+function python(orden: string, args: string[]): any {
+  const resultado = spawnSync(PYTHON, [path.join(ESCRITORIO, "e2e", "preparar.py"), orden, ...args], {
+    cwd: REPO,
+    encoding: "utf8",
+    env: { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONUTF8: "1" },
+  });
+  if (resultado.error) throw new Error(`No se pudo ejecutar Python (${PYTHON}): ${resultado.error.message}`);
+  if (resultado.status !== 0) {
+    throw new Error(`preparar.py ${orden} fallo (codigo ${resultado.status}): ${resultado.stderr || resultado.stdout}`);
+  }
+  const lineas = (resultado.stdout || "").trim().split(/\r?\n/).filter(Boolean);
+  return JSON.parse(lineas[lineas.length - 1] || "{}");
+}
+
+function rfcUnico(): string {
+  const hoy = new Date();
+  const aa = String(hoy.getFullYear()).slice(-2);
+  const mm = String(hoy.getMonth() + 1).padStart(2, "0");
+  const dd = String(hoy.getDate()).padStart(2, "0");
+  // El RFC moral del SAT es 3 letras + AAMMDD + 2 alfanumericos + 1 digito o A.
+  const alfabeto = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  let sufijo = "";
+  for (let i = 0; i < 2; i += 1) sufijo += alfabeto[Math.floor(Math.random() * alfabeto.length)];
+  sufijo += String(Math.floor(Math.random() * 10));
+  return `ZZA${aa}${mm}${dd}${sufijo}`;
+}
+
+async function abrirApp(nombrePerfil: string): Promise<{ app: ElectronApplication; page: Page }> {
+  const perfil = path.join(perfilTemporal, nombrePerfil);
+  fs.mkdirSync(perfil, { recursive: true });
+  const app = await electron.launch({
+    args: [`--user-data-dir=${perfil}`, "electron/main.cjs"],
+    cwd: ESCRITORIO,
+    env: { ...process.env, AUDITORIA_E2E: "1" },
+    timeout: 60_000,
+  });
+  const page = await app.firstWindow({ timeout: 30_000 });
+  paginaActual = page;
+  return { app, page };
+}
+
+async function llenarLogin(page: Page, email: string, password: string): Promise<void> {
+  await expect(page.getByRole("button", { name: "Entrar" })).toBeVisible({ timeout: 20_000 });
+  await page.getByLabel("Servidor").fill(SERVIDOR);
+  await page.getByLabel("RFC de la empresa").fill(datos.rfc);
+  await page.getByLabel("Correo").fill(email);
+  await page.getByLabel("Contraseña").fill(password);
+}
+
+async function entrar(page: Page, email: string, password: string): Promise<void> {
+  await llenarLogin(page, email, password);
+  await page.getByRole("button", { name: "Entrar" }).click();
+  await expect(page.locator("h1")).toHaveText("Bandeja de facturas", { timeout: 20_000 });
+}
+
+async function irASeccion(page: Page, etiquetaNav: string, titulo: string): Promise<void> {
+  await page.locator("nav.nav button.nav-item", { hasText: etiquetaNav }).click();
+  await expect(page.locator(".principal header h1")).toHaveText(titulo, { timeout: 15_000 });
+}
+
+async function irAFuenteDeVerdad(page: Page, anio: number, mes: number): Promise<void> {
+  await irASeccion(page, "Fuente de verdad", "Fuente de verdad");
+  await page.locator(".filtro-periodo input[type='number']").fill(String(anio));
+  await page.locator(".filtro-periodo select").selectOption(String(mes));
+  const periodo = `${String(mes).padStart(2, "0")}/${anio}`;
+  await expect(page.locator(".nota").filter({ hasText: `Periodo ${periodo}` })).toBeVisible({ timeout: 20_000 });
+}
+
+function tarjetaResumen(page: Page, etiqueta: string) {
+  const panel = page.locator("section.panel").filter({ has: page.locator(".filtro-periodo") }).first();
+  return panel.locator(".resumen-factura > div").filter({ hasText: etiqueta }).locator("strong");
+}
+
+function tarjetaHecho(page: Page, clave: string) {
+  return page.locator("article.hecho-verdad").filter({
+    has: page.locator(".hecho-cabecera span.mono", { hasText: new RegExp(`^\\s*·\\s*${clave}\\s*$`) }),
+  });
+}
+
+async function verificarPeriodo(page: Page): Promise<void> {
+  await page.getByRole("button", { name: "Verificar periodo" }).click();
+  await expect(page.locator(".aviso-info").filter({ hasText: "verificado contra las fuentes disponibles" })).toBeVisible({ timeout: 30_000 });
+}
+
+test.describe.configure({ mode: "serial" });
+
+test.beforeAll(async () => {
+  const salud = await fetch(`${SERVIDOR}/salud`).catch(() => null);
+  if (!salud || !salud.ok) {
+    throw new Error(
+      `La API no responde en ${SERVIDOR}. Levanta el backend y el worker (docker compose up -d api worker) antes de correr las E2E.`,
+    );
+  }
+  if (!fs.existsSync(PYTHON)) {
+    throw new Error(`No se encontro el Python del proyecto en ${PYTHON}. Configura AUDITORIA_PYTHON.`);
+  }
+  const dist = path.join(ESCRITORIO, "dist", "index.html");
+  if (!fs.existsSync(dist)) {
+    throw new Error("Falta escritorio/dist/index.html. Corre npm run build antes de las E2E.");
+  }
+  perfilTemporal = fs.mkdtempSync(path.join(os.tmpdir(), "auditoria-e2e-"));
+  const rfc = rfcUnico();
+  const config = python("preparar", [
+    "--rfc", rfc,
+    "--nombre", `Prueba E2E ${rfc}`,
+    "--fixture", path.join(perfilTemporal, "pue_e2e.xml"),
+  ]);
+  datos = config as DatosPrueba;
+  console.log(`Empresa E2E ${datos.rfc}; CFDI ${datos.fixture.uuid}; periodo ${datos.fixture.mes}/${datos.fixture.anio}`);
+});
+
+test.afterAll(async () => {
+  try {
+    if (appAdmin) await appAdmin.close().catch(() => undefined);
+  } finally {
+    if (datos && !CONSERVAR) {
+      try {
+        python("limpiar", ["--rfc", datos.rfc]);
+      } catch (error) {
+        console.error(`No se pudo limpiar la empresa E2E ${datos.rfc}: ${String(error)}`);
+      }
+    }
+    if (perfilTemporal) fs.rmSync(perfilTemporal, { recursive: true, force: true });
+  }
+});
+
+test.afterEach(async ({}, testInfo) => {
+  if (testInfo.status === testInfo.expectedStatus) return;
+  const page = paginaActual;
+  if (!page || page.isClosed()) return;
+  const carpeta = path.join(ESCRITORIO, "e2e", "resultados");
+  fs.mkdirSync(carpeta, { recursive: true });
+  const archivo = path.join(carpeta, `${testInfo.title.replace(/[^a-z0-9]+/gi, "-").slice(0, 60)}.png`);
+  await page.screenshot({ path: archivo, fullPage: true }).catch(() => undefined);
+  await testInfo.attach("captura-fallo", { path: archivo, contentType: "image/png" }).catch(() => undefined);
+  await appAdmin?.close().catch(() => undefined);
+  appAdmin = null;
+});
+
+test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapertura", async () => {
+  const erroresPagina: string[] = [];
+  const { app, page } = await abrirApp("admin");
+  appAdmin = app;
+  paginaAdmin = page;
+  page.on("pageerror", (error) => erroresPagina.push(String(error)));
+
+  await test.step("login rechaza contrasena incorrecta y entra con la correcta", async () => {
+    await llenarLogin(page, datos.usuarios.administrador, "contrasena-equivocada");
+    await page.getByRole("button", { name: "Entrar" }).click();
+    await expect(page.locator(".aviso-error")).toContainText(/incorrect/i);
+
+    await page.getByLabel("Contraseña").fill(datos.password);
+    await page.getByRole("button", { name: "Entrar" }).click();
+    await expect(page.locator(".principal header h1")).toHaveText("Bandeja de facturas", { timeout: 20_000 });
+    await expect(page.locator(".empresa-chip")).toContainText(datos.rfc);
+    await expect(page.locator(".usuario-chip")).toContainText("administrador");
+  });
+
+  await test.step("el menu se organiza por grupos y se contrae o expande sin perder la seccion", async () => {
+    await expect(page.locator("nav.nav .nav-grupo")).toHaveText(["Día a día", "Cierre mensual", "SAT"]);
+    await expect(page.getByRole("button", { name: "Facturas", exact: true })).toHaveAttribute("title", /Bandeja de facturas/);
+
+    await page.getByRole("button", { name: "Contraer menú" }).click();
+    await expect(page.locator(".app")).toHaveClass(/menu-colapsado/);
+    await expect(page.getByRole("button", { name: "Expandir menú" })).toHaveAttribute("aria-expanded", "false");
+    await expect(page.locator(".nav-item-texto").first()).toBeHidden();
+
+    await page.getByRole("button", { name: "Excepciones", exact: true }).click();
+    await expect(page.locator(".principal header h1")).toHaveText("Excepciones");
+
+    await page.getByRole("button", { name: "Expandir menú" }).click();
+    await expect(page.locator(".app")).not.toHaveClass(/menu-colapsado/);
+    await expect(page.locator(".nav-item-texto").first()).toBeVisible();
+  });
+
+  await test.step("las ocho secciones de la mesa de trabajo abren con su titulo", async () => {
+    await irASeccion(page, "Excepciones", "Excepciones");
+    await irASeccion(page, "SAT / PAC", "Módulo SAT / PAC");
+    await irASeccion(page, "Libro de IVA", "Libro de IVA");
+    await irASeccion(page, "Banco", "Conciliación bancaria");
+    await irASeccion(page, "Contabilidad", "Contabilidad y resultados");
+    await irASeccion(page, "Facturas", "Bandeja de facturas");
+    await irASeccion(page, "Cargar archivo", "Cargar archivos");
+  });
+
+  await test.step("carga un XML, el worker lo procesa y la factura aparece en la bandeja", async () => {
+    await page.locator('input[type="file"]').setInputFiles(datos.fixture.ruta);
+    await expect(page.locator(".aviso-info").filter({ hasText: "1 archivo(s) en cola" })).toBeVisible({ timeout: 15_000 });
+    const tarjeta = page.locator(".trabajo-card").filter({ hasText: datos.fixture.nombre });
+    await expect(tarjeta).toBeVisible({ timeout: 15_000 });
+    await expect(tarjeta.getByText("terminado", { exact: true })).toBeVisible({ timeout: 90_000 });
+    await expect(tarjeta).toContainText("1 factura(s)");
+    await tarjeta.getByRole("button", { name: /Ver en bandeja/ }).click();
+    await expect(page.locator(".principal header h1")).toHaveText("Bandeja de facturas");
+    const fila = page.locator("tr.fila-click").filter({ hasText: "NUBE DIGITAL SA DE CV" });
+    await expect(fila).toBeVisible({ timeout: 20_000 });
+    await fila.click();
+    await expect(page.locator(".drawer")).toBeVisible();
+    await expect(page.locator(".drawer")).toContainText(datos.fixture.uuid);
+    await page.getByRole("button", { name: "Cerrar detalle" }).click();
+    await expect(page.locator(".drawer")).toHaveCount(0);
+  });
+
+  await test.step("fuente de verdad muestra el expediente, sus hechos y la evidencia", async () => {
+    await irAFuenteDeVerdad(page, datos.fixture.anio, datos.fixture.mes);
+    await expect(tarjetaResumen(page, "Facturas del mes")).toHaveText("1", { timeout: 20_000 });
+    await expect(page.locator(".chip").filter({ hasText: "Parciales 1" })).toBeVisible();
+    const item = page.locator(".expediente-item");
+    await expect(item).toHaveCount(1);
+    await expect(item).toContainText("Parcial");
+    await item.click();
+    await expect(page.getByRole("heading", { name: new RegExp(`Expediente\\s*${datos.fixture.uuid}`) })).toBeVisible({ timeout: 20_000 });
+    const hechos = page.locator("article.hecho-verdad");
+    expect(await hechos.count()).toBeGreaterThanOrEqual(20);
+
+    const total = tarjetaHecho(page, "total");
+    await expect(total).toBeVisible();
+    await expect(total).toContainText("Confirmado");
+    await expect(total).toContainText("Total");
+
+    const selloEmisor = tarjetaHecho(page, "sello_emisor");
+    await expect(selloEmisor).toBeVisible();
+    await expect(selloEmisor).toContainText("Sello digital del emisor");
+    await expect(selloEmisor).toContainText("No verificable");
+
+    const evidencia = total.locator("details.hecho-evidencia");
+    await evidencia.locator("summary").click();
+    await expect(evidencia.locator("pre")).toContainText('"fuente"');
+
+    await page.getByRole("button", { name: "Verificar factura" }).click();
+    await expect(page.locator(".aviso-info").filter({ hasText: "Expediente recalculado: Parcial" })).toBeVisible({ timeout: 30_000 });
+
+    await page.locator("details").filter({ hasText: "Jerarquía de fuentes de verdad y certificados cargados" }).locator("summary").click();
+    const panelFuentes = page.locator("section.panel").filter({ hasText: "Jerarquía de fuentes de verdad y certificados cargados" });
+    await expect(panelFuentes).toContainText(/CFDI 4\.0 sí, timbre 1\.1 sí/);
+    await expect(panelFuentes).toContainText("30001000000400002495");
+    await expect(panelFuentes).toContainText("autoridades raíz del SAT: 18");
+
+    await verificarPeriodo(page);
+    await expect(tarjetaResumen(page, "Facturas del mes")).toHaveText("1");
+  });
+
+  await test.step("una copia local alterada se vuelve contradiccion del sistema y se descarta o reabre", async () => {
+    python("alterar", ["--rfc", datos.rfc, "--uuid", datos.fixture.uuid]);
+    await verificarPeriodo(page);
+    const item = page.locator(".expediente-item");
+    await expect(item).toContainText("Con contradicciones", { timeout: 20_000 });
+
+    const tarjetaIva = tarjetaHecho(page, "iva_libro");
+    await expect(tarjetaIva).toHaveClass(/hecho-contradicho/, { timeout: 20_000 });
+    await expect(tarjetaIva).toContainText("Sistema (copia local o registro derivado)");
+    await expect(tarjetaIva).toContainText("Lo que dice la fuente de mayor autoridad");
+
+    const motivo = tarjetaIva.getByLabel("Motivo para descartar iva_libro");
+    const botonDescartar = tarjetaIva.getByRole("button", { name: "Descartar como falso positivo" });
+    await motivo.fill("corto");
+    await botonDescartar.click();
+    await expect(page.locator(".aviso-error").filter({ hasText: "al menos 10 caracteres" })).toBeVisible();
+
+    await motivo.fill("Diferencia provocada por la prueba E2E en la copia local");
+    await botonDescartar.click();
+    await expect(page.locator(".aviso-info").filter({ hasText: "Contradicción descartada con motivo" })).toBeVisible({ timeout: 20_000 });
+    await expect(tarjetaIva).toHaveClass(/hecho-descartado/);
+    await expect(tarjetaIva.locator(".hecho-descarte")).toContainText("Diferencia provocada por la prueba E2E en la copia local");
+    await expect(tarjetaResumen(page, "Descartados (falsos positivos)")).toHaveText("1", { timeout: 20_000 });
+    await expect(page.locator(".expediente-item")).toContainText("Con contradicciones");
+
+    // El IVA trasladado de la copia local tambien quedo contradicho: se descarta para que la factura vuelva a parcial.
+    const tarjetaIvaTrasladado = tarjetaHecho(page, "iva_trasladado");
+    await expect(tarjetaIvaTrasladado).toHaveClass(/hecho-contradicho/);
+    await tarjetaIvaTrasladado.getByLabel("Motivo para descartar iva_trasladado").fill("Mismo desfase de la copia local en la prueba E2E");
+    await tarjetaIvaTrasladado.getByRole("button", { name: "Descartar como falso positivo" }).click();
+    await expect(tarjetaIvaTrasladado).toHaveClass(/hecho-descartado/);
+    await expect(tarjetaResumen(page, "Descartados (falsos positivos)")).toHaveText("2", { timeout: 20_000 });
+    await expect(tarjetaResumen(page, "Contradicciones abiertas")).toHaveText("0", { timeout: 20_000 });
+    await expect(page.locator(".expediente-item")).toContainText("Parcial");
+    await expect(page.locator(".expediente-item")).not.toContainText("Con contradicciones");
+
+    await tarjetaIva.getByRole("button", { name: "Reabrir contradicción" }).click();
+    await expect(page.locator(".aviso-info").filter({ hasText: "Contradicción reabierta" })).toBeVisible({ timeout: 20_000 });
+    await expect(tarjetaIva).toHaveClass(/hecho-contradicho/);
+    await expect(tarjetaResumen(page, "Descartados (falsos positivos)")).toHaveText("1", { timeout: 20_000 });
+    await expect(page.locator(".expediente-item")).toContainText("Con contradicciones");
+
+    python("restaurar", ["--rfc", datos.rfc, "--uuid", datos.fixture.uuid]);
+    await verificarPeriodo(page);
+    await expect(tarjetaResumen(page, "Contradicciones abiertas")).toHaveText("0", { timeout: 20_000 });
+    await expect(tarjetaResumen(page, "Descartados (falsos positivos)")).toHaveText("0", { timeout: 20_000 });
+    await expect(page.locator(".expediente-item")).toContainText("Parcial");
+    await expect(tarjetaIva).toHaveClass(/hecho-confirmado/);
+  });
+
+  await test.step("cerrar sesion vuelve al login y sin errores de pagina", async () => {
+    await page.getByRole("button", { name: "Cerrar sesión" }).click();
+    await expect(page.getByRole("button", { name: "Entrar" })).toBeVisible();
+    expect(erroresPagina, "sin errores no capturados en la interfaz").toEqual([]);
+    await app.close();
+    appAdmin = null;
+    paginaAdmin = null;
+  });
+});
+
+test("capturista: consulta la fuente de verdad en solo lectura", async () => {
+  const erroresPagina: string[] = [];
+  const { app, page } = await abrirApp("capturista");
+  paginaActual = page;
+  page.on("pageerror", (error) => erroresPagina.push(String(error)));
+  try {
+    await entrar(page, datos.usuarios.capturista, datos.password);
+    await expect(page.locator(".usuario-chip")).toContainText("capturista");
+
+    await irAFuenteDeVerdad(page, datos.fixture.anio, datos.fixture.mes);
+    await expect(tarjetaResumen(page, "Facturas del mes")).toHaveText("1", { timeout: 20_000 });
+    const item = page.locator(".expediente-item");
+    await expect(item).toHaveCount(1);
+    await item.click();
+    await expect(page.getByRole("heading", { name: new RegExp(`Expediente\\s*${datos.fixture.uuid}`) })).toBeVisible({ timeout: 20_000 });
+    await expect(tarjetaHecho(page, "total")).toBeVisible();
+
+    await expect(page.getByRole("button", { name: "Verificar periodo" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Verificar factura" })).toBeDisabled();
+    await expect(page.locator(".nota").filter({ hasText: "Tu rol es de solo lectura: no puedes verificar ni descartar contradicciones." })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Descartar como falso positivo" })).toHaveCount(0);
+    expect(erroresPagina, "sin errores no capturados en la interfaz").toEqual([]);
+  } finally {
+    await app.close().catch(() => undefined);
+    paginaActual = null;
+  }
+});

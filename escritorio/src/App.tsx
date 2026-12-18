@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, Fragment, ReactElement, useEffect, useState } from "react";
 import {
   Config,
   DetalleFactura,
@@ -23,6 +23,88 @@ import VerdadVista from "./VerdadVista";
 type Vista = "facturas" | "excepciones" | "carga" | "sat" | "iva" | "banco" | "contabilidad" | "verdad";
 
 const SERVIDOR_INICIAL = "http://127.0.0.1:8000";
+
+const ICONOS_NAV: Record<Vista, ReactElement> = {
+  facturas: (
+    <>
+      <path d="M7 3h7l4 4v14H7z" />
+      <path d="M14 3v4h4" />
+      <path d="M9.5 12h5M9.5 16h5" />
+    </>
+  ),
+  excepciones: (
+    <>
+      <path d="M12 4l9 16H3z" />
+      <path d="M12 10v4" />
+      <circle cx="12" cy="17" r=".8" fill="currentColor" stroke="none" />
+    </>
+  ),
+  carga: (
+    <>
+      <path d="M12 16V5" />
+      <path d="M8 9l4-4 4 4" />
+      <path d="M4 16v3h16v-3" />
+    </>
+  ),
+  sat: (
+    <>
+      <path d="M4 21h16" />
+      <path d="M5 10h14" />
+      <path d="M6 10V7l6-3 6 3v3" />
+      <path d="M8 10v8M12 10v8M16 10v8" />
+    </>
+  ),
+  iva: (
+    <>
+      <path d="M6 18L18 6" />
+      <circle cx="7.5" cy="7.5" r="2.5" />
+      <circle cx="16.5" cy="16.5" r="2.5" />
+    </>
+  ),
+  banco: (
+    <>
+      <path d="M3 10l9-5 9 5" />
+      <path d="M5 10v8M9.5 10v8M14.5 10v8M19 10v8" />
+      <path d="M3 20h18" />
+    </>
+  ),
+  contabilidad: (
+    <>
+      <path d="M5 4h11a3 3 0 0 1 3 3v13H8a3 3 0 0 1-3-3z" />
+      <path d="M5 17a3 3 0 0 1 3-3h11" />
+      <path d="M9 8h6M9 11h4" />
+    </>
+  ),
+  verdad: (
+    <>
+      <path d="M12 3l8 3v6c0 4.5-3.2 7.6-8 9-4.8-1.4-8-4.5-8-9V6z" />
+      <path d="M8.5 12.2l2.4 2.4 4.6-4.8" />
+    </>
+  ),
+};
+
+function IconoNav({ vista }: { vista: Vista }) {
+  return (
+    <svg
+      className="nav-icono"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      {ICONOS_NAV[vista]}
+    </svg>
+  );
+}
+
+function iniciales(nombre: string): string {
+  const partes = (nombre || "").trim().split(/\s+/).filter(Boolean);
+  if (partes.length === 0) return "AC";
+  return partes.slice(0, 2).map((parte) => parte[0]?.toUpperCase() || "").join("");
+}
 
 function Importe({ valor, moneda }: { valor: string; moneda: string }) {
   return (
@@ -339,6 +421,27 @@ export default function App() {
   const [subiendo, setSubiendo] = useState(false);
   const [notas, setNotas] = useState<Record<number, string>>({});
   const [guardandoExc, setGuardandoExc] = useState<number | null>(null);
+  const [menuColapsado, setMenuColapsado] = useState(false);
+
+  useEffect(() => {
+    try {
+      setMenuColapsado(window.localStorage.getItem("auditoria.menu.colapsado") === "1");
+    } catch {
+      /* almacenamiento local no disponible */
+    }
+  }, []);
+
+  function alternarMenu() {
+    setMenuColapsado((actual) => {
+      const nuevo = !actual;
+      try {
+        window.localStorage.setItem("auditoria.menu.colapsado", nuevo ? "1" : "0");
+      } catch {
+        /* sin persistencia: el menú sigue funcionando en memoria */
+      }
+      return nuevo;
+    });
+  }
 
   useEffect(() => {
     let activo = true;
@@ -521,70 +624,89 @@ export default function App() {
     contabilidad: { titulo: "Contabilidad y resultados", sub: "Estado de resultados, cola de dudas y alertas fiscales del mes." },
     verdad: { titulo: "Fuente de verdad", sub: "Expediente por factura: sello, XML, SAT, pagos, banco, IVA y contabilidad; descarta falsos positivos con motivo." },
   };
+  const navegacion: Array<{ grupo: string; clave: Vista; etiqueta: string; descripcion: string; contador: string | number }> = [
+    { grupo: "Día a día", clave: "facturas", etiqueta: "Facturas", descripcion: "Bandeja de facturas recibidas y su resultado", contador: vista === "facturas" ? totalFacturas : "→" },
+    { grupo: "Día a día", clave: "excepciones", etiqueta: "Excepciones", descripcion: "Bloqueos y alertas por resolver", contador: vista === "excepciones" ? excepciones.length : "→" },
+    { grupo: "Día a día", clave: "carga", etiqueta: "Cargar archivo", descripcion: "Subir XML, ZIP, PDF, Excel o CSV", contador: "↑" },
+    { grupo: "Día a día", clave: "verdad", etiqueta: "Fuente de verdad", descripcion: "Expediente por factura, evidencia y descartes", contador: "" },
+    { grupo: "Cierre mensual", clave: "iva", etiqueta: "Libro de IVA", descripcion: "IVA causado, acreditable y no acreditable", contador: "" },
+    { grupo: "Cierre mensual", clave: "banco", etiqueta: "Banco", descripcion: "Conciliación bancaria de pagos", contador: "" },
+    { grupo: "Cierre mensual", clave: "contabilidad", etiqueta: "Contabilidad", descripcion: "Estado de resultados, pólizas y dudas", contador: "" },
+    { grupo: "SAT", clave: "sat", etiqueta: "SAT / PAC", descripcion: "Descargas, programación mensual y estatus", contador: "" },
+  ];
 
   return (
-    <div className="app">
+    <div className={menuColapsado ? "app menu-colapsado" : "app"}>
       <aside className="lateral">
-        <div className="marca">
-          <div className="logo">AC</div>
-          <div>
-            <strong>Auditoría CFDI</strong>
-            <span>Mesa de trabajo</span>
+        <div className="lateral-cabecera">
+          <div className="marca">
+            <div className="logo">AC</div>
+            <div className="marca-texto">
+              <strong>Auditoría CFDI</strong>
+              <span>Mesa de trabajo</span>
+            </div>
           </div>
+          <button
+            type="button"
+            className="menu-toggle"
+            onClick={alternarMenu}
+            aria-label={menuColapsado ? "Expandir menú" : "Contraer menú"}
+            aria-expanded={!menuColapsado}
+            title={menuColapsado ? "Expandir menú" : "Contraer menú"}
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              {menuColapsado ? <path d="M9 6l6 6-6 6" /> : <path d="M15 6l-6 6 6 6" />}
+            </svg>
+          </button>
         </div>
-        <nav className="nav">
-          <button className={vista === "facturas" ? "nav-item activo" : "nav-item"} onClick={() => setVista("facturas")}>
-            <span>Facturas</span>
-            <em>{vista === "facturas" ? totalFacturas : "→"}</em>
-          </button>
-          <button className={vista === "excepciones" ? "nav-item activo" : "nav-item"} onClick={() => setVista("excepciones")}>
-            <span>Excepciones</span>
-            <em>{vista === "excepciones" ? excepciones.length : "→"}</em>
-          </button>
-          <button className={vista === "carga" ? "nav-item activo" : "nav-item"} onClick={() => setVista("carga")}>
-            <span>Cargar archivo</span>
-            <em>↑</em>
-          </button>
-          <button className={vista === "sat" ? "nav-item activo" : "nav-item"} onClick={() => setVista("sat")}>
-            <span>SAT / PAC</span>
-            <em></em>
-          </button>
-          <button className={vista === "iva" ? "nav-item activo" : "nav-item"} onClick={() => setVista("iva")}>
-            <span>Libro de IVA</span>
-            <em></em>
-          </button>
-          <button className={vista === "banco" ? "nav-item activo" : "nav-item"} onClick={() => setVista("banco")}>
-            <span>Banco</span>
-            <em></em>
-          </button>
-          <button className={vista === "contabilidad" ? "nav-item activo" : "nav-item"} onClick={() => setVista("contabilidad")}>
-            <span>Contabilidad</span>
-            <em></em>
-          </button>
-          <button className={vista === "verdad" ? "nav-item activo" : "nav-item"} onClick={() => setVista("verdad")}>
-            <span>Fuente de verdad</span>
-            <em></em>
-          </button>
+        <nav className="nav" aria-label="Secciones de la mesa de trabajo">
+          {navegacion.map((item, indice) => (
+            <Fragment key={item.clave}>
+              {(indice === 0 || navegacion[indice - 1].grupo !== item.grupo) && (
+                <span className="nav-grupo">{item.grupo}</span>
+              )}
+              <button
+                className={vista === item.clave ? "nav-item activo" : "nav-item"}
+                onClick={() => setVista(item.clave)}
+                aria-label={item.etiqueta}
+                title={item.descripcion}
+                aria-current={vista === item.clave ? "page" : undefined}
+              >
+                <IconoNav vista={item.clave} />
+                <span className="nav-item-texto">{item.etiqueta}</span>
+                <em>{item.contador}</em>
+              </button>
+            </Fragment>
+          ))}
         </nav>
         <div className="lateral-pie">
-          <div className="empresa-chip">
+          <div className="empresa-chip" title={`${sesion.empresa.nombre} · ${sesion.empresa.rfc}`}>
             <strong>{sesion.empresa.nombre}</strong>
             <span className="mono">{sesion.empresa.rfc}</span>
           </div>
-          <div className="usuario-chip">
-            <div>
+          <div className="usuario-chip" title={`${sesion.usuario.nombre} · ${sesion.usuario.rol}`}>
+            <div className="usuario-avatar" aria-hidden="true">{iniciales(sesion.usuario.nombre)}</div>
+            <div className="usuario-texto">
               <strong>{sesion.usuario.nombre}</strong>
               <span>{sesion.usuario.email} · {sesion.usuario.rol}</span>
             </div>
           </div>
           <div className="servidor-chip" title={config.servidor}>{config.servidor.replace(/^https?:\/\//, "")}</div>
-          <button className="boton boton-fantasma boton-ancho" onClick={salir}>Cerrar sesión</button>
+          <button className="boton boton-fantasma boton-ancho boton-salir" onClick={salir} aria-label="Cerrar sesión" title="Cerrar sesión">
+            <svg className="boton-icono" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M10 5H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h4" />
+              <path d="M15 8l4 4-4 4" />
+              <path d="M19 12H9" />
+            </svg>
+            <span className="boton-texto">Cerrar sesión</span>
+          </button>
         </div>
       </aside>
 
       <main className="principal">
         <header className="cabecera">
           <div>
+            <span className="migas">Auditoría CFDI / Mesa de trabajo / {titulos[vista].titulo}</span>
             <h1>{titulos[vista].titulo}</h1>
             <p>{titulos[vista].sub}</p>
           </div>

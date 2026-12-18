@@ -146,7 +146,6 @@ export default function VerdadVista({
       .then((datos) => {
         if (!activo) return;
         setResumen(datos);
-        setMensaje("");
       })
       .catch((e) => {
         if (!activo) return;
@@ -286,7 +285,7 @@ export default function VerdadVista({
           <div className="fila-tres filtro-periodo">
             <label>
               Mes
-              <select value={mes} onChange={(e) => setMes(Number(e.target.value))}>
+              <select value={mes} onChange={(e) => { setMes(Number(e.target.value)); setMensaje(""); }}>
                 {MESES.map((nombre, i) => (
                   <option key={nombre} value={i + 1}>{nombre}</option>
                 ))}
@@ -294,7 +293,7 @@ export default function VerdadVista({
             </label>
             <label>
               Año
-              <input type="number" min={2000} max={2100} value={anio} onChange={(e) => setAnio(Number(e.target.value))} />
+              <input type="number" min={2000} max={2100} value={anio} onChange={(e) => { setAnio(Number(e.target.value)); setMensaje(""); }} />
             </label>
           </div>
           <div className="grupo-chips">

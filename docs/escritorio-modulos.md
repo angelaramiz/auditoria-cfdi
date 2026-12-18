@@ -7,6 +7,35 @@ verdad**. Todas usan el servidor configurado en el login, respetan los roles de
 la sesión y muestran lo que el backend ya calculó; la app no recalcula
 impuestos, conciliaciones, sellos ni cruces contables.
 
+## Aspecto visual y navegación
+
+La mesa de trabajo usa un tema inspirado en Odoo con una paleta corporativa
+sobria:
+
+- **Barra lateral ciruela profunda** con el menú agrupado por la rutina de un
+  contador: «Día a día» (Facturas, Excepciones, Cargar archivo y Fuente de
+  verdad), «Cierre mensual» (Libro de IVA, Banco y Contabilidad) y «SAT»
+  (SAT / PAC). Cada sección tiene un icono de línea, un globo de ayuda con su
+  descripción al pasar el cursor, la activa se marca con una tarjeta marfil y
+  una barra champagne, y al pie se ven la empresa, el usuario con sus iniciales
+  y el servidor.
+- **Menú flexible:** el botón de chevrón junto al logotipo contrae la barra a
+  una columna de iconos (de 256 a 80 px) para dar más espacio a las tablas, y
+  la vuelve a expandir. La preferencia se recuerda en el equipo; en modo
+  compacto cada icono conserva su etiqueta accesible y su globo de ayuda, y las
+  acciones de verificar, descartar o filtrar no cambian.
+- **Superficies marfil y tarjetas blancas** con borde y sombra suaves. Las
+  acciones principales usan petróleo profundo; el champagne aparece en el foco,
+  en la selección de texto, en los acentos de la marca y en el expediente
+  activo. Los estados usan verde, ámbar y rojo desaturados.
+- **Cabecera fija** con migas de pan («Auditoría CFDI / Mesa de trabajo /
+  sección»), título, descripción y botón **Actualizar**; el contenido se
+  desplaza por debajo con un fondo casi opaco.
+- **Fluidez:** los paneles aparecen con un movimiento corto, el panel lateral
+  de detalle entra desde la derecha, las filas, botones y tarjetas tienen
+  transiciones breves y el foco de teclado es visible. Todo el movimiento se
+  desactiva si el sistema pide reducir movimiento.
+
 ## Cómo se construye y corre
 
 ```bash
@@ -14,7 +43,18 @@ cd escritorio
 npm install
 npm run build      # tsc --noEmit && vite build
 npm run dev        # Vite en 5173 + Electron
+npm run e2e        # compila y corre las pruebas E2E de Electron con Playwright
 ```
+
+Las E2E (`escritorio/e2e/escritorio.spec.ts`, configuración en
+`escritorio/playwright.config.ts`) se ejecutan contra la API real y el worker
+levantados (`docker compose up -d api worker`). Antes de empezar crean una
+empresa aislada con RFC único por corrida usando `escritorio/e2e/preparar.py`
+(que lee `DATABASE_URL` o `POSTGRES_PASSWORD` de `.env` y el Python de
+`.venv`), suben una copia del CFDI 4.0 de ejemplo con el RFC receptor cambiado
+a esa empresa y la borran al terminar. El servidor se puede cambiar con
+`AUDITORIA_E2E_SERVIDOR` y el intérprete con `AUDITORIA_PYTHON`; para conservar
+la empresa al fallar se usa `AUDITORIA_E2E_CONSERVAR=1`.
 
 El cliente de escritorio no guarda contraseñas ni secretos: reutiliza el
 servidor y el token de sesión guardados por la app. Si el servidor no responde
@@ -212,5 +252,12 @@ Pantalla `Fuente de verdad` (`escritorio/src/VerdadVista.tsx`):
   el XML completo. La evidencia se presenta como JSON desplegable. Los sellos
   del timbre de un PAC cuyo certificado público no está cargado aparecen como
   «no verificable» con el número faltante.
-- La app se validó con `npm run build` (TypeScript y Vite); no tiene pruebas
-  automáticas de clics ni ejecución de Electron en este repositorio.
+- La app se valida con `npm run build` (TypeScript y Vite) y con pruebas de
+  extremo a extremo en Electron (`npm run e2e`, Playwright). Las E2E cubren el
+  login con contraseña incorrecta y correcta, los grupos del menú y su
+  contracción y expansión, la carga de un CFDI procesado por el worker, la
+  apertura de las ocho secciones, el expediente de fuente de verdad con
+  evidencia, verificación de factura y periodo, el descarte y reapertura de
+  contradicciones con motivo y el rol capturista en solo lectura. No cubren
+  todavía las escrituras de SAT, banco o contabilidad ni la descarga real del
+  SAT.

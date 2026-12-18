@@ -53,7 +53,10 @@ la evidencia) y tiene pantalla de escritorio para expedientes, evidencias y
 descartes. Faltan el cierre de M6 (prueba real con RFC y e.firma), el piloto con
 cliente real (M9), las pruebas en Render y VPS, y cargar los certificados
 públicos de timbrado de los PAC que se usen además del incluido; tampoco hay
-revocación OCSP ni cadena original local para CFDI 3.3.
+revocación OCSP ni cadena original local para CFDI 3.3. El escritorio tiene un
+tema inspirado en Odoo con paleta corporativa (ciruela profunda, petróleo y
+champagne) y pruebas de extremo a extremo en Electron con Playwright
+(`npm run e2e` en `escritorio/`).
 **Supuesto:** un desarrollador con agentes de IA, sin bloqueos externos. Las
 fechas son estimadas y se recalculan al cerrar cada hito. Un mes de calendario
 equivale a unas cuatro semanas de trabajo efectivo.

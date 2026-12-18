@@ -80,6 +80,7 @@ npm install
 npm run dev      # Vite en 127.0.0.1:5173 + Electron
 npm run build    # verifica TypeScript y genera dist/
 npm start        # Electron con dist/ ya compilado
+npm run e2e      # compila y corre pruebas E2E de Electron (requiere API y worker arriba)
 ```
 
 La API debe escuchar en la dirección indicada en el login y permitir el origen
