@@ -15,7 +15,9 @@ Variables de entorno:
 from __future__ import annotations
 
 import json
+import mimetypes
 import os
+import pathlib
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator
@@ -65,7 +67,7 @@ from servicio import (
 )
 
 DSN_POR_OMISION = "postgresql://auditoria:auditoria@127.0.0.1:5433/auditoria"
-VERSION = "0.17.0"
+VERSION = "0.18.0"
 
 
 def _max_intentos() -> int:
@@ -101,7 +103,7 @@ if _origenes:
         CORSMiddleware,
         allow_origins=_origenes,
         allow_methods=["*"],
-        allow_headers=["Authorization", "Content-Type", "X-Autorizacion"],
+        allow_headers=["Authorization", "Content-Type", "X-Autorizacion", "X-Solicitud"],
     )
 
 
@@ -702,6 +704,34 @@ def _verificar_stepup(con, sesion: dict, proposito: str, entrada: StepUpEntrada,
     return "totp"
 
 
+def _verificar_totp_usuario(con, usuario_id, codigo: str) -> bool:
+    """Valida un código TOTP del usuario y avanza su último paso.
+
+    Se usa en las aprobaciones de agentes desde la PWA. Devuelve False si el
+    usuario no tiene MFA activo o el código no es válido.
+    """
+    codigo = (codigo or "").strip()
+    if len(codigo) != 6 or not codigo.isdigit():
+        return False
+    usuario = con.execute(
+        "SELECT mfa_secreto, mfa_activo, mfa_ultimo_paso FROM usuarios WHERE id = %s FOR UPDATE",
+        (usuario_id,),
+    ).fetchone()
+    if not usuario or not usuario["mfa_activo"] or not usuario["mfa_secreto"]:
+        return False
+    secreto = _secreto_mfa(usuario["mfa_secreto"])
+    if not secreto:
+        return False
+    paso = verificar_totp(secreto, codigo, ultimo_paso=usuario["mfa_ultimo_paso"])
+    if paso is None:
+        return False
+    if es_sobre(usuario["mfa_secreto"]):
+        con.execute("UPDATE usuarios SET mfa_ultimo_paso = %s WHERE id = %s", (paso, usuario_id))
+    else:
+        _guardar_secreto_mfa(con, usuario_id, secreto, ultimo_paso=paso)
+    return True
+
+
 @aplicacion.post("/api/v1/autorizaciones/{autorizacion_id}/passkey/desafio")
 def desafio_passkey_autorizacion(autorizacion_id: UUID, sesion: dict = Depends(sesion_actual)) -> dict:
     """Emite un desafío WebAuthn atado a esta autorización y a este usuario."""
@@ -1034,3 +1064,24 @@ else:
     from api_contabilidad import crear_router as _crear_router_contabilidad  # noqa: E402
 
     aplicacion.include_router(_crear_router_contabilidad(conexion, _bitacora, sesion_actual))
+
+# --- Soporte técnico, agentes CLI y PWA de aprobaciones --------------------
+from api_soporte import crear_router as _crear_router_soporte  # noqa: E402
+from api_agente import crear_router_agente as _crear_router_agente  # noqa: E402
+
+aplicacion.include_router(_crear_router_soporte())
+aplicacion.include_router(_crear_router_agente(conexion, _bitacora, sesion_actual, _verificar_totp_usuario))
+
+# Panel de soporte y PWA servidos por la misma API (sin rutas adicionales).
+_WEB = pathlib.Path(__file__).resolve().parent / "web"
+mimetypes.add_type("application/manifest+json", ".webmanifest")
+if (_WEB / "soporte").is_dir():
+    from fastapi.staticfiles import StaticFiles as _StaticFiles  # noqa: E402
+
+    aplicacion.mount("/soporte", _StaticFiles(directory=str(_WEB / "soporte"), html=True), name="soporte")
+if (_WEB / "aprobaciones").is_dir():
+    from fastapi.staticfiles import StaticFiles as _StaticFiles  # noqa: E402
+
+    aplicacion.mount(
+        "/aprobaciones", _StaticFiles(directory=str(_WEB / "aprobaciones"), html=True), name="aprobaciones"
+    )

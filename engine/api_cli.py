@@ -156,9 +156,57 @@ def crear_recuperacion(rfc: str, email: str) -> dict:
     return {"token": token, "expira_en": fila["expira_en"], "email": email}
 
 
+def crear_tecnico(email: str, nombre: str, password: str, *, con_mfa: bool = False) -> dict:
+    """Crea o actualiza un técnico del panel de soporte (ámbito proveedor)."""
+    email = (email or "").strip().lower()
+    if "@" not in email or len(email) < 5:
+        raise ValueError("Correo inválido.")
+    nombre = (nombre or "").strip()
+    if not nombre:
+        raise ValueError("El nombre es obligatorio.")
+    hash_ = hash_password(password)
+    secreto = nuevo_secreto_mfa() if con_mfa else None
+    sobre = cifrar_secreto(secreto) if secreto else None
+    with psycopg.connect(_dsn(), row_factory=dict_row) as con:
+        con.execute("SET ROLE rol_app")
+        fila = con.execute(
+            """
+            INSERT INTO tecnicos_soporte (email, nombre, password_hash, mfa_secreto, mfa_activo, mfa_ultimo_paso)
+            VALUES (%s, %s, %s, %s, %s, NULL)
+            ON CONFLICT (email) DO UPDATE SET
+                nombre = EXCLUDED.nombre,
+                password_hash = EXCLUDED.password_hash,
+                mfa_secreto = EXCLUDED.mfa_secreto,
+                mfa_activo = EXCLUDED.mfa_activo,
+                mfa_ultimo_paso = NULL,
+                activo = true,
+                intentos_fallidos = 0,
+                bloqueado_hasta = NULL
+            RETURNING id, email, nombre, mfa_activo
+            """,
+            (email, nombre, hash_, sobre, bool(secreto)),
+        ).fetchone()
+    resultado = {
+        "id": str(fila["id"]),
+        "email": fila["email"],
+        "nombre": fila["nombre"],
+        "mfa_activo": fila["mfa_activo"],
+    }
+    if secreto:
+        resultado["secreto"] = secreto
+        resultado["otpauth"] = uri_otpauth(secreto, email, "Soporte CFDI")
+    return resultado
+
+
 def main(argv: list[str] | None = None) -> int:
-    analizador = argparse.ArgumentParser(description="Alta de empresas, usuarios y MFA.")
+    analizador = argparse.ArgumentParser(description="Alta de empresas, usuarios, técnicos de soporte y MFA.")
     ordenes = analizador.add_subparsers(dest="orden", required=True)
+
+    p_tecnico = ordenes.add_parser("tecnico", help="Crear o actualizar un técnico del panel de soporte")
+    p_tecnico.add_argument("--email", required=True)
+    p_tecnico.add_argument("--nombre", required=True)
+    p_tecnico.add_argument("--password", help="Si se omite, se pide de forma oculta")
+    p_tecnico.add_argument("--mfa", action="store_true", help="Activar TOTP y mostrar el secreto una sola vez")
 
     p_empresa = ordenes.add_parser("empresa", help="Crear una empresa")
     p_empresa.add_argument("--nombre", required=True)
@@ -181,7 +229,21 @@ def main(argv: list[str] | None = None) -> int:
 
     opciones = analizador.parse_args(argv)
     try:
-        if opciones.orden == "empresa":
+        if opciones.orden == "tecnico":
+            password = opciones.password
+            if not password:
+                password = getpass.getpass("Contraseña: ")
+                repetida = getpass.getpass("Repite la contraseña: ")
+                if password != repetida:
+                    print("Las contraseñas no coinciden.", file=sys.stderr)
+                    return 2
+            datos = crear_tecnico(opciones.email, opciones.nombre, password, con_mfa=opciones.mfa)
+            print(f"Técnico de soporte guardado: {datos['email']}  ({datos['nombre']})  MFA: {'activo' if datos['mfa_activo'] else 'sin MFA'}")
+            if datos.get("secreto"):
+                print("Secreto MFA del técnico (mostrar una sola vez):")
+                print(f"  {datos['secreto']}")
+                print(f"  {datos['otpauth']}")
+        elif opciones.orden == "empresa":
             nuevo = crear_empresa(opciones.nombre, opciones.rfc)
             print(f"Empresa creada: {nuevo}")
         elif opciones.orden == "usuario":

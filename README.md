@@ -366,7 +366,7 @@ compose.yaml                    Motor y base de datos
 
 El plan de proyecto, con fases, supuestos, riesgos y el modelo de aprobación y envío, está en [docs/plan-auditoria-facturas.md](docs/plan-auditoria-facturas.md).
 
-Las guías de M6, M7, M8, la fuente de verdad y las pantallas de escritorio están en [docs/modulo-sat.md](docs/modulo-sat.md), [docs/libro-iva.md](docs/libro-iva.md), [docs/conciliacion-bancaria.md](docs/conciliacion-bancaria.md), [docs/contabilidad-resultados.md](docs/contabilidad-resultados.md), [docs/fuente-de-verdad.md](docs/fuente-de-verdad.md) y [docs/escritorio-modulos.md](docs/escritorio-modulos.md). La arquitectura de los dos servicios independientes, su puente y sus escritorios está en [docs/dos-servicios.md](docs/dos-servicios.md).
+Las guías de M6, M7, M8, la fuente de verdad y las pantallas de escritorio están en [docs/modulo-sat.md](docs/modulo-sat.md), [docs/libro-iva.md](docs/libro-iva.md), [docs/conciliacion-bancaria.md](docs/conciliacion-bancaria.md), [docs/contabilidad-resultados.md](docs/contabilidad-resultados.md), [docs/fuente-de-verdad.md](docs/fuente-de-verdad.md) y [docs/escritorio-modulos.md](docs/escritorio-modulos.md). La arquitectura de los dos servicios independientes, su puente y sus escritorios está en [docs/dos-servicios.md](docs/dos-servicios.md). El panel de Soporte técnico (`/soporte/`), la CLI de agentes (`cli/agente.py`) y la PWA de aprobaciones (`/aprobaciones/`) están en [docs/soporte-cli-pwa.md](docs/soporte-cli-pwa.md).
 
 ## Siguiente paso
 

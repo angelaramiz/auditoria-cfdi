@@ -11,7 +11,7 @@ x-entorno-comun: &entorno-comun
   AUDITORIA_BOVEDA_LLAVE: ${AUDITORIA_BOVEDA_LLAVE:-}
   AUDITORIA_ENTORNO: ${AUDITORIA_ENTORNO:-desarrollo}
   AUDITORIA_WEBAUTHN_RP_ID: ${AUDITORIA_WEBAUTHN_RP_ID:-localhost}
-  AUDITORIA_WEBAUTHN_ORIGENES: ${AUDITORIA_WEBAUTHN_ORIGENES:-http://localhost:5173,http://127.0.0.1:5173,http://localhost:8000,http://127.0.0.1:8000,http://localhost:8081,http://127.0.0.1:8081}
+  AUDITORIA_WEBAUTHN_ORIGENES: ${AUDITORIA_WEBAUTHN_ORIGENES:-http://localhost:5173,http://127.0.0.1:5173,http://localhost:8000,http://127.0.0.1:8000,http://localhost:8080,http://127.0.0.1:8080,http://localhost:8081,http://127.0.0.1:8081}
 
 x-endurecimiento: &endurecimiento
   read_only: true
