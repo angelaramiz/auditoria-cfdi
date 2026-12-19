@@ -6,6 +6,7 @@
     python arranque.py migrar            # solo migraciones
 
 Variables: DATABASE_URL, PORT, AUDITORIA_ESPERA_DB_SEG (60), AUDITORIA_MIGRAR=1.
+Con el modo api, AUDITORIA_WORKER_EN_HILO=1 lanza tambien el worker hijo.
 """
 
 from __future__ import annotations
@@ -60,6 +61,10 @@ def _migrar() -> None:
 def main(argv: list[str] | None = None) -> int:
     argumentos = list(sys.argv[1:] if argv is None else argv)
     modo = (argumentos[0] if argumentos else os.environ.get("AUDITORIA_MODO", "api")).strip().lower()
+    # En Render o VPS de un solo contenedor: la API lanza el worker como hijo
+    # para compartir el mismo disco de archivos (equivalente a api-con-worker).
+    if modo == "api" and os.environ.get("AUDITORIA_WORKER_EN_HILO", "").strip().lower() in ("1", "true", "si"):
+        modo = "api-con-worker"
     motor = Path(__file__).resolve().parent
     os.chdir(motor)
     _esperar_base()
