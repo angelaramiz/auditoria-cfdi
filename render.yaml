@@ -1,17 +1,21 @@
 # Blueprint de Render: un servicio web Docker + PostgreSQL gestionado.
 #
 # La misma imagen del Containerfile corre API y worker en un solo servicio
-# (AUDITORIA_WORKER_EN_HILO=1) para compartir el disco persistente de archivos;
+# (AUDITORIA_WORKER_EN_HILO=1) para compartir el almacenamiento de archivos;
 # Render no comparte discos entre servicios. Para más carga, cambia el
 # almacenamiento a S3 compatible y separa un worker.
 #
-# Ajusta los planes al catálogo vigente de Render al aplicar el blueprint.
+# Plan gratuito (Hobby sin tarjeta): sirve para pruebas y demostración. El
+# servicio se suspende por inactividad y el disco del contenedor es efímero:
+# los archivos cargados viven en /datos/archivos y se pierden al redesplegar.
+# Para producción cambia los planes a starter / basic-256mb y agrega el disco
+# persistente en /datos/archivos (1 GB o más), o usa almacenamiento S3.
 
 databases:
   - name: auditoria-db
     databaseName: auditoria
     user: auditoria
-    plan: basic-256mb
+    plan: free
 
 services:
   - type: web
@@ -19,7 +23,7 @@ services:
     runtime: docker
     dockerfilePath: ./Containerfile
     dockerContext: .
-    plan: starter
+    plan: free
     healthCheckPath: /salud
     autoDeploy: true
     envVars:
@@ -41,7 +45,3 @@ services:
         sync: false
       - key: AUDITORIA_WEBAUTHN_ORIGENES
         sync: false
-    disk:
-      name: auditoria-archivos
-      mountPath: /datos/archivos
-      sizeGB: 1
