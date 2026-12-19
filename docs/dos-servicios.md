@@ -204,9 +204,15 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 
 | Servicio | URL | Versión / servicio en `/salud` | Base |
 |---|---|---|---|
-| Auditoría | https://auditoria-cfdi.onrender.com | `0.20.0` · `auditoria` | `auditoria_hutk` + `identidad` en la instancia gestionada `auditoria-db` |
-| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.20.0` · `contabilidad` | `contabilidad` + `identidad` (bases lógicas separadas en la misma instancia `auditoria-db`; `identidad` es compartida) |
+| Auditoría | https://auditoria-cfdi.onrender.com | `0.21.0` · `auditoria` | `auditoria_hutk` + `identidad` en la instancia gestionada `auditoria-db` |
+| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.21.0` · `contabilidad` | `contabilidad` + `identidad` (bases lógicas separadas en la misma instancia `auditoria-db`; `identidad` es compartida) |
 
+- **19 dic 2026, versión 0.21.0 (commit `9558f7c`):** la PWA de aprobaciones
+  permite configurar la cuenta y vincular el teléfono aunque todavía no haya
+  una empresa activa: muestra Seguridad (MFA con QR y passkeys) y Dispositivo
+  de confianza con generación del enlace y confirmación para vincular con
+  biometría o passkey. Service worker `aprobaciones-v3`; verificado en los dos
+  servicios con `/salud` en `0.21.0` y el frontend nuevo.
 - **19 dic 2026, versión 0.20.0 (commit `289fd5b`):** al activar MFA, Mi
   cuenta y la PWA de aprobaciones muestran un código QR para escanear con la
   app autenticadora (SVG generado por el servidor, sin servicios externos) y

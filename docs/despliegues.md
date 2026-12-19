@@ -63,9 +63,19 @@ entre servicios). La misma imagen atiende los dos productos con
 
 | Servicio | URL | `/salud` verificado | Base lógica |
 |---|---|---|---|
-| Auditoría | https://auditoria-cfdi.onrender.com | `200 {"estado":"ok","version":"0.20.0","servicio":"auditoria"}` | `auditoria_hutk` + base `identidad` en la instancia gestionada `auditoria-db` |
-| Contabilidad | https://contabilidad-cfdi.onrender.com | `200 {"estado":"ok","version":"0.20.0","servicio":"contabilidad"}` | `contabilidad` + base `identidad` en la misma instancia gestionada `auditoria-db` |
+| Auditoría | https://auditoria-cfdi.onrender.com | `200 {"estado":"ok","version":"0.21.0","servicio":"auditoria"}` | `auditoria_hutk` + base `identidad` en la instancia gestionada `auditoria-db` |
+| Contabilidad | https://contabilidad-cfdi.onrender.com | `200 {"estado":"ok","version":"0.21.0","servicio":"contabilidad"}` | `contabilidad` + base `identidad` en la misma instancia gestionada `auditoria-db` |
 
+- **19 dic 2026, versión 0.21.0 (commit `9558f7c`):** la PWA de aprobaciones
+  muestra **Seguridad de tu cuenta** y **Dispositivo de confianza** aunque la
+  cuenta todavía no tenga una empresa activa: permite activar MFA con QR,
+  registrar passkeys y generar el enlace del teléfono desde la propia PWA,
+  abre la confirmación para **Vincular con biometría o passkey** y ofrece el
+  enlace del otro servicio si ya hay dos instalados. `/salud` responde
+  `0.21.0` en los dos servicios; `/aprobaciones/app.js`, `estilos.css` y el
+  service worker `aprobaciones-v3` sirven el frontend nuevo. Verificado en
+  local con navegador real sobre una cuenta sin empresa y desplegado con
+  **Manual Deploy → Deploy latest commit** en ambos servicios.
 - **19 dic 2026, versión 0.20.0 (commit `289fd5b`):** QR para escanear al
   activar MFA en `/cuenta/` y en la vista Seguridad de `/aprobaciones/`. El
   backend genera el QR como SVG autocontenido (`segno` en `requirements.txt`),
