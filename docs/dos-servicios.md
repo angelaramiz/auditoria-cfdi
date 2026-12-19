@@ -200,12 +200,18 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 - Las E2E necesitan los cuatro contenedores levantados:
   `docker compose up -d api worker api-contabilidad worker-contabilidad`.
 
-## Estado del despliegue en Render (18 de diciembre de 2026)
+## Estado del despliegue en Render (actualizado el 19 de diciembre de 2026)
 
 | Servicio | URL | Versión / servicio en `/salud` | Base |
 |---|---|---|---|
-| Auditoría | https://auditoria-cfdi.onrender.com | `0.17.0` · `auditoria` | `auditoria_hutk` en la instancia gestionada `auditoria-db` |
-| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.17.0` · `contabilidad` | `contabilidad` (base lógica separada en la misma instancia `auditoria-db`) |
+| Auditoría | https://auditoria-cfdi.onrender.com | `0.18.0` · `auditoria` | `auditoria_hutk` en la instancia gestionada `auditoria-db` |
+| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.18.0` · `contabilidad` | `contabilidad` (base lógica separada en la misma instancia `auditoria-db`) |
+
+- **19 dic 2026, versión 0.18.0 (commit `5b2b172`):** panel de Soporte técnico
+  (`/soporte/`), CLI de agentes y PWA de aprobaciones (`/aprobaciones/`) activos
+  en los dos servicios; la migración `023_soporte_agente.sql` se aplicó en ambos.
+  El despliegue se lanzó a mano (Manual Deploy → Deploy latest commit) porque el
+  push no disparó el auto-deploy. Detalle en `docs/soporte-cli-pwa.md`.
 
 - **Auditoría** está gestionado por el blueprint del repo (commit `f98bd27`).
 - **Contabilidad** se creó como servicio web Docker independiente con la misma

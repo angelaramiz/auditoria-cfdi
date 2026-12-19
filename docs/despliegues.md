@@ -59,12 +59,23 @@ comparten archivos y no hace falta separar servicios (Render no comparte discos
 entre servicios). La misma imagen atiende los dos productos con
 `AUDITORIA_SERVICIO=auditoria|contabilidad`.
 
-**Instancias desplegadas (18 dic 2026, plan gratuito):**
+**Instancias desplegadas (actualizado el 19 dic 2026, plan gratuito):**
 
 | Servicio | URL | `/salud` verificado | Base lógica |
 |---|---|---|---|
-| Auditoría | https://auditoria-cfdi.onrender.com | `200 {"estado":"ok","version":"0.17.0","servicio":"auditoria"}` | `auditoria_hutk` en la instancia gestionada `auditoria-db` |
-| Contabilidad | https://contabilidad-cfdi.onrender.com | `200 {"estado":"ok","version":"0.17.0","servicio":"contabilidad"}` | `contabilidad` en la misma instancia gestionada `auditoria-db` |
+| Auditoría | https://auditoria-cfdi.onrender.com | `200 {"estado":"ok","version":"0.18.0","servicio":"auditoria"}` | `auditoria_hutk` en la instancia gestionada `auditoria-db` |
+| Contabilidad | https://contabilidad-cfdi.onrender.com | `200 {"estado":"ok","version":"0.18.0","servicio":"contabilidad"}` | `contabilidad` en la misma instancia gestionada `auditoria-db` |
+
+- **19 dic 2026, versión 0.18.0 (commit `5b2b172`):** ambos servicios se
+  actualizaron con el panel de Soporte técnico (`/soporte/`), la CLI de agentes
+  con aprobación humana y la PWA de aprobaciones (`/aprobaciones/`). Los logs de
+  los dos servicios muestran `aplicada 023_soporte_agente.sql` y las páginas
+  estáticas responden `200` (manifest con `application/manifest+json`).
+  El push a GitHub no disparó el despliegue automático: hubo que entrar a cada
+  servicio y usar **Manual Deploy → Deploy latest commit**.
+- **Pendiente en producción:** crear la cuenta de técnico de soporte en la
+  consola Shell de cada servicio (ver `docs/soporte-cli-pwa.md`); todavía no hay
+  empresas ni usuarios en producción.
 
 - `auditoria-cfdi` es **Blueprint managed** (commit `f98bd27`): la sincronización
   del blueprint actualizó el servicio y aplicó la migración `022_puente.sql`.
