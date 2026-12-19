@@ -204,9 +204,15 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 
 | Servicio | URL | Versión / servicio en `/salud` | Base |
 |---|---|---|---|
-| Auditoría | https://auditoria-cfdi.onrender.com | `0.18.0` · `auditoria` | `auditoria_hutk` en la instancia gestionada `auditoria-db` |
-| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.18.0` · `contabilidad` | `contabilidad` (base lógica separada en la misma instancia `auditoria-db`) |
+| Auditoría | https://auditoria-cfdi.onrender.com | `0.19.0` · `auditoria` | `auditoria_hutk` + `identidad` en la instancia gestionada `auditoria-db` |
+| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.19.0` · `contabilidad` | `contabilidad` + `identidad` (bases lógicas separadas en la misma instancia `auditoria-db`; `identidad` es compartida) |
 
+- **19 dic 2026, versión 0.19.0 (commit `dd899b3`):** identidad base compartida
+  por los dos servicios (`/cuenta/`, cuentas sin empresa, MFA, passkeys y
+  teléfono de confianza), alta guiada en `/soporte/` con rol Dev para instalar
+  servicios y PWA de aprobaciones con login de cuenta base y vinculación del
+  teléfono. Escritorios `0.3.0` con login de cuenta base (instalador y portable
+  en `escritorio/release/`). Detalle en `docs/soporte-cli-pwa.md`.
 - **19 dic 2026, versión 0.18.0 (commit `5b2b172`):** panel de Soporte técnico
   (`/soporte/`), CLI de agentes y PWA de aprobaciones (`/aprobaciones/`) activos
   en los dos servicios; la migración `023_soporte_agente.sql` se aplicó en ambos.

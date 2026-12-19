@@ -63,9 +63,20 @@ entre servicios). La misma imagen atiende los dos productos con
 
 | Servicio | URL | `/salud` verificado | Base lógica |
 |---|---|---|---|
-| Auditoría | https://auditoria-cfdi.onrender.com | `200 {"estado":"ok","version":"0.18.0","servicio":"auditoria"}` | `auditoria_hutk` en la instancia gestionada `auditoria-db` |
-| Contabilidad | https://contabilidad-cfdi.onrender.com | `200 {"estado":"ok","version":"0.18.0","servicio":"contabilidad"}` | `contabilidad` en la misma instancia gestionada `auditoria-db` |
+| Auditoría | https://auditoria-cfdi.onrender.com | `200 {"estado":"ok","version":"0.19.0","servicio":"auditoria"}` | `auditoria_hutk` + base `identidad` en la instancia gestionada `auditoria-db` |
+| Contabilidad | https://contabilidad-cfdi.onrender.com | `200 {"estado":"ok","version":"0.19.0","servicio":"contabilidad"}` | `contabilidad` + base `identidad` en la misma instancia gestionada `auditoria-db` |
 
+- **19 dic 2026, versión 0.19.0 (commit `dd899b3`):** ambos servicios se
+  actualizaron con la identidad base compartida (`/cuenta/`), el alta guiada en
+  `/soporte/` (cuenta base → acceso y teléfono → servicios con rol Dev →
+  empresa y e.firma → operación) y la PWA con vinculación del teléfono
+  (`?vincular=`) y login sin RFC. `/salud` responde `0.19.0` en los dos;
+  `/cuenta/`, `/soporte/`, `/aprobaciones/`, manifest y service worker
+  responden `200`. La migración `024_identidad_base.sql` se aplicó en ambos
+  servicios y la base `identidad` se creó sola en la misma instancia: una
+  cuenta registrada en Auditoría inició sesión en Contabilidad y consultó su
+  perfil (identidad compartida verificada). El despliegue fue manual
+  (**Manual Deploy → Deploy latest commit**) en los dos servicios.
 - **19 dic 2026, versión 0.18.0 (commit `5b2b172`):** ambos servicios se
   actualizaron con el panel de Soporte técnico (`/soporte/`), la CLI de agentes
   con aprobación humana y la PWA de aprobaciones (`/aprobaciones/`). Los logs de
@@ -74,8 +85,11 @@ entre servicios). La misma imagen atiende los dos productos con
   El push a GitHub no disparó el despliegue automático: hubo que entrar a cada
   servicio y usar **Manual Deploy → Deploy latest commit**.
 - **Pendiente en producción:** crear la cuenta de técnico de soporte en la
-  consola Shell de cada servicio (ver `docs/soporte-cli-pwa.md`); todavía no hay
-  empresas ni usuarios en producción.
+  consola Shell de cualquiera de los dos servicios (la identidad es compartida:
+  `api_cli.py tecnico --rol soporte|dev|admin`; ver `docs/soporte-cli-pwa.md`).
+  Todavía no hay empresas ni usuarios de empresa en producción; solo existe la
+  cuenta base de verificación `verificacion.identidad.20261219@example.invalid`,
+  sin empresa ni servicios, creada al comprobar la identidad compartida.
 
 - `auditoria-cfdi` es **Blueprint managed** (commit `f98bd27`): la sincronización
   del blueprint actualizó el servicio y aplicó la migración `022_puente.sql`.
