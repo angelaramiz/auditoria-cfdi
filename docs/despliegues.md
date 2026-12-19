@@ -56,14 +56,35 @@ El blueprint es `render.yaml`: un servicio web Docker con la imagen del repo y
 PostgreSQL gestionado. Con `AUDITORIA_WORKER_EN_HILO=1`, `engine/arranque.py`
 lanza el worker como proceso hijo dentro del mismo contenedor de la API; así
 comparten archivos y no hace falta separar servicios (Render no comparte discos
-entre servicios).
+entre servicios). La misma imagen atiende los dos productos con
+`AUDITORIA_SERVICIO=auditoria|contabilidad`.
 
-**Instancia ya desplegada:** https://auditoria-cfdi.onrender.com (plan gratuito
-del blueprint: PostgreSQL free + web service free). Verificada con
-`scripts/humo.py`: `/salud` responde `200 {"estado":"ok","version":"0.16.0"}`,
-`/docs` responde 200 y `/api/v1/facturas` sin sesión responde 401; en los logs
-aparece «Worker de auditoría CFDI escuchando trabajos...». El repositorio es
-`https://github.com/angelaramiz/auditoria-cfdi`.
+**Instancias desplegadas (18 dic 2026, plan gratuito):**
+
+| Servicio | URL | `/salud` verificado | Base lógica |
+|---|---|---|---|
+| Auditoría | https://auditoria-cfdi.onrender.com | `200 {"estado":"ok","version":"0.17.0","servicio":"auditoria"}` | `auditoria_hutk` en la instancia gestionada `auditoria-db` |
+| Contabilidad | https://contabilidad-cfdi.onrender.com | `200 {"estado":"ok","version":"0.17.0","servicio":"contabilidad"}` | `contabilidad` en la misma instancia gestionada `auditoria-db` |
+
+- `auditoria-cfdi` es **Blueprint managed** (commit `f98bd27`): la sincronización
+  del blueprint actualizó el servicio y aplicó la migración `022_puente.sql`.
+- `contabilidad-cfdi` se creó como **servicio web Docker independiente** (mismo
+  repo, `./Containerfile`, `AUDITORIA_SERVICIO=contabilidad`, plan free) y se
+  verificó en logs: 22 migraciones aplicadas y «Worker de Contabilidad CFDI
+  escuchando trabajos...».
+- **Límite del plan gratuito de Render:** el workspace solo permite **una base
+  PostgreSQL free activa**; el blueprint no puede crear `contabilidad-db` como
+  instancia aparte («cannot have more than one active free tier database»). Por
+  eso la base `contabilidad` se creó como **base lógica separada dentro de la
+  misma instancia gestionada** (el usuario `auditoria` tiene `CREATEDB`), con
+  sus propias tablas, RLS y usuarios. Es independiente a nivel de datos y
+  servicio, pero comparte servidor de base. Para separar también el servidor:
+  sube `auditoria-db` a plan pagado o usa otro proveedor y agrega la base y el
+  servicio de Contabilidad como en el bloque comentado de `render.yaml`.
+- **Aviso de vencimiento:** Render muestra que la base free expira el
+  17 de enero de 2027 si no se pasa a plan pagado; hay que decidir antes.
+- El repositorio es `https://github.com/angelaramiz/auditoria-cfdi` (público:
+  tras cada push hay que desplegar a mano si no se sincroniza el blueprint).
 
 1. En Render: **New → Blueprint** y elige el repositorio conectado por GitHub o
    usa **Public Git Repository** con la URL pública (el repo público no tiene

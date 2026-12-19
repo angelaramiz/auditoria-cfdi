@@ -200,6 +200,32 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 - Las E2E necesitan los cuatro contenedores levantados:
   `docker compose up -d api worker api-contabilidad worker-contabilidad`.
 
+## Estado del despliegue en Render (18 de diciembre de 2026)
+
+| Servicio | URL | Versión / servicio en `/salud` | Base |
+|---|---|---|---|
+| Auditoría | https://auditoria-cfdi.onrender.com | `0.17.0` · `auditoria` | `auditoria_hutk` en la instancia gestionada `auditoria-db` |
+| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.17.0` · `contabilidad` | `contabilidad` (base lógica separada en la misma instancia `auditoria-db`) |
+
+- **Auditoría** está gestionado por el blueprint del repo (commit `f98bd27`).
+- **Contabilidad** se creó como servicio web Docker independiente con la misma
+  imagen y `AUDITORIA_SERVICIO=contabilidad`; sus logs muestran las 22
+  migraciones aplicadas, la API sirviendo y «Worker de Contabilidad CFDI
+  escuchando trabajos...». Responde `401` en
+  `/api/v1/contabilidad/cuentas` sin sesión.
+- **Por qué la base no es otro servidor:** el plan gratuito de Render solo
+  permite **una** base PostgreSQL free activa por workspace. La base
+  `contabilidad` se creó dentro de la misma instancia gestionada (el usuario
+  `auditoria` tiene `CREATEDB`): tablas, RLS, usuarios y respaldos lógicos
+  propios, pero mismo servidor de base. Para separar también el servidor hay
+  que pasar `auditoria-db` a plan pagado o usar otro proveedor; el bloque para
+  hacerlo está comentado en `render.yaml`.
+- **Vencimiento:** Render avisa que la base free expira el 17 de enero de 2027
+  si no se sube a plan pagado.
+- Los escritorios 0.2.0 ya apuntan por omisión a estas dos URLs.
+- Los dos servicios aún no tienen empresas creadas en producción; se dan de
+  alta con `api_cli.py` desde la consola de cada servicio (ver arriba).
+
 ## Límites conocidos
 
 - **La sincronización es manual:** se dispara desde la sección Puente o con

@@ -1,26 +1,30 @@
-# Blueprint de Render: DOS servicios web independientes, cada uno con su
-# PostgreSQL gestionado y su worker dentro del mismo contenedor:
+# Blueprint de Render para el servicio de AUDITORÍA (plan gratuito).
 #
-#   auditoria-cfdi    -> Auditoría fiscal (facturas, IVA, banco, verdad)
-#   contabilidad-cfdi -> Contabilidad (resultados, pólizas, alertas)
+# La misma imagen del Containerfile atiende los dos servicios del producto con
+# AUDITORIA_SERVICIO=auditoria|contabilidad. Este blueprint crea la base
+# gestionada y el servicio de Auditoría con su worker dentro del contenedor
+# (AUDITORIA_WORKER_EN_HILO=1); Render no comparte discos entre servicios.
 #
-# La misma imagen del Containerfile atiende ambos: AUDITORIA_SERVICIO elige
-# los módulos. Cada servicio tiene su propia base y opera solo; el puente entre
-# ambos se configura en el escritorio (sección Puente) con un token por empresa.
+# ¿Qué pasa con Contabilidad?
+# El plan gratuito de Render solo permite UNA base PostgreSQL free activa
+# («cannot have more than one active free tier database»), así que
+# contabilidad-cfdi se crea como servicio web Docker aparte (mismo repo,
+# ./Containerfile, plan free) y su base lógica `contabilidad` vive como
+# segunda base dentro de la instancia `auditoria-db` (mismo servidor, base y
+# tablas propias; el usuario auditoria tiene CREATEDB). Ver docs/despliegues.md.
 #
-# Plan gratuito (Hobby sin tarjeta): sirve para pruebas y demostración. Cada
-# servicio se suspende por inactividad y su disco es efímero (/datos/archivos se
-# pierde al redesplegar; la base sí persiste). Para producción cambia los planes
-# a starter / basic-256mb, agrega disco persistente en /datos/archivos (1 GB o
-# más) o usa almacenamiento S3.
+# Si prefieres que el blueprint cree los dos servicios con dos instancias de
+# base separadas, cambia `auditoria-db` a un plan pagado (o usa otro proveedor)
+# y descomenta el bloque del final.
+#
+# Plan gratuito: cada servicio se suspende por inactividad y su disco es
+# efímero (/datos/archivos se pierde al redesplegar; la base sí persiste).
+# Para producción: planes starter / basic-256mb, disco persistente en
+# /datos/archivos (1 GB o más) o almacenamiento S3.
 
 databases:
   - name: auditoria-db
     databaseName: auditoria
-    user: auditoria
-    plan: free
-  - name: contabilidad-db
-    databaseName: contabilidad
     user: auditoria
     plan: free
 
@@ -55,32 +59,40 @@ services:
       - key: AUDITORIA_WEBAUTHN_ORIGENES
         sync: false
 
-  - type: web
-    name: contabilidad-cfdi
-    runtime: docker
-    dockerfilePath: ./Containerfile
-    dockerContext: .
-    plan: free
-    healthCheckPath: /salud
-    autoDeploy: true
-    envVars:
-      - key: DATABASE_URL
-        fromDatabase:
-          name: contabilidad-db
-          property: connectionString
-      - key: AUDITORIA_SERVICIO
-        value: contabilidad
-      - key: AUDITORIA_ARCHIVOS
-        value: /datos/archivos
-      - key: AUDITORIA_WORKER_EN_HILO
-        value: "1"
-      - key: AUDITORIA_ENTORNO
-        value: produccion
-      - key: AUDITORIA_BOVEDA_LLAVE
-        sync: false
-      - key: AUDITORIA_ORIGENES
-        sync: false
-      - key: AUDITORIA_WEBAUTHN_RP_ID
-        sync: false
-      - key: AUDITORIA_WEBAUTHN_ORIGENES
-        sync: false
+# --- Contabilidad con instancia de base propia (requiere plan pagado) ------
+# Descomenta y sincroniza cuando el workspace pueda tener dos bases activas.
+#
+#  - name: contabilidad-db
+#    databaseName: contabilidad
+#    user: auditoria
+#    plan: basic-256mb
+#
+#  - type: web
+#    name: contabilidad-cfdi
+#    runtime: docker
+#    dockerfilePath: ./Containerfile
+#    dockerContext: .
+#    plan: starter
+#    healthCheckPath: /salud
+#    autoDeploy: true
+#    envVars:
+#      - key: DATABASE_URL
+#        fromDatabase:
+#          name: contabilidad-db
+#          property: connectionString
+#      - key: AUDITORIA_SERVICIO
+#        value: contabilidad
+#      - key: AUDITORIA_ARCHIVOS
+#        value: /datos/archivos
+#      - key: AUDITORIA_WORKER_EN_HILO
+#        value: "1"
+#      - key: AUDITORIA_ENTORNO
+#        value: produccion
+#      - key: AUDITORIA_BOVEDA_LLAVE
+#        sync: false
+#      - key: AUDITORIA_ORIGENES
+#        sync: false
+#      - key: AUDITORIA_WEBAUTHN_RP_ID
+#        sync: false
+#      - key: AUDITORIA_WEBAUTHN_ORIGENES
+#        sync: false
