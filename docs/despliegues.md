@@ -63,9 +63,19 @@ entre servicios). La misma imagen atiende los dos productos con
 
 | Servicio | URL | `/salud` verificado | Base lógica |
 |---|---|---|---|
-| Auditoría | https://auditoria-cfdi.onrender.com | `200 {"estado":"ok","version":"0.19.0","servicio":"auditoria"}` | `auditoria_hutk` + base `identidad` en la instancia gestionada `auditoria-db` |
-| Contabilidad | https://contabilidad-cfdi.onrender.com | `200 {"estado":"ok","version":"0.19.0","servicio":"contabilidad"}` | `contabilidad` + base `identidad` en la misma instancia gestionada `auditoria-db` |
+| Auditoría | https://auditoria-cfdi.onrender.com | `200 {"estado":"ok","version":"0.20.0","servicio":"auditoria"}` | `auditoria_hutk` + base `identidad` en la instancia gestionada `auditoria-db` |
+| Contabilidad | https://contabilidad-cfdi.onrender.com | `200 {"estado":"ok","version":"0.20.0","servicio":"contabilidad"}` | `contabilidad` + base `identidad` en la misma instancia gestionada `auditoria-db` |
 
+- **19 dic 2026, versión 0.20.0 (commit `289fd5b`):** QR para escanear al
+  activar MFA en `/cuenta/` y en la vista Seguridad de `/aprobaciones/`. El
+  backend genera el QR como SVG autocontenido (`segno` en `requirements.txt`),
+  sin servicios externos, y conserva la clave manual y el enlace `otpauth://`.
+  `/salud` responde `0.20.0` en los dos servicios; `/cuenta/app.js`,
+  `/cuenta/estilos.css`, `/aprobaciones/app.js` y el service worker
+  `aprobaciones-v2` sirven el frontend nuevo; una cuenta de verificación inició
+  sesión y obtuvo `qr_svg` válido desde `/api/v1/cuenta/mfa/iniciar` en
+  Auditoría y en Contabilidad. Despliegue manual (**Manual Deploy → Deploy
+  latest commit**) en los dos servicios.
 - **19 dic 2026, versión 0.19.0 (commit `dd899b3`):** ambos servicios se
   actualizaron con la identidad base compartida (`/cuenta/`), el alta guiada en
   `/soporte/` (cuenta base → acceso y teléfono → servicios con rol Dev →
@@ -87,9 +97,10 @@ entre servicios). La misma imagen atiende los dos productos con
 - **Pendiente en producción:** crear la cuenta de técnico de soporte en la
   consola Shell de cualquiera de los dos servicios (la identidad es compartida:
   `api_cli.py tecnico --rol soporte|dev|admin`; ver `docs/soporte-cli-pwa.md`).
-  Todavía no hay empresas ni usuarios de empresa en producción; solo existe la
-  cuenta base de verificación `verificacion.identidad.20261219@example.invalid`,
-  sin empresa ni servicios, creada al comprobar la identidad compartida.
+  Todavía no hay empresas ni usuarios de empresa en producción; solo existen las
+  cuentas base de verificación `verificacion.identidad.20261219@example.invalid`
+  y `verificacion.qr.20261219@example.invalid`, sin empresa ni servicios,
+  creadas al comprobar la identidad compartida y el QR de MFA.
 
 - `auditoria-cfdi` es **Blueprint managed** (commit `f98bd27`): la sincronización
   del blueprint actualizó el servicio y aplicó la migración `022_puente.sql`.
