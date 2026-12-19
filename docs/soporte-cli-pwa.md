@@ -196,6 +196,16 @@ Flujo:
    app autenticadora), passkeys y dispositivos se administran sobre la cuenta
    base; los cambios se reflejan en las dos PWAs.
 
+Si la cuenta todavía no tiene una empresa con la operación activa, la PWA
+muestra el aviso de servicio no habilitado pero conserva las tarjetas
+**Seguridad de tu cuenta** y **Dispositivo de confianza**. Desde ahí la persona
+activa su MFA con QR, registra passkeys y genera el enlace para vincular ese
+mismo teléfono con **Vincular con biometría o passkey** (o copia el enlace del
+otro servicio si ya hay dos instalados). Al vincular, la cuenta refresca la
+lista de dispositivos y el teléfono queda como confiable; cuando el técnico Dev
+instale el servicio y Soporte active la empresa, **Ya me activaron: reintentar**
+recarga los accesos.
+
 Las passkeys necesitan HTTPS o `localhost`. Configuración WebAuthn:
 `AUDITORIA_WEBAUTHN_RP_ID` es el dominio del servicio y
 `AUDITORIA_WEBAUTHN_ORIGENES` incluye su origen.

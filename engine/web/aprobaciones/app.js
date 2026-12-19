@@ -19,6 +19,7 @@
     hoja: null,
     mfa: null,
     vinculo: null,
+    vinculoCuenta: null,
     pantalla: "cargando",
     error: "",
     antesDeInstalar: null,
@@ -232,8 +233,9 @@
           ${servicios.length ? `<p class="subtitulo"><strong>Servicios instalados:</strong> ${servicios.map((s) => `${esc(s.servicio)} (${s.estado === "operativo" ? "operación activa" : "en configuración"})`).join(" · ")}</p>` : ""}
           ${membresias.length ? `<p class="subtitulo"><strong>Empresas vinculadas:</strong> ${membresias.map((m) => esc(m.servicio) + (m.empresa ? " · " + esc(m.empresa.nombre) : "")).join(" · ")}</p>` : ""}
           <p><button type="button" class="boton boton-petroleo boton-pequeno" data-accion="reintentar-acceso">Ya me activaron: reintentar</button></p>
-          <p class="biometria-nota">Si ya tienes empresas pero la sesión venció, vuelve a entrar desde Salir.</p>
+          <p class="biometria-nota">Mientras tanto ya puedes configurar tu cuenta aquí abajo: activa tu MFA, vincula este teléfono como dispositivo de confianza y registra tu biometría o passkey.</p>
         </section>
+        ${usaCuentaBase() ? vistaSeguridad() + vistaDispositivoCuenta() : ""}
       </main>`;
   }
 
@@ -283,9 +285,9 @@
   function usaCuentaBase() { return !!estado.cuentaToken && !!estado.cuenta; }
 
   function vistaSeguridad() {
-    const usuario = estado.yo.usuario;
+    const usuario = estado.yo ? estado.yo.usuario : null;
     const base = usaCuentaBase();
-    const mfa = base ? estado.cuenta.cuenta.mfa_activo : usuario.mfa_activo;
+    const mfa = base ? estado.cuenta.cuenta.mfa_activo : !!(usuario && usuario.mfa_activo);
     const passkeys = estado.passkeys;
     return `
       <section class="tarjeta">
@@ -321,6 +323,58 @@
             <input name="nombre" maxlength="80" placeholder="Nombre del dispositivo (ej. Mi teléfono)" required>
             <button class="boton boton-petroleo" type="submit">Registrar</button>
           </form>` : `<p class="biometria-nota">Las passkeys necesitan HTTPS (o localhost). En la dirección en línea funciona; en una IP local por HTTP usa TOTP.</p>`}
+      </section>`;
+  }
+
+  function codigoDeEnlace(enlace) {
+    try { return new URL(enlace, window.location.origin).searchParams.get("vincular") || ""; } catch (_) { return ""; }
+  }
+
+  function vistaDispositivoCuenta() {
+    const cuenta = estado.cuenta || {};
+    const dispositivos = cuenta.dispositivos || [];
+    const v = estado.vinculoCuenta;
+    const servicioActual = cuenta.servicio || "";
+    const nombres = { auditoria: "Auditoría CFDI", contabilidad: "Contabilidad CFDI" };
+    const enlaces = v && v.enlaces ? Object.entries(v.enlaces) : [];
+    return `
+      <section class="tarjeta">
+        <h2>Dispositivo de confianza</h2>
+        <p class="subtitulo">Vincula este teléfono para aprobar con tu biometría o passkey. El enlace vence en 15 minutos y sirve una sola vez; si tu cuenta usa los dos servicios, cada uno pide su propio enlace.</p>
+        ${v ? `
+          <div class="dispositivo-caja">
+            <strong>Enlace listo para «${esc(v.dispositivo || "este teléfono")}»</strong>
+            <small>Continúa en este teléfono antes de que venza.</small>
+            ${enlaces.map(([servicio, enlace]) => {
+              const codigo = codigoDeEnlace(enlace);
+              const esActual = servicio === servicioActual;
+              return `
+                <div class="dispositivo-fila">
+                  <div><strong>${esc(nombres[servicio] || servicio)}</strong><small>${esActual ? "Puedes vincularlo ahora aquí mismo." : "Ábrelo en la PWA de ese servicio."}</small></div>
+                  ${esActual && codigo
+                    ? `<button type="button" class="boton boton-primario boton-pequeno" data-accion="abrir-vinculo-cuenta" data-codigo="${esc(codigo)}">Vincular con biometría o passkey</button>`
+                    : `<button type="button" class="boton boton-borde boton-pequeno" data-accion="copiar-enlace" data-texto="${esc(enlace)}">Copiar enlace</button>`}
+                </div>
+                ${esActual ? "" : `<code>${esc(enlace)}</code>`}`;
+            }).join("")}
+          </div>` : ""}
+        <form id="form-dispositivo-cuenta" class="form-linea" novalidate>
+          <input name="nombre" maxlength="80" placeholder="Nombre de este teléfono (ej. Teléfono de Ana)" required>
+          <button class="boton boton-petroleo" type="submit">Generar enlace</button>
+        </form>
+        <div style="margin-top:12px">
+          ${dispositivos.length ? dispositivos.map((d) => {
+            const pendientes = (d.servicios_requeridos || []).filter((s) => !(d.servicios && d.servicios[s] && d.servicios[s].vinculado));
+            return `
+              <div class="dispositivo-fila">
+                <div>
+                  <strong>${esc(d.nombre)} ${d.confiable ? '<span class="etiqueta-ok">Confiable</span>' : '<span class="insignia">Vinculación pendiente</span>'}</strong>
+                  <small>${d.vinculado_en ? "Vinculado " + esc(fmtHora(d.vinculado_en)) : "Esperando vinculación en el teléfono"}${pendientes.length ? " · Falta " + pendientes.map((s) => esc(nombres[s] || s)).join(", ") : ""}</small>
+                  ${pendientes.map((s) => `<button type="button" class="boton boton-borde boton-pequeno" style="margin-top:6px" data-accion="vincular-faltante-cuenta" data-id="${esc(d.id)}" data-servicio="${esc(s)}">Generar enlace de ${esc(nombres[s] || s)}</button>`).join(" ")}
+                </div>
+              </div>`;
+          }).join("") : '<p class="vacio">Todavía no has vinculado este teléfono.</p>'}
+        </div>
       </section>`;
   }
 
@@ -397,6 +451,7 @@
             <p class="subtitulo">Tu rol (${esc(usuario.rol)}) no puede aprobar solicitudes. Aquí puedes configurar tu MFA y registrar la biometría de este dispositivo.</p>
           </section>`}
         ${vistaSeguridad()}
+        ${base ? vistaDispositivoCuenta() : ""}
         <div class="instalar">
           <div>Instala esta app en tu pantalla de inicio para abrirla como llave de acceso.</div>
           ${estado.antesDeInstalar ? '<button type="button" class="boton boton-petroleo boton-pequeno" data-accion="instalar">Instalar app</button>' : ""}
@@ -496,7 +551,7 @@
     try { if (estado.cuentaToken) await api("/api/v1/cuenta/sesiones/actual", { method: "DELETE" }); } catch (_) { /* vencida */ }
     try { if (estado.token) await api("/api/v1/sesiones/actual", { method: "DELETE" }); } catch (_) { /* vencida */ }
     estado.token = ""; estado.cuentaToken = ""; estado.cuenta = null; estado.yo = null; estado.acceso = null;
-    estado.accesos = []; estado.hoja = null; estado.mfa = null; estado.error = ""; estado.vinculo = null; estado.pantalla = "login";
+    estado.accesos = []; estado.hoja = null; estado.mfa = null; estado.error = ""; estado.vinculo = null; estado.vinculoCuenta = null; estado.pantalla = "login";
     localStorage.removeItem(CLAVE_TOKEN); localStorage.removeItem(CLAVE_CUENTA); localStorage.removeItem(CLAVE_EMPRESA);
   }
 
@@ -591,6 +646,17 @@
       render();
       return;
     }
+    if (form.id === "form-dispositivo-cuenta") {
+      const nombre = String(datos.get("nombre") || "").trim();
+      if (!nombre) throw new Error("Escribe un nombre para el teléfono.");
+      estado.vinculoCuenta = await api("/api/v1/cuenta/dispositivos", {
+        method: "POST",
+        body: JSON.stringify({ nombre, plataforma: navigator.platform || null }),
+      });
+      await cargarCuentaBase();
+      render();
+      return;
+    }
   }
 
   app.addEventListener("click", async (evento) => {
@@ -602,7 +668,29 @@
     const accion = boton.dataset.accion;
     try {
       if (accion === "cerrar-sesion") { await cerrarSesion(); render(); return; }
-      if (accion === "cancelar-vinculo") { limpiarUrlVinculo(); estado.vinculo = null; estado.pantalla = (estado.cuentaToken || estado.token) ? "cargando" : "login"; render(); return; }
+      if (accion === "cancelar-vinculo") {
+        limpiarUrlVinculo(); estado.vinculo = null;
+        if (estado.cuentaToken) { await iniciarConCuenta(); } else { estado.pantalla = estado.token ? "cargando" : "login"; if (estado.token) { await cargarDatos(); estado.pantalla = "app"; } }
+        render(); return;
+      }
+      if (accion === "abrir-vinculo-cuenta") {
+        const codigo = boton.dataset.codigo || "";
+        if (codigo) await abrirVinculo(codigo);
+        return;
+      }
+      if (accion === "copiar-enlace") {
+        try { await navigator.clipboard.writeText(boton.dataset.texto || ""); toast("Enlace copiado."); }
+        catch (_) { toast("Selecciona y copia el enlace a mano.", "error"); }
+        return;
+      }
+      if (accion === "vincular-faltante-cuenta") {
+        boton.disabled = true;
+        estado.vinculoCuenta = await api("/api/v1/cuenta/dispositivos/" + encodeURIComponent(boton.dataset.id) + "/vinculaciones", {
+          method: "POST", body: JSON.stringify({ servicios: [boton.dataset.servicio] }),
+        });
+        await cargarCuentaBase();
+        render(); return;
+      }
       if (accion === "passkey-login") {
         const form = document.getElementById("form-login");
         const email = form ? String(new FormData(form).get("email") || "").trim() : "";
@@ -624,7 +712,7 @@
           method: "POST", body: JSON.stringify({ credential, nombre: v.info.dispositivo }),
         });
         estado.cuentaToken = r.token; localStorage.setItem(CLAVE_CUENTA, r.token);
-        estado.vinculo = null; limpiarUrlVinculo();
+        estado.vinculo = null; estado.vinculoCuenta = null; limpiarUrlVinculo();
         toast("Teléfono vinculado como dispositivo de confianza.");
         await iniciarConCuenta(); render(); return;
       }
@@ -705,7 +793,7 @@
   window.addEventListener("beforeinstallprompt", (evento) => {
     evento.preventDefault();
     estado.antesDeInstalar = evento;
-    if (estado.pantalla === "app") render();
+    if (estado.pantalla === "app" || estado.pantalla === "sin_acceso") render();
   });
 
   (async function iniciar() {

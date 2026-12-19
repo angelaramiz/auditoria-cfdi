@@ -336,7 +336,7 @@ def main() -> int:
     print("9. Archivos estáticos y cierre")
     r = cliente.get("/cuenta/")
     revisar(r.status_code == 200 and "Mi cuenta" in r.text, "/cuenta/ sirve la página de la cuenta base")
-    revisar(cliente.get("/salud").json()["version"] == "0.20.0", "/salud reporta la versión 0.20.0")
+    revisar(cliente.get("/salud").json()["version"] == "0.21.0", "/salud reporta la versión 0.21.0")
     revisar(cliente.delete("/api/v1/cuenta/sesiones/actual", headers=cabecera(token_ana)).status_code == 200, "la cuenta base cierra su sesión")
     revisar(cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_ana)).status_code == 401, "la sesión base cerrada ya no sirve")
 

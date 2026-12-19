@@ -150,6 +150,14 @@ code { font-family: "Cascadia Code", Consolas, monospace; font-size: 0.86em; }
 .form-linea { display: flex; gap: 8px; margin-top: 10px; }
 .form-linea input { flex: 1; min-width: 0; padding: 11px 12px; border: 1px solid var(--borde); border-radius: 11px; background: #fff; font-size: 16px; }
 .form-linea .boton { flex: none; }
+.dispositivo-caja { background: #f6f1e7; border: 1px solid var(--borde); border-radius: 12px; padding: 12px; margin-top: 10px; }
+.dispositivo-caja > small { display: block; color: var(--texto-suave); font-size: 12.5px; margin-top: 2px; }
+.dispositivo-caja code { display: block; background: #fff; border: 1px solid var(--borde); border-radius: 8px; padding: 8px 10px; word-break: break-all; margin: 0 0 8px; font-size: 12px; }
+.dispositivo-fila { padding: 10px 0; border-top: 1px solid #efe7da; }
+.dispositivo-fila:first-of-type { border-top: none; }
+.dispositivo-fila strong { display: block; font-size: 14px; }
+.dispositivo-fila small { display: block; color: var(--texto-suave); font-size: 12.5px; margin: 2px 0 6px; }
+.dispositivo-fila .boton { margin-top: 4px; }
 
 .instalar { text-align: center; color: var(--texto-suave); font-size: 13px; }
 .instalar .boton { margin-top: 8px; }
