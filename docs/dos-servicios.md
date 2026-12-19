@@ -206,9 +206,17 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 
 | Servicio | URL | Versión / servicio en `/salud` | Base |
 |---|---|---|---|
-| Auditoría | https://auditoria-cfdi.onrender.com | `0.21.0` · `auditoria` | `auditoria_hutk` + `identidad` en la instancia gestionada `auditoria-db` |
-| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.21.0` · `contabilidad` | `contabilidad` + `identidad` (bases lógicas separadas en la misma instancia `auditoria-db`; `identidad` es compartida) |
+| Auditoría | https://auditoria-cfdi.onrender.com | `0.22.0` · `auditoria` | `auditoria_hutk` + `identidad` en la instancia gestionada `auditoria-db` |
+| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.22.0` · `contabilidad` | `contabilidad` + `identidad` (bases lógicas separadas en la misma instancia `auditoria-db`; `identidad` es compartida) |
 
+- **19 dic 2026, versión 0.22.0 (commit `6506208`):** sesión recordada del
+  escritorio con passkey: la PC registra su passkey desde `/recordar/` o el
+  móvil de confianza aprueba el acceso con el QR de `/aprobaciones/?escritorio=`.
+  El token del equipo recordado se guarda cifrado y no abre sesión por sí solo;
+  cerrar sesión, olvidar el equipo o cambiar la contraseña lo revoca. Service
+  worker `aprobaciones-v4`; `/salud` en `0.22.0` y frontend nuevo verificados
+  en los dos servicios; escritorios `0.4.0` (instalador y portable en
+  `escritorio/release/`).
 - **19 dic 2026, versión 0.21.0 (commit `9558f7c`):** la PWA de aprobaciones
   permite configurar la cuenta y vincular el teléfono aunque todavía no haya
   una empresa activa: muestra Seguridad (MFA con QR y passkeys) y Dispositivo

@@ -63,9 +63,24 @@ entre servicios). La misma imagen atiende los dos productos con
 
 | Servicio | URL | `/salud` verificado | Base lógica |
 |---|---|---|---|
-| Auditoría | https://auditoria-cfdi.onrender.com | `200 {"estado":"ok","version":"0.21.0","servicio":"auditoria"}` | `auditoria_hutk` + base `identidad` en la instancia gestionada `auditoria-db` |
-| Contabilidad | https://contabilidad-cfdi.onrender.com | `200 {"estado":"ok","version":"0.21.0","servicio":"contabilidad"}` | `contabilidad` + base `identidad` en la misma instancia gestionada `auditoria-db` |
+| Auditoría | https://auditoria-cfdi.onrender.com | `200 {"estado":"ok","version":"0.22.0","servicio":"auditoria"}` | `auditoria_hutk` + base `identidad` en la instancia gestionada `auditoria-db` |
+| Contabilidad | https://contabilidad-cfdi.onrender.com | `200 {"estado":"ok","version":"0.22.0","servicio":"contabilidad"}` | `contabilidad` + base `identidad` en la misma instancia gestionada `auditoria-db` |
 
+- **19 dic 2026, versión 0.22.0 (commit `6506208`):** sesión recordada del
+  escritorio protegida solo con passkey. La casilla **Recordar sesión en este
+  equipo** guarda cifrado el token del equipo recordado, que no abre sesión por
+  sí solo; al reabrir se entra con la passkey de esta PC (ventana `/recordar/`
+  del origen del servicio) o pidiendo la passkey al móvil de confianza con QR y
+  enlace `/aprobaciones/?escritorio=<código>`. La migración
+  `002_recordar_escritorio.sql` se aplicó sola en la base `identidad`; `/salud`
+  responde `0.22.0` en los dos servicios, `/recordar/` sirve la ventana de
+  passkey, la PWA incluye la aprobación del acceso con service worker
+  `aprobaciones-v4` y la API de equipos recordados responde. Verificado en
+  local con pruebas de backend, compilación y Electron real (registro de
+  passkey de PC, bloqueo al reabrir, QR del móvil, vista de la PWA y desbloqueo
+  con passkey de PC) y desplegado con **Manual Deploy → Deploy latest commit**
+  en ambos servicios. Escritorios `0.4.0` con instalador y portable en
+  `escritorio/release/`.
 - **19 dic 2026, versión 0.21.0 (commit `9558f7c`):** la PWA de aprobaciones
   muestra **Seguridad de tu cuenta** y **Dispositivo de confianza** aunque la
   cuenta todavía no tenga una empresa activa: permite activar MFA con QR,
