@@ -52,12 +52,23 @@ Luego prueba con `python scripts/humo.py --url https://auditoria.empresa.local -
 
 ## 2. Render
 
-El blueprint es `render.yaml`: un servicio web Docker con la imagen del repo,
-PostgreSQL gestionado y un disco persistente en `/datos/archivos`. Para no
-compartir disco entre servicios, el worker corre en un hilo dentro de la API
-(`AUDITORIA_WORKER_EN_HILO=1`); es el mismo código y el mismo disco.
+El blueprint es `render.yaml`: un servicio web Docker con la imagen del repo y
+PostgreSQL gestionado. Con `AUDITORIA_WORKER_EN_HILO=1`, `engine/arranque.py`
+lanza el worker como proceso hijo dentro del mismo contenedor de la API; así
+comparten archivos y no hace falta separar servicios (Render no comparte discos
+entre servicios).
 
-1. En Render: **New → Blueprint** y elige el repositorio.
+**Instancia ya desplegada:** https://auditoria-cfdi.onrender.com (plan gratuito
+del blueprint: PostgreSQL free + web service free). Verificada con
+`scripts/humo.py`: `/salud` responde `200 {"estado":"ok","version":"0.16.0"}`,
+`/docs` responde 200 y `/api/v1/facturas` sin sesión responde 401; en los logs
+aparece «Worker de auditoría CFDI escuchando trabajos...». El repositorio es
+`https://github.com/angelaramiz/auditoria-cfdi`.
+
+1. En Render: **New → Blueprint** y elige el repositorio conectado por GitHub o
+   usa **Public Git Repository** con la URL pública (el repo público no tiene
+   auto-deploy: tras cada push hay que pulsar **Manual Deploy → Deploy latest
+   commit**).
 2. Captura `AUDITORIA_BOVEDA_LLAVE`, `AUDITORIA_ORIGENES`,
    `AUDITORIA_WEBAUTHN_RP_ID` y `AUDITORIA_WEBAUTHN_ORIGENES` (marcados
    `sync: false`). Ajusta planes al catálogo vigente.
@@ -66,11 +77,21 @@ compartir disco entre servicios, el worker corre en un hilo dentro de la API
 4. Crea empresa y usuarios con la consola del servicio
    (`python /app/engine/api_cli.py ...`).
 
-Notas: el disco del contenedor es efímero; solo sobrevive lo que está en
-`/datos/archivos` o en PostgreSQL. Si más adelante separas el worker en otro
-servicio, Render no comparte discos entre servicios: hay que pasar los archivos
-a S3 compatible. El TLS del borde lo pone Render; el TLS híbrido post-cuántico
-depende de que su balanceador negocie X25519MLKEM768.
+**Límites del plan gratuito:** el servicio se suspende por inactividad y la
+siguiente petición puede tardar 50 segundos o más en despertar; no incluye disco
+persistente, así que los archivos cargados en `/datos/archivos` se pierden al
+redesplegar (la base PostgreSQL sí persiste). Para producción cambia en
+`render.yaml` la base a `basic-256mb` (o más), el servicio a `starter` y agrega
+el bloque `disk` con punto de montaje `/datos/archivos`, o mueve archivos a S3
+compatible y separa el worker.
+
+**Notas de base gestionada:** Render usa PostgreSQL 18 con un usuario sin
+superusuario; la migración `021_rol_app_membresia.sql` otorga `rol_app` al
+usuario que migra para que `SET ROLE rol_app` funcione y RLS siga aplicando.
+La imagen descarga los XSD oficiales del SAT durante la construcción
+(`RUN python /app/engine/esquemas.py`), pues no viven en el repositorio. El TLS
+del borde lo pone Render; el TLS híbrido post-cuántico depende de que su
+balanceador negocie X25519MLKEM768.
 
 ## 3. VPS
 
@@ -127,4 +148,5 @@ python scripts/humo.py --url https://auditoria.tudominio.mx
 | `scripts/humo.py` contra la API en contenedor | `/salud`, `/docs` y 401 sin sesión correctos |
 | Carga real por HTTP al contenedor + worker en contenedor | XML procesado, factura visible con 6 puertas y 2 hallazgos |
 | `scripts/respaldo.py` y `scripts/restaurar.py` | Sobre híbrido descifrado y restaurado en base temporal (1 factura, 1 usuario, 1 auditoría, 2 hallazgos) |
-| Render y VPS reales | Pendientes: el blueprint y las guías están listos, pero no hay credenciales/servidor en esta máquina para desplegarlos |
+| Render real | Desplegado en https://auditoria-cfdi.onrender.com (blueprint, plan gratuito, commit `d56d2da`): deploy en verde, worker iniciado dentro del contenedor y `scripts/humo.py` con `/salud` 200 (`0.16.0`), `/docs` 200 y `/api/v1/facturas` 401. La migración `021_rol_app_membresia.sql` se probó antes en PostgreSQL 17 con un usuario no superusuario `CREATEROLE` |
+| VPS real | Pendiente: la guía está lista, falta un servidor para desplegarlo |

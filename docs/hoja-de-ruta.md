@@ -4,10 +4,12 @@
 **Avance al 17 de diciembre de 2026:** M1 cerrado (passkeys, bloqueo por
 intentos, recuperación, bóveda híbrida y firma post-cuántica). M2 entregado en
 código: API de facturas, excepciones, carga y cola con worker; app Electron v1.
-M3 en local: imagen única API+worker, Compose con TLS interno opcional,
-blueprint de Render, guía de VPS y respaldo cifrado con restauración probada.
-Faltan las pruebas en Render y VPS reales y validar el adaptador directo del SAT
-con un RFC y una e.firma reales, además de M9 (piloto). De M4 ya están
+M3: imagen única API+worker, Compose con TLS interno opcional, guía de VPS y
+respaldo cifrado con restauración probada; **Render ya está desplegado** en
+https://auditoria-cfdi.onrender.com con el blueprint en plan gratuito (worker
+dentro del contenedor, prueba de humo en verde). Falta la prueba en un VPS real
+y validar el adaptador directo del SAT con un RFC y una e.firma reales, además
+de M9 (piloto). De M4 ya están
 dos rebanadas: claves de canal, API y webhook firmados, deduplicación,
 cuarentena y configuración cifrada; plantillas de mapeo para Excel/CSV con
 vista previa; y worker de correo IMAP/OAuth2 (Gmail y Microsoft 365) que
@@ -51,7 +53,7 @@ IVA y la contabilidad del mes; distingue contradicción real de dato faltante,
 permite descartar falsos positivos con motivo (venciendo el descarte si cambia
 la evidencia) y tiene pantalla de escritorio para expedientes, evidencias y
 descartes. Faltan el cierre de M6 (prueba real con RFC y e.firma), el piloto con
-cliente real (M9), las pruebas en Render y VPS, y cargar los certificados
+cliente real (M9), la prueba en un VPS real (Render ya está desplegado), y cargar los certificados
 públicos de timbrado de los PAC que se usen además del incluido; tampoco hay
 revocación OCSP ni cadena original local para CFDI 3.3. El escritorio tiene un
 tema inspirado en Odoo con paleta corporativa (ciruela profunda, petróleo y
