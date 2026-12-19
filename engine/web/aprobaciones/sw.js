@@ -1,6 +1,6 @@
 /* Service worker de la PWA de aprobaciones: guarda solo el cascarón estático.
    Las llamadas a /api/ siempre van a la red (nunca se cachean). */
-const CACHE = "aprobaciones-v1";
+const CACHE = "aprobaciones-v2";
 const SHELL = [
   "./",
   "./index.html",

@@ -184,6 +184,7 @@ def main() -> int:
         print("MFA")
         inicio = cliente.post("/api/v1/yo/mfa/iniciar", headers=cabecera(token_admin))
         revisar(inicio.status_code == 200 and inicio.json()["otpauth"].startswith("otpauth://totp/"), "inicia el alta de MFA con enlace otpauth")
+        revisar(str(inicio.json().get("qr_svg", "")).startswith("<svg") and "viewBox=" in inicio.json()["qr_svg"], "el alta de MFA incluye el QR en SVG")
         secreto_admin = inicio.json()["secreto"]
         revisar(cliente.post("/api/v1/yo/mfa/activar", json={"codigo": "000000"}, headers=cabecera(token_admin)).status_code == 400, "código incorrecto no activa MFA")
         revisar(cliente.post("/api/v1/yo/mfa/activar", json={"codigo": codigo(secreto_admin)}, headers=cabecera(token_admin)).status_code == 200, "código correcto activa MFA")

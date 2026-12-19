@@ -9,6 +9,8 @@ uvicorn[standard]>=0.30
 # y passkeys WebAuthn (CBOR + ES256). Probado con cryptography 51.
 cryptography>=51
 cbor2>=5.6
+# QR en SVG para el alta de MFA (sin servicios externos).
+segno>=1.6
 # Solo para las pruebas de la API (cliente HTTP de FastAPI).
 httpx>=0.27
 # Fase 2: carga de archivos por API (multipart).

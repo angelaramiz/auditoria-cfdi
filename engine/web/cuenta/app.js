@@ -160,7 +160,9 @@
         </div>
         ${estado.mfa ? `
           <div class="mfa-caja">
-            <strong>1. Agrega esta cuenta a tu app de códigos</strong>
+            <strong>1. Escanea este código QR con tu app de códigos</strong>
+            ${estado.mfa.qr_svg ? `<div class="mfa-qr" role="img" aria-label="Código QR para agregar la cuenta a tu app autenticadora">${estado.mfa.qr_svg}</div>` : ""}
+            <small class="mfa-ayuda">¿No puedes escanear? Escribe esta clave en la app:</small>
             <span class="secreto">${esc(estado.mfa.secreto)}</span>
             <a href="${esc(estado.mfa.otpauth)}">Abrir en la app autenticadora</a>
             <form id="form-mfa" class="form-linea" novalidate>

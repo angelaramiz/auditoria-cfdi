@@ -53,7 +53,8 @@ servicios; la sesión base se manda como `Authorization: Bearer <token>`):
   empresa), `POST /sesiones` (correo, contraseña y `codigo` TOTP o `passkey`),
   `POST /sesiones/passkey/desafio`, `POST /sesiones/passkey`,
   `DELETE /sesiones/actual`, `GET/PATCH /yo`, `POST /yo/password`.
-- **Autenticación:** `POST /mfa/iniciar`, `/mfa/activar`, `/mfa/desactivar`;
+- **Autenticación:** `POST /mfa/iniciar` (devuelve `secreto`, `otpauth` y
+  `qr_svg`), `/mfa/activar`, `/mfa/desactivar`;
   `GET /yo/passkeys`, `POST /yo/passkeys/registro` y `/registro/confirmar`,
   `DELETE /yo/passkeys/{id}`.
 - **Dispositivo de confianza:** `POST /dispositivos` (crea el dispositivo y un
@@ -80,8 +81,11 @@ Página pública servida por ambos servicios:
 - **Crear cuenta base** (nombre, correo, contraseña) o entrar con correo,
   contraseña y, si está activo, código TOTP; también botón **Entrar con
   biometría o passkey** si el navegador lo permite.
-- **Seguridad:** activar MFA TOTP (secreto y enlace `otpauth://` una sola vez),
-  registrar o borrar passkeys, cambiar contraseña.
+- **Seguridad:** activar MFA TOTP mostrando un código QR para escanear con la
+  app autenticadora (el QR se genera en el servidor como SVG, sin servicios
+  externos); como alternativa quedan la clave manual, el enlace `otpauth://`
+  y se muestran una sola vez. También registrar o borrar passkeys y cambiar
+  contraseña.
 - **Dispositivo de confianza:** generar los enlaces de vinculación para el
   teléfono, ver los dispositivos con el estado por servicio, generar el enlace
   faltante del otro servicio y revocar dispositivos.
@@ -188,7 +192,8 @@ Flujo:
    usuarios se listan y aprueban igual que antes, pero el TOTP y la passkey se
    validan contra la cuenta base (MFA y credenciales de la cuenta) y quedan
    ligados al servicio actual. Una passkey de otro servicio no aprueba aquí.
-5. **Seguridad:** MFA, passkeys y dispositivos se administran sobre la cuenta
+5. **Seguridad:** MFA (al activarlo muestra el código QR para escanear con la
+   app autenticadora), passkeys y dispositivos se administran sobre la cuenta
    base; los cambios se reflejan en las dos PWAs.
 
 Las passkeys necesitan HTTPS o `localhost`. Configuración WebAuthn:

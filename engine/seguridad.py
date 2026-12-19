@@ -173,6 +173,14 @@ def uri_otpauth(secreto: str, email: str, emisor: str = "Auditoria CFDI") -> str
     )
 
 
+def qr_svg(contenido: str) -> str:
+    """QR autocontenido en SVG para escanear el enlace otpauth desde la app de códigos."""
+    import segno
+
+    codigo = segno.make(contenido, error="m")
+    return codigo.svg_inline(scale=4, border=2, dark="#1a1a1a", light="#ffffff", omitsize=True)
+
+
 # --- acciones sensibles ----------------------------------------------------
 @dataclass(frozen=True)
 class AccionSensible:

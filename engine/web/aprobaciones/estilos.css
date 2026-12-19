@@ -144,6 +144,9 @@ code { font-family: "Cascadia Code", Consolas, monospace; font-size: 0.86em; }
 .mfa-caja { background: #f6f1e7; border: 1px solid var(--borde); border-radius: 12px; padding: 12px; margin-top: 10px; }
 .mfa-caja .secreto { display: block; background: #fff; border: 1px dashed #c9b78f; border-radius: 9px; padding: 9px 11px; font-size: 15px; letter-spacing: 0.06em; word-break: break-all; margin: 8px 0; }
 .mfa-caja a { color: var(--petroleo); font-weight: 600; font-size: 13px; }
+.mfa-qr { background: #fff; border: 1px solid var(--borde); border-radius: 12px; padding: 10px; width: 216px; max-width: 100%; margin: 8px auto 4px; }
+.mfa-qr svg { display: block; width: 100%; height: auto; }
+.mfa-caja .mfa-ayuda { display: block; color: var(--texto-suave); font-size: 12.5px; margin-top: 4px; }
 .form-linea { display: flex; gap: 8px; margin-top: 10px; }
 .form-linea input { flex: 1; min-width: 0; padding: 11px 12px; border: 1px solid var(--borde); border-radius: 11px; background: #fff; font-size: 16px; }
 .form-linea .boton { flex: none; }

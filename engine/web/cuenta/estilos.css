@@ -26,6 +26,9 @@
 .etiqueta-espera { background: #fdf6e8; color: var(--alerta); }
 .mfa-caja { border: 1px dashed #9fb9b4; background: #eef7f5; border-radius: 10px; padding: 12px 13px; margin: 8px 0 12px; display: grid; gap: 8px; }
 .mfa-caja .secreto { font-family: "Cascadia Code", Consolas, monospace; background: #fff; border: 1px solid #bcd3cf; border-radius: 8px; padding: 8px 10px; word-break: break-all; display: block; }
+.mfa-qr { background: #fff; border: 1px solid #bcd3cf; border-radius: 10px; padding: 10px; width: 216px; max-width: 100%; margin: 4px auto; }
+.mfa-qr svg { display: block; width: 100%; height: auto; }
+.mfa-caja .mfa-ayuda { color: var(--texto-suave); font-size: 12.5px; }
 .form-linea { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .form-linea input { flex: 1 1 180px; padding: 9px 11px; border: 1px solid var(--borde); border-radius: 9px; background: #fff; }
 .pie-cuenta { text-align: center; color: var(--texto-suave); font-size: 12px; padding: 6px 0 18px; }

@@ -53,6 +53,7 @@ from seguridad import (
     nuevo_secreto_mfa,
     nuevo_token,
     nuevo_token_recuperacion,
+    qr_svg,
     tenant_del_token,
     uri_otpauth,
     verificar_password,
@@ -68,7 +69,7 @@ from servicio import (
 )
 
 DSN_POR_OMISION = "postgresql://auditoria:auditoria@127.0.0.1:5433/auditoria"
-VERSION = "0.19.0"
+VERSION = "0.20.0"
 
 
 def _max_intentos() -> int:
@@ -479,7 +480,8 @@ def iniciar_mfa(sesion: dict = Depends(sesion_actual)) -> dict:
     with conexion(sesion["tenant_id"]) as con:
         _guardar_secreto_mfa(con, sesion["usuario_id"], secreto)
         _bitacora(con, sesion["tenant_id"], sesion["usuario_id"], "mfa_iniciado")
-    return {"secreto": secreto, "otpauth": uri_otpauth(secreto, sesion["email"])}
+    enlace = uri_otpauth(secreto, sesion["email"])
+    return {"secreto": secreto, "otpauth": enlace, "qr_svg": qr_svg(enlace)}
 
 
 @aplicacion.post("/api/v1/yo/mfa/activar")

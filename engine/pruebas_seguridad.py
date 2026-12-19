@@ -74,6 +74,8 @@ def test_totp() -> None:
     revisar(S.verificar_totp(nuevo, codigo) is not None, "el código actual del secreto nuevo valida")
     enlace = S.uri_otpauth(nuevo, "ana@halcon.mx")
     revisar(enlace.startswith("otpauth://totp/") and nuevo in enlace, "URI otpauth bien formada")
+    qr = S.qr_svg(enlace)
+    revisar(qr.startswith("<svg") and "viewBox=" in qr and "<script" not in qr, "QR en SVG autocontenido para el enlace otpauth")
 
 
 def test_acciones() -> None:

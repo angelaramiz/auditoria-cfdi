@@ -39,6 +39,7 @@ from seguridad import (
     huella_token,
     nuevo_desafio_webauthn,
     nuevo_secreto_mfa,
+    qr_svg,
     uri_otpauth,
     verificar_password,
     verificar_totp,
@@ -500,7 +501,8 @@ def iniciar_mfa(con, cuenta_id: str) -> dict:
         "UPDATE cuentas SET mfa_secreto = %s, mfa_ultimo_paso = NULL, actualizado_en = now() WHERE id = %s",
         (cifrar_secreto(secreto), cuenta_id),
     )
-    return {"secreto": secreto, "otpauth": uri_otpauth(secreto, cuenta["email"], "Auditoria CFDI")}
+    enlace = uri_otpauth(secreto, cuenta["email"], "Auditoria CFDI")
+    return {"secreto": secreto, "otpauth": enlace, "qr_svg": qr_svg(enlace)}
 
 
 def activar_mfa(con, cuenta_id: str, codigo: str) -> dict:

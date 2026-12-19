@@ -138,6 +138,7 @@ def main() -> int:
     print("2. Configuración de autenticación: MFA y passkeys")
     inicio = cliente.post("/api/v1/cuenta/mfa/iniciar", headers=cabecera(token_ana))
     revisar(inicio.status_code == 200 and inicio.json().get("secreto") and inicio.json()["otpauth"].startswith("otpauth://totp/"), "se emite secreto TOTP y enlace otpauth")
+    revisar(str(inicio.json().get("qr_svg", "")).startswith("<svg") and "viewBox=" in inicio.json()["qr_svg"], "el alta de MFA de la cuenta base incluye el QR en SVG")
     r = cliente.post("/api/v1/cuenta/mfa/activar", json={"codigo": "000000"}, headers=cabecera(token_ana))
     revisar(r.status_code == 400, "código TOTP incorrecto no activa MFA")
     secreto_ana = inicio.json()["secreto"]
@@ -335,7 +336,7 @@ def main() -> int:
     print("9. Archivos estáticos y cierre")
     r = cliente.get("/cuenta/")
     revisar(r.status_code == 200 and "Mi cuenta" in r.text, "/cuenta/ sirve la página de la cuenta base")
-    revisar(cliente.get("/salud").json()["version"] == "0.19.0", "/salud reporta la versión 0.19.0")
+    revisar(cliente.get("/salud").json()["version"] == "0.20.0", "/salud reporta la versión 0.20.0")
     revisar(cliente.delete("/api/v1/cuenta/sesiones/actual", headers=cabecera(token_ana)).status_code == 200, "la cuenta base cierra su sesión")
     revisar(cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_ana)).status_code == 401, "la sesión base cerrada ya no sirve")
 

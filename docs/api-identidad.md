@@ -33,7 +33,7 @@ Documentación interactiva en `http://127.0.0.1:8000/docs`.
 | `POST /api/v1/sesiones` | Público | Login con RFC de empresa, correo y contraseña; devuelve token opaco |
 | `DELETE /api/v1/sesiones/actual` | Sesión | Revoca la sesión actual |
 | `GET /api/v1/yo` | Sesión | Perfil, rol, MFA activo y empresa |
-| `POST /api/v1/yo/mfa/iniciar` | Sesión | Genera secreto TOTP cifrado en sobre híbrido y enlace `otpauth://` (una vez) |
+| `POST /api/v1/yo/mfa/iniciar` | Sesión | Genera secreto TOTP cifrado en sobre híbrido, enlace `otpauth://` y QR en SVG `qr_svg` (una vez) |
 | `POST /api/v1/yo/mfa/activar` | Sesión | Activa MFA con un código de 6 dígitos |
 | `POST /api/v1/recuperacion` | Público | Canjea token de consola por contraseña nueva (un uso, 30 min) |
 | `POST /api/v1/yo/password` | Sesión | Cambia la contraseña propia y revoca las otras sesiones |
