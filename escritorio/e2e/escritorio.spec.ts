@@ -67,7 +67,7 @@ async function abrirApp(nombrePerfil: string): Promise<{ app: ElectronApplicatio
   const app = await electron.launch({
     args: [`--user-data-dir=${perfil}`, "electron/main.cjs"],
     cwd: ESCRITORIO,
-    env: { ...process.env, AUDITORIA_E2E: "1" },
+    env: { ...process.env, AUDITORIA_E2E: "1", AUDITORIA_PRODUCTO: "auditoria" },
     timeout: 60_000,
   });
   const page = await app.firstWindow({ timeout: 30_000 });
@@ -134,9 +134,9 @@ test.beforeAll(async () => {
   if (!fs.existsSync(PYTHON)) {
     throw new Error(`No se encontro el Python del proyecto en ${PYTHON}. Configura AUDITORIA_PYTHON.`);
   }
-  const dist = path.join(ESCRITORIO, "dist", "index.html");
+  const dist = path.join(ESCRITORIO, "dist-auditoria", "index.html");
   if (!fs.existsSync(dist)) {
-    throw new Error("Falta escritorio/dist/index.html. Corre npm run build antes de las E2E.");
+    throw new Error("Falta escritorio/dist-auditoria/index.html. Corre npm run build antes de las E2E.");
   }
   perfilTemporal = fs.mkdtempSync(path.join(os.tmpdir(), "auditoria-e2e-"));
   const rfc = rfcUnico();
@@ -197,8 +197,9 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
   });
 
   await test.step("el menu se organiza por grupos y se contrae o expande sin perder la seccion", async () => {
-    await expect(page.locator("nav.nav .nav-grupo")).toHaveText(["Día a día", "Cierre mensual", "SAT"]);
+    await expect(page.locator("nav.nav .nav-grupo")).toHaveText(["Día a día", "Cierre mensual", "SAT", "Conexiones"]);
     await expect(page.getByRole("button", { name: "Facturas", exact: true })).toHaveAttribute("title", /Bandeja de facturas/);
+    await expect(page.getByRole("button", { name: "Contabilidad", exact: true })).toHaveCount(0);
 
     await page.getByRole("button", { name: "Contraer menú" }).click();
     await expect(page.locator(".app")).toHaveClass(/menu-colapsado/);
@@ -213,17 +214,32 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
     await expect(page.locator(".nav-item-texto").first()).toBeVisible();
   });
 
-  await test.step("las ocho secciones de la mesa de trabajo abren con su titulo", async () => {
+  await test.step("las ocho secciones de Auditoría abren con su título", async () => {
     await irASeccion(page, "Excepciones", "Excepciones");
     await irASeccion(page, "SAT / PAC", "Módulo SAT / PAC");
     await irASeccion(page, "Libro de IVA", "Libro de IVA");
     await irASeccion(page, "Banco", "Conciliación bancaria");
-    await irASeccion(page, "Contabilidad", "Contabilidad y resultados");
+    await irASeccion(page, "Fuente de verdad", "Fuente de verdad");
     await irASeccion(page, "Facturas", "Bandeja de facturas");
     await irASeccion(page, "Cargar archivo", "Cargar archivos");
+    await irASeccion(page, "Puente", "Puente entre servicios");
+  });
+
+  await test.step("el puente de Auditoría muestra su par Contabilidad y genera tokens de enlace", async () => {
+    await irASeccion(page, "Puente", "Puente entre servicios");
+    await expect(page.locator(".principal")).toContainText("Su servicio par es Contabilidad CFDI");
+    await page.getByLabel("Etiqueta").fill("Prueba E2E Auditoría");
+    await page.getByRole("button", { name: "Generar token de enlace" }).click();
+    await expect(page.locator(".token-enlace")).toBeVisible({ timeout: 15_000 });
+    expect(((await page.locator(".token-enlace").textContent()) || "").trim().length).toBeGreaterThan(30);
+    const filaToken = page.locator("tr", { hasText: "Prueba E2E Auditoría" });
+    await expect(filaToken.locator(".chip")).toHaveText("Activa");
+    await filaToken.getByRole("button", { name: "Revocar" }).click();
+    await expect(filaToken.locator(".chip")).toHaveText("Revocada", { timeout: 15_000 });
   });
 
   await test.step("carga un XML, el worker lo procesa y la factura aparece en la bandeja", async () => {
+    await irASeccion(page, "Cargar archivo", "Cargar archivos");
     await page.locator('input[type="file"]').setInputFiles(datos.fixture.ruta);
     await expect(page.locator(".aviso-info").filter({ hasText: "1 archivo(s) en cola" })).toBeVisible({ timeout: 15_000 });
     const tarjeta = page.locator(".trabajo-card").filter({ hasText: datos.fixture.nombre });

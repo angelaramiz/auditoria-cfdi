@@ -41,6 +41,8 @@ escritorio/e2e/resultados/
 
 # Artefactos
 dist/
+escritorio/dist-auditoria/
+escritorio/dist-contabilidad/
 build/
 *.zip
 node_modules/

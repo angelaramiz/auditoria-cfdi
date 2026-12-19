@@ -4,6 +4,18 @@ Motor de auditoría de facturas mexicanas (CFDI 4.0) con agentes de IA. Descarga
 
 **Regla del proyecto:** los importes se calculan con aritmética exacta en código. La IA interpreta, clasifica y explica. Nunca calcula.
 
+## Dos servicios independientes
+
+El producto se opera como **dos servicios separados y compatibles**: **Auditoría CFDI** (para la empresa: facturas, excepciones, IVA, banco, SAT, fuente de verdad) y **Contabilidad CFDI** (para el fiscalista: catálogo, clasificación, resultados, pólizas, alertas y SAT). Cada uno tiene su propia base PostgreSQL, API, worker y escritorio; ambos usan la e.firma de su bóveda para la descarga masiva y tienen su propia lógica de conciliación y alertas. Se conectan de forma opcional con un **puente** de tokens por empresa: Auditoría comparte facturas verificadas y Contabilidad devuelve la base contable del mes para el cruce de verdad. Todo está en [docs/dos-servicios.md](docs/dos-servicios.md).
+
+```mermaid
+flowchart LR
+  EA[Empresa] --> A[Auditoría CFDI<br/>API + worker + base]
+  F[Fiscalista] --> C[Contabilidad CFDI<br/>API + worker + base]
+  A -. facturas verificadas .-> C
+  C -. base contable del mes .-> A
+```
+
 ## Estado
 
 Prototipo funcional del núcleo. Corre y pasa sus pruebas, todavía con datos de ejemplo y sin conexión real al SAT.
@@ -53,14 +65,16 @@ Sin dependencias externas para el motor. Python 3.10 o superior.
 ```bash
 cd escritorio
 npm install
-npm run build       # TypeScript y Vite
-npm run e2e         # compila y prueba Electron de extremo a extremo con Playwright
-npm run empaquetar  # instalador NSIS y versión portable para Windows x64 en release/
+npm run build             # compila los dos escritorios: dist-auditoria/ y dist-contabilidad/
+npm run build:auditoria
+npm run build:contabilidad
+npm run e2e               # recorre ambos escritorios contra ambos servicios (Playwright + Electron)
+npm run empaquetar        # 2 instaladores NSIS y 2 portables en release/auditoria y release/contabilidad
 ```
 
-Genera `release/Auditoria-CFDI-Setup-0.1.0.exe` (instalador con acceso directo y desinstalador) y `release/Auditoria-CFDI-Portable-0.1.0.exe` (sin instalación). El ejecutable empaquetado apunta por omisión a la API de Render `https://auditoria-cfdi.onrender.com`; en desarrollo se conserva `http://127.0.0.1:8000`. La dirección del servidor solo se muestra dentro de **Soporte técnico** en el login, y el RFC y correo se capturan una sola vez por empresa: después se elige la tarjeta de la empresa y se entra con la contraseña. Los binarios aún usan el icono de Electron y no están firmados con certificado de código.
+Genera cuatro binarios para Windows x64: `release/auditoria/Auditoria-CFDI-Setup-0.2.0.exe` y `Auditoria-CFDI-Portable-0.2.0.exe`, y `release/contabilidad/Contabilidad-CFDI-Setup-0.2.0.exe` y `Contabilidad-CFDI-Portable-0.2.0.exe`. Cada ejecutable empaquetado apunta por omisión a su API de Render (`https://auditoria-cfdi.onrender.com` y `https://contabilidad-cfdi.onrender.com`); en desarrollo usan `http://127.0.0.1:8000` y `http://127.0.0.1:8081`. La dirección del servidor solo se muestra dentro de **Soporte técnico** en el login, y el RFC y correo se capturan una sola vez por empresa: después se elige la tarjeta de la empresa y se entra con la contraseña. Cada producto tiene su menú (Auditoría: Facturas, Excepciones, Cargar archivo, Fuente de verdad, Libro de IVA, Banco, SAT/PAC y Puente; Contabilidad: Resultados, Cargar archivo, SAT/PAC y Puente). Los binarios aún usan el icono de Electron y no están firmados con certificado de código.
 
-Las pruebas E2E necesitan la API y el worker levantados (`docker compose up -d api worker`); crean su propia empresa aislada y la borran al terminar.
+Las pruebas E2E necesitan los dos servicios y sus workers levantados (`docker compose up -d api worker api-contabilidad worker-contabilidad`); cada suite crea su propia empresa aislada en su base y la borra al terminar.
 
 ## Facturas reales
 
@@ -319,11 +333,15 @@ engine/
   herramientas.py               Superficie que la IA puede llamar
   harness.py                    Contrato, observación, riesgo y recuperación
   repositorio.py                Acceso a datos con tenant y RLS
+  servicio.py                   Servicio de la instancia: auditoria o contabilidad
+  puente.py                     Puente entre servicios: claves, paquetes y sincronización
+  api_puente.py                 Rutas del puente (administración y datos con token)
   agente.py                     Bucle y planificador
   datos_demo.py                 Seis facturas de ejemplo
   servidor.py                   API HTTP, solo librería estándar
   main.py                       Demo por consola
   pruebas.py                    Pruebas del motor
+  pruebas_puente.py             Dos servicios independientes y puente (bases separadas)
   pruebas_conciliacion.py       Pruebas de conciliación exacta, Setup y casos aleatorios
   pruebas_cfdi.py               Pruebas del parser
   pruebas_documentos.py         Pruebas de Excel, CSV y PDF
@@ -348,7 +366,7 @@ compose.yaml                    Motor y base de datos
 
 El plan de proyecto, con fases, supuestos, riesgos y el modelo de aprobación y envío, está en [docs/plan-auditoria-facturas.md](docs/plan-auditoria-facturas.md).
 
-Las guías de M6, M7, M8, la fuente de verdad y las pantallas de escritorio están en [docs/modulo-sat.md](docs/modulo-sat.md), [docs/libro-iva.md](docs/libro-iva.md), [docs/conciliacion-bancaria.md](docs/conciliacion-bancaria.md), [docs/contabilidad-resultados.md](docs/contabilidad-resultados.md), [docs/fuente-de-verdad.md](docs/fuente-de-verdad.md) y [docs/escritorio-modulos.md](docs/escritorio-modulos.md).
+Las guías de M6, M7, M8, la fuente de verdad y las pantallas de escritorio están en [docs/modulo-sat.md](docs/modulo-sat.md), [docs/libro-iva.md](docs/libro-iva.md), [docs/conciliacion-bancaria.md](docs/conciliacion-bancaria.md), [docs/contabilidad-resultados.md](docs/contabilidad-resultados.md), [docs/fuente-de-verdad.md](docs/fuente-de-verdad.md) y [docs/escritorio-modulos.md](docs/escritorio-modulos.md). La arquitectura de los dos servicios independientes, su puente y sus escritorios está en [docs/dos-servicios.md](docs/dos-servicios.md).
 
 ## Siguiente paso
 

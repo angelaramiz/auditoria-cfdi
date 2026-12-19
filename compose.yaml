@@ -1,5 +1,28 @@
 name: auditoria-cfdi
 
+# Dos servicios independientes con el mismo código e imagen:
+#   * Auditoría  (api + worker, puerto 8080, base auditoria)     -> puerto host 5433
+#   * Contabilidad (api-contabilidad + worker-contabilidad, 8081, base contabilidad) -> 5434
+# Cada uno tiene su propia base de datos. El puente entre ambos se configura
+# desde el escritorio (sección Puente) con un token de enlace por empresa.
+
+x-entorno-comun: &entorno-comun
+  AUDITORIA_ARCHIVOS: /datos/archivos
+  AUDITORIA_BOVEDA_LLAVE: ${AUDITORIA_BOVEDA_LLAVE:-}
+  AUDITORIA_ENTORNO: ${AUDITORIA_ENTORNO:-desarrollo}
+  AUDITORIA_WEBAUTHN_RP_ID: ${AUDITORIA_WEBAUTHN_RP_ID:-localhost}
+  AUDITORIA_WEBAUTHN_ORIGENES: ${AUDITORIA_WEBAUTHN_ORIGENES:-http://localhost:5173,http://127.0.0.1:5173,http://localhost:8000,http://127.0.0.1:8000,http://localhost:8081,http://127.0.0.1:8081}
+
+x-endurecimiento: &endurecimiento
+  read_only: true
+  tmpfs:
+    - /tmp
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  restart: unless-stopped
+
 services:
   db:
     image: postgres:17-alpine
@@ -19,6 +42,24 @@ services:
       retries: 10
     restart: unless-stopped
 
+  db-contabilidad:
+    image: postgres:17-alpine
+    container_name: contabilidad-db
+    environment:
+      POSTGRES_DB: contabilidad
+      POSTGRES_USER: auditoria
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?falta POSTGRES_PASSWORD en .env}
+    ports:
+      - "5434:5432"
+    volumes:
+      - datos_contabilidad:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U auditoria -d contabilidad"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
   api:
     build:
       context: .
@@ -29,27 +70,17 @@ services:
     ports:
       - "8080:8080"
     environment:
+      <<: *entorno-comun
       PORT: "8080"
+      AUDITORIA_SERVICIO: auditoria
       DATABASE_URL: postgresql://auditoria:${POSTGRES_PASSWORD}@db:5432/auditoria
-      AUDITORIA_ARCHIVOS: /datos/archivos
       AUDITORIA_ORIGENES: ${AUDITORIA_ORIGENES:-null,http://localhost:5173,http://127.0.0.1:5173}
-      AUDITORIA_BOVEDA_LLAVE: ${AUDITORIA_BOVEDA_LLAVE:-}
-      AUDITORIA_ENTORNO: ${AUDITORIA_ENTORNO:-desarrollo}
-      AUDITORIA_WEBAUTHN_RP_ID: ${AUDITORIA_WEBAUTHN_RP_ID:-localhost}
-      AUDITORIA_WEBAUTHN_ORIGENES: ${AUDITORIA_WEBAUTHN_ORIGENES:-http://localhost:5173,http://127.0.0.1:5173,http://localhost:8000,http://127.0.0.1:8000}
     volumes:
       - archivos:/datos/archivos
     depends_on:
       db:
         condition: service_healthy
-    read_only: true
-    tmpfs:
-      - /tmp
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-    restart: unless-stopped
+    <<: *endurecimiento
     healthcheck:
       test:
         - CMD
@@ -69,10 +100,9 @@ services:
     container_name: auditoria-worker
     command: ["worker"]
     environment:
+      <<: *entorno-comun
+      AUDITORIA_SERVICIO: auditoria
       DATABASE_URL: postgresql://auditoria:${POSTGRES_PASSWORD}@db:5432/auditoria
-      AUDITORIA_ARCHIVOS: /datos/archivos
-      AUDITORIA_BOVEDA_LLAVE: ${AUDITORIA_BOVEDA_LLAVE:-}
-      AUDITORIA_ENTORNO: ${AUDITORIA_ENTORNO:-desarrollo}
       AUDITORIA_WORKER_INTERVALO: ${AUDITORIA_WORKER_INTERVALO:-2}
       AUDITORIA_CORREO_BARRIDO: ${AUDITORIA_CORREO_BARRIDO:-30}
       AUDITORIA_MIGRAR: "0"
@@ -86,14 +116,63 @@ services:
         condition: service_healthy
       api:
         condition: service_healthy
-    read_only: true
-    tmpfs:
-      - /tmp
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-    restart: unless-stopped
+    <<: *endurecimiento
+
+  api-contabilidad:
+    build:
+      context: .
+      dockerfile: Containerfile
+    image: auditoria-cfdi:0.2.0
+    container_name: contabilidad-api
+    command: ["api"]
+    ports:
+      - "8081:8080"
+    environment:
+      <<: *entorno-comun
+      PORT: "8080"
+      AUDITORIA_SERVICIO: contabilidad
+      DATABASE_URL: postgresql://auditoria:${POSTGRES_PASSWORD}@db-contabilidad:5432/contabilidad
+      AUDITORIA_ORIGENES: ${AUDITORIA_ORIGENES:-null,http://localhost:5173,http://127.0.0.1:5173}
+    volumes:
+      - archivos_contabilidad:/datos/archivos
+    depends_on:
+      db-contabilidad:
+        condition: service_healthy
+    <<: *endurecimiento
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/salud', timeout=2).status==200 else 1)"
+      interval: 30s
+      timeout: 4s
+      start_period: 20s
+      retries: 3
+
+  worker-contabilidad:
+    build:
+      context: .
+      dockerfile: Containerfile
+    image: auditoria-cfdi:0.2.0
+    container_name: contabilidad-worker
+    command: ["worker"]
+    environment:
+      <<: *entorno-comun
+      AUDITORIA_SERVICIO: contabilidad
+      DATABASE_URL: postgresql://auditoria:${POSTGRES_PASSWORD}@db-contabilidad:5432/contabilidad
+      AUDITORIA_WORKER_INTERVALO: ${AUDITORIA_WORKER_INTERVALO:-2}
+      AUDITORIA_MIGRAR: "0"
+    healthcheck:
+      disable: true
+    volumes:
+      - archivos_contabilidad:/datos/archivos
+    depends_on:
+      db-contabilidad:
+        condition: service_healthy
+      api-contabilidad:
+        condition: service_healthy
+    <<: *endurecimiento
 
   # Proxy TLS opcional (perfil "tls") para el modo empresa / VPS:
   #   docker compose --profile tls up -d --build
@@ -118,6 +197,8 @@ services:
 
 volumes:
   datos:
+  datos_contabilidad:
   archivos:
+  archivos_contabilidad:
   caddy_datos:
   caddy_config:

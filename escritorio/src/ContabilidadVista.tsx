@@ -195,7 +195,9 @@ export default function ContabilidadVista({
     return () => {
       activo = false;
     };
-  }, [servidor, token, anio, mes, recarga, version]);
+    // `pestana` refresca cuentas, preguntas y alertas al volver de la configuración
+    // (por ejemplo, después de cargar el catálogo sugerido o editar reglas).
+  }, [servidor, token, anio, mes, recarga, version, pestana]);
 
   async function prepararPeriodo() {
     setPreparando(true);

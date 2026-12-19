@@ -42,8 +42,14 @@ class ExcepcionEntrada(BaseModel):
     nota: str | None = Field(default=None, max_length=1000)
 
 
-def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
+def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRouter]:
+    """Devuelve (router general, router de hallazgos y excepciones).
+
+    El segundo solo lo monta Auditoría; Contabilidad publica únicamente
+    trabajos, archivos, facturas y su detalle.
+    """
     router = APIRouter()
+    router_excepciones = APIRouter()
 
     def _exigir_escritura(sesion: dict, roles: tuple[str, ...] = ("administrador", "fiscalista", "capturista")) -> None:
         if sesion["rol"] not in roles:
@@ -412,7 +418,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             },
         }
 
-    @router.get("/api/v1/hallazgos")
+    @router_excepciones.get("/api/v1/hallazgos")
     def listar_hallazgos(
         sesion: dict = Depends(sesion_actual),
         gravedad: str | None = None,
@@ -438,7 +444,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             filas = con.execute(sql, (*valores, limite)).fetchall()
         return {"hallazgos": [_hallazgo_publico(h) for h in filas]}
 
-    @router.get("/api/v1/excepciones")
+    @router_excepciones.get("/api/v1/excepciones")
     def listar_excepciones(
         sesion: dict = Depends(sesion_actual),
         estado: str = "abierto",
@@ -463,7 +469,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             filas = con.execute(sql, (*valores, limite)).fetchall()
         return {"excepciones": [_hallazgo_publico(h) for h in filas]}
 
-    @router.patch("/api/v1/excepciones/{hallazgo_id}")
+    @router_excepciones.patch("/api/v1/excepciones/{hallazgo_id}")
     def actualizar_excepcion(hallazgo_id: int, entrada: ExcepcionEntrada, sesion: dict = Depends(sesion_actual)) -> dict:
         _exigir_escritura(sesion, ("administrador", "fiscalista"))
         with conexion(sesion["tenant_id"]) as con:
@@ -514,4 +520,4 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
     def limites_archivo(sesion: dict = Depends(sesion_actual)) -> dict:
         return {"maximo_bytes": almacen.maximo_bytes(), "formatos": ["XML", "ZIP", "PDF", "XLSX", "CSV"]}
 
-    return router
+    return router, router_excepciones

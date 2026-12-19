@@ -1,0 +1,220 @@
+# Dos servicios independientes: Auditoría y Contabilidad
+
+El producto se separó en **dos servicios que se despliegan, operan y venden por
+separado**, con el mismo código y la misma imagen. Cada uno tiene su propia base
+de PostgreSQL, su propia API, su propio worker y su propio escritorio. Cuando
+una empresa contrata los dos, se conectan por un **puente** opcional con tokens
+de enlace por empresa.
+
+| | **Auditoría CFDI** | **Contabilidad CFDI** |
+|---|---|---|
+| **Para quién** | Empresa: auditoría fiscal y contable de sus CFDI | Fiscalista: clasificación, resultados y alertas |
+| **Valor `AUDITORIA_SERVICIO`** | `auditoria` (por omisión) | `contabilidad` |
+| **Puerto local** | `8080` | `8081` |
+| **Base local** | `auditoria` (puerto `5433`) | `contabilidad` (puerto `5434`) |
+| **API que publica** | Identidad, facturas, hallazgos y excepciones, canales, bóveda, SAT, libro de IVA, conciliación bancaria, fuente de verdad y puente | Identidad, facturas, carga, bóveda, SAT, contabilidad (catálogo, reglas, cola de dudas, resultados, exportación y alertas) y puente |
+| **Lo que NO publica** | Rutas de Contabilidad | Verdad, IVA, banco, canales, hallazgos ni excepciones |
+| **Descarga con e.firma** | Sí: bóveda + SAT + programación mensual | Sí: la misma bóveda y el mismo SAT, en su propia base |
+| **Conciliación** | Bancaria contra facturas PUE y REP, orden de compra, REP y cruce de verdad contra IVA y contabilidad | Cuadre de resultados y pólizas contra CFDI, cola de clasificación y conciliación del paquete contable que recibe Auditoría |
+| **Alertas** | Hallazgos y excepciones de la cadena de seis puertas | Alertas fiscales con evidencia (no deducibles, presupuesto, combustible, horario, consumo atípico, vigilancia y RFC genérico) |
+| **Worker** | Al importar crea el expediente de verdad de cada factura | Al importar prepara la cola de dudas y clasifica por regla; no crea expedientes de verdad |
+| **Escritorio** | `Auditoría CFDI` (menú de siete secciones + Puente) | `Contabilidad CFDI` (Resultados, Cargar archivo, SAT/PAC y Puente) |
+
+## Cómo se elige el servicio
+
+La imagen es la misma (`Containerfile`). `arranque.py` corre migraciones y
+levanta `uvicorn api:aplicacion`; `api.py` lee `AUDITORIA_SERVICIO` y monta solo
+los routers del servicio. El worker lee la misma variable para decidir el
+post-procesamiento de lo importado.
+
+`/salud` responde el servicio para que el escritorio y los monitoreos lo
+distingan:
+
+```json
+{"estado":"ok","version":"0.17.0","servicio":"auditoria","nombre":"Auditoría CFDI"}
+{"estado":"ok","version":"0.17.0","servicio":"contabilidad","nombre":"Contabilidad CFDI"}
+```
+
+## Operación local con Docker Compose
+
+```bash
+docker compose up -d --build
+# Auditoría:     http://127.0.0.1:8080/salud
+# Contabilidad:  http://127.0.0.1:8081/salud
+```
+
+Compose levanta dos pares API + worker y dos bases (`auditoria-db` en 5433 y
+`contabilidad-db` en 5434), cada uno con su volumen de archivos. Para detener
+solo un producto: `docker compose stop api worker` (Auditoría) o
+`docker compose stop api-contabilidad worker-contabilidad` (Contabilidad).
+
+### Crear la primera empresa y usuarios
+
+Cada servicio tiene su propia base, así que se aprovisiona por separado
+eligiendo `DATABASE_URL`:
+
+```bash
+# Auditoría
+DATABASE_URL=postgresql://auditoria:<clave>@127.0.0.1:5433/auditoria \
+  python api_cli.py empresa --nombre "Mi Empresa" --rfc GHA180912Q34
+DATABASE_URL=postgresql://auditoria:<clave>@127.0.0.1:5433/auditoria \
+  python api_cli.py usuario --empresa GHA180912Q34 --email ana@empresa.mx --nombre "Ana" --rol administrador
+
+# Contabilidad
+DATABASE_URL=postgresql://auditoria:<clave>@127.0.0.1:5434/contabilidad \
+  python api_cli.py empresa --nombre "Mi Empresa" --rfc GHA180912Q34
+DATABASE_URL=postgresql://auditoria:<clave>@127.0.0.1:5434/contabilidad \
+  python api_cli.py usuario --empresa GHA180912Q34 --email ana@empresa.mx --nombre "Ana" --rol administrador
+```
+
+## Lo que cada servicio hace solo
+
+### Auditoría
+
+- Carga XML, ZIP, PDF, Excel o CSV por escritorio, correo o canales; descarga
+  emitidas y recibidas del SAT con la e.firma de la bóveda (directo o PAC
+  simulado en pruebas) y programa la descarga mensual.
+- Audita cada CFDI con la cadena de seis puertas, mantiene el libro de IVA y la
+  conciliación bancaria contra facturas PUE y REP.
+- Construye la fuente de verdad por factura (sellos, XML, recálculo, SAT, REP,
+  banco, orden de compra, IVA y contabilidad) y permite descartar falsos
+  positivos con motivo.
+
+### Contabilidad
+
+- Descarga sus propios CFDI con la e.firma de su bóveda o los recibe por carga
+  de archivos; los guarda en su base con conceptos y complementos.
+- Al terminar cada importación, el worker llama a `preparar_periodo` del mes de
+  las facturas: la cola de dudas queda lista y las reglas clasifican lo que
+  pueden; lo demás espera respuesta del fiscalista.
+- Mantiene catálogo de cuentas, reglas, parámetros de alertas, vigilancia,
+  preguntas y clasificaciones manuales; calcula estado de resultados con cuadre
+  al centavo, exporta pólizas y balanza, y emite alertas fiscales con evidencia.
+
+## El puente entre servicios
+
+El puente es **opcional**: cada servicio funciona completo sin él. Sirve cuando
+la misma empresa tiene los dos y quiere compartir datos sin volver a capturar
+ni descargar.
+
+```mermaid
+sequenceDiagram
+    participant A as Auditoría
+    participant C as Contabilidad
+    Note over A: Admin genera token de enlace (solo se muestra una vez; en la base queda su hash)
+    Note over C: Admin guarda URL de Auditoría + token (cifrado con la bóveda)
+    C->>A: GET /api/v1/puente/datos/auditoria?anio=2026&mes=11 (Bearer token)
+    A-->>C: Paquete: facturas + conceptos + verificación de verdad
+    Note over C: Importa facturas (upsert) conservando ids de conceptos y prepara los periodos
+    Note over C: Admin genera su token y Auditoría guarda la conexión hacia Contabilidad
+    A->>C: GET /api/v1/puente/datos/contabilidad?anio=2026&mes=11
+    C-->>A: Paquete: base contable por factura + resumen de alertas y pendientes
+    Note over A: Guarda puente_contabilidad y recalcula la verdad del periodo
+```
+
+### Datos que viajan
+
+| Sentido | Paquete | Campos |
+|---|---|---|
+| Auditoría → Contabilidad | Facturas del mes | UUID, tipo, RFC y nombre emisor/receptor, fecha y hora, moneda, tipo de cambio, método y forma de pago, subtotal, descuento, total, impuestos, estatus SAT, UUID relacionado, hash del XML, conceptos y veredicto de verdad por factura |
+| Contabilidad → Auditoría | Base contable por factura | UUID, base con signo en centavos, número de líneas, cuentas usadas, líneas sin clasificar, más resumen del mes (base clasificada y pendiente, si cuadra, preguntas abiertas, alertas por gravedad) |
+
+- **Idempotente:** sincronizar dos veces no duplica facturas ni conceptos. Los
+  conceptos existentes se actualizan en su sitio para conservar sus ids, de
+  modo que las preguntas y clasificaciones manuales de Contabilidad no se
+  rompen.
+- **La verdad manda sobre el borrador local:** si Auditoría ya recibió la base
+  contable del mes, el hecho `contabilidad` de la fuente de verdad usa esos
+  números (evidencia con `origen: puente_contabilidad`). Si la contabilidad
+  registra una diferencia, el hecho queda contradicho con causante del sistema
+  y la diferencia al centavo; al resincronizar corregida, vuelve a confirmarse.
+  Si el mes no se ha sincronizado, Auditoría sigue usando su borrador local
+  como antes.
+
+### Endpoints
+
+| Método y ruta | Quién | Qué hace |
+|---|---|---|
+| `GET /api/v1/puente/estado` | cualquier sesión de la empresa | Servicio propio, par, claves (sin token) y conexiones (sin token), última sincronización |
+| `POST /api/v1/puente/claves` | administrador | Emite un token de enlace; el token solo aparece en esta respuesta |
+| `DELETE /api/v1/puente/claves/{clave_id}` | administrador | Revoca una clave (el servicio par recibe un rechazo claro) |
+| `PUT /api/v1/puente/conexiones` | administrador | Guarda URL y token cifrado del servicio par; solo se acepta el par (Auditoría ↔ Contabilidad) |
+| `DELETE /api/v1/puente/conexiones/{servicio_remoto}` | administrador | Quita la conexión |
+| `POST /api/v1/puente/sincronizar` | administrador | Jala el paquete del periodo (`anio`, `mes`) y lo aplica en la base local |
+| `GET /api/v1/puente/datos/{servicio}?anio&mes` | token de enlace (otro servicio) | Devuelve el paquete del periodo; solo responde el servicio dueño de los datos y rechaza tokens revocados o del servicio equivocado |
+
+### Seguridad del puente
+
+- Los tokens se generan con 256 bits de azar criptográfico; en el servicio que
+  los emite solo se guarda su SHA-256 y en el que los usa se guardan cifrados
+  con la bóveda (`AUDITORIA_BOVEDA_LLAVE`).
+- Las rutas de administración exigen sesión de administrador; las de datos
+  exigen el token de enlace y comprueban que el servicio pedido sea el propio.
+- El paquete contiene datos fiscales de la empresa: en producción use HTTPS en
+  ambos servicios (Render ya da TLS) y revoque cualquier token que se filtre.
+- La migración `022_puente.sql` crea `puente_claves`, `puente_conexiones` y
+  `puente_contabilidad` con RLS por empresa y la función `SECURITY DEFINER`
+  `puente_resolver_clave` para resolver el token antes de fijar el tenant.
+
+## Escritorio: dos productos, un código
+
+El mismo proyecto de `escritorio/` compila dos aplicaciones con
+`VITE_PRODUCTO`:
+
+```bash
+cd escritorio
+npm run build              # dist-auditoria/ y dist-contabilidad/
+npm run build:auditoria
+npm run build:contabilidad
+npm run e2e                # recorre los dos escritorios contra los dos servicios
+npm run empaquetar         # release/auditoria y release/contabilidad
+```
+
+| Producto | Instalador | Portable | URL por omisión (empaquetado) | Servidor local en desarrollo |
+|---|---|---|---|---|
+| Auditoría | `release/auditoria/Auditoria-CFDI-Setup-0.2.0.exe` | `Auditoria-CFDI-Portable-0.2.0.exe` | `https://auditoria-cfdi.onrender.com` | `http://127.0.0.1:8000` |
+| Contabilidad | `release/contabilidad/Contabilidad-CFDI-Setup-0.2.0.exe` | `Contabilidad-CFDI-Portable-0.2.0.exe` | `https://contabilidad-cfdi.onrender.com` | `http://127.0.0.1:8081` |
+
+- Cada escritorio tiene su propio `name` de paquete, por lo que guarda su
+  configuración y sus tarjetas de empresa en carpetas distintas.
+- El login simplificado se conserva en ambos: RFC y correo una sola vez por
+  empresa; después se elige la tarjeta y se captura la contraseña. El servidor
+  sigue oculto en **Soporte técnico**.
+- La sección **Puente** de cada escritorio permite generar tokens, conectar con
+  el servicio par, sincronizar un mes y ver el último resultado. Solo el
+  administrador puede escribir; los demás roles la consultan en solo lectura.
+- En desarrollo, para abrir el escritorio contable con `npm run dev` o con
+  Electron directo: `AUDITORIA_PRODUCTO=contabilidad`.
+
+## Pruebas
+
+- `python pruebas_puente.py` (25.º archivo de la regresión del backend): monta
+  dos servidores uvicorn reales contra dos bases, verifica superficies
+  separadas, e.firma/SAT en ambos, cola automática de Contabilidad, idempotencia,
+  claves revocadas, permisos y el ciclo completo del puente en ambos sentidos,
+  incluido el caso de un peso de diferencia en la contabilidad.
+- `escritorio/e2e/escritorio.spec.ts` y `escritorio/e2e/contabilidad.spec.ts`:
+  recorren cada escritorio real de punta a punta (login, menú propio, carga,
+  procesamiento con el worker, verdad o clasificación, Puente y tarjeta de
+  empresa en modo solo lectura).
+- Las E2E necesitan los cuatro contenedores levantados:
+  `docker compose up -d api worker api-contabilidad worker-contabilidad`.
+
+## Límites conocidos
+
+- **La sincronización es manual:** se dispara desde la sección Puente o con
+  `POST /api/v1/puente/sincronizar`; todavía no hay una programación automática
+  (cron) que sincronice cada noche.
+- **Lo que viaja es acotado:** Auditoría no manda los XML completos ni los
+  complementos de pago (Contabilidad los obtiene por su propia descarga o
+  carga); Contabilidad no manda estados de cuenta bancarios. El paquete de
+  Auditoría incluye la verificación de verdad como información.
+- **Alertas:** las alertas fiscales se calculan al consultar el periodo y se
+  resumen en el paquete contable; no hay todavía envío proactivo por correo o
+  notificación.
+- **Un solo par por empresa:** cada servicio acepta una conexión activa con su
+  par. No hay federación entre varias instancias.
+- **Descarga real del SAT:** igual que antes, el adaptador directo con la
+  e.firma está implementado y probado contra un SAT simulado; falta validarlo
+  con un RFC y una e.firma reales. Ambos servicios exponen su propia bóveda y
+  su propio módulo SAT para hacerlo cuando estén las credenciales.

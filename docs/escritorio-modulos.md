@@ -7,6 +7,18 @@ verdad**. Todas usan el servidor configurado en el login, respetan los roles de
 la sesión y muestran lo que el backend ya calculó; la app no recalcula
 impuestos, conciliaciones, sellos ni cruces contables.
 
+**Dos productos desde el mismo código (versión 0.2.0):** con `VITE_PRODUCTO`
+(o `PRODUCTO=auditoria|contabilidad` al compilar con Vite) se generan dos
+escritorios. **Auditoría CFDI** muestra Facturas, Excepciones, Cargar archivo,
+Fuente de verdad, Libro de IVA, Banco, SAT / PAC y Puente. **Contabilidad
+CFDI** muestra Resultados (estado de resultados, cola de dudas, catálogo,
+reglas, alertas y exportación), Cargar archivo, SAT / PAC y Puente. La sección
+**Puente** permite al administrador generar tokens de enlace, guardar la URL y
+el token del servicio par, sincronizar un mes y ver el último resultado; los
+demás roles la consultan en solo lectura. Los instaladores y portables salen en
+`release/auditoria/` y `release/contabilidad/`; el detalle de la arquitectura
+de dos servicios está en [dos-servicios.md](dos-servicios.md).
+
 ## Aspecto visual y navegación
 
 La mesa de trabajo usa un tema inspirado en Odoo con una paleta corporativa

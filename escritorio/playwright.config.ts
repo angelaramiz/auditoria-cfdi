@@ -1,8 +1,9 @@
 import { defineConfig } from "@playwright/test";
 
-// Pruebas de extremo a extremo del escritorio Electron contra la API real.
-// Requieren el backend y el worker levantados (docker compose up -d api worker)
-// y el paquete dist/ compilado (npm run build, o lo hace el script npm run e2e).
+// Pruebas de extremo a extremo de los escritorios Electron contra las APIs reales.
+// Requieren los dos backends y sus workers levantados
+// (docker compose up -d api worker api-contabilidad worker-contabilidad)
+// y los paquetes dist-auditoria/ y dist-contabilidad/ compilados (npm run build).
 export default defineConfig({
   testDir: "./e2e",
   outputDir: "./e2e/resultados",

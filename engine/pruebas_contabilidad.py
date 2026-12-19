@@ -427,6 +427,8 @@ def probar_con_base() -> None:
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="auditoria_cont_"))
     os.environ["DATABASE_URL"] = dsn
     os.environ["AUDITORIA_ARCHIVOS"] = str(tmp / "archivos")
+    # Este archivo prueba la API del servicio de Contabilidad.
+    os.environ["AUDITORIA_SERVICIO"] = "contabilidad"
 
     import psycopg
     from fastapi.testclient import TestClient
@@ -527,6 +529,13 @@ def probar_con_base() -> None:
         procesados_ndi = worker.procesar_todos(tenant_id=emi_id, limite=100)
         revisar(len(procesados_gha) == 17 and all(p["estado"] == "terminado" for p in procesados_gha), "el worker procesa los 12 XML de ejemplo y 5 facturas generadas de GHA")
         revisar(len(procesados_ndi) == 9 and all(p["estado"] == "terminado" for p in procesados_ndi), "el worker procesa los 9 XML de NDI")
+        with psycopg.connect(dsn) as con:
+            auto_gha = con.execute("SELECT count(*) FROM preguntas_contables WHERE tenant_id = %s", (rec_id,)).fetchone()[0]
+            auto_ndi = con.execute("SELECT count(*) FROM preguntas_contables WHERE tenant_id = %s", (emi_id,)).fetchone()[0]
+        revisar(auto_gha >= 1 and auto_ndi >= 1, "el worker de Contabilidad ya preparó la cola de dudas de los meses importados")
+        # El resto de esta suite prueba la cola manual desde cero («preparar periodo»).
+        with psycopg.connect(dsn) as con:
+            con.execute("DELETE FROM preguntas_contables WHERE tenant_id IN (%s, %s)", (rec_id, emi_id))
         with psycopg.connect(dsn) as con:
             total_gha = con.execute("SELECT count(*) FROM facturas WHERE tenant_id = %s", (rec_id,)).fetchone()[0]
             total_ndi = con.execute("SELECT count(*) FROM facturas WHERE tenant_id = %s", (emi_id,)).fetchone()[0]

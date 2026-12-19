@@ -1209,6 +1209,71 @@ def _aporte_contable_centavos(fila: dict[str, Any]) -> int:
     return (haber - debe) if es_ingreso else (debe - haber)
 
 
+def _hecho_contabilidad_puente(con, uuid: str, tipo: str, factura_xml, evidencia_xml: dict[str, Any], anio: int, mes: int) -> dict[str, Any] | None:
+    """Contrasta la base de la factura con la contabilidad que llegó por el puente.
+
+    Si el servicio de Contabilidad ya sincronizó ese mes con Auditoría, manda
+    esa base contable (pólizas reales del fiscalista) en lugar del borrador
+    local. Si el mes no se ha sincronizado, devuelve None y sigue el cruce
+    local de siempre.
+    """
+    clave = "contabilidad"
+    etiqueta = "Contabilidad: pólizas del mes"
+    fila = con.execute(
+        "SELECT count(*) AS total FROM puente_contabilidad WHERE periodo_anio = %s AND periodo_mes = %s",
+        (anio, mes),
+    ).fetchone()
+    if not fila or int(fila["total"] or 0) == 0:
+        return None
+    signo = 1 if tipo == "I" else -1
+    base_decl_c = signo * _centavos(_dec(factura_xml.sub_total) - _dec(factura_xml.descuento))
+    registro = con.execute(
+        """
+        SELECT base_centavos, lineas, cuentas, sin_clasificar
+          FROM puente_contabilidad
+         WHERE factura_uuid = %s
+        """,
+        (uuid,),
+    ).fetchone()
+    verdad_txt = f"XML declara base {_fmt_dinero(Decimal(base_decl_c) / 100)} (tipo {tipo})"
+    if not registro:
+        return _hecho(
+            clave, etiqueta, "Sin pólizas para la factura en el mes", verdad_txt,
+            "contradicho", "xml_original", "sistema",
+            f"La contabilidad de {mes:02d}/{anio} (servicio de Contabilidad) no tiene pólizas para esta factura, "
+            f"aunque el XML la incluye con base {_fmt_dinero(Decimal(base_decl_c) / 100)}.",
+            [evidencia_xml, {"fuente": "contabilidad", "valor": "0 líneas", "referencia": f"Puente contable {mes:02d}/{anio}"}],
+        )
+    aporte_c = int(registro["base_centavos"] or 0)
+    lineas = int(registro["lineas"] or 0)
+    cuentas = [str(c) for c in (registro.get("cuentas") or [])]
+    sin_clasificar = int(registro.get("sin_clasificar") or 0)
+    evidencia = [
+        {
+            "fuente": "contabilidad",
+            "valor": f"{lineas} línea(s); base con signo {_fmt_dinero(Decimal(aporte_c) / 100)}; "
+                     f"cuentas: {', '.join(cuentas[:8])}" + ("…" if len(cuentas) > 8 else ""),
+            "referencia": f"Pólizas de resultados {mes:02d}/{anio} (recibidas por el puente)",
+            "sin_clasificar": sin_clasificar,
+            "origen": "puente_contabilidad",
+        },
+        evidencia_xml,
+    ]
+    afirmado = f"Pólizas del mes: base {_fmt_dinero(Decimal(aporte_c) / 100)} en {lineas} línea(s)"
+    if aporte_c == base_decl_c:
+        motivo = "Las pólizas del mes (servicio de Contabilidad) registran la misma base con signo que declara el XML."
+        if sin_clasificar:
+            motivo += f" Quedan {sin_clasificar} renglón(es) sin clasificar (SIN-CLASIFICAR) en el borrador; la base ya cuadra."
+        return _hecho(clave, etiqueta, afirmado, verdad_txt, "confirmado", "contabilidad", None, motivo, evidencia)
+    diferencia_c = aporte_c - base_decl_c
+    return _hecho(
+        clave, etiqueta, afirmado, verdad_txt, "contradicho", "xml_original", "sistema",
+        f"Las pólizas del mes registran base con signo {_fmt_dinero(Decimal(aporte_c) / 100)} para la factura y el XML declara "
+        f"{_fmt_dinero(Decimal(base_decl_c) / 100)}; diferencia {_fmt_dinero(Decimal(diferencia_c) / 100)}.",
+        evidencia,
+    )
+
+
 def _hecho_contabilidad(con, tenant_id, factura, factura_xml, empresa_rfc: str | None, cache: dict | None = None) -> dict[str, Any] | None:
     """Contrasta la base de la factura con las pólizas contables del mes."""
     import cola_contable
@@ -1247,6 +1312,9 @@ def _hecho_contabilidad(con, tenant_id, factura, factura_xml, empresa_rfc: str |
     if fecha is None:
         return _sin_cruce(clave, etiqueta, "El XML no tiene una fecha de emisión legible para ubicar la factura en la contabilidad.")
     anio, mes = fecha.year, fecha.month
+    puente = _hecho_contabilidad_puente(con, uuid, tipo, factura_xml, evidencia_xml, anio, mes)
+    if puente is not None:
+        return puente
     try:
         estado = _del_cache(cache, ("contabilidad", anio, mes), lambda: cola_contable.estado_resultados(con, tenant_id, anio, mes))
     except Exception as error:  # noqa: BLE001

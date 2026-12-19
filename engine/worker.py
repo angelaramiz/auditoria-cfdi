@@ -33,6 +33,7 @@ from configuracion import Setup
 from ingesta import guardar_lote
 from repositorio import Repositorio
 import sat
+from servicio import NOMBRES, es_contabilidad, servicio_actual
 import verdad
 
 DSN_POR_OMISION = "postgresql://auditoria:auditoria@127.0.0.1:5433/auditoria"
@@ -375,6 +376,48 @@ def recuperar_trabajos_atascados(
     return {"recuperados": recuperados, "fallidos": fallidos}
 
 
+def _periodos_de_lote(lote) -> set[tuple[int, int]]:
+    """Meses que tocan las facturas válidas de un lote importado."""
+    periodos: set[tuple[int, int]] = set()
+    for resultado in getattr(lote, "resultados", []) or []:
+        factura = getattr(resultado, "factura", None)
+        fecha = getattr(factura, "fecha", None) if factura is not None else None
+        if hasattr(fecha, "year") and hasattr(fecha, "month"):
+            periodos.add((int(fecha.year), int(fecha.month)))
+    return periodos
+
+
+def _preparar_contabilidad(dsn: str, tenant_id: str, periodos: set[tuple[int, int]]) -> list[dict]:
+    """Sincroniza la cola de dudas contables de los meses recién importados.
+
+    La usa el worker de Contabilidad después de guardar un lote (carga del
+    escritorio, correo o descarga SAT con e.firma): las facturas quedan
+    clasificadas por regla o esperando respuesta en la cola de dudas, sin que
+    nadie tenga que preparar el periodo a mano.
+    """
+    import cola_contable
+
+    preparados: list[dict] = []
+    for anio, mes in sorted(periodos):
+        try:
+            with psycopg.connect(dsn, row_factory=dict_row) as con:
+                con.execute("SET ROLE rol_app")
+                con.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
+                prep = cola_contable.preparar_periodo(con, tenant_id, anio, mes)
+            preparados.append(
+                {
+                    "anio": anio,
+                    "mes": mes,
+                    "pendientes": prep.get("pendientes"),
+                    "preguntas_abiertas": len(prep.get("preguntas_abiertas") or []),
+                    "cola_en_cero": prep.get("cola_en_cero"),
+                }
+            )
+        except Exception as error:  # noqa: BLE001
+            preparados.append({"anio": anio, "mes": mes, "error": f"{type(error).__name__}: {error}"[:300]})
+    return preparados
+
+
 def procesar_trabajo(trabajo: dict, dsn: str | None = None) -> dict:
     """Procesa un trabajo ya reclamado. Nunca lanza: marca ``fallido`` y devuelve el detalle."""
     dsn = _dsn(dsn)
@@ -421,15 +464,25 @@ def procesar_trabajo(trabajo: dict, dsn: str | None = None) -> dict:
         }
         if parametros.get("mapeo"):
             resultado["mapeo"] = parametros.get("mapeo")
-        # Fuente de verdad: cada factura importada estrena su expediente con el
-        # XML original, el recálculo, el estatus SAT y los pagos disponibles. Un
-        # fallo aquí no debe tumbar la importación ya guardada.
-        try:
-            verificadas = verdad.verificar_importacion(dsn, tenant_id, resumen.get("importacion_id"))
-            if verificadas:
-                resultado["verdad_expedientes"] = verificadas
-        except Exception as error:  # noqa: BLE001
-            resultado["verdad_error"] = f"{type(error).__name__}: {error}"[:300]
+        if es_contabilidad():
+            # Contabilidad: tras importar, la cola de dudas de cada mes queda
+            # lista para el fiscalista. Un fallo aquí no tumba la importación.
+            try:
+                preparados = _preparar_contabilidad(dsn, tenant_id, _periodos_de_lote(lote))
+                if preparados:
+                    resultado["contabilidad"] = preparados
+            except Exception as error:  # noqa: BLE001
+                resultado["contabilidad_error"] = f"{type(error).__name__}: {error}"[:300]
+        else:
+            # Fuente de verdad: cada factura importada estrena su expediente con el
+            # XML original, el recálculo, el estatus SAT y los pagos disponibles. Un
+            # fallo aquí no debe tumbar la importación ya guardada.
+            try:
+                verificadas = verdad.verificar_importacion(dsn, tenant_id, resumen.get("importacion_id"))
+                if verificadas:
+                    resultado["verdad_expedientes"] = verificadas
+            except Exception as error:  # noqa: BLE001
+                resultado["verdad_error"] = f"{type(error).__name__}: {error}"[:300]
         _marcar(dsn, tenant_id, trabajo_id, "terminado", progreso=100, resultado=resultado, error=None)
         return {"id": trabajo_id, "tenant_id": tenant_id, "estado": "terminado", "resultado": resultado, "error": None}
     except Exception as error:  # noqa: BLE001
@@ -457,7 +510,7 @@ def procesar_todos(dsn: str | None = None, tenant_id: str | None = None, limite:
 
 
 def bucle(intervalo: float = 2.0, dsn: str | None = None) -> None:
-    print("Worker de auditoría CFDI escuchando trabajos...", flush=True)
+    print(f"Worker de {NOMBRES[servicio_actual()]} escuchando trabajos...", flush=True)
     try:
         barrido = max(2.0, float(os.environ.get("AUDITORIA_CORREO_BARRIDO", "30")))
     except ValueError:
@@ -467,12 +520,13 @@ def bucle(intervalo: float = 2.0, dsn: str | None = None) -> None:
         try:
             if time.monotonic() - ultimo_barrido >= barrido:
                 ultimo_barrido = time.monotonic()
-                try:
-                    encolados = encolar_correos(dsn=dsn)
-                    if encolados:
-                        print(f"correo: {encolados} buzón(es) encolado(s) para revisión", flush=True)
-                except Exception as error:  # noqa: BLE001
-                    print(f"Worker: no se pudieron encolar correos: {error}", file=sys.stderr, flush=True)
+                if not es_contabilidad():
+                    try:
+                        encolados = encolar_correos(dsn=dsn)
+                        if encolados:
+                            print(f"correo: {encolados} buzón(es) encolado(s) para revisión", flush=True)
+                    except Exception as error:  # noqa: BLE001
+                        print(f"Worker: no se pudieron encolar correos: {error}", file=sys.stderr, flush=True)
                 try:
                     recuperacion = recuperar_trabajos_atascados(dsn=dsn)
                     if recuperacion["recuperados"] or recuperacion["fallidos"]:
@@ -513,7 +567,7 @@ def bucle(intervalo: float = 2.0, dsn: str | None = None) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    analizador = argparse.ArgumentParser(description="Worker de la cola de trabajos de auditoría CFDI.")
+    analizador = argparse.ArgumentParser(description="Worker de la cola de trabajos de CFDI (Auditoría o Contabilidad).")
     analizador.add_argument("--una", action="store_true", help="Procesa un trabajo pendiente y termina")
     analizador.add_argument("--bucle", action="store_true", help="Corre en bucle (por omisión)")
     analizador.add_argument("--intervalo", type=float, default=float(os.environ.get("AUDITORIA_WORKER_INTERVALO", "2")))

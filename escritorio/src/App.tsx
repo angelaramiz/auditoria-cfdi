@@ -19,10 +19,13 @@ import IvaVista from "./IvaVista";
 import BancoVista from "./BancoVista";
 import ContabilidadVista from "./ContabilidadVista";
 import VerdadVista from "./VerdadVista";
+import PuenteVista from "./PuenteVista";
+import { ES_AUDITORIA, MARCA } from "./producto";
 
-type Vista = "facturas" | "excepciones" | "carga" | "sat" | "iva" | "banco" | "contabilidad" | "verdad";
+type Vista = "facturas" | "excepciones" | "carga" | "sat" | "iva" | "banco" | "contabilidad" | "verdad" | "puente";
 
-const SERVIDOR_INICIAL = "http://127.0.0.1:8000";
+const VISTA_INICIAL: Vista = ES_AUDITORIA ? "facturas" : "contabilidad";
+const SERVIDOR_INICIAL = MARCA.servidorLocal;
 
 const ICONOS_NAV: Record<Vista, ReactElement> = {
   facturas: (
@@ -79,6 +82,14 @@ const ICONOS_NAV: Record<Vista, ReactElement> = {
     <>
       <path d="M12 3l8 3v6c0 4.5-3.2 7.6-8 9-4.8-1.4-8-4.5-8-9V6z" />
       <path d="M8.5 12.2l2.4 2.4 4.6-4.8" />
+    </>
+  ),
+  puente: (
+    <>
+      <circle cx="6" cy="12" r="2.5" />
+      <circle cx="18" cy="12" r="2.5" />
+      <path d="M8.5 12h7" />
+      <path d="M11.5 9.5L14 12l-2.5 2.5" />
     </>
   ),
 };
@@ -201,10 +212,10 @@ function Login({
     <div className="login-fondo">
       <div className="login-panel">
         <div className="login-marca">
-          <div className="logo">AC</div>
+          <div className="logo">{MARCA.iniciales}</div>
           <div>
-            <h1>Auditoría CFDI</h1>
-            <p>Bandeja de facturas, excepciones y carga de archivos</p>
+            <h1>{MARCA.nombre}</h1>
+            <p>{MARCA.bajadaLogin}</p>
           </div>
         </div>
         <form onSubmit={enviar} className="formulario">
@@ -298,7 +309,7 @@ function Login({
             <input
               value={servidor}
               onChange={(e) => setServidor(e.target.value)}
-              placeholder="https://auditoria-cfdi.onrender.com"
+              placeholder={MARCA.servidorRender}
               autoComplete="url"
               spellCheck={false}
             />
@@ -306,7 +317,7 @@ function Login({
           <p>Opción para soporte o desarrollo. Si no sabes qué dirección poner, no la cambies.</p>
         </details>
         <p className="nota-pie">
-          La app solo muestra lo que el servidor ya calculó y auditó. Los importes y reglas viven en el backend.
+          {MARCA.pieLogin}
         </p>
       </div>
     </div>
@@ -480,7 +491,7 @@ export default function App() {
   const [config, setConfig] = useState<Config>({ servidor: SERVIDOR_INICIAL, conexiones: [], token: null });
   const [listo, setListo] = useState(false);
   const [sesion, setSesion] = useState<{ token: string; usuario: Usuario; empresa: Empresa } | null>(null);
-  const [vista, setVista] = useState<Vista>("facturas");
+  const [vista, setVista] = useState<Vista>(VISTA_INICIAL);
   const [facturas, setFacturas] = useState<Factura[]>([]);
   const [totalFacturas, setTotalFacturas] = useState(0);
   const [filtroEstado, setFiltroEstado] = useState("");
@@ -562,7 +573,7 @@ export default function App() {
     setConfig(nueva);
     await guardarConfig(nueva);
     setSesion({ token: s.token, usuario: s.usuario, empresa: s.empresa });
-    setVista("facturas");
+    setVista(VISTA_INICIAL);
     setDetalle(null);
     setAviso("");
   }
@@ -684,7 +695,7 @@ export default function App() {
   }
 
   if (!listo) {
-    return <div className="cargando-pantalla">Cargando mesa de trabajo…</div>;
+    return <div className="cargando-pantalla">{MARCA.cargando}</div>;
   }
 
   if (!sesion) {
@@ -695,33 +706,41 @@ export default function App() {
   const titulos: Record<Vista, { titulo: string; sub: string }> = {
     facturas: { titulo: "Bandeja de facturas", sub: "Facturas recibidas y su resultado en las seis puertas." },
     excepciones: { titulo: "Excepciones", sub: "Bloqueos y alertas que necesitan a alguien del equipo." },
-    carga: { titulo: "Cargar archivos", sub: "XML, ZIP, PDF, Excel o CSV; el servidor decide y audita." },
-    sat: { titulo: "Módulo SAT / PAC", sub: "Descargas de CFDI emitidos y recibidos, programación mensual y estatus." },
+    carga: { titulo: "Cargar archivos", sub: "XML, ZIP, PDF, Excel o CSV; el servidor decide y procesa." },
+    sat: { titulo: "Módulo SAT / PAC", sub: "Descargas de CFDI emitidos y recibidos con e.firma, programación mensual y estatus." },
     iva: { titulo: "Libro de IVA", sub: "IVA causado, acreditable y no acreditable del mes con evidencia." },
     banco: { titulo: "Conciliación bancaria", sub: "Cuentas, estados de cuenta, movimientos y cruce contra facturas y REP." },
-    contabilidad: { titulo: "Contabilidad y resultados", sub: "Estado de resultados, cola de dudas y alertas fiscales del mes." },
+    contabilidad: { titulo: "Contabilidad y resultados", sub: "Estado de resultados, cola de dudas, catálogo, reglas y alertas fiscales del mes." },
     verdad: { titulo: "Fuente de verdad", sub: "Expediente por factura: sello, XML, SAT, pagos, banco, IVA y contabilidad; descarta falsos positivos con motivo." },
+    puente: { titulo: "Puente entre servicios", sub: "Enlace con el servicio par: comparte facturas verificadas y la base contable del mes." },
   };
-  const navegacion: Array<{ grupo: string; clave: Vista; etiqueta: string; descripcion: string; contador: string | number }> = [
+  const navegacionAuditoria: Array<{ grupo: string; clave: Vista; etiqueta: string; descripcion: string; contador: string | number }> = [
     { grupo: "Día a día", clave: "facturas", etiqueta: "Facturas", descripcion: "Bandeja de facturas recibidas y su resultado", contador: vista === "facturas" ? totalFacturas : "→" },
     { grupo: "Día a día", clave: "excepciones", etiqueta: "Excepciones", descripcion: "Bloqueos y alertas por resolver", contador: vista === "excepciones" ? excepciones.length : "→" },
     { grupo: "Día a día", clave: "carga", etiqueta: "Cargar archivo", descripcion: "Subir XML, ZIP, PDF, Excel o CSV", contador: "↑" },
     { grupo: "Día a día", clave: "verdad", etiqueta: "Fuente de verdad", descripcion: "Expediente por factura, evidencia y descartes", contador: "" },
     { grupo: "Cierre mensual", clave: "iva", etiqueta: "Libro de IVA", descripcion: "IVA causado, acreditable y no acreditable", contador: "" },
     { grupo: "Cierre mensual", clave: "banco", etiqueta: "Banco", descripcion: "Conciliación bancaria de pagos", contador: "" },
-    { grupo: "Cierre mensual", clave: "contabilidad", etiqueta: "Contabilidad", descripcion: "Estado de resultados, pólizas y dudas", contador: "" },
-    { grupo: "SAT", clave: "sat", etiqueta: "SAT / PAC", descripcion: "Descargas, programación mensual y estatus", contador: "" },
+    { grupo: "SAT", clave: "sat", etiqueta: "SAT / PAC", descripcion: "Descargas con e.firma, programación mensual y estatus", contador: "" },
+    { grupo: "Conexiones", clave: "puente", etiqueta: "Puente", descripcion: "Enlace con el servicio de Contabilidad", contador: "" },
   ];
+  const navegacionContabilidad: Array<{ grupo: string; clave: Vista; etiqueta: string; descripcion: string; contador: string | number }> = [
+    { grupo: "Cierre mensual", clave: "contabilidad", etiqueta: "Resultados", descripcion: "Estado de resultados, cola de dudas, catálogo, reglas y alertas", contador: "" },
+    { grupo: "Día a día", clave: "carga", etiqueta: "Cargar archivo", descripcion: "Subir XML, ZIP o CSV de facturas", contador: "↑" },
+    { grupo: "SAT", clave: "sat", etiqueta: "SAT / PAC", descripcion: "Descarga masiva con e.firma, programación mensual y estatus", contador: "" },
+    { grupo: "Conexiones", clave: "puente", etiqueta: "Puente", descripcion: "Enlace con el servicio de Auditoría", contador: "" },
+  ];
+  const navegacion = ES_AUDITORIA ? navegacionAuditoria : navegacionContabilidad;
 
   return (
     <div className={menuColapsado ? "app menu-colapsado" : "app"}>
       <aside className="lateral">
         <div className="lateral-cabecera">
           <div className="marca">
-            <div className="logo">AC</div>
+            <div className="logo">{MARCA.iniciales}</div>
             <div className="marca-texto">
-              <strong>Auditoría CFDI</strong>
-              <span>Mesa de trabajo</span>
+              <strong>{MARCA.nombre}</strong>
+              <span>{MARCA.subtitulo}</span>
             </div>
           </div>
           <button
@@ -784,7 +803,7 @@ export default function App() {
       <main className="principal">
         <header className="cabecera">
           <div>
-            <span className="migas">Auditoría CFDI / Mesa de trabajo / {titulos[vista].titulo}</span>
+            <span className="migas">{MARCA.nombre} / {MARCA.subtitulo} / {titulos[vista].titulo}</span>
             <h1>{titulos[vista].titulo}</h1>
             <p>{titulos[vista].sub}</p>
           </div>
@@ -981,18 +1000,28 @@ export default function App() {
                   {t.estado === "terminado" && t.resultado && (
                     <div className="trabajo-resultado">
                       <span><strong>{t.resultado.facturas_guardadas}</strong> factura(s)</span>
-                      <span><strong>{t.resultado.auditorias_guardadas}</strong> auditoría(s)</span>
-                      <span><strong>{t.resultado.hallazgos_guardados}</strong> hallazgo(s)</span>
+                      {ES_AUDITORIA ? (
+                        <>
+                          <span><strong>{t.resultado.auditorias_guardadas}</strong> auditoría(s)</span>
+                          <span><strong>{t.resultado.hallazgos_guardados}</strong> hallazgo(s)</span>
+                        </>
+                      ) : (
+                        (t.resultado.contabilidad || []).slice(0, 2).map((p) => (
+                          <span key={`${p.anio}-${p.mes}`}>
+                            <strong>{p.preguntas_abiertas ?? 0}</strong> duda(s) · <strong>{p.pendientes ?? 0}</strong> pendiente(s) · {String(p.mes).padStart(2, "0")}/{p.anio}
+                          </span>
+                        ))
+                      )}
                       {t.resultado.omitidos?.length > 0 && <span className="chip chip-warn">{t.resultado.omitidos.length} omitido(s)</span>}
                       {t.resultado.facturas_guardadas > 0 && (
                         <button
                           className="boton boton-secundario"
                           onClick={() => {
-                            setVista("facturas");
+                            setVista(ES_AUDITORIA ? "facturas" : "contabilidad");
                             setRecarga((r) => r + 1);
                           }}
                         >
-                          Ver en bandeja →
+                          {ES_AUDITORIA ? "Ver en bandeja →" : "Ver resultados →"}
                         </button>
                       )}
                     </div>
@@ -1012,6 +1041,7 @@ export default function App() {
         {vista === "banco" && <BancoVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />}
         {vista === "contabilidad" && <ContabilidadVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />}
         {vista === "verdad" && <VerdadVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />}
+        {vista === "puente" && <PuenteVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />}
       </main>
 
       {detalle && (

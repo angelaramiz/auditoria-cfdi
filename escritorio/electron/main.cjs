@@ -4,14 +4,40 @@ const path = require("node:path");
 
 let ventana = null;
 
-// El ejecutable instalado apunta por omisión a la API desplegada en Render.
-// En desarrollo (sin empaquetar) se conserva el servidor local.
-const SERVIDOR_RENDER = "https://auditoria-cfdi.onrender.com";
-const SERVIDOR_LOCAL = "http://127.0.0.1:8000";
+// Un solo código, dos escritorios: Auditoría CFDI y Contabilidad CFDI.
+// El producto se fija al compilar (cada paquete lleva solo su carpeta dist) y
+// en desarrollo se elige con AUDITORIA_PRODUCTO.
+const PRODUCTOS = {
+  auditoria: {
+    nombre: "Auditoría CFDI",
+    servidorRender: "https://auditoria-cfdi.onrender.com",
+    servidorLocal: "http://127.0.0.1:8000",
+  },
+  contabilidad: {
+    nombre: "Contabilidad CFDI",
+    servidorRender: "https://contabilidad-cfdi.onrender.com",
+    servidorLocal: "http://127.0.0.1:8081",
+  },
+};
 
+function productoResuelto() {
+  const pedido = String(process.env.AUDITORIA_PRODUCTO || "").trim().toLowerCase();
+  if (PRODUCTOS[pedido]) return pedido;
+  const base = path.join(__dirname, "..");
+  const hayContabilidad = fs.existsSync(path.join(base, "dist-contabilidad", "index.html"));
+  const hayAuditoria = fs.existsSync(path.join(base, "dist-auditoria", "index.html"));
+  if (hayContabilidad && !hayAuditoria) return "contabilidad";
+  return "auditoria";
+}
+
+const PRODUCTO = productoResuelto();
+const MARCA = PRODUCTOS[PRODUCTO];
+
+// El ejecutable instalado apunta por omisión a su API desplegada en Render.
+// En desarrollo (sin empaquetar) usa su servidor local (8080 Auditoría, 8081 Contabilidad).
 function servidorPorOmision() {
   if (process.env.AUDITORIA_SERVIDOR_INICIAL) return process.env.AUDITORIA_SERVIDOR_INICIAL;
-  return app.isPackaged ? SERVIDOR_RENDER : SERVIDOR_LOCAL;
+  return app.isPackaged ? MARCA.servidorRender : MARCA.servidorLocal;
 }
 
 function archivoConfig() {
@@ -59,7 +85,7 @@ function crearVentana() {
     minWidth: 1040,
     minHeight: 680,
     backgroundColor: "#f5f2ec",
-    title: "Auditoría CFDI",
+    title: MARCA.nombre,
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
@@ -73,7 +99,7 @@ function crearVentana() {
   if (urlDev) {
     ventana.loadURL(urlDev);
   } else {
-    ventana.loadFile(path.join(__dirname, "..", "dist", "index.html"));
+    ventana.loadFile(path.join(__dirname, "..", `dist-${PRODUCTO}`, "index.html"));
   }
   ventana.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith("https://") || url.startsWith("http://")) shell.openExternal(url);

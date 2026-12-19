@@ -1,6 +1,17 @@
 # Hoja de ruta: hitos y fases
 
 **Fecha de partida:** 16 de diciembre de 2026.
+**Avance al 18 de diciembre de 2026 (dos servicios):** el producto se separó en
+**Auditoría CFDI** y **Contabilidad CFDI**, dos servicios independientes con la
+misma imagen y código: cada uno con su base PostgreSQL, su API (filtrada por
+`AUDITORIA_SERVICIO`), su worker, su bóveda/SAT con e.firma y su escritorio
+instalable. El worker de Contabilidad prepara la cola de dudas al importar; el
+de Auditoría conserva la verdad. Se agregó el **puente** opcional con tokens de
+enlace: Auditoría comparte facturas verificadas y Contabilidad devuelve la base
+contable del mes, que Auditoría usa en el hecho `contabilidad` de la fuente de
+verdad (migración `022_puente.sql`). Pruebas: `pruebas_puente.py` con dos
+servidores y dos bases; E2E de ambos escritorios en verde; paquetes 0.2.0 de
+Auditoría y Contabilidad. Detalle en [dos-servicios.md](dos-servicios.md).
 **Avance al 17 de diciembre de 2026:** M1 cerrado (passkeys, bloqueo por
 intentos, recuperación, bóveda híbrida y firma post-cuántica). M2 entregado en
 código: API de facturas, excepciones, carga y cola con worker; app Electron v1.

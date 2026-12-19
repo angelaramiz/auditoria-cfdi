@@ -1,0 +1,743 @@
+"""Puente firmado entre los servicios independientes de Auditoría y Contabilidad.
+
+Cada servicio vive con su propia base de datos y sigue operando solo. Cuando
+una empresa tiene los dos, un enlace por token permite compartir:
+
+- **Auditoría -> Contabilidad**: facturas del periodo con sus conceptos y el
+  veredicto de la fuente de verdad. Contabilidad las guarda en su propia base
+  para clasificarlas sin tener que volver a descargarlas del SAT.
+- **Contabilidad -> Auditoría**: la base contable por factura que resultó de
+  las pólizas del mes. Auditoría la usa en el hecho ``contabilidad`` de la
+  fuente de verdad para contrastarla contra el XML.
+
+El servicio que comparte datos emite una clave (solo se guarda su hash); el
+que los consume la guarda cifrada con la bóveda. La conexión se hace por HTTPS
+y se puede revocar en cualquier momento.
+"""
+
+from __future__ import annotations
+
+import json
+import secrets
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import date, datetime, timezone
+from decimal import Decimal
+from typing import Any
+
+from boveda import cifrar_secreto, descifrar_secreto
+from seguridad import huella_token
+from servicio import NOMBRES, SERVICIO_PAR, SERVICIOS, nombre_servicio, servicio_actual
+
+
+class ErrorPuente(ValueError):
+    """Error de configuración o de comunicación del puente."""
+
+
+# --- utilidades -------------------------------------------------------------
+
+def _ahora() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _num_txt(valor: Any, decimales: int = 2) -> str:
+    cuantia = Decimal(1).scaleb(-decimales)
+    if valor is None:
+        return format(Decimal(0).quantize(cuantia), "f")
+    return format(Decimal(str(valor)).quantize(cuantia), "f")
+
+
+def _fecha(valor: Any) -> date:
+    if isinstance(valor, date) and not isinstance(valor, datetime):
+        return valor
+    return date.fromisoformat(str(valor)[:10])
+
+
+def _fecha_hora(valor: Any) -> datetime | None:
+    if not valor:
+        return None
+    if isinstance(valor, datetime):
+        return valor
+    return datetime.fromisoformat(str(valor))
+
+
+def _validar_periodo(anio: Any, mes: Any) -> tuple[int, int]:
+    try:
+        anio_int, mes_int = int(anio), int(mes)
+    except (TypeError, ValueError) as error:
+        raise ErrorPuente("El periodo debe indicar año y mes.") from error
+    if not (2000 <= anio_int <= 2100) or not (1 <= mes_int <= 12):
+        raise ErrorPuente("El periodo debe tener un año entre 2000 y 2100 y un mes entre 1 y 12.")
+    return anio_int, mes_int
+
+
+def _empresa(con, tenant_id) -> dict:
+    fila = con.execute("SELECT rfc, nombre FROM tenants WHERE id = %s", (str(tenant_id),)).fetchone()
+    if not fila:
+        raise ErrorPuente("La empresa no existe.")
+    return {"rfc": fila["rfc"], "nombre": fila["nombre"]}
+
+
+def _misma_empresa(paquete: dict, empresa: dict) -> None:
+    rfc_paquete = str(((paquete or {}).get("empresa") or {}).get("rfc") or "").strip().upper()
+    if rfc_paquete != str(empresa["rfc"]).strip().upper():
+        raise ErrorPuente(
+            f"El paquete es de la empresa {rfc_paquete or 'desconocida'} y esta empresa es {empresa['rfc']}."
+        )
+
+
+# --- claves de entrada (lo que este servicio comparte) ----------------------
+
+def crear_clave(con, tenant_id, usuario_id, servicio: str, etiqueta: str = "") -> dict:
+    if servicio not in SERVICIOS:
+        raise ErrorPuente("Servicio inválido para la clave de enlace.")
+    token = secrets.token_urlsafe(32)
+    etiqueta = (etiqueta or "").strip()[:80] or "Enlace"
+    fila = con.execute(
+        """
+        INSERT INTO puente_claves (tenant_id, servicio, etiqueta, token_hash, creado_por)
+        VALUES (%s, %s, %s, %s, %s)
+        RETURNING id, servicio, etiqueta, activo, creado_en
+        """,
+        (str(tenant_id), servicio, etiqueta, huella_token(token), str(usuario_id) if usuario_id else None),
+    ).fetchone()
+    return {
+        "id": str(fila["id"]),
+        "servicio": fila["servicio"],
+        "etiqueta": fila["etiqueta"],
+        "activo": fila["activo"],
+        "creado_en": fila["creado_en"].isoformat() if fila["creado_en"] else None,
+        "token": token,  # se muestra una sola vez; en la base solo queda el hash
+    }
+
+
+def listar_claves(con) -> list[dict]:
+    filas = con.execute(
+        "SELECT id, servicio, etiqueta, activo, creado_en, usado_en FROM puente_claves ORDER BY creado_en DESC"
+    ).fetchall()
+    return [
+        {
+            "id": str(f["id"]),
+            "servicio": f["servicio"],
+            "etiqueta": f["etiqueta"],
+            "activo": f["activo"],
+            "creado_en": f["creado_en"].isoformat() if f["creado_en"] else None,
+            "usado_en": f["usado_en"].isoformat() if f["usado_en"] else None,
+        }
+        for f in filas
+    ]
+
+
+def revocar_clave(con, clave_id) -> dict:
+    fila = con.execute(
+        "UPDATE puente_claves SET activo = false WHERE id = %s RETURNING id", (str(clave_id),)
+    ).fetchone()
+    if not fila:
+        raise ErrorPuente("Clave de enlace no encontrada.")
+    return {"id": str(fila["id"]), "revocada": True}
+
+
+# --- conexiones de salida (a dónde le pide datos este servicio) -------------
+
+def guardar_conexion(con, tenant_id, usuario_id, servicio_remoto: str, url: str, token: str) -> dict:
+    actual = servicio_actual()
+    if servicio_remoto not in SERVICIOS or servicio_remoto == actual:
+        raise ErrorPuente(
+            f"El servicio de {nombre_servicio(actual)} solo se puede conectar con {nombre_servicio(SERVICIO_PAR[actual])}."
+        )
+    url = (url or "").strip().rstrip("/")
+    if not (url.startswith("http://") or url.startswith("https://")) or len(url) > 300:
+        raise ErrorPuente("La URL del servicio remoto debe empezar con http:// o https://.")
+    token = (token or "").strip()
+    if len(token) < 20:
+        raise ErrorPuente("El token de enlace no es válido.")
+    fila = con.execute(
+        """
+        INSERT INTO puente_conexiones (tenant_id, servicio_remoto, url, token_cifrado, activo, creado_por)
+        VALUES (%s, %s, %s, %s, true, %s)
+        ON CONFLICT (tenant_id, servicio_remoto) DO UPDATE SET
+            url = EXCLUDED.url,
+            token_cifrado = EXCLUDED.token_cifrado,
+            activo = true,
+            actualizado_en = now()
+        RETURNING id, servicio_remoto, url, activo, actualizado_en
+        """,
+        (
+            str(tenant_id),
+            servicio_remoto,
+            url,
+            cifrar_secreto(token),
+            str(usuario_id) if usuario_id else None,
+        ),
+    ).fetchone()
+    return {
+        "id": str(fila["id"]),
+        "servicio_remoto": fila["servicio_remoto"],
+        "url": fila["url"],
+        "activo": fila["activo"],
+        "actualizado_en": fila["actualizado_en"].isoformat() if fila["actualizado_en"] else None,
+    }
+
+
+def listar_conexiones(con) -> list[dict]:
+    filas = con.execute(
+        """
+        SELECT id, servicio_remoto, url, activo, sincronizado_en, ultimo_resultado, actualizado_en
+          FROM puente_conexiones
+         ORDER BY creado_en
+        """
+    ).fetchall()
+    salida = []
+    for f in filas:
+        ultimo = f["ultimo_resultado"]
+        if isinstance(ultimo, str):
+            try:
+                ultimo = json.loads(ultimo)
+            except ValueError:
+                ultimo = None
+        salida.append(
+            {
+                "id": str(f["id"]),
+                "servicio_remoto": f["servicio_remoto"],
+                "url": f["url"],
+                "activo": f["activo"],
+                "sincronizado_en": f["sincronizado_en"].isoformat() if f["sincronizado_en"] else None,
+                "ultimo_resultado": ultimo,
+                "actualizado_en": f["actualizado_en"].isoformat() if f["actualizado_en"] else None,
+            }
+        )
+    return salida
+
+
+def eliminar_conexion(con, servicio_remoto: str) -> dict:
+    fila = con.execute(
+        "DELETE FROM puente_conexiones WHERE servicio_remoto = %s RETURNING id", (servicio_remoto,)
+    ).fetchone()
+    if not fila:
+        raise ErrorPuente("No hay una conexión guardada con ese servicio.")
+    return {"id": str(fila["id"]), "eliminada": True}
+
+
+# --- autenticación del servicio remoto --------------------------------------
+
+def resolver_clave(conexion, token: str) -> tuple[str, str]:
+    """Devuelve (tenant_id, clave_id) para un token de enlace válido de este servicio."""
+    token = (token or "").strip()
+    if not token:
+        raise ErrorPuente("Falta el token de enlace.")
+    with conexion() as con:
+        fila = con.execute("SELECT * FROM puente_resolver_clave(%s)", (huella_token(token),)).fetchone()
+    if not fila or not fila["activo"]:
+        raise ErrorPuente("Token de enlace inválido o revocado.")
+    if fila["servicio"] != servicio_actual():
+        raise ErrorPuente("El token de enlace no corresponde a este servicio.")
+    return str(fila["tenant_id"]), str(fila["clave_id"])
+
+
+# --- paquete de Auditoría -> Contabilidad -----------------------------------
+
+def paquete_auditoria(con, tenant_id, anio: int, mes: int) -> dict:
+    """Facturas del mes con conceptos y veredicto de verdad, listas para Contabilidad."""
+    from resultados import intervalo_mes
+
+    anio, mes = _validar_periodo(anio, mes)
+    inicio, fin = intervalo_mes(anio, mes)
+    empresa = _empresa(con, tenant_id)
+    filas = con.execute(
+        """
+        SELECT id, uuid_cfdi, tipo, rfc_emisor, nombre_emisor, rfc_receptor, fecha, fecha_hora,
+               moneda, tipo_cambio, metodo_pago, forma_pago, subtotal, descuento, total,
+               iva_trasladado, iva_retenido, isr_retenido, ieps, estatus_sat,
+               uuid_relacionado, xml_hash
+          FROM facturas
+         WHERE fecha BETWEEN %s AND %s
+         ORDER BY fecha, uuid_cfdi
+        """,
+        (inicio, fin),
+    ).fetchall()
+    ids = [f["id"] for f in filas]
+    conceptos_por: dict[Any, list[dict]] = {}
+    if ids:
+        for c in con.execute(
+            """
+            SELECT factura_id, clave_prod_serv, descripcion, cantidad, valor_unitario, descuento,
+                   tasa_iva, iva_exento, tasa_ieps, importe
+              FROM conceptos
+             WHERE factura_id = ANY(%s)
+             ORDER BY factura_id, id
+            """,
+            (ids,),
+        ).fetchall():
+            conceptos_por.setdefault(c["factura_id"], []).append(
+                {
+                    "clave_prod_serv": c["clave_prod_serv"],
+                    "descripcion": c["descripcion"],
+                    "cantidad": _num_txt(c["cantidad"], 4),
+                    "valor_unitario": _num_txt(c["valor_unitario"], 4),
+                    "descuento": _num_txt(c["descuento"], 2),
+                    "tasa_iva": _num_txt(c["tasa_iva"], 4),
+                    "iva_exento": bool(c["iva_exento"]),
+                    "tasa_ieps": _num_txt(c["tasa_ieps"], 4),
+                    "importe": _num_txt(c["importe"], 2),
+                }
+            )
+
+    verificacion: dict[str, dict] = {}
+    try:
+        import verdad
+        resumen = verdad.resumen_periodo(con, tenant_id, anio, mes)
+        for exp in resumen.get("expedientes", []):
+            verificacion[str(exp["factura_uuid"])] = {
+                "veredicto": exp.get("veredicto"),
+                "contradictorios": int(exp.get("contradictorios") or 0),
+                "no_verificables": int(exp.get("no_verificables") or 0),
+                "total_hechos": int(exp.get("total_hechos") or 0),
+            }
+    except Exception:  # noqa: BLE001 - la verdad es un extra informativo del paquete
+        verificacion = {}
+
+    facturas = []
+    for f in filas:
+        uuid = str(f["uuid_cfdi"])
+        facturas.append(
+            {
+                "uuid_cfdi": uuid,
+                "tipo": (f["tipo"] or "I").strip(),
+                "rfc_emisor": f["rfc_emisor"],
+                "nombre_emisor": f["nombre_emisor"],
+                "rfc_receptor": f["rfc_receptor"],
+                "fecha": f["fecha"].isoformat(),
+                "fecha_hora": f["fecha_hora"].isoformat() if f["fecha_hora"] else None,
+                "moneda": (f["moneda"] or "MXN").strip(),
+                "tipo_cambio": _num_txt(f["tipo_cambio"], 6),
+                "metodo_pago": (f["metodo_pago"] or "PUE").strip(),
+                "forma_pago": (f["forma_pago"] or "99").strip(),
+                "subtotal": _num_txt(f["subtotal"], 2),
+                "descuento": _num_txt(f["descuento"], 2),
+                "total": _num_txt(f["total"], 2),
+                "iva_trasladado": _num_txt(f["iva_trasladado"], 2),
+                "iva_retenido": _num_txt(f["iva_retenido"], 2),
+                "isr_retenido": _num_txt(f["isr_retenido"], 2),
+                "ieps": _num_txt(f["ieps"], 2),
+                "estatus_sat": f["estatus_sat"],
+                "uuid_relacionado": f["uuid_relacionado"],
+                "xml_hash": f["xml_hash"],
+                "conceptos": conceptos_por.get(f["id"], []),
+                "verificacion": verificacion.get(uuid),
+            }
+        )
+    return {
+        "servicio": "auditoria",
+        "version": 1,
+        "empresa": empresa,
+        "periodo": {"anio": anio, "mes": mes, "desde": inicio.isoformat(), "hasta": fin.isoformat()},
+        "generado_en": _ahora(),
+        "facturas": facturas,
+        "verificacion": verificacion,
+    }
+
+
+_UPSERT_FACTURA = """
+INSERT INTO facturas (
+    tenant_id, uuid_cfdi, tipo, rfc_emisor, nombre_emisor, rfc_receptor, fecha, fecha_hora,
+    moneda, tipo_cambio, metodo_pago, forma_pago, subtotal, descuento, total,
+    iva_trasladado, iva_retenido, isr_retenido, ieps, estatus_sat, uuid_relacionado, xml_hash
+) VALUES (
+    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+)
+ON CONFLICT (tenant_id, uuid_cfdi) DO UPDATE SET
+    tipo = EXCLUDED.tipo,
+    rfc_emisor = EXCLUDED.rfc_emisor,
+    nombre_emisor = EXCLUDED.nombre_emisor,
+    rfc_receptor = EXCLUDED.rfc_receptor,
+    fecha = EXCLUDED.fecha,
+    fecha_hora = COALESCE(EXCLUDED.fecha_hora, facturas.fecha_hora),
+    moneda = EXCLUDED.moneda,
+    tipo_cambio = EXCLUDED.tipo_cambio,
+    metodo_pago = EXCLUDED.metodo_pago,
+    forma_pago = EXCLUDED.forma_pago,
+    subtotal = EXCLUDED.subtotal,
+    descuento = EXCLUDED.descuento,
+    total = EXCLUDED.total,
+    iva_trasladado = EXCLUDED.iva_trasladado,
+    iva_retenido = EXCLUDED.iva_retenido,
+    isr_retenido = EXCLUDED.isr_retenido,
+    ieps = EXCLUDED.ieps,
+    estatus_sat = EXCLUDED.estatus_sat,
+    uuid_relacionado = EXCLUDED.uuid_relacionado,
+    xml_hash = COALESCE(EXCLUDED.xml_hash, facturas.xml_hash)
+RETURNING id, (xmax = 0) AS creada
+"""
+
+_INSERT_CONCEPTO = """
+INSERT INTO conceptos (
+    tenant_id, factura_id, clave_prod_serv, descripcion, cantidad, valor_unitario,
+    descuento, tasa_iva, iva_exento, tasa_ieps, importe
+) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+"""
+
+
+def _concepto_valores(c: dict) -> tuple:
+    try:
+        return (
+            str(c["clave_prod_serv"])[:50],
+            str(c["descripcion"]),
+            Decimal(str(c["cantidad"])),
+            Decimal(str(c["valor_unitario"])),
+            Decimal(str(c.get("descuento") or "0")),
+            Decimal(str(c.get("tasa_iva") or "0")),
+            bool(c.get("iva_exento", False)),
+            Decimal(str(c.get("tasa_ieps") or "0")),
+            Decimal(str(c["importe"])),
+        )
+    except (KeyError, ValueError, ArithmeticError) as error:
+        raise ErrorPuente("El paquete de Auditoría trae un concepto incompleto o inválido.") from error
+
+
+def importar_paquete_auditoria(con, tenant_id, paquete: dict) -> dict:
+    """Guarda en la base de Contabilidad las facturas que comparte Auditoría."""
+    if not isinstance(paquete, dict) or paquete.get("servicio") != "auditoria":
+        raise ErrorPuente("El paquete no viene del servicio de Auditoría.")
+    empresa = _empresa(con, tenant_id)
+    _misma_empresa(paquete, empresa)
+    facturas = paquete.get("facturas")
+    if not isinstance(facturas, list):
+        raise ErrorPuente("El paquete de Auditoría no trae la lista de facturas.")
+    nuevas = actualizadas = conceptos_guardados = 0
+    periodos: set[tuple[int, int]] = set()
+    for f in facturas:
+        if not isinstance(f, dict) or not str(f.get("uuid_cfdi") or "").strip():
+            raise ErrorPuente("El paquete de Auditoría trae una factura sin UUID.")
+        try:
+            fecha = _fecha(f["fecha"])
+            uuid = str(f["uuid_cfdi"]).strip()
+            fila = con.execute(
+                _UPSERT_FACTURA,
+                (
+                    str(tenant_id),
+                    uuid,
+                    str(f.get("tipo") or "I").strip() or "I",
+                    str(f["rfc_emisor"]).strip().upper(),
+                    str(f["nombre_emisor"]),
+                    str(f["rfc_receptor"]).strip().upper(),
+                    fecha,
+                    _fecha_hora(f.get("fecha_hora")),
+                    (str(f.get("moneda") or "MXN").strip() or "MXN"),
+                    Decimal(str(f.get("tipo_cambio") or "1")),
+                    (str(f.get("metodo_pago") or "PUE").strip() or "PUE"),
+                    (str(f.get("forma_pago") or "99").strip() or "99"),
+                    Decimal(str(f.get("subtotal") or "0")),
+                    Decimal(str(f.get("descuento") or "0")),
+                    Decimal(str(f.get("total") or "0")),
+                    Decimal(str(f.get("iva_trasladado") or "0")),
+                    Decimal(str(f.get("iva_retenido") or "0")),
+                    Decimal(str(f.get("isr_retenido") or "0")),
+                    Decimal(str(f.get("ieps") or "0")),
+                    str(f.get("estatus_sat") or "vigente"),
+                    f.get("uuid_relacionado"),
+                    f.get("xml_hash"),
+                ),
+            ).fetchone()
+        except (KeyError, ValueError, TypeError, ArithmeticError) as error:
+            raise ErrorPuente("El paquete de Auditoría trae una factura incompleta o inválida.") from error
+        if fila["creada"]:
+            nuevas += 1
+        else:
+            actualizadas += 1
+        factura_id = fila["id"]
+        nuevos = f.get("conceptos") or []
+        existentes = con.execute(
+            "SELECT id FROM conceptos WHERE factura_id = %s ORDER BY id", (factura_id,)
+        ).fetchall()
+        if len(existentes) == len(nuevos):
+            # Se actualizan en su sitio para conservar los ids: las preguntas y
+            # clasificaciones manuales de Contabilidad se amarran a ellos.
+            for actual, c in zip(existentes, nuevos):
+                valores = _concepto_valores(c)
+                con.execute(
+                    """
+                    UPDATE conceptos
+                       SET clave_prod_serv = %s, descripcion = %s, cantidad = %s,
+                           valor_unitario = %s, descuento = %s, tasa_iva = %s,
+                           iva_exento = %s, tasa_ieps = %s, importe = %s
+                     WHERE id = %s
+                    """,
+                    (*valores, actual["id"]),
+                )
+        else:
+            con.execute("DELETE FROM conceptos WHERE factura_id = %s", (factura_id,))
+            for c in nuevos:
+                con.execute(_INSERT_CONCEPTO, (str(tenant_id), factura_id, *_concepto_valores(c)))
+        conceptos_guardados += len(nuevos)
+        periodos.add((fecha.year, fecha.month))
+    return {
+        "facturas_nuevas": nuevas,
+        "facturas_actualizadas": actualizadas,
+        "conceptos": conceptos_guardados,
+        "periodos": [{"anio": a, "mes": m} for a, m in sorted(periodos)],
+        "verificacion": paquete.get("verificacion") or {},
+    }
+
+
+# --- paquete de Contabilidad -> Auditoría -----------------------------------
+
+def _aporte_contable_centavos(fila: dict) -> int:
+    """Aporte a la base de resultados con signo, igual que en la fuente de verdad."""
+    from resultados import a_centavos
+
+    debe = a_centavos(fila.get("debe"))
+    haber = a_centavos(fila.get("haber"))
+    es_ingreso = fila.get("tipo_cuenta") == "ingreso" or (
+        fila.get("tipo_cuenta") == "sin_clasificar" and fila.get("ambito") == "emitida"
+    )
+    return (haber - debe) if es_ingreso else (debe - haber)
+
+
+def paquete_contabilidad(con, tenant_id, anio: int, mes: int) -> dict:
+    """Base contable por factura del mes, más el resumen de alertas y pendientes."""
+    import alertas
+    import cola_contable
+    from resultados import generar_polizas
+
+    anio, mes = _validar_periodo(anio, mes)
+    empresa = _empresa(con, tenant_id)
+    estado = cola_contable.estado_resultados(con, tenant_id, anio, mes)
+    polizas = generar_polizas(estado)
+    por_factura: dict[str, dict] = {}
+    for poliza in polizas:
+        uuid = str(poliza.get("factura_uuid") or "").strip()
+        if not uuid:
+            continue
+        registro = por_factura.setdefault(
+            uuid,
+            {"factura_uuid": uuid, "base_centavos": 0, "lineas": 0, "cuentas": set(), "sin_clasificar": 0},
+        )
+        registro["base_centavos"] += _aporte_contable_centavos(poliza)
+        registro["lineas"] += 1
+        codigo = str(poliza.get("cuenta_codigo") or "")
+        if codigo:
+            registro["cuentas"].add(codigo)
+        if codigo == "SIN-CLASIFICAR":
+            registro["sin_clasificar"] += 1
+    facturas = [
+        {
+            "factura_uuid": r["factura_uuid"],
+            "base_centavos": int(r["base_centavos"]),
+            "lineas": int(r["lineas"]),
+            "cuentas": sorted(r["cuentas"]),
+            "sin_clasificar": int(r["sin_clasificar"]),
+        }
+        for r in sorted(por_factura.values(), key=lambda x: x["factura_uuid"])
+    ]
+    alerta_res = alertas.generar_alertas(con, tenant_id, anio, mes)
+    periodo = estado.get("periodo") or {}
+    return {
+        "servicio": "contabilidad",
+        "version": 1,
+        "empresa": empresa,
+        "periodo": {
+            "anio": anio,
+            "mes": mes,
+            "desde": periodo.get("desde"),
+            "hasta": periodo.get("hasta"),
+        },
+        "generado_en": _ahora(),
+        "facturas": facturas,
+        "resumen": {
+            "facturas": len(facturas),
+            "base_total_centavos": sum(f["base_centavos"] for f in facturas),
+            "base_clasificada": estado.get("cuadre", {}).get("base_clasificada"),
+            "base_sin_clasificar": estado.get("cuadre", {}).get("base_sin_clasificar"),
+            "cuadra": bool(estado.get("cuadre", {}).get("cuadra")),
+            "estado": estado.get("estado"),
+            "pendientes": int(estado.get("estado_clasificacion", {}).get("pendientes") or 0),
+            "preguntas_abiertas": int(estado.get("estado_clasificacion", {}).get("preguntas_abiertas") or 0),
+            "alertas": int(alerta_res.get("resumen", {}).get("total") or 0),
+            "alertas_por_gravedad": alerta_res.get("resumen", {}).get("por_gravedad", {}),
+        },
+    }
+
+
+def importar_paquete_contabilidad(con, tenant_id, paquete: dict) -> dict:
+    """Guarda en Auditoría la base contable del mes que comparte Contabilidad."""
+    if not isinstance(paquete, dict) or paquete.get("servicio") != "contabilidad":
+        raise ErrorPuente("El paquete no viene del servicio de Contabilidad.")
+    empresa = _empresa(con, tenant_id)
+    _misma_empresa(paquete, empresa)
+    try:
+        periodo = paquete.get("periodo") or {}
+        anio, mes = _validar_periodo(periodo.get("anio"), periodo.get("mes"))
+    except ErrorPuente:
+        raise
+    except Exception as error:  # noqa: BLE001
+        raise ErrorPuente("El paquete de Contabilidad no indica un periodo válido.") from error
+    facturas = paquete.get("facturas")
+    if not isinstance(facturas, list):
+        raise ErrorPuente("El paquete de Contabilidad no trae la lista de facturas.")
+    con.execute(
+        "DELETE FROM puente_contabilidad WHERE periodo_anio = %s AND periodo_mes = %s", (anio, mes)
+    )
+    guardadas = 0
+    for f in facturas:
+        if not isinstance(f, dict) or not str(f.get("factura_uuid") or "").strip():
+            raise ErrorPuente("El paquete de Contabilidad trae una factura sin UUID.")
+        try:
+            uuid = str(f["factura_uuid"]).strip()
+            cuentas = [str(c)[:40] for c in (f.get("cuentas") or [])]
+            con.execute(
+                """
+                INSERT INTO puente_contabilidad (
+                    tenant_id, factura_uuid, periodo_anio, periodo_mes, base_centavos,
+                    lineas, cuentas, sin_clasificar, origen, importado_en
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'contabilidad', now())
+                ON CONFLICT (tenant_id, factura_uuid) DO UPDATE SET
+                    periodo_anio = EXCLUDED.periodo_anio,
+                    periodo_mes = EXCLUDED.periodo_mes,
+                    base_centavos = EXCLUDED.base_centavos,
+                    lineas = EXCLUDED.lineas,
+                    cuentas = EXCLUDED.cuentas,
+                    sin_clasificar = EXCLUDED.sin_clasificar,
+                    origen = EXCLUDED.origen,
+                    importado_en = now()
+                """,
+                (
+                    str(tenant_id),
+                    uuid,
+                    anio,
+                    mes,
+                    int(f["base_centavos"]),
+                    int(f.get("lineas") or 0),
+                    cuentas,
+                    int(f.get("sin_clasificar") or 0),
+                ),
+            )
+        except (KeyError, ValueError, TypeError, ArithmeticError) as error:
+            raise ErrorPuente("El paquete de Contabilidad trae una factura incompleta o inválida.") from error
+        guardadas += 1
+    resumen = paquete.get("resumen") if isinstance(paquete.get("resumen"), dict) else {}
+    return {
+        "periodo": {"anio": anio, "mes": mes},
+        "facturas": guardadas,
+        "resumen_contable": resumen,
+    }
+
+
+# --- llamada HTTP al servicio remoto ----------------------------------------
+
+def traer_paquete(url: str, token: str, servicio_remoto: str, anio: int, mes: int, timeout: float = 30.0) -> dict:
+    """Pide al servicio remoto el paquete de datos del periodo."""
+    consulta = urllib.parse.urlencode({"anio": int(anio), "mes": int(mes)})
+    destino = f"{url.rstrip('/')}/api/v1/puente/datos/{servicio_remoto}?{consulta}"
+    peticion = urllib.request.Request(
+        destino,
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(peticion, timeout=timeout) as respuesta:
+            cuerpo = respuesta.read()
+    except urllib.error.HTTPError as error:
+        detalle = ""
+        try:
+            datos_error = json.loads(error.read().decode("utf-8", errors="replace"))
+            detalle = str(datos_error.get("detail") or "")
+        except Exception:  # noqa: BLE001
+            detalle = ""
+        if error.code in (401, 403):
+            raise ErrorPuente("El servicio remoto rechazó el token de enlace. Revisa que sea la clave correcta y que siga activa.") from error
+        raise ErrorPuente(f"El servicio remoto respondió {error.code}: {detalle or 'sin detalle'}") from error
+    except (urllib.error.URLError, TimeoutError, OSError) as error:
+        raise ErrorPuente("No se pudo conectar con el servicio remoto. Revisa la URL y que esté encendido.") from error
+    try:
+        datos = json.loads(cuerpo.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as error:
+        raise ErrorPuente("El servicio remoto no devolvió un paquete válido.") from error
+    if not isinstance(datos, dict) or datos.get("servicio") != servicio_remoto:
+        raise ErrorPuente("El servicio remoto contestó con un producto distinto al esperado.")
+    return datos
+
+
+def sincronizar(conexion, tenant_id, usuario_id, anio: int, mes: int) -> dict:
+    """Trae el paquete del servicio par y lo aplica en la base local.
+
+    - En Contabilidad: importa las facturas verificadas de Auditoría y prepara
+      la cola de clasificación de los periodos afectados.
+    - En Auditoría: guarda la base contable del mes y recalcula la verdad del
+      periodo para contrastar el hecho ``contabilidad``.
+    """
+    import logging
+
+    anio, mes = _validar_periodo(anio, mes)
+    actual = servicio_actual()
+    remoto = SERVICIO_PAR[actual]
+    with conexion(tenant_id) as con:
+        fila = con.execute(
+            "SELECT url, token_cifrado, activo FROM puente_conexiones WHERE servicio_remoto = %s",
+            (remoto,),
+        ).fetchone()
+        if not fila or not fila["activo"]:
+            raise ErrorPuente(
+                f"No hay una conexión activa con {NOMBRES[remoto]}. Configura la URL y el token de enlace."
+            )
+        url = fila["url"]
+        try:
+            token = descifrar_secreto(fila["token_cifrado"])
+        except Exception as error:  # noqa: BLE001
+            raise ErrorPuente("No se pudo leer el token de enlace guardado; vuelve a configurar la conexión.") from error
+
+    paquete = traer_paquete(url, token, remoto, anio, mes)
+
+    with conexion(tenant_id) as con:
+        if actual == "contabilidad":
+            import cola_contable
+
+            resultado = importar_paquete_auditoria(con, tenant_id, paquete)
+            preparados = []
+            for periodo in resultado["periodos"]:
+                prep = cola_contable.preparar_periodo(con, tenant_id, periodo["anio"], periodo["mes"])
+                preparados.append(
+                    {
+                        "anio": periodo["anio"],
+                        "mes": periodo["mes"],
+                        "preguntas_abiertas": len(prep.get("preguntas_abiertas") or []),
+                        "pendientes": prep.get("pendientes"),
+                        "cola_en_cero": prep.get("cola_en_cero"),
+                    }
+                )
+            resultado["contabilidad"] = preparados
+        else:
+            import verdad
+
+            resultado = importar_paquete_contabilidad(con, tenant_id, paquete)
+            resumen = verdad.verificar_periodo(con, tenant_id, anio, mes)
+            resultado["verdad"] = {
+                "facturas": resumen.get("facturas"),
+                "veredictos": resumen.get("veredictos"),
+            }
+        guardado = {
+            "anio": anio,
+            "mes": mes,
+            "servicio_remoto": remoto,
+            "resultado": resultado,
+            "sincronizado_en": _ahora(),
+        }
+        con.execute(
+            """
+            UPDATE puente_conexiones
+               SET sincronizado_en = now(), actualizado_en = now(), ultimo_resultado = %s::jsonb
+             WHERE servicio_remoto = %s
+            """,
+            (json.dumps(guardado, ensure_ascii=False, default=str), remoto),
+        )
+        from bitacora import registrar_evento
+
+        registrar_evento(
+            con,
+            tenant_id,
+            usuario_id,
+            "puente_sincronizado",
+            {"servicio_remoto": remoto, "anio": anio, "mes": mes},
+        )
+    logging.getLogger(__name__).info("Puente sincronizado %s %04d-%02d", remoto, anio, mes)
+    return guardado

@@ -90,6 +90,14 @@ export type Trabajo = {
     auditorias_guardadas: number;
     hallazgos_guardados: number;
     omitidos: string[];
+    contabilidad?: Array<{
+      anio: number;
+      mes: number;
+      pendientes?: number;
+      preguntas_abiertas?: number;
+      cola_en_cero?: boolean;
+      error?: string;
+    }>;
   };
   error: string | null;
   creado_en: string | null;
