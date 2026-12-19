@@ -121,6 +121,9 @@ function Login({
   config: Config;
   alEntrar: (servidor: string, empresa: string, email: string, password: string) => Promise<void>;
 }) {
+  const hayConexiones = config.conexiones.length > 0;
+  const [modoRegistro, setModoRegistro] = useState(!hayConexiones);
+  const [indiceSeleccionado, setIndiceSeleccionado] = useState(0);
   const [servidor, setServidor] = useState(config.servidor || SERVIDOR_INICIAL);
   const [empresa, setEmpresa] = useState(config.conexiones[0]?.empresa || "");
   const [email, setEmail] = useState(config.conexiones[0]?.email || "");
@@ -132,11 +135,23 @@ function Login({
     setServidor(config.servidor || SERVIDOR_INICIAL);
   }, [config.servidor]);
 
+  function nombreConexion(c: Config["conexiones"][number]) {
+    return (c.nombre_empresa || c.alias || c.empresa).trim();
+  }
+
   async function enviar(evento: FormEvent) {
     evento.preventDefault();
     setError("");
-    if (!servidor.trim() || !empresa.trim() || !email.trim() || !password) {
-      setError("Completa servidor, RFC de la empresa, correo y contraseña.");
+    if (!servidor.trim()) {
+      setError("Falta la dirección del servidor. Revísala en Soporte técnico.");
+      return;
+    }
+    if (modoRegistro && (!empresa.trim() || !email.trim())) {
+      setError("Completa RFC de la empresa, correo y contraseña.");
+      return;
+    }
+    if (!password) {
+      setError(modoRegistro ? "Completa RFC de la empresa, correo y contraseña." : "Escribe tu contraseña.");
       return;
     }
     setCargando(true);
@@ -152,10 +167,34 @@ function Login({
   function usarConexion(indice: number) {
     const c = config.conexiones[indice];
     if (!c) return;
+    setIndiceSeleccionado(indice);
     setServidor(c.servidor);
     setEmpresa(c.empresa);
     setEmail(c.email);
     setPassword("");
+    setError("");
+    setModoRegistro(false);
+  }
+
+  function registrarOtra() {
+    setModoRegistro(true);
+    setEmpresa("");
+    setEmail("");
+    setPassword("");
+    setError("");
+  }
+
+  function volverEmpresas() {
+    const c = config.conexiones[indiceSeleccionado] || config.conexiones[0];
+    setModoRegistro(false);
+    setPassword("");
+    setError("");
+    if (c) {
+      setIndiceSeleccionado(config.conexiones.indexOf(c));
+      setServidor(c.servidor);
+      setEmpresa(c.empresa);
+      setEmail(c.email);
+    }
   }
 
   return (
@@ -169,37 +208,63 @@ function Login({
           </div>
         </div>
         <form onSubmit={enviar} className="formulario">
-          <label>
-            Servidor
-            <input
-              value={servidor}
-              onChange={(e) => setServidor(e.target.value)}
-              placeholder="http://127.0.0.1:8000"
-              autoComplete="url"
-            />
-          </label>
-          <div className="fila-dos">
-            <label>
-              RFC de la empresa
-              <input
-                value={empresa}
-                onChange={(e) => setEmpresa(e.target.value.toUpperCase())}
-                placeholder="GHA180912Q34"
-                maxLength={13}
-                autoComplete="organization"
-              />
-            </label>
-            <label>
-              Correo
-              <input
-                type="email"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="ana@empresa.mx"
-                autoComplete="username"
-              />
-            </label>
-          </div>
+          {!modoRegistro && hayConexiones && (
+            <div className="login-empresas">
+              <div className="etiqueta-seccion">Elige tu empresa</div>
+              <div className="tarjetas-empresa">
+                {config.conexiones.map((c, i) => (
+                  <button
+                    key={`${c.servidor}-${c.empresa}-${c.email}`}
+                    type="button"
+                    className={`tarjeta-empresa ${i === indiceSeleccionado ? "seleccionada" : ""}`}
+                    onClick={() => usarConexion(i)}
+                    aria-pressed={i === indiceSeleccionado}
+                  >
+                    <span className="tarjeta-empresa-icono" aria-hidden="true">
+                      {nombreConexion(c).charAt(0).toUpperCase() || "E"}
+                    </span>
+                    <span className="tarjeta-empresa-texto">
+                      <strong>{nombreConexion(c)}</strong>
+                      <small>RFC {c.empresa}</small>
+                      <small>{c.email}</small>
+                    </span>
+                    {i === indiceSeleccionado && <span className="tarjeta-empresa-marca" aria-hidden="true">✓</span>}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+          {(modoRegistro || !hayConexiones) && (
+            <>
+              <div className="fila-dos">
+                <label>
+                  RFC de la empresa
+                  <input
+                    value={empresa}
+                    onChange={(e) => setEmpresa(e.target.value.toUpperCase())}
+                    placeholder="GHA180912Q34"
+                    maxLength={13}
+                    autoComplete="organization"
+                  />
+                </label>
+                <label>
+                  Correo
+                  <input
+                    type="email"
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    placeholder="ana@empresa.mx"
+                    autoComplete="username"
+                  />
+                </label>
+              </div>
+              {hayConexiones && (
+                <p className="login-registro-nota">
+                  El RFC y el correo solo se piden una vez por empresa; después entras desde su tarjeta.
+                </p>
+              )}
+            </>
+          )}
           <label>
             Contraseña
             <input
@@ -214,20 +279,32 @@ function Login({
           <button className="boton boton-primario boton-ancho" type="submit" disabled={cargando}>
             {cargando ? "Entrando…" : "Entrar"}
           </button>
+          {hayConexiones && (
+            modoRegistro ? (
+              <button type="button" className="boton-enlace" onClick={volverEmpresas}>
+                Volver a mis empresas
+              </button>
+            ) : (
+              <button type="button" className="boton-enlace" onClick={registrarOtra}>
+                Agregar otra empresa
+              </button>
+            )
+          )}
         </form>
-        {config.conexiones.length > 0 && (
-          <div className="conexiones-guardadas">
-            <div className="etiqueta-seccion">Conexiones guardadas</div>
-            <div className="lista-conexiones">
-              {config.conexiones.map((c, i) => (
-                <button key={`${c.servidor}-${c.empresa}-${c.email}`} type="button" className="conexion" onClick={() => usarConexion(i)}>
-                  <strong>{c.alias || `${c.empresa} · ${c.email}`}</strong>
-                  <span>{c.servidor}</span>
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
+        <details className="soporte-tecnico">
+          <summary>Soporte técnico</summary>
+          <label>
+            Servidor
+            <input
+              value={servidor}
+              onChange={(e) => setServidor(e.target.value)}
+              placeholder="https://auditoria-cfdi.onrender.com"
+              autoComplete="url"
+              spellCheck={false}
+            />
+          </label>
+          <p>Opción para soporte o desarrollo. Si no sabes qué dirección poner, no la cambies.</p>
+        </details>
         <p className="nota-pie">
           La app solo muestra lo que el servidor ya calculó y auditó. Los importes y reglas viven en el backend.
         </p>
@@ -477,7 +554,8 @@ export default function App() {
       servidor: limpio,
       empresa: s.empresa.rfc,
       email: s.usuario.email,
-      alias: `${s.empresa.nombre} · ${s.usuario.email}`,
+      alias: s.empresa.nombre,
+      nombre_empresa: s.empresa.nombre,
     };
     const conexiones = [conexion, ...config.conexiones.filter((c) => !(c.servidor === limpio && c.empresa === conexion.empresa && c.email === conexion.email && c.alias === conexion.alias))].slice(0, 8);
     const nueva: Config = { ...config, servidor: limpio, conexiones, token: s.token };

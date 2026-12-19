@@ -98,7 +98,7 @@ export type Trabajo = {
 
 export type Config = {
   servidor: string;
-  conexiones: Array<{ servidor: string; empresa: string; email: string; alias: string }>;
+  conexiones: Array<{ servidor: string; empresa: string; email: string; alias: string; nombre_empresa?: string }>;
   token: string | null;
 };
 

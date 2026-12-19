@@ -41,10 +41,42 @@ sobria:
 ```bash
 cd escritorio
 npm install
-npm run build      # tsc --noEmit && vite build
-npm run dev        # Vite en 5173 + Electron
-npm run e2e        # compila y corre las pruebas E2E de Electron con Playwright
+npm run build       # tsc --noEmit && vite build
+npm run dev         # Vite en 5173 + Electron
+npm run e2e         # compila y corre las pruebas E2E de Electron con Playwright
+npm run empaquetar  # instalador NSIS y portable para Windows x64 en release/
 ```
+
+### Empaquetado para Windows
+
+`npm run empaquetar` usa `electron-builder` y deja en `escritorio/release/` dos
+ejecutables x64:
+
+- `Auditoria-CFDI-Setup-0.1.0.exe`: instalador NSIS asistido, con selección de
+  carpeta, acceso directo en escritorio y menú Inicio, y desinstalador.
+- `Auditoria-CFDI-Portable-0.1.0.exe`: se abre sin instalar; se descomprime en
+  una carpeta temporal mientras corre.
+
+Reglas del ejecutable:
+
+- **Servidor por omisión:** cuando la app está empaquetada (`app.isPackaged`)
+  apunta a `https://auditoria-cfdi.onrender.com`. Sin empaquetar (desarrollo y
+  E2E) sigue usando `http://127.0.0.1:8000`. Se puede forzar otro valor con la
+  variable `AUDITORIA_SERVIDOR_INICIAL` al lanzar el proceso.
+- **Login sin datos técnicos:** el campo **Servidor** queda oculto dentro del
+  desplegable discreto **Soporte técnico**, pensado para soporte o desarrollo.
+- **Registro una sola vez:** en el primer acceso se capturan RFC de la empresa,
+  correo y contraseña. Al entrar se guarda la conexión; al cerrar sesión el
+  login muestra la **tarjeta de la empresa** (nombre, RFC y correo) y solo pide
+  la contraseña. Con varias empresas se elige la tarjeta; **Agregar otra
+  empresa** vuelve a mostrar RFC y correo.
+- **Conexiones y token:** se guardan en `config.json` dentro de
+  `app.getPath("userData")`; el token se cifra con `safeStorage` cuando el
+  sistema lo permite.
+- **Pendientes del empaquetado:** no hay icono propio (usa el de Electron), no
+  hay firma de código (Windows puede mostrar advertencia de editor desconocido)
+  y no hay autoactualización. La app instalada ocupa unos 190 MB más el
+  instalador de ~88 MB y el portable de ~80 MB.
 
 Las E2E (`escritorio/e2e/escritorio.spec.ts`, configuración en
 `escritorio/playwright.config.ts`) se ejecutan contra la API real y el worker
@@ -254,10 +286,13 @@ Pantalla `Fuente de verdad` (`escritorio/src/VerdadVista.tsx`):
   «no verificable» con el número faltante.
 - La app se valida con `npm run build` (TypeScript y Vite) y con pruebas de
   extremo a extremo en Electron (`npm run e2e`, Playwright). Las E2E cubren el
-  login con contraseña incorrecta y correcta, los grupos del menú y su
-  contracción y expansión, la carga de un CFDI procesado por el worker, la
-  apertura de las ocho secciones, el expediente de fuente de verdad con
-  evidencia, verificación de factura y periodo, el descarte y reapertura de
-  contradicciones con motivo y el rol capturista en solo lectura. No cubren
-  todavía las escrituras de SAT, banco o contabilidad ni la descarga real del
-  SAT.
+  primer acceso con RFC, correo y contraseña (rechazo con contraseña incorrecta
+  y entrada con la correcta), que el campo Servidor esté oculto tras **Soporte
+  técnico**, el regreso al login con la tarjeta de la empresa seleccionada y
+  entrada solo con contraseña, los grupos del menú y su contracción y expansión,
+  la carga de un CFDI procesado por el worker, la apertura de las ocho
+  secciones, el expediente de fuente de verdad con evidencia, verificación de
+  factura y periodo, el descarte y reapertura de contradicciones con motivo y el
+  rol capturista en solo lectura. No cubren todavía las escrituras de SAT,
+  banco o contabilidad, la descarga real del SAT ni el segundo factor de
+  autenticación en el login.

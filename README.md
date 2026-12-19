@@ -53,9 +53,12 @@ Sin dependencias externas para el motor. Python 3.10 o superior.
 ```bash
 cd escritorio
 npm install
-npm run build    # TypeScript y Vite
-npm run e2e      # compila y prueba Electron de extremo a extremo con Playwright
+npm run build       # TypeScript y Vite
+npm run e2e         # compila y prueba Electron de extremo a extremo con Playwright
+npm run empaquetar  # instalador NSIS y versión portable para Windows x64 en release/
 ```
+
+Genera `release/Auditoria-CFDI-Setup-0.1.0.exe` (instalador con acceso directo y desinstalador) y `release/Auditoria-CFDI-Portable-0.1.0.exe` (sin instalación). El ejecutable empaquetado apunta por omisión a la API de Render `https://auditoria-cfdi.onrender.com`; en desarrollo se conserva `http://127.0.0.1:8000`. La dirección del servidor solo se muestra dentro de **Soporte técnico** en el login, y el RFC y correo se capturan una sola vez por empresa: después se elige la tarjeta de la empresa y se entra con la contraseña. Los binarios aún usan el icono de Electron y no están firmados con certificado de código.
 
 Las pruebas E2E necesitan la API y el worker levantados (`docker compose up -d api worker`); crean su propia empresa aislada y la borran al terminar.
 

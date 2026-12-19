@@ -45,6 +45,7 @@ build/
 *.zip
 node_modules/
 datos/
+escritorio/release/
 
 # Esquemas oficiales del SAT: se descargan con engine/esquemas.py
 engine/esquemas/
