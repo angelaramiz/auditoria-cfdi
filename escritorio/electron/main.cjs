@@ -3,6 +3,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 let ventana = null;
+let ventanaPasskey = null;
 
 // Un solo código, dos escritorios: Auditoría CFDI y Contabilidad CFDI.
 // El producto se fija al compilar (cada paquete lleva solo su carpeta dist) y
@@ -55,13 +56,39 @@ function leerConfig() {
         token = null;
       }
     }
+    let recordado = null;
+    if (
+      crudo.recordado &&
+      typeof crudo.recordado === "object" &&
+      typeof crudo.recordado_token_cifrado === "string" &&
+      safeStorage.isEncryptionAvailable()
+    ) {
+      try {
+        const tokenRecordado = safeStorage.decryptString(Buffer.from(crudo.recordado_token_cifrado, "base64"));
+        if (tokenRecordado) {
+          recordado = {
+            id: String(crudo.recordado.id || ""),
+            token: tokenRecordado,
+            nombre_equipo: String(crudo.recordado.nombre_equipo || "Este equipo"),
+            servicio: String(crudo.recordado.servicio || ""),
+            email: String(crudo.recordado.email || ""),
+            nombre: String(crudo.recordado.nombre || ""),
+            servidor: typeof crudo.recordado.servidor === "string" ? crudo.recordado.servidor : undefined,
+            expira_en: typeof crudo.recordado.expira_en === "string" ? crudo.recordado.expira_en : undefined,
+          };
+        }
+      } catch {
+        recordado = null;
+      }
+    }
     return {
       servidor: typeof crudo.servidor === "string" ? crudo.servidor : servidorPorOmision(),
       conexiones: Array.isArray(crudo.conexiones) ? crudo.conexiones : [],
       token,
+      recordado,
     };
   } catch {
-    return { servidor: servidorPorOmision(), conexiones: [], token: null };
+    return { servidor: servidorPorOmision(), conexiones: [], token: null, recordado: null };
   }
 }
 
@@ -72,6 +99,19 @@ function guardarConfig(datos) {
   };
   if (typeof datos?.token === "string" && datos.token && safeStorage.isEncryptionAvailable()) {
     salida.token_cifrado = safeStorage.encryptString(datos.token).toString("base64");
+  }
+  const rec = datos?.recordado;
+  if (rec && typeof rec === "object" && typeof rec.token === "string" && rec.token && safeStorage.isEncryptionAvailable()) {
+    salida.recordado = {
+      id: String(rec.id || ""),
+      nombre_equipo: String(rec.nombre_equipo || "Este equipo"),
+      servicio: String(rec.servicio || ""),
+      email: String(rec.email || ""),
+      nombre: String(rec.nombre || ""),
+      servidor: typeof rec.servidor === "string" ? rec.servidor : salida.servidor,
+      expira_en: typeof rec.expira_en === "string" ? rec.expira_en : undefined,
+    };
+    salida.recordado_token_cifrado = safeStorage.encryptString(rec.token).toString("base64");
   }
   fs.mkdirSync(path.dirname(archivoConfig()), { recursive: true });
   fs.writeFileSync(archivoConfig(), JSON.stringify(salida, null, 2), { encoding: "utf8", mode: 0o600 });
@@ -111,8 +151,68 @@ function crearVentana() {
   });
 }
 
+function urlPasskeyPermitida(crudo) {
+  try {
+    const destino = new URL(String(crudo || ""));
+    const local = destino.protocol === "http:" && (destino.hostname === "localhost" || destino.hostname === "127.0.0.1");
+    return destino.protocol === "https:" || local ? destino : null;
+  } catch {
+    return null;
+  }
+}
+
 ipcMain.handle("config:leer", () => leerConfig());
 ipcMain.handle("config:guardar", (_evento, datos) => guardarConfig(datos));
+ipcMain.handle("auth:abrir-passkey", (_evento, url) => {
+  if (!ventana || ventana.isDestroyed()) return { ok: false, error: "La ventana principal no está disponible." };
+  const destino = urlPasskeyPermitida(url);
+  if (!destino) return { ok: false, error: "La dirección de passkey no está permitida." };
+  if (ventanaPasskey && !ventanaPasskey.isDestroyed()) {
+    ventanaPasskey.focus();
+    return { ok: true };
+  }
+  ventanaPasskey = new BrowserWindow({
+    parent: ventana,
+    modal: true,
+    width: 540,
+    height: 760,
+    minWidth: 420,
+    minHeight: 620,
+    backgroundColor: "#f5f2ec",
+    title: "Passkey",
+    autoHideMenuBar: true,
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      webSecurity: true,
+    },
+  });
+  ventanaPasskey.setMenuBarVisibility(false);
+  ventanaPasskey.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  ventanaPasskey.webContents.on("will-navigate", (evento, siguiente) => {
+    try {
+      if (new URL(siguiente).origin !== destino.origin) evento.preventDefault();
+    } catch {
+      evento.preventDefault();
+    }
+  });
+  ventanaPasskey.on("closed", () => {
+    ventanaPasskey = null;
+  });
+  ventanaPasskey.loadURL(destino.toString()).catch(() => { /* el usuario puede reintentar */ });
+  return { ok: true };
+});
+ipcMain.handle("auth:abrir-navegador", async (_evento, url) => {
+  const destino = urlPasskeyPermitida(url);
+  if (!destino) return { ok: false, error: "La dirección no está permitida." };
+  try {
+    await shell.openExternal(destino.toString());
+    return { ok: true };
+  } catch {
+    return { ok: false, error: "No se pudo abrir el navegador." };
+  }
+});
 
 app.whenReady().then(() => {
   crearVentana();

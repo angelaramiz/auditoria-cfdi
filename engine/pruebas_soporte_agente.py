@@ -345,10 +345,10 @@ def main() -> int:
     manifiesto = r.json() if r.status_code == 200 else {}
     revisar(r.status_code == 200 and manifiesto.get("display") == "standalone" and manifiesto.get("start_url") == "/aprobaciones/" and len(manifiesto.get("icons", [])) >= 2, "el manifest de la PWA es válido e instalable")
     r = cliente.get("/aprobaciones/sw.js")
-    revisar(r.status_code == 200 and "aprobaciones-v3" in r.text, "el service worker de la PWA se sirve")
+    revisar(r.status_code == 200 and "aprobaciones-v4" in r.text, "el service worker de la PWA se sirve")
     r = cliente.get("/aprobaciones/icon-192.png")
     revisar(r.status_code == 200 and r.headers.get("content-type", "").startswith("image/png") and r.content[:8] == b"\x89PNG\r\n\x1a\n", "los iconos PNG de la PWA se sirven")
-    revisar(cliente.get("/salud").json()["version"] == "0.21.0", "/salud reporta la versión 0.21.0")
+    revisar(cliente.get("/salud").json()["version"] == "0.22.0", "/salud reporta la versión 0.22.0")
 
     print("CLI cli/agente.py contra un servidor real")
     puerto = _puerto_libre()

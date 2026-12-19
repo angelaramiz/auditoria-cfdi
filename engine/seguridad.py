@@ -178,7 +178,10 @@ def qr_svg(contenido: str) -> str:
     import segno
 
     codigo = segno.make(contenido, error="m")
-    return codigo.svg_inline(scale=4, border=2, dark="#1a1a1a", light="#ffffff", omitsize=True)
+    svg = codigo.svg_inline(scale=4, border=2, dark="#1a1a1a", light="#ffffff", omitsize=True)
+    if "xmlns=" not in svg.split(">", 1)[0]:
+        svg = svg.replace("<svg ", '<svg xmlns="http://www.w3.org/2000/svg" ', 1)
+    return svg
 
 
 # --- acciones sensibles ----------------------------------------------------

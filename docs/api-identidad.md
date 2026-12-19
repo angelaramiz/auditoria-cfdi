@@ -107,8 +107,10 @@ bitácora (integración de la firma de bitácora en M5).
 
 - Bóveda completa de FIEL y CIEC y firma híbrida encadenada de la bitácora.
 - TLS con intercambio híbrido en el proxy donde el stack lo permita.
-- Passkeys en la interfaz de escritorio (la API ya las acepta; la UI llega en
-  la Fase 2).
+
+La sesión recordada del escritorio con passkey de la PC o del móvil de
+confianza se documenta en `docs/soporte-cli-pwa.md` (sección 6 y endpoints
+`/api/v1/cuenta/escritorio/*`).
 
 ## Pruebas
 

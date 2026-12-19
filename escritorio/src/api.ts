@@ -1,6 +1,17 @@
 export type Usuario = { id: string; email: string; nombre: string; rol: string; mfa_activo: boolean };
 export type Empresa = { id: string; nombre: string; rfc: string };
 
+export type Recordado = {
+  id: string;
+  token: string;
+  nombre_equipo: string;
+  servicio: string;
+  email: string;
+  nombre: string;
+  servidor?: string;
+  expira_en?: string;
+};
+
 export type Factura = {
   id: string;
   uuid_cfdi: string;
@@ -108,6 +119,7 @@ export type Config = {
   servidor: string;
   conexiones: Array<{ servidor: string; empresa: string; email: string; alias: string; nombre_empresa?: string }>;
   token: string | null;
+  recordado: Recordado | null;
 };
 
 declare global {
@@ -116,6 +128,8 @@ declare global {
       esElectron: boolean;
       leerConfig: () => Promise<Config>;
       guardarConfig: (datos: Config) => Promise<boolean>;
+      abrirPasskey?: (url: string) => Promise<{ ok: boolean; error?: string }>;
+      abrirNavegador?: (url: string) => Promise<{ ok: boolean; error?: string }>;
     };
   }
 }
@@ -222,13 +236,15 @@ export async function leerConfig(): Promise<Config> {
   }
   try {
     const crudo = JSON.parse(localStorage.getItem("auditoria.config") || "{}");
+    const rec = crudo.recordado && typeof crudo.recordado === "object" ? crudo.recordado : null;
     return {
       servidor: typeof crudo.servidor === "string" ? crudo.servidor : "http://127.0.0.1:8000",
       conexiones: Array.isArray(crudo.conexiones) ? crudo.conexiones : [],
       token: typeof crudo.token === "string" ? crudo.token : null,
+      recordado: rec && typeof rec.token === "string" && rec.token ? (rec as Recordado) : null,
     };
   } catch {
-    return { servidor: "http://127.0.0.1:8000", conexiones: [], token: null };
+    return { servidor: "http://127.0.0.1:8000", conexiones: [], token: null, recordado: null };
   }
 }
 

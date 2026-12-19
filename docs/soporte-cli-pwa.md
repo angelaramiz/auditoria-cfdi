@@ -39,8 +39,10 @@ comparten la instancia `auditoria-db`, así que la derivación también coincide
 | `cuentas_sesiones` | Sesiones opacas de la cuenta base (solo hash SHA-256) |
 | `cuentas_desafios` | Desafíos WebAuthn de un solo uso (registro, acceso, vinculación, aprobación) |
 | `cuentas_dispositivos` | Teléfonos/dispositivos de confianza y si cubren los servicios habilitados |
-| `cuentas_credenciales` | Passkeys de la cuenta (una por dominio/servicio; también del navegador) |
+| `cuentas_credenciales` | Passkeys de la cuenta (una por dominio/servicio; también del navegador y la passkey de una PC recordada) |
 | `cuentas_vinculaciones` | Códigos de un solo uso para vincular el teléfono (vencen en 15 minutos) |
+| `cuentas_recordados` | Equipos de escritorio que recuerdan la cuenta; guardan solo el hash del token de larga vida |
+| `cuentas_recordar_solicitudes` | Solicitudes de un solo uso para entrar o registrar la passkey de la PC (vencen en 5 minutos) |
 | `cuentas_servicios` | Servicios instalados por un Dev: `instalado` u `operativo` |
 | `cuentas_membresias` | Cuenta ↔ empresa (tenant) de un servicio, con rol |
 | `tecnicos`, `tecnicos_sesiones` | Técnicos globales con rol `soporte`, `dev` o `admin` |
@@ -67,6 +69,19 @@ servicios; la sesión base se manda como `Authorization: Bearer <token>`):
   local activo) y `POST /acceso` `{empresa: RFC}` que canjea la sesión base por
   una sesión de empresa normal (tabla `sesiones`). El escritorio, la PWA y todos
   los endpoints existentes siguen usando esa sesión de empresa.
+- **Sesión recordada del escritorio:** `POST /escritorio/recordar` (con sesión
+  de cuenta) crea el equipo recordado y devuelve su token de larga vida;
+  `POST /escritorio/recordar/estado` y `/revocar` consultan o revocan ese token;
+  `POST /escritorio/recordar/acceso` `{token, metodo: "pc"|"movil", base_url}`
+  crea una solicitud de un solo uso y, si es para el móvil, devuelve el enlace
+  `/aprobaciones/?escritorio=<código>` y su `qr_svg`; `POST
+  /escritorio/recordar/registro` (con sesión de cuenta) emite el ticket para
+  registrar la passkey de la PC. Las solicitudes públicas son `GET
+  /escritorio/solicitudes/{codigo}`, `POST .../passkey/desafio`, `POST
+  .../passkey` y `POST .../resultado` `{secreto}` (entrega una sola vez la
+  sesión de cuenta cuando ya se aprobó). El token recordado por sí solo nunca
+  abre sesión: solo permite pedir una passkey de esta PC o de un móvil de
+  confianza.
 
 Una passkey pertenece a su dominio (WebAuthn), por eso el mismo teléfono se
 vincula una vez por cada servicio que use: el dispositivo queda `confiable`
@@ -195,6 +210,10 @@ Flujo:
 5. **Seguridad:** MFA (al activarlo muestra el código QR para escanear con la
    app autenticadora), passkeys y dispositivos se administran sobre la cuenta
    base; los cambios se reflejan en las dos PWAs.
+6. **Aprobar acceso al escritorio:** al abrir `.../aprobaciones/?escritorio=<código>`
+   (el enlace del QR que muestra el escritorio), la PWA pide la passkey del
+   móvil de confianza para autorizar esa entrada; muestra la cuenta, el equipo y
+   el servicio antes de confirmar. La passkey de la PC no sirve en este paso.
 
 Si la cuenta todavía no tiene una empresa con la operación activa, la PWA
 muestra el aviso de servicio no habilitado pero conserva las tarjetas
@@ -219,11 +238,34 @@ tarjetas para elegir; si no tiene ninguna, explica que falta que Soporte
 instale el servicio, registre la empresa y active la operación. La dirección
 del servidor sigue dentro de **Soporte técnico**, colapsada.
 
-El token de empresa se guarda cifrado con el almacén seguro del sistema como
-antes (la sesión se reanuda al abrir la app). Al cerrar sesión se vuelve al
-login de la cuenta base con el último correo sugerido. Los instaladores
-actuales (`0.3.0`) ya traen este login; el servidor conserva el login viejo
-solo para usuarios locales de legado.
+En el formulario hay una casilla **Recordar sesión en este equipo**. Si se
+marca, la app guarda cifrado con el almacén seguro del sistema solo un token
+del equipo recordado, que identifica a la cuenta y al servicio pero **no abre
+sesión por sí solo**. Al marcarla, el escritorio ofrece **Crear passkey de esta
+PC**: abre una ventana del propio servicio (`/recordar/?registro=<código>`) en
+la que WebAuthn tiene el dominio correcto y registra la passkey de plataforma
+(Windows Hello, Touch ID o PIN) ligada a ese equipo recordado; si el equipo no
+la soporta, se puede continuar y usar el móvil de confianza o abrir el enlace
+en el navegador. La contraseña no se guarda.
+
+La próxima vez que se abra el escritorio no se reanuda la sesión con un token
+guardado: aparece una pantalla de bloqueo con **Hola, nombre** y dos opciones
+para entrar sin contraseña:
+
+- **Entrar con la passkey de esta PC**, que abre `/recordar/?solicitud=<código>`
+  en una ventana del servicio (o en el navegador como respaldo) y valida la
+  passkey de plataforma de la PC;
+- **Pedir passkey al móvil de confianza**, que muestra un código QR y el enlace
+  `/aprobaciones/?escritorio=<código>`; en el teléfono se confirma con la
+  passkey del dispositivo de confianza y el escritorio entra solo al aprobar.
+
+La solicitud vence a los 5 minutos, se entrega una sola vez y el resultado
+exige el secreto que solo tiene el escritorio. Si se marca **Usar contraseña en
+este equipo** o **Cerrar sesión**, se revoca el equipo recordado; cambiar o
+restablecer la contraseña también revoca todos los equipos recordados. Una
+sesión normal sin la casilla no se guarda entre aperturas. Los instaladores
+`0.4.0` incluyen este flujo; el servidor conserva el login viejo solo para
+usuarios locales de legado.
 
 ## 7. CLI de agentes: `cli/agente.py`
 
@@ -289,10 +331,16 @@ $env:PYTHONIOENCODING = "utf-8"
   desvinculación.
 - `pruebas_soporte_agente.py` conserva la cobertura de técnicos, bóveda,
   agentes CLI, PWA y CLI contra un `uvicorn` real.
-- La regresión completa son los 27 archivos `engine/pruebas*.py` en verde, más
-  las dos suites E2E del escritorio (`escritorio/e2e/escritorio.spec.ts` y
-  `contabilidad.spec.ts`, que ahora entran con cuenta base) y un humo de UI de
-  `/cuenta/`, `/soporte/` y `/aprobaciones/`.
+- `pruebas_recordar_escritorio.py` cubre el equipo recordado: registro de la
+  passkey de esta PC con ticket de un solo uso, acceso con passkey de PC,
+  acceso con passkey de móvil de confianza y QR, rechazo de credenciales del
+  método equivocado y del otro servicio, revocación al olvidar el equipo y al
+  cambiar la contraseña.
+- La regresión completa son todos los archivos `engine/pruebas*.py` en verde,
+  más las dos suites E2E del escritorio (`escritorio/e2e/escritorio.spec.ts` y
+  `contabilidad.spec.ts`, que entran con cuenta base) y las pruebas de UI de
+  `/cuenta/`, `/soporte/`, `/aprobaciones/` y de la sesión recordada en
+  Electron con passkey de PC y QR del móvil.
 
 ## 9. Límites conocidos de esta rebanada
 
@@ -300,8 +348,13 @@ $env:PYTHONIOENCODING = "utf-8"
   (`POST /api/v1/soporte/cuentas/{id}/password`) o desde `Mi cuenta` con la
   contraseña actual; no hay correo de recuperación automático.
 - La PWA no manda notificaciones push: el aprobador abre la app o actualiza.
-- No hay passkey en el escritorio Electron (sandbox con `file://`): ahí el
-  segundo factor es TOTP; la biometría/passkey se usa en la PWA y en navegador.
+- La passkey de la sesión recordada necesita un autenticador de plataforma
+  disponible en la PC (Windows Hello, Touch ID o PIN) o un móvil de confianza
+  vinculado. Electron carga la ventana de passkey desde el origen del servicio
+  (`/recordar/`) porque el `file://` del escritorio no puede usar WebAuthn; si
+  la ventana integrada no ofrece el autenticador, el mismo enlace se puede
+  abrir en el navegador. El login normal sin casilla de recordar sigue usando
+  TOTP, y la biometría/passkey de aprobaciones vive en la PWA y en el navegador.
 - El catálogo de acciones aprobables por agentes tiene por ahora una acción
   (`verdad:descartar`); las lecturas del agente son de facturas y verdad.
 - El panel de soporte sube la e.firma pero no administra CIEC ni llaves del PAC.

@@ -172,14 +172,16 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 
 | Producto | Instalador | Portable | URL por omisión (empaquetado) | Servidor local en desarrollo |
 |---|---|---|---|---|
-| Auditoría | `release/auditoria/Auditoria-CFDI-Setup-0.2.0.exe` | `Auditoria-CFDI-Portable-0.2.0.exe` | `https://auditoria-cfdi.onrender.com` | `http://127.0.0.1:8000` |
-| Contabilidad | `release/contabilidad/Contabilidad-CFDI-Setup-0.2.0.exe` | `Contabilidad-CFDI-Portable-0.2.0.exe` | `https://contabilidad-cfdi.onrender.com` | `http://127.0.0.1:8081` |
+| Auditoría | `release/auditoria/Auditoria-CFDI-Setup-0.4.0.exe` | `Auditoria-CFDI-Portable-0.4.0.exe` | `https://auditoria-cfdi.onrender.com` | `http://127.0.0.1:8000` |
+| Contabilidad | `release/contabilidad/Contabilidad-CFDI-Setup-0.4.0.exe` | `Contabilidad-CFDI-Portable-0.4.0.exe` | `https://contabilidad-cfdi.onrender.com` | `http://127.0.0.1:8081` |
 
 - Cada escritorio tiene su propio `name` de paquete, por lo que guarda su
   configuración y sus tarjetas de empresa en carpetas distintas.
-- El login simplificado se conserva en ambos: RFC y correo una sola vez por
-  empresa; después se elige la tarjeta y se captura la contraseña. El servidor
-  sigue oculto en **Soporte técnico**.
+- Ambos entran con la **cuenta base** (correo, contraseña y, si aplica, TOTP) y
+  eligen la empresa entre sus accesos operativos. Con **Recordar sesión en este
+  equipo** guardan cifrado el token del equipo recordado y al reabrir piden
+  solo una passkey de esta PC o del móvil de confianza. El servidor sigue oculto
+  en **Soporte técnico**.
 - La sección **Puente** de cada escritorio permite generar tokens, conectar con
   el servicio par, sincronizar un mes y ver el último resultado. Solo el
   administrador puede escribir; los demás roles la consultan en solo lectura.

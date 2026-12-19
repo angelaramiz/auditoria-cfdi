@@ -296,7 +296,7 @@ def probar_integracion() -> None:
         tok_cont_fiscal = login(url_cont, "fiscal@puente.mx")
 
         print("Salud y superficies separadas por servicio")
-        revisar(salud_aud.get("servicio") == "auditoria" and salud_aud.get("estado") == "ok" and salud_aud.get("version") == "0.21.0", "/salud de Auditoría dice servicio auditoria, versión 0.21.0")
+        revisar(salud_aud.get("servicio") == "auditoria" and salud_aud.get("estado") == "ok" and salud_aud.get("version") == "0.22.0", "/salud de Auditoría dice servicio auditoria, versión 0.22.0")
         revisar(salud_cont.get("servicio") == "contabilidad" and salud_cont.get("nombre") == "Contabilidad CFDI", "/salud de Contabilidad dice servicio contabilidad")
 
         _, open_aud = _http("GET", url_aud + "/openapi.json")

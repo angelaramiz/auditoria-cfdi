@@ -1,0 +1,336 @@
+"""Pruebas de la sesión recordada del escritorio protegida solo con passkey.
+
+Correr desde la raíz con PostgreSQL local:
+
+    python engine/pruebas_recordar_escritorio.py
+
+Cubre:
+1. crear el equipo recordado desde una cuenta base (sin empresa ni RFC);
+2. registrar la passkey de esta PC con un ticket de un solo uso;
+3. entrar con la passkey de esta PC;
+4. entrar pidiendo la passkey a un móvil de confianza (QR de la PWA);
+5. revocación al olvidar el equipo y al cambiar la contraseña;
+6. rechazo de credenciales que no corresponden al método o al servicio.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import sys
+import urllib.parse
+
+sys.stdout.reconfigure(encoding="utf-8")
+
+RAIZ = pathlib.Path(__file__).resolve().parent.parent
+FALLOS: list[str] = []
+
+
+def revisar(condicion: bool, mensaje: str) -> None:
+    print(("  ok    " if condicion else "  FALLA ") + mensaje)
+    if not condicion:
+        FALLOS.append(mensaje)
+
+
+def _dsn() -> str | None:
+    if os.environ.get("DATABASE_URL"):
+        return os.environ["DATABASE_URL"]
+    env = RAIZ / ".env"
+    if env.exists():
+        for linea in env.read_text(encoding="utf-8").splitlines():
+            if linea.startswith("POSTGRES_PASSWORD="):
+                clave = linea.split("=", 1)[1].strip().strip('"').strip("'")
+                if clave:
+                    return f"postgresql://auditoria:{clave}@127.0.0.1:5433/auditoria"
+    return None
+
+
+DSN = _dsn()
+if not DSN:
+    print("Falta DATABASE_URL (o .env con POSTGRES_PASSWORD) para las pruebas de sesión recordada.")
+    raise SystemExit(2)
+os.environ["DATABASE_URL"] = DSN
+os.environ.setdefault("AUDITORIA_SERVICIO", "auditoria")
+os.environ.setdefault("AUDITORIA_WEBAUTHN_RP_ID", "localhost")
+os.environ.setdefault(
+    "AUDITORIA_WEBAUTHN_ORIGENES",
+    "http://localhost:5173,http://localhost:8000,http://localhost:8080,http://localhost:8081,http://127.0.0.1:8080",
+)
+os.environ["AUDITORIA_URL_AUDITORIA"] = "http://localhost:8080"
+os.environ["AUDITORIA_URL_CONTABILIDAD"] = "http://localhost:8081"
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+import identidad  # noqa: E402
+from api import aplicacion  # noqa: E402
+from autenticador_prueba import AutenticadorFalso  # noqa: E402
+from webauthn import b64url  # noqa: E402
+
+EMAIL = "recordar.escritorio@prueba.mx"
+EMAIL_OTRA = "recordar.ajena@prueba.mx"
+PWD = "Clave-Recordar-2026"
+PWD2 = "Clave-Recordar-Nueva-2026"
+BASE = "http://localhost:8080"
+cliente = TestClient(aplicacion)
+
+
+def cabecera(token: str) -> dict:
+    return {"Authorization": f"Bearer {token}"}
+
+
+def limpiar() -> None:
+    identidad.asegurar()
+    with identidad.conexion() as con:
+        con.execute("DELETE FROM cuentas WHERE email IN (%s, %s)", (EMAIL, EMAIL_OTRA))
+
+
+def crear_recordado(token_cuenta: str, nombre_equipo: str = "PC de prueba") -> dict:
+    r = cliente.post(
+        "/api/v1/cuenta/escritorio/recordar",
+        json={"nombre_equipo": nombre_equipo, "plataforma": "Windows"},
+        headers=cabecera(token_cuenta),
+    )
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def main() -> int:
+    limpiar()
+    print("1. Crear el equipo recordado desde una cuenta base sin empresa")
+    r = cliente.post("/api/v1/cuenta/registro", json={"email": EMAIL, "nombre": "Ana Recordada", "password": PWD})
+    revisar(r.status_code == 201 and r.json()["cuenta"]["email"] == EMAIL, "se crea la cuenta base sin RFC ni empresa")
+    token_cuenta = r.json()["token"]
+    rec = crear_recordado(token_cuenta)
+    token_rec = rec["token"]
+    recordado_id = rec["id"]
+    revisar(
+        rec["servicio"] == "auditoria" and rec["nombre_equipo"] == "PC de prueba"
+        and rec["cuenta"]["email"] == EMAIL and rec["tiene_pc"] is False and rec["tiene_movil"] is False,
+        "el equipo recordado identifica cuenta, servicio y nombre del equipo, aún sin passkeys",
+    )
+    revisar(
+        cliente.post("/api/v1/cuenta/escritorio/recordar", json={"nombre_equipo": "X"}).status_code == 401,
+        "crear el equipo recordado exige la sesión de la cuenta base",
+    )
+
+    print("2. Estado del recuerdo y bloqueos sin passkey")
+    estado = cliente.post("/api/v1/cuenta/escritorio/recordar/estado", json={"token": token_rec})
+    revisar(
+        estado.status_code == 200 and estado.json()["recordado"]["id"] == recordado_id
+        and estado.json()["tiene_pc"] is False and estado.json()["tiene_movil"] is False,
+        "el estado del recuerdo responde sin abrir sesión",
+    )
+    revisar(cliente.post("/api/v1/cuenta/escritorio/recordar/estado", json={"token": "inventado"}).status_code == 401, "token recordado inventado da 401")
+    revisar(
+        cliente.post("/api/v1/cuenta/escritorio/recordar/acceso", json={"token": token_rec, "metodo": "pc"}).status_code == 400,
+        "no se puede entrar con passkey de esta PC si no hay una registrada",
+    )
+    revisar(
+        cliente.post("/api/v1/cuenta/escritorio/recordar/acceso", json={"token": token_rec, "metodo": "movil"}).status_code == 400,
+        "no se puede pedir la passkey al móvil si no hay un dispositivo de confianza",
+    )
+    revisar(
+        cliente.post("/api/v1/cuenta/escritorio/recordar/acceso", json={"token": token_rec, "metodo": "otro"}).status_code == 400,
+        "un método de acceso desconocido da 400",
+    )
+    revisar(cliente.get("/api/v1/cuenta/escritorio/solicitudes/no-existe").status_code == 400, "una solicitud inventada da 400")
+    r = cliente.get("/recordar/")
+    revisar(r.status_code == 200 and "Passkey del escritorio" in r.text, "/recordar/ sirve la ventana de passkey del escritorio")
+    r = cliente.get("/aprobaciones/app.js")
+    revisar(
+        r.status_code == 200 and "abrirAccesoEscritorio" in r.text and "aprobar-acceso-escritorio" in r.text,
+        "la PWA incluye la aprobación del acceso al escritorio con passkey",
+    )
+    r = cliente.get("/aprobaciones/sw.js")
+    revisar(r.status_code == 200 and "aprobaciones-v4" in r.text, "el service worker de la PWA sube a aprobaciones-v4")
+
+    print("3. Registrar la passkey de esta PC con un ticket de un solo uso")
+    r = cliente.post(
+        "/api/v1/cuenta/escritorio/recordar/registro",
+        json={"recordado_id": recordado_id, "base_url": BASE},
+        headers=cabecera(token_cuenta),
+    )
+    revisar(
+        r.status_code == 201 and r.json()["url_registro"].startswith(BASE + "/recordar/?registro=")
+        and r.json()["codigo"] and r.json()["secreto"],
+        "se emite el enlace de un solo uso para crear la passkey de esta PC",
+    )
+    codigo_reg = r.json()["codigo"]
+    secreto_reg = r.json()["secreto"]
+    info = cliente.get(f"/api/v1/cuenta/escritorio/solicitudes/{codigo_reg}")
+    revisar(
+        info.status_code == 200 and info.json()["tipo"] == "registro"
+        and info.json()["cuenta"]["email"] == EMAIL and info.json()["nombre_equipo"] == "PC de prueba",
+        "la ventana de passkey muestra la cuenta, el equipo y el tipo de solicitud",
+    )
+    des = cliente.post(f"/api/v1/cuenta/escritorio/solicitudes/{codigo_reg}/passkey/desafio")
+    revisar(
+        des.status_code == 200 and des.json()["tipo"] == "registro"
+        and des.json()["publicKey"]["rp"]["id"] == "localhost"
+        and des.json()["publicKey"]["rp"]["name"] == "Auditoría CFDI",
+        "se emiten opciones WebAuthn de registro para la passkey del equipo",
+    )
+    auth_pc = AutenticadorFalso(rp_id="localhost", origen=BASE)
+    r = cliente.post(
+        f"/api/v1/cuenta/escritorio/solicitudes/{codigo_reg}/passkey",
+        json={"credential": auth_pc.registro(des.json()["desafio"])},
+    )
+    revisar(r.status_code == 200 and r.json()["tipo"] == "registro", "la passkey de esta PC queda registrada y ligada al equipo recordado")
+    r = cliente.post(
+        f"/api/v1/cuenta/escritorio/solicitudes/{codigo_reg}/resultado",
+        json={"secreto": secreto_reg},
+    )
+    revisar(r.status_code == 200 and r.json()["estado"] == "aprobado", "el escritorio detecta que la passkey de esta PC quedó lista")
+    revisar(
+        cliente.post(f"/api/v1/cuenta/escritorio/solicitudes/{codigo_reg}/passkey/desafio").status_code == 400,
+        "el ticket de registro no se puede reutilizar",
+    )
+    estado = cliente.post("/api/v1/cuenta/escritorio/recordar/estado", json={"token": token_rec}).json()
+    revisar(estado["tiene_pc"] is True and estado["passkeys_pc"] == 1, "el estado del recuerdo ya muestra la passkey de esta PC")
+    with identidad.conexion() as ic:
+        fila = ic.execute(
+            "SELECT recordado_id, dispositivo_id FROM cuentas_credenciales "
+            "WHERE cuenta_id = (SELECT id FROM cuentas WHERE email = %s) AND revocado_en IS NULL",
+            (EMAIL,),
+        ).fetchone()
+    revisar(
+        fila is not None and str(fila["recordado_id"]) == recordado_id and fila["dispositivo_id"] is None,
+        "la credencial de la PC queda asociada al equipo recordado, no a un móvil",
+    )
+
+    print("4. Entrar con la passkey de esta PC")
+    r = cliente.post(
+        "/api/v1/cuenta/escritorio/recordar/acceso",
+        json={"token": token_rec, "metodo": "pc", "base_url": BASE},
+    )
+    revisar(
+        r.status_code == 201 and r.json()["metodo"] == "pc"
+        and r.json()["url_pc"].startswith(BASE + "/recordar/?solicitud=")
+        and r.json()["qr_svg"] is None,
+        "se crea la solicitud de acceso para la passkey de esta PC",
+    )
+    solicitud = r.json()
+    codigo = solicitud["codigo"]
+    info = cliente.get(f"/api/v1/cuenta/escritorio/solicitudes/{codigo}")
+    revisar(info.status_code == 200 and info.json()["tipo"] == "acceso" and info.json()["metodo"] == "pc", "la solicitud de acceso muestra cuenta, equipo y método")
+    des = cliente.post(f"/api/v1/cuenta/escritorio/solicitudes/{codigo}/passkey/desafio")
+    revisar(
+        des.status_code == 200 and des.json()["tipo"] == "acceso"
+        and len(des.json()["publicKey"]["allowCredentials"]) == 1,
+        "el desafío de acceso permite la passkey de esta PC",
+    )
+    auth_otro = AutenticadorFalso(rp_id="localhost", origen=BASE)
+    r = cliente.post(
+        f"/api/v1/cuenta/escritorio/solicitudes/{codigo}/passkey",
+        json={"credential": auth_otro.afirmacion(des.json()["desafio"])},
+    )
+    revisar(r.status_code == 400, "una passkey ajena no entra con la solicitud de esta PC")
+    r = cliente.post(
+        f"/api/v1/cuenta/escritorio/solicitudes/{codigo}/passkey",
+        json={"credential": auth_pc.afirmacion(des.json()["desafio"])},
+    )
+    revisar(r.status_code == 200 and r.json()["tipo"] == "acceso" and r.json()["metodo"] == "pc", "la passkey de esta PC confirma la solicitud")
+    revisar(
+        cliente.post(f"/api/v1/cuenta/escritorio/solicitudes/{codigo}/resultado", json={"secreto": "otro"}).status_code == 404,
+        "el resultado exige el secreto del escritorio",
+    )
+    r = cliente.post(f"/api/v1/cuenta/escritorio/solicitudes/{codigo}/resultado", json={"secreto": solicitud["secreto"]})
+    revisar(
+        r.status_code == 200 and r.json()["estado"] == "aprobado" and r.json()["token"]
+        and r.json()["cuenta"]["email"] == EMAIL,
+        "el escritorio recibe una sesión de cuenta nueva tras la passkey",
+    )
+    token_sesion = r.json()["token"]
+    revisar(cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_sesion)).status_code == 200, "la sesión entregada sirve para la cuenta base")
+    revisar(
+        cliente.post(f"/api/v1/cuenta/escritorio/solicitudes/{codigo}/resultado", json={"secreto": solicitud["secreto"]}).status_code == 409,
+        "el resultado de la solicitud se entrega una sola vez",
+    )
+    with identidad.conexion() as ic:
+        try:
+            identidad.estado_recordado(ic, token_rec, "contabilidad")
+            rechazo_servicio = False
+        except identidad.ErrorIdentidad as error:
+            rechazo_servicio = error.status == 409
+    revisar(rechazo_servicio, "un equipo recordado de Auditoría no sirve en Contabilidad")
+
+    print("5. Entrar pidiendo la passkey al móvil de confianza")
+    r = cliente.post("/api/v1/cuenta/dispositivos", json={"nombre": "Teléfono de prueba", "plataforma": "Android"}, headers=cabecera(token_cuenta))
+    revisar(r.status_code == 201 and "auditoria" in r.json()["enlaces"], "se genera el enlace para vincular el móvil")
+    codigo_vinculo = urllib.parse.parse_qs(urllib.parse.urlparse(r.json()["enlaces"]["auditoria"]).query)["vincular"][0]
+    des_v = cliente.post(f"/api/v1/cuenta/vinculaciones/{codigo_vinculo}/passkey/desafio")
+    auth_movil = AutenticadorFalso(rp_id="localhost", origen=BASE)
+    r = cliente.post(
+        f"/api/v1/cuenta/vinculaciones/{codigo_vinculo}/confirmar",
+        json={"credential": auth_movil.registro(des_v.json()["desafio"]), "nombre": "Teléfono de prueba"},
+    )
+    revisar(r.status_code == 201 and r.json()["dispositivo_id"], "el móvil queda vinculado con su passkey de dispositivo de confianza")
+    estado = cliente.post("/api/v1/cuenta/escritorio/recordar/estado", json={"token": token_rec}).json()
+    revisar(estado["tiene_movil"] is True and estado["moviles"] == ["Teléfono de prueba"], "el estado del recuerdo detecta el móvil de confianza")
+    r = cliente.post(
+        "/api/v1/cuenta/escritorio/recordar/acceso",
+        json={"token": token_rec, "metodo": "movil", "base_url": BASE},
+    )
+    revisar(
+        r.status_code == 201 and r.json()["metodo"] == "movil"
+        and r.json()["url_movil"].startswith(BASE + "/aprobaciones/?escritorio=")
+        and str(r.json()["qr_svg"]).startswith("<svg"),
+        "se genera el enlace y el código QR para pedir la passkey al móvil",
+    )
+    solicitud_m = r.json()
+    codigo_m = solicitud_m["codigo"]
+    info = cliente.get(f"/api/v1/cuenta/escritorio/solicitudes/{codigo_m}")
+    revisar(info.status_code == 200 and info.json()["metodo"] == "movil" and info.json()["tipo"] == "acceso", "la PWA muestra la cuenta y el equipo que piden acceso")
+    des_m = cliente.post(f"/api/v1/cuenta/escritorio/solicitudes/{codigo_m}/passkey/desafio")
+    revisar(
+        des_m.status_code == 200 and len(des_m.json()["publicKey"]["allowCredentials"]) == 1
+        and des_m.json()["publicKey"]["allowCredentials"][0]["id"] == b64url(auth_movil.credential_id),
+        "el desafío móvil emite opciones para la passkey del dispositivo de confianza",
+    )
+    r = cliente.post(
+        f"/api/v1/cuenta/escritorio/solicitudes/{codigo_m}/passkey",
+        json={"credential": auth_pc.afirmacion(des_m.json()["desafio"])},
+    )
+    revisar(r.status_code == 400, "la passkey de la PC no sirve como passkey del móvil de confianza")
+    r = cliente.post(
+        f"/api/v1/cuenta/escritorio/solicitudes/{codigo_m}/passkey",
+        json={"credential": auth_movil.afirmacion(des_m.json()["desafio"])},
+    )
+    revisar(r.status_code == 200 and r.json()["metodo"] == "movil", "el móvil de confianza aprueba el acceso con su passkey")
+    r = cliente.post(f"/api/v1/cuenta/escritorio/solicitudes/{codigo_m}/resultado", json={"secreto": solicitud_m["secreto"]})
+    revisar(
+        r.status_code == 200 and r.json()["estado"] == "aprobado" and r.json()["token"],
+        "el escritorio recibe la sesión cuando el móvil aprueba",
+    )
+    token_movil = r.json()["token"]
+    revisar(cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_movil)).status_code == 200, "la sesión aprobada por el móvil también sirve para la cuenta")
+
+    print("6. Revocar al olvidar el equipo y al cambiar la contraseña")
+    rec2 = crear_recordado(token_cuenta, "PC secundaria")
+    r = cliente.post("/api/v1/cuenta/escritorio/recordar/revocar", json={"token": rec2["token"]})
+    revisar(r.status_code == 200, "olvidar el equipo revoca el token recordado")
+    revisar(cliente.post("/api/v1/cuenta/escritorio/recordar/estado", json={"token": rec2["token"]}).status_code == 401, "el equipo revocado ya no se puede usar")
+    r = cliente.post("/api/v1/cuenta/yo/password", json={"actual": PWD, "nueva": PWD2}, headers=cabecera(token_sesion))
+    revisar(r.status_code == 200, "se cambia la contraseña de la cuenta base")
+    revisar(cliente.post("/api/v1/cuenta/escritorio/recordar/estado", json={"token": token_rec}).status_code == 401, "cambiar la contraseña revoca los equipos recordados")
+    revisar(cliente.post("/api/v1/cuenta/escritorio/recordar/acceso", json={"token": token_rec, "metodo": "pc"}).status_code == 401, "un equipo recordado revocado no puede pedir acceso")
+    r = cliente.post("/api/v1/cuenta/sesiones", json={"email": EMAIL, "password": PWD2})
+    revisar(r.status_code == 201, "la cuenta sigue entrando con la contraseña nueva")
+
+    print("7. Cierre")
+    r = cliente.get("/salud")
+    revisar(r.status_code == 200 and r.json()["version"] == "0.22.0", "/salud reporta la versión 0.22.0")
+    limpiar()
+    print()
+    if FALLOS:
+        print(f"FALLARON {len(FALLOS)} comprobaciones:")
+        for fallo in FALLOS:
+            print("  -", fallo)
+        return 1
+    print("Todo en verde.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

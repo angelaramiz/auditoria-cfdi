@@ -24,7 +24,7 @@ import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Iterator
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 
 import psycopg
 from psycopg.rows import dict_row
@@ -170,6 +170,14 @@ def _minutos_bloqueo() -> int:
         return MINUTOS_BLOQUEO_LOGIN
 
 
+def _dias_recordar() -> int:
+    try:
+        dias = int(os.environ.get("AUDITORIA_RECORDAR_DIAS", "90"))
+    except ValueError:
+        dias = 90
+    return max(1, min(dias, 365))
+
+
 def url_servicio(servicio: str) -> str:
     """URL pública de un servicio (para armar los enlaces de vinculación)."""
     valor = (os.environ.get(f"AUDITORIA_URL_{servicio.upper()}") or "").strip()
@@ -302,6 +310,7 @@ def restablecer_password_cuenta(con, cuenta_id: str, nueva: str) -> None:
         (nuevo_hash, cuenta_id),
     )
     con.execute("UPDATE cuentas_sesiones SET revocada_en = now() WHERE cuenta_id = %s AND revocada_en IS NULL", (cuenta_id,))
+    con.execute("UPDATE cuentas_recordados SET revocado_en = now() WHERE cuenta_id = %s AND revocado_en IS NULL", (cuenta_id,))
     registrar_evento(con, "password_restablecida", cuenta_id=cuenta_id)
 
 
@@ -321,6 +330,7 @@ def cambiar_password_cuenta(con, cuenta_id: str, actual: str, nueva: str, *, con
         )
     else:
         con.execute("UPDATE cuentas_sesiones SET revocada_en = now() WHERE cuenta_id = %s AND revocada_en IS NULL", (cuenta_id,))
+    con.execute("UPDATE cuentas_recordados SET revocado_en = now() WHERE cuenta_id = %s AND revocado_en IS NULL", (cuenta_id,))
     registrar_evento(con, "password_cambiada", cuenta_id=cuenta_id)
 
 
@@ -946,6 +956,461 @@ def revocar_dispositivo(con, cuenta_id: str, dispositivo_id: str) -> None:
 
 
 # --- servicios instalados, membresías y setup -------------------------------
+# --- sesiones recordadas del escritorio (solo passkey) ----------------------
+def _passkeys_pc(con, cuenta_id: str, servicio: str) -> list[dict]:
+    return con.execute(
+        """
+        SELECT c.id, c.nombre, c.credential_id, c.public_key, c.sign_count, c.recordado_id
+        FROM cuentas_credenciales c
+        WHERE c.cuenta_id = %s AND c.servicio = %s AND c.revocado_en IS NULL
+          AND c.dispositivo_id IS NULL
+        ORDER BY c.creado_en
+        """,
+        (cuenta_id, servicio),
+    ).fetchall()
+
+
+def _passkeys_movil_confiable(con, cuenta_id: str, servicio: str) -> list[dict]:
+    return con.execute(
+        """
+        SELECT c.id, c.nombre, c.credential_id, c.public_key, c.sign_count,
+               c.dispositivo_id, d.nombre AS dispositivo_nombre
+        FROM cuentas_credenciales c
+        JOIN cuentas_dispositivos d ON d.id = c.dispositivo_id
+        WHERE c.cuenta_id = %s AND c.servicio = %s AND c.revocado_en IS NULL
+          AND d.revocado_en IS NULL AND d.confiable
+        ORDER BY c.creado_en
+        """,
+        (cuenta_id, servicio),
+    ).fetchall()
+
+
+def _url_base_recordar(base_url: str | None, servicio: str) -> str:
+    valor = (base_url or "").strip().rstrip("/")
+    if valor:
+        partes = urlsplit(valor)
+        if partes.scheme not in ("http", "https") or not partes.netloc or len(valor) > 500:
+            raise ErrorIdentidad("La dirección base del servicio no es válida.", 400)
+        return valor
+    return url_servicio(servicio).rstrip("/")
+
+
+def _recordado_por_token(con, token: str, servicio: str, *, bloquear: bool = False) -> dict:
+    if not token:
+        raise ErrorIdentidad("Sesión recordada no encontrada o expirada.", 401)
+    sufijo = " FOR UPDATE OF r" if bloquear else ""
+    fila = con.execute(
+        f"""
+        SELECT r.*, c.email, c.nombre AS cuenta_nombre, c.activo AS cuenta_activa
+        FROM cuentas_recordados r
+        JOIN cuentas c ON c.id = r.cuenta_id
+        WHERE r.token_hash = %s{sufijo}
+        """,
+        (huella_token(token.strip()),),
+    ).fetchone()
+    if (
+        not fila
+        or fila["revocado_en"] is not None
+        or fila["expira_en"] <= datetime.now(timezone.utc)
+        or not fila["cuenta_activa"]
+    ):
+        raise ErrorIdentidad("Sesión recordada no encontrada o expirada.", 401)
+    if fila["servicio"] != servicio:
+        raise ErrorIdentidad("Esta sesión recordada pertenece al otro servicio.", 409)
+    return fila
+
+
+def _resumen_recordado(con, fila: dict) -> dict:
+    pc = _passkeys_pc(con, str(fila["cuenta_id"]), fila["servicio"])
+    moviles = _passkeys_movil_confiable(con, str(fila["cuenta_id"]), fila["servicio"])
+    nombres_moviles: list[str] = []
+    for m in moviles:
+        nombre = m["dispositivo_nombre"]
+        if nombre not in nombres_moviles:
+            nombres_moviles.append(nombre)
+    return {
+        "recordado": {
+            "id": str(fila["id"]),
+            "nombre_equipo": fila["nombre_equipo"],
+            "servicio": fila["servicio"],
+            "expira_en": fila["expira_en"].isoformat(),
+            "cuenta": {"nombre": fila["cuenta_nombre"], "email": fila["email"]},
+        },
+        "tiene_pc": bool(pc),
+        "tiene_movil": bool(moviles),
+        "passkeys_pc": len(pc),
+        "passkeys_movil": len(moviles),
+        "moviles": nombres_moviles,
+    }
+
+
+def crear_recordado(con, cuenta_id: str, *, nombre_equipo: str, plataforma: str | None, servicio: str) -> dict:
+    cuenta = obtener_cuenta(con, cuenta_id)
+    if not cuenta["activo"]:
+        raise ErrorIdentidad("La cuenta no está activa.", 401)
+    nombre = (nombre_equipo or "").strip()[:120] or "Este equipo"
+    plataforma_limpia = (plataforma or "").strip()[:120] or None
+    token = secrets.token_urlsafe(32)
+    fila = con.execute(
+        """
+        INSERT INTO cuentas_recordados (cuenta_id, servicio, nombre_equipo, plataforma, token_hash, expira_en)
+        VALUES (%s, %s, %s, %s, %s, now() + make_interval(days => %s))
+        RETURNING id, nombre_equipo, servicio, creado_en, expira_en
+        """,
+        (cuenta_id, servicio, nombre, plataforma_limpia, huella_token(token), _dias_recordar()),
+    ).fetchone()
+    registrar_evento(
+        con, "recordado_creado", cuenta_id=cuenta_id, servicio=servicio,
+        detalle={"recordado_id": str(fila["id"]), "nombre_equipo": nombre},
+    )
+    pc = _passkeys_pc(con, cuenta_id, servicio)
+    moviles = _passkeys_movil_confiable(con, cuenta_id, servicio)
+    return {
+        "id": str(fila["id"]),
+        "token": token,
+        "nombre_equipo": fila["nombre_equipo"],
+        "servicio": servicio,
+        "creado_en": fila["creado_en"].isoformat(),
+        "expira_en": fila["expira_en"].isoformat(),
+        "cuenta": {"nombre": cuenta["nombre"], "email": cuenta["email"]},
+        "tiene_pc": bool(pc),
+        "tiene_movil": bool(moviles),
+        "passkeys_pc": len(pc),
+        "passkeys_movil": len(moviles),
+    }
+
+
+def estado_recordado(con, token: str, servicio: str) -> dict:
+    fila = _recordado_por_token(con, token, servicio)
+    return _resumen_recordado(con, fila)
+
+
+def revocar_recordado(con, token: str, servicio: str | None = None) -> dict:
+    if not token:
+        return {"ok": True}
+    fila = con.execute(
+        """
+        UPDATE cuentas_recordados SET revocado_en = now()
+        WHERE token_hash = %s AND revocado_en IS NULL
+        RETURNING id, cuenta_id, servicio, nombre_equipo
+        """,
+        (huella_token(token.strip()),),
+    ).fetchone()
+    if fila and (servicio is None or fila["servicio"] == servicio):
+        registrar_evento(
+            con, "recordado_revocado", cuenta_id=str(fila["cuenta_id"]), servicio=fila["servicio"],
+            detalle={"recordado_id": str(fila["id"]), "nombre_equipo": fila["nombre_equipo"]},
+        )
+    return {"ok": True}
+
+
+def crear_solicitud_recordado(con, token: str, metodo: str, servicio: str, base_url: str | None = None) -> dict:
+    metodo = (metodo or "").strip().lower()
+    if metodo not in ("pc", "movil"):
+        raise ErrorIdentidad("Método de acceso inválido.", 400)
+    fila = _recordado_por_token(con, token, servicio, bloquear=True)
+    if metodo == "pc":
+        credenciales = _passkeys_pc(con, str(fila["cuenta_id"]), servicio)
+        if not credenciales:
+            raise ErrorIdentidad(
+                "No hay una passkey de esta PC registrada en la cuenta. Crea una desde la PWA o usa el móvil de confianza.",
+                400,
+            )
+    else:
+        credenciales = _passkeys_movil_confiable(con, str(fila["cuenta_id"]), servicio)
+        if not credenciales:
+            raise ErrorIdentidad(
+                "No hay un móvil de confianza con passkey para este servicio. Vincula tu teléfono desde la PWA primero.",
+                400,
+            )
+    base = _url_base_recordar(base_url, servicio)
+    codigo = secrets.token_urlsafe(32)
+    secreto = secrets.token_urlsafe(32)
+    desafio = nuevo_desafio_webauthn()
+    solicitud = con.execute(
+        """
+        INSERT INTO cuentas_recordar_solicitudes
+            (recordado_id, cuenta_id, servicio, metodo, codigo_hash, secreto_hash, challenge, nombre_equipo, expira_en)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, now() + interval '5 minutes')
+        RETURNING id, expira_en
+        """,
+        (
+            str(fila["id"]), str(fila["cuenta_id"]), servicio, metodo,
+            huella_token(codigo), huella_token(secreto), desafio, fila["nombre_equipo"],
+        ),
+    ).fetchone()
+    url_pc = f"{base}/recordar/?solicitud={quote(codigo)}"
+    url_movil = f"{base}/aprobaciones/?escritorio={quote(codigo)}" if metodo == "movil" else None
+    registrar_evento(
+        con, "recordado_acceso_solicitado", cuenta_id=str(fila["cuenta_id"]), servicio=servicio,
+        detalle={"recordado_id": str(fila["id"]), "solicitud_id": str(solicitud["id"]), "metodo": metodo},
+    )
+    return {
+        "solicitud_id": str(solicitud["id"]),
+        "codigo": codigo,
+        "secreto": secreto,
+        "metodo": metodo,
+        "expira_en": solicitud["expira_en"].isoformat(),
+        "url_pc": url_pc,
+        "url_movil": url_movil,
+        "qr_svg": qr_svg(url_movil) if url_movil else None,
+        "nombre_equipo": fila["nombre_equipo"],
+        "servicio": servicio,
+        "cuenta": {"nombre": fila["cuenta_nombre"], "email": fila["email"]},
+    }
+
+
+def crear_ticket_registro(con, cuenta_id: str, recordado_id: str, servicio: str, base_url: str | None = None) -> dict:
+    fila = con.execute(
+        """
+        SELECT r.*, c.email, c.nombre AS cuenta_nombre, c.activo AS cuenta_activa
+        FROM cuentas_recordados r
+        JOIN cuentas c ON c.id = r.cuenta_id
+        WHERE r.id = %s AND r.cuenta_id = %s
+        FOR UPDATE OF r
+        """,
+        (recordado_id, cuenta_id),
+    ).fetchone()
+    if (
+        not fila
+        or fila["revocado_en"] is not None
+        or fila["expira_en"] <= datetime.now(timezone.utc)
+        or not fila["cuenta_activa"]
+    ):
+        raise ErrorIdentidad("Sesión recordada no encontrada o expirada.", 404)
+    if fila["servicio"] != servicio:
+        raise ErrorIdentidad("Esta sesión recordada pertenece al otro servicio.", 409)
+    base = _url_base_recordar(base_url, servicio)
+    codigo = secrets.token_urlsafe(32)
+    secreto = secrets.token_urlsafe(32)
+    desafio = nuevo_desafio_webauthn()
+    solicitud = con.execute(
+        """
+        INSERT INTO cuentas_recordar_solicitudes
+            (recordado_id, cuenta_id, servicio, metodo, codigo_hash, secreto_hash, challenge, nombre_equipo, expira_en)
+        VALUES (%s, %s, %s, 'registro', %s, %s, %s, %s, now() + interval '5 minutes')
+        RETURNING id, expira_en
+        """,
+        (
+            str(fila["id"]), cuenta_id, servicio,
+            huella_token(codigo), huella_token(secreto), desafio, fila["nombre_equipo"],
+        ),
+    ).fetchone()
+    url_registro = f"{base}/recordar/?registro={quote(codigo)}"
+    registrar_evento(
+        con, "recordado_registro_iniciado", cuenta_id=cuenta_id, servicio=servicio,
+        detalle={"recordado_id": str(fila["id"]), "solicitud_id": str(solicitud["id"])},
+    )
+    return {
+        "solicitud_id": str(solicitud["id"]),
+        "codigo": codigo,
+        "secreto": secreto,
+        "expira_en": solicitud["expira_en"].isoformat(),
+        "url_registro": url_registro,
+        "nombre_equipo": fila["nombre_equipo"],
+        "servicio": servicio,
+        "cuenta": {"nombre": fila["cuenta_nombre"], "email": fila["email"]},
+    }
+
+
+def _fila_solicitud(con, codigo: str, servicio: str, *, bloquear: bool = False) -> dict | None:
+    if not codigo:
+        return None
+    sufijo = " FOR UPDATE OF s" if bloquear else ""
+    return con.execute(
+        f"""
+        SELECT s.*, c.email, c.nombre AS cuenta_nombre, c.activo AS cuenta_activa,
+               r.revocado_en AS recordado_revocado, r.expira_en AS recordado_expira
+        FROM cuentas_recordar_solicitudes s
+        JOIN cuentas c ON c.id = s.cuenta_id
+        JOIN cuentas_recordados r ON r.id = s.recordado_id
+        WHERE s.codigo_hash = %s{sufijo}
+        """,
+        (huella_token(codigo.strip()),),
+    ).fetchone()
+
+
+def _solicitud_abierta(con, codigo: str, servicio: str, *, bloquear: bool = False) -> dict:
+    fila = _fila_solicitud(con, codigo, servicio, bloquear=bloquear)
+    if not fila:
+        raise ErrorIdentidad("La solicitud no existe o ya venció.", 400)
+    if fila["servicio"] != servicio:
+        raise ErrorIdentidad(f"Esta solicitud es para el servicio {fila['servicio']}; ábrela en su dirección.", 409)
+    if fila["aprobado_en"] is not None or fila["usado_en"] is not None:
+        raise ErrorIdentidad("Esta solicitud ya se usó. Genera una nueva.", 400)
+    ahora = datetime.now(timezone.utc)
+    if fila["expira_en"] <= ahora:
+        raise ErrorIdentidad("La solicitud venció. Genera una nueva.", 400)
+    if fila["recordado_revocado"] is not None or fila["recordado_expira"] <= ahora or not fila["cuenta_activa"]:
+        raise ErrorIdentidad("La sesión recordada ya no está activa.", 400)
+    return fila
+
+
+def info_solicitud_escritorio(con, codigo: str, servicio: str) -> dict:
+    fila = _solicitud_abierta(con, codigo, servicio)
+    return {
+        "tipo": "registro" if fila["metodo"] == "registro" else "acceso",
+        "metodo": fila["metodo"],
+        "cuenta": {"nombre": fila["cuenta_nombre"], "email": fila["email"]},
+        "nombre_equipo": fila["nombre_equipo"],
+        "servicio": fila["servicio"],
+        "expira_en": fila["expira_en"].isoformat(),
+    }
+
+
+def desafio_solicitud_escritorio(con, codigo: str, servicio: str) -> dict:
+    fila = _solicitud_abierta(con, codigo, servicio)
+    cuenta = con.execute("SELECT * FROM cuentas WHERE id = %s", (str(fila["cuenta_id"]),)).fetchone()
+    if fila["metodo"] == "registro":
+        excluir = con.execute(
+            "SELECT credential_id FROM cuentas_credenciales WHERE cuenta_id = %s AND servicio = %s AND revocado_en IS NULL",
+            (str(fila["cuenta_id"]), servicio),
+        ).fetchall()
+        opciones = W.opciones_registro(
+            str(cuenta["id"]), cuenta["email"], cuenta["nombre"], fila["challenge"],
+            [{"credential_id": c["credential_id"]} for c in excluir],
+        )
+        tipo = "registro"
+    elif fila["metodo"] == "pc":
+        credenciales = _passkeys_pc(con, str(fila["cuenta_id"]), servicio)
+        if not credenciales:
+            raise ErrorIdentidad("No hay una passkey de esta PC registrada en la cuenta.", 400)
+        opciones = W.opciones_autenticacion(fila["challenge"], [{"credential_id": c["credential_id"]} for c in credenciales])
+        tipo = "acceso"
+    else:
+        credenciales = _passkeys_movil_confiable(con, str(fila["cuenta_id"]), servicio)
+        if not credenciales:
+            raise ErrorIdentidad("No hay un móvil de confianza con passkey para este servicio.", 400)
+        opciones = W.opciones_autenticacion(fila["challenge"], [{"credential_id": c["credential_id"]} for c in credenciales])
+        tipo = "acceso"
+    if "rp" in opciones:
+        opciones["rp"]["name"] = "Auditoría CFDI" if servicio == "auditoria" else "Contabilidad CFDI"
+    return {"desafio": fila["challenge"], "publicKey": opciones, "tipo": tipo, "metodo": fila["metodo"]}
+
+
+def confirmar_solicitud_escritorio(con, codigo: str, servicio: str, credential: dict) -> dict:
+    fila = _solicitud_abierta(con, codigo, servicio, bloquear=True)
+    cuenta = con.execute("SELECT * FROM cuentas WHERE id = %s FOR UPDATE", (str(fila["cuenta_id"]),)).fetchone()
+    if not cuenta or not cuenta["activo"]:
+        raise ErrorIdentidad("La cuenta no está activa.", 401)
+    if fila["metodo"] == "registro":
+        try:
+            datos = W.verificar_registro(credential, fila["challenge"], f"Passkey de {fila['nombre_equipo']}")
+        except W.WebAuthnError as error:
+            raise ErrorIdentidad(str(error), 400) from error
+        if con.execute("SELECT 1 FROM cuentas_credenciales WHERE credential_id = %s", (datos["credential_id"],)).fetchone():
+            raise ErrorIdentidad("Esta passkey ya está registrada.", 409)
+        creada = con.execute(
+            """
+            INSERT INTO cuentas_credenciales
+                (cuenta_id, dispositivo_id, recordado_id, servicio, nombre, credential_id, public_key, sign_count)
+            VALUES (%s, NULL, %s, %s, %s, %s, %s, %s)
+            RETURNING id, nombre
+            """,
+            (
+                str(fila["cuenta_id"]), str(fila["recordado_id"]), servicio,
+                datos["nombre"], datos["credential_id"], datos["public_key"], datos["sign_count"],
+            ),
+        ).fetchone()
+        con.execute(
+            "UPDATE cuentas_recordar_solicitudes SET usado_en = now(), aprobado_en = now() WHERE id = %s",
+            (str(fila["id"]),),
+        )
+        registrar_evento(
+            con, "passkey_equipo_registrada", cuenta_id=str(fila["cuenta_id"]), servicio=servicio,
+            detalle={"passkey_id": str(creada["id"]), "nombre": creada["nombre"], "recordado_id": str(fila["recordado_id"])},
+        )
+        return {"ok": True, "tipo": "registro", "passkey_id": str(creada["id"]), "nombre": creada["nombre"]}
+
+    credencial_id = credential.get("id") or credential.get("rawId") if isinstance(credential, dict) else None
+    if not isinstance(credencial_id, str) or not credencial_id:
+        raise ErrorIdentidad("Respuesta de passkey incompleta.", 400)
+    if fila["metodo"] == "pc":
+        credenciales = _passkeys_pc(con, str(fila["cuenta_id"]), servicio)
+        mensaje_error = "Esta passkey no corresponde a una passkey de esta PC."
+    else:
+        credenciales = _passkeys_movil_confiable(con, str(fila["cuenta_id"]), servicio)
+        mensaje_error = "Esta passkey no corresponde a un móvil de confianza de la cuenta."
+    guardada = next((c for c in credenciales if c["credential_id"] == credencial_id), None)
+    if not guardada:
+        raise ErrorIdentidad(mensaje_error, 400)
+    try:
+        nuevo_contador = W.verificar_afirmacion(
+            credential, fila["challenge"], guardada["public_key"], guardada["sign_count"]
+        )
+    except W.WebAuthnError as error:
+        raise ErrorIdentidad(str(error), 400) from error
+    con.execute(
+        "UPDATE cuentas_credenciales SET sign_count = %s, ultimo_uso_en = now() WHERE id = %s",
+        (nuevo_contador, guardada["id"]),
+    )
+    if guardada.get("dispositivo_id"):
+        con.execute(
+            "UPDATE cuentas_dispositivos SET ultimo_uso_en = now() WHERE id = %s",
+            (guardada["dispositivo_id"],),
+        )
+    con.execute(
+        """
+        UPDATE cuentas_recordar_solicitudes
+           SET usado_en = now(), aprobado_en = now(), expira_en = GREATEST(expira_en, now() + interval '2 minutes')
+         WHERE id = %s
+        """,
+        (str(fila["id"]),),
+    )
+    registrar_evento(
+        con, "recordado_acceso_aprobado", cuenta_id=str(fila["cuenta_id"]), servicio=servicio,
+        detalle={"solicitud_id": str(fila["id"]), "metodo": fila["metodo"]},
+    )
+    return {"ok": True, "tipo": "acceso", "metodo": fila["metodo"]}
+
+
+def resultado_solicitud_escritorio(con, codigo: str, secreto: str, servicio: str) -> dict:
+    if not codigo or not secreto:
+        raise ErrorIdentidad("Solicitud inválida.", 400)
+    fila = _fila_solicitud(con, codigo, servicio, bloquear=True)
+    if not fila or fila["secreto_hash"] != huella_token(secreto.strip()):
+        raise ErrorIdentidad("Solicitud no encontrada.", 404)
+    if fila["servicio"] != servicio:
+        raise ErrorIdentidad(f"Esta solicitud es para el servicio {fila['servicio']}; ábrela en su dirección.", 409)
+    ahora = datetime.now(timezone.utc)
+    if fila["metodo"] == "registro":
+        if fila["aprobado_en"] is not None:
+            return {"estado": "aprobado", "tipo": "registro"}
+        if fila["expira_en"] <= ahora:
+            return {"estado": "expirado", "tipo": "registro"}
+        return {"estado": "pendiente", "tipo": "registro"}
+    if fila["entregado_en"] is not None:
+        raise ErrorIdentidad("Esta solicitud ya se entregó. Inicia otra.", 409)
+    if fila["aprobado_en"] is None:
+        if fila["expira_en"] <= ahora:
+            return {"estado": "expirado", "tipo": "acceso"}
+        return {"estado": "pendiente", "tipo": "acceso"}
+    if fila["expira_en"] <= ahora:
+        raise ErrorIdentidad("La autorización venció antes de entregarse. Inicia otra.", 400)
+    if fila["recordado_revocado"] is not None or fila["recordado_expira"] <= ahora or not fila["cuenta_activa"]:
+        raise ErrorIdentidad("La sesión recordada ya no está activa. Entra con tu contraseña.", 401)
+    sesion = crear_sesion_cuenta(con, str(fila["cuenta_id"]))
+    con.execute(
+        "UPDATE cuentas_recordados SET ultimo_uso_en = now(), expira_en = now() + make_interval(days => %s) WHERE id = %s",
+        (_dias_recordar(), str(fila["recordado_id"])),
+    )
+    con.execute(
+        "UPDATE cuentas_recordar_solicitudes SET entregado_en = now() WHERE id = %s",
+        (str(fila["id"]),),
+    )
+    registrar_evento(
+        con, "sesion_iniciada", cuenta_id=str(fila["cuenta_id"]), servicio=servicio,
+        detalle={"metodo": f"passkey_escritorio_{fila['metodo']}", "solicitud_id": str(fila["id"])},
+    )
+    return {
+        "estado": "aprobado",
+        "tipo": "acceso",
+        "token": sesion["token"],
+        "expira_en": sesion["expira_en"],
+        "cuenta": {"nombre": fila["cuenta_nombre"], "email": fila["email"]},
+    }
+
+
 def listar_servicios(con, cuenta_id: str) -> list[dict]:
     filas = con.execute(
         "SELECT * FROM cuentas_servicios WHERE cuenta_id = %s ORDER BY servicio", (cuenta_id,)

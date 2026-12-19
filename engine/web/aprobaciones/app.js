@@ -20,6 +20,7 @@
     mfa: null,
     vinculo: null,
     vinculoCuenta: null,
+    accesoSolicitud: null,
     pantalla: "cargando",
     error: "",
     antesDeInstalar: null,
@@ -47,8 +48,8 @@
   async function api(ruta, opciones = {}) {
     const headers = { ...(opciones.headers || {}) };
     if (opciones.body && typeof opciones.body === "string") headers["Content-Type"] = "application/json";
-    const publica = ruta.startsWith("/api/v1/cuenta/sesiones") || ruta.startsWith("/api/v1/cuenta/vinculaciones");
-    const usaCuenta = ruta.startsWith("/api/v1/cuenta/") && !ruta.startsWith("/api/v1/cuenta/vinculaciones");
+    const publica = ruta.startsWith("/api/v1/cuenta/sesiones") || ruta.startsWith("/api/v1/cuenta/vinculaciones") || ruta.startsWith("/api/v1/cuenta/escritorio/solicitudes/");
+    const usaCuenta = ruta.startsWith("/api/v1/cuenta/") && !ruta.startsWith("/api/v1/cuenta/vinculaciones") && !ruta.startsWith("/api/v1/cuenta/escritorio/solicitudes/");
     const token = usaCuenta ? estado.cuentaToken : estado.token;
     if (token && !publica) headers.Authorization = "Bearer " + token;
     const resp = await fetch(ruta, { ...opciones, headers });
@@ -186,6 +187,38 @@
             ${biometriaDisponible() ? "" : '<p class="biometria-nota" style="margin-top:10px">Este navegador o dirección no permite passkeys. Abre el enlace por HTTPS (o localhost) en el teléfono.</p>'}
           ` : (v.cargando ? '<p class="vacio">Revisando el enlace…</p>' : "")}
           <p class="pie-login" style="margin-top:16px"><button type="button" class="boton boton-borde boton-pequeno" data-accion="cancelar-vinculo">Entrar con mi cuenta sin vincular</button></p>
+        </div>
+      </div>`;
+  }
+
+  function vistaAccesoEscritorio() {
+    const a = estado.accesoSolicitud || {};
+    const info = a.info;
+    return `
+      <div class="login-fondo">
+        <div class="login-panel">
+          <div class="login-logo"><img src="icon-192.png" alt=""></div>
+          <h1>Aprobar acceso en el escritorio</h1>
+          <p class="bajada">Passkey del móvil de confianza.</p>
+          ${avisoHtml("error", a.error || estado.error)}
+          ${a.listo ? `
+            <div class="aviso aviso-info">
+              <strong>Listo. Acceso aprobado.</strong><br>
+              Ya puedes volver a tu escritorio; la app está entrando con tu cuenta.
+            </div>
+            <p class="biometria-nota">Puedes cerrar esta pantalla.</p>
+          ` : info ? `
+            <div class="aviso aviso-info">
+              <strong>${esc(info.nombre_equipo)}</strong><br>
+              Cuenta: ${esc(info.cuenta.nombre)} · ${esc(info.cuenta.email)}<br>
+              Servicio: <strong>${esc(info.servicio === "auditoria" ? "Auditoría CFDI" : "Contabilidad CFDI")}</strong><br>
+              Este enlace vence el ${esc(fmtHora(info.expira_en))} y sirve una sola vez.
+            </div>
+            <p class="pie-login" style="text-align:left;margin:0 0 14px">Al continuar, este teléfono pedirá tu huella, rostro o PIN para usar la passkey de tu dispositivo de confianza y autorizar la entrada.</p>
+            <button type="button" class="boton boton-primario boton-ancho" data-accion="aprobar-acceso-escritorio" ${biometriaDisponible() && !a.ocupado ? "" : "disabled"}>${a.ocupado ? "Esperando tu confirmación…" : "Aprobar con biometría o passkey"}</button>
+            ${biometriaDisponible() ? "" : '<p class="biometria-nota" style="margin-top:10px">Este navegador o dirección no permite passkeys. Abre el enlace por HTTPS (o localhost) en tu teléfono de confianza.</p>'}
+          ` : (a.cargando ? '<p class="vacio">Revisando el enlace…</p>' : "")}
+          <p class="pie-login" style="margin-top:16px"><button type="button" class="boton boton-borde boton-pequeno" data-accion="cancelar-acceso-escritorio">Cerrar</button></p>
         </div>
       </div>`;
   }
@@ -462,6 +495,7 @@
 
   function render() {
     if (estado.pantalla === "vinculo") { app.innerHTML = vistaVinculo(); return; }
+    if (estado.pantalla === "escritorio") { app.innerHTML = vistaAccesoEscritorio(); return; }
     if (estado.pantalla === "elegir") { app.innerHTML = vistaElegirEmpresa(); return; }
     if (estado.pantalla === "sin_acceso") { app.innerHTML = vistaSinAcceso(); return; }
     if (estado.pantalla === "app" && estado.yo) { app.innerHTML = vistaApp(); return; }
@@ -526,6 +560,27 @@
     }
   }
 
+  async function abrirAccesoEscritorio(codigo) {
+    estado.pantalla = "escritorio";
+    estado.accesoSolicitud = { codigo, info: null, error: "", cargando: true, ocupado: false, listo: false };
+    render();
+    try {
+      estado.accesoSolicitud.info = await api("/api/v1/cuenta/escritorio/solicitudes/" + encodeURIComponent(codigo));
+    } catch (e) {
+      estado.accesoSolicitud.error = e && e.message ? e.message : String(e);
+    }
+    estado.accesoSolicitud.cargando = false;
+    render();
+  }
+
+  function limpiarUrlEscritorio() {
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.delete("escritorio");
+      window.history.replaceState({}, "", url.pathname + (url.search ? url.search : ""));
+    } catch (_) { /* sin History API */ }
+  }
+
   async function abrirVinculo(codigo) {
     estado.pantalla = "vinculo";
     estado.vinculo = { codigo, info: null, error: "", cargando: true };
@@ -551,7 +606,7 @@
     try { if (estado.cuentaToken) await api("/api/v1/cuenta/sesiones/actual", { method: "DELETE" }); } catch (_) { /* vencida */ }
     try { if (estado.token) await api("/api/v1/sesiones/actual", { method: "DELETE" }); } catch (_) { /* vencida */ }
     estado.token = ""; estado.cuentaToken = ""; estado.cuenta = null; estado.yo = null; estado.acceso = null;
-    estado.accesos = []; estado.hoja = null; estado.mfa = null; estado.error = ""; estado.vinculo = null; estado.vinculoCuenta = null; estado.pantalla = "login";
+    estado.accesos = []; estado.hoja = null; estado.mfa = null; estado.error = ""; estado.vinculo = null; estado.vinculoCuenta = null; estado.accesoSolicitud = null; estado.pantalla = "login";
     localStorage.removeItem(CLAVE_TOKEN); localStorage.removeItem(CLAVE_CUENTA); localStorage.removeItem(CLAVE_EMPRESA);
   }
 
@@ -703,6 +758,29 @@
         estado.error = "";
         await iniciarConCuenta(); render(); return;
       }
+      if (accion === "cancelar-acceso-escritorio") {
+        limpiarUrlEscritorio(); estado.accesoSolicitud = null;
+        estado.pantalla = (estado.cuentaToken || estado.token) ? "cargando" : "login";
+        if (estado.cuentaToken) { await iniciarConCuenta(); } else if (estado.token) { await cargarDatos(); estado.pantalla = "app"; }
+        render(); return;
+      }
+      if (accion === "aprobar-acceso-escritorio") {
+        const a = estado.accesoSolicitud; if (!a || !a.info) return;
+        boton.disabled = true; a.error = ""; a.ocupado = true; render();
+        try {
+          const des = await api("/api/v1/cuenta/escritorio/solicitudes/" + encodeURIComponent(a.codigo) + "/passkey/desafio", { method: "POST" });
+          const credential = await firmarPasskey(des.publicKey);
+          await api("/api/v1/cuenta/escritorio/solicitudes/" + encodeURIComponent(a.codigo) + "/passkey", {
+            method: "POST", body: JSON.stringify({ credential }),
+          });
+          a.listo = true;
+        } catch (e) {
+          a.error = e && e.message ? e.message : String(e);
+        } finally {
+          a.ocupado = false; render();
+        }
+        return;
+      }
       if (accion === "vincular-passkey") {
         const v = estado.vinculo; if (!v || !v.info) return;
         boton.disabled = true; v.error = "";
@@ -799,8 +877,14 @@
   (async function iniciar() {
     fetch("/salud").then((r) => r.json()).then((d) => { estado.servicio = d.nombre || ""; if (estado.pantalla === "login") render(); }).catch(() => {});
     let codigo = "";
-    try { codigo = new URLSearchParams(window.location.search).get("vincular") || ""; } catch (_) { codigo = ""; }
+    let codigoEscritorio = "";
+    try {
+      const busqueda = new URLSearchParams(window.location.search);
+      codigo = busqueda.get("vincular") || "";
+      codigoEscritorio = busqueda.get("escritorio") || "";
+    } catch (_) { codigo = ""; codigoEscritorio = ""; }
     if (codigo) { await abrirVinculo(codigo); return; }
+    if (codigoEscritorio) { await abrirAccesoEscritorio(codigoEscritorio); return; }
     estado.pantalla = "cargando"; render();
     if (estado.cuentaToken) {
       try {

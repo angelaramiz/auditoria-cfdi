@@ -100,10 +100,13 @@ a esa empresa y la borran al terminar. El servidor se puede cambiar con
 `AUDITORIA_E2E_SERVIDOR` y el intérprete con `AUDITORIA_PYTHON`; para conservar
 la empresa al fallar se usa `AUDITORIA_E2E_CONSERVAR=1`.
 
-El cliente de escritorio no guarda contraseñas ni secretos: reutiliza el
-servidor y el token de sesión guardados por la app. Si el servidor no responde
-o el rol es de solo lectura (auditor, capturista), la pantalla lo indica y
-oculta o deshabilita las acciones de escritura.
+El cliente de escritorio no guarda contraseñas: si se marca **Recordar sesión
+en este equipo**, guarda cifrado con el almacén seguro del sistema el token del
+equipo recordado, y al reabrir pide una passkey de la PC o del móvil de
+confianza antes de crear una sesión nueva. Sin esa casilla no persiste la
+sesión. Si el servidor no responde o el rol es de solo lectura (auditor,
+capturista), la pantalla lo indica y oculta o deshabilita las acciones de
+escritura.
 
 ## SAT / PAC
 

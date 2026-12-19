@@ -5,6 +5,7 @@ import {
   Empresa,
   Excepcion,
   Factura,
+  Recordado,
   Trabajo,
   Usuario,
   fechaCorta,
@@ -125,28 +126,249 @@ function Importe({ valor, moneda }: { valor: string; moneda: string }) {
   );
 }
 
+type EstadoRecordado = {
+  recordado: {
+    id: string;
+    nombre_equipo: string;
+    servicio: string;
+    expira_en: string;
+    cuenta: { nombre: string; email: string };
+  };
+  tiene_pc: boolean;
+  tiene_movil: boolean;
+  passkeys_pc: number;
+  passkeys_movil: number;
+  moviles: string[];
+};
+
+type SolicitudRecordado = {
+  solicitud_id: string;
+  codigo: string;
+  secreto: string;
+  metodo: "pc" | "movil";
+  expira_en: string;
+  url_pc: string | null;
+  url_movil: string | null;
+  qr_svg: string | null;
+  nombre_equipo: string;
+  servicio: string;
+  cuenta: { nombre: string; email: string };
+};
+
+type AccesoEmpresa = { empresa: Empresa; rol: string; servicio: string };
+
+type PasoRegistro = {
+  recordado: Recordado;
+  limpio: string;
+  tokenBase: string;
+  accesos: AccesoEmpresa[];
+  tiene_pc: boolean;
+  tiene_movil: boolean;
+  codigo?: string;
+  secreto?: string;
+  url?: string;
+  passkeyLista?: boolean;
+  esperando?: boolean;
+  error?: string;
+};
+
+function nombreDeEsteEquipo(): string {
+  const plataforma = navigator.platform || "";
+  if (/Win/i.test(plataforma)) return "PC con Windows";
+  if (/Mac/i.test(plataforma)) return "Mac";
+  if (/Linux/i.test(plataforma)) return "PC con Linux";
+  return "Este equipo";
+}
+
 function Login({
   config,
   alEntrar,
+  alOlvidarRecordado,
 }: {
   config: Config;
-  alEntrar: (servidor: string, sesion: { token: string; usuario: Usuario; empresa: Empresa }, email: string) => Promise<void>;
+  alEntrar: (
+    servidor: string,
+    sesion: { token: string; usuario: Usuario; empresa: Empresa },
+    email: string,
+    opciones: { recordado: Recordado | null },
+  ) => Promise<void>;
+  alOlvidarRecordado: () => Promise<void>;
 }) {
   const [servidor, setServidor] = useState(config.servidor || SERVIDOR_INICIAL);
-  const [email, setEmail] = useState(config.conexiones[0]?.email || "");
+  const [email, setEmail] = useState(config.conexiones[0]?.email || config.recordado?.email || "");
   const [password, setPassword] = useState("");
   const [codigo, setCodigo] = useState("");
-  const [accesos, setAccesos] = useState<Array<{ empresa: Empresa; rol: string; servicio: string }>>([]);
+  const [recordar, setRecordar] = useState(false);
+  const [accesos, setAccesos] = useState<AccesoEmpresa[]>([]);
   const [cuentaToken, setCuentaToken] = useState<string | null>(null);
   const [cuentaNombre, setCuentaNombre] = useState("");
+  const [recordadoDestino, setRecordadoDestino] = useState<Recordado | null>(null);
+  const [pasoRegistro, setPasoRegistro] = useState<PasoRegistro | null>(null);
   const [error, setError] = useState("");
   const [cargando, setCargando] = useState(false);
+  const [recEstado, setRecEstado] = useState<EstadoRecordado | null>(null);
+  const [recCargando, setRecCargando] = useState(false);
+  const [recError, setRecError] = useState("");
+  const [recSolicitud, setRecSolicitud] = useState<SolicitudRecordado | null>(null);
+  const [recEsperando, setRecEsperando] = useState(false);
 
   useEffect(() => {
     setServidor(config.servidor || SERVIDOR_INICIAL);
   }, [config.servidor]);
 
-  async function canjear(limpio: string, tokenCuenta: string, rfc: string) {
+  useEffect(() => {
+    let activo = true;
+    async function cargar() {
+      if (!config.recordado) {
+        setRecEstado(null);
+        setRecSolicitud(null);
+        setRecCargando(false);
+        return;
+      }
+      setRecCargando(true);
+      setRecError("");
+      setRecSolicitud(null);
+      const base = (config.recordado.servidor || config.servidor || SERVIDOR_INICIAL).trim().replace(/\/+$/, "");
+      try {
+        const datos = await pedir<EstadoRecordado>(base, null, "/api/v1/cuenta/escritorio/recordar/estado", {
+          method: "POST",
+          body: JSON.stringify({ token: config.recordado.token }),
+        });
+        if (!activo) return;
+        setRecEstado(datos);
+        setEmail(datos.recordado.cuenta.email);
+      } catch (e) {
+        if (!activo) return;
+        const mensaje = mensajeDe(e);
+        await alOlvidarRecordado();
+        if (activo) {
+          setError(/expirada|encontrada|recordada/i.test(mensaje) ? "La sesión recordada expiró o se revocó. Entra con tu contraseña." : mensaje);
+        }
+      } finally {
+        if (activo) setRecCargando(false);
+      }
+    }
+    cargar();
+    return () => {
+      activo = false;
+    };
+  }, [config.recordado?.token]);
+
+  useEffect(() => {
+    if (!recSolicitud || !config.recordado) return;
+    let activo = true;
+    let timer = 0;
+    const base = (config.recordado.servidor || config.servidor || SERVIDOR_INICIAL).trim().replace(/\/+$/, "");
+    async function consultar() {
+      try {
+        const r = await pedir<{ estado: string; token?: string; cuenta?: { nombre: string; email: string } }>(
+          base,
+          null,
+          `/api/v1/cuenta/escritorio/solicitudes/${encodeURIComponent(recSolicitud!.codigo)}/resultado`,
+          { method: "POST", body: JSON.stringify({ secreto: recSolicitud!.secreto }) },
+        );
+        if (!activo) return;
+        if (r.estado === "aprobado" && r.token) {
+          setCargando(true);
+          try {
+            const acc = await pedir<{ accesos: AccesoEmpresa[] }>(base, r.token, "/api/v1/cuenta/accesos");
+            if (!activo) return;
+            const rec = config.recordado;
+            if (!rec) throw new Error("La sesión recordada cambió. Intenta de nuevo.");
+            await continuarConAccesos(base, r.token, r.cuenta?.nombre || rec.nombre, acc.accesos, rec);
+            if (activo) {
+              setRecSolicitud(null);
+              setRecEsperando(false);
+            }
+          } catch (e) {
+            if (activo) {
+              setRecSolicitud(null);
+              setRecEsperando(false);
+              setRecError(mensajeDe(e));
+            }
+          } finally {
+            if (activo) setCargando(false);
+          }
+          return;
+        }
+        if (r.estado === "expirado") {
+          setRecSolicitud(null);
+          setRecEsperando(false);
+          setRecError("La solicitud venció. Genera una nueva.");
+          return;
+        }
+        timer = window.setTimeout(consultar, 1500);
+      } catch (e) {
+        if (!activo) return;
+        setRecSolicitud(null);
+        setRecEsperando(false);
+        setRecError(mensajeDe(e));
+      }
+    }
+    timer = window.setTimeout(consultar, 900);
+    return () => {
+      activo = false;
+      window.clearTimeout(timer);
+    };
+  }, [recSolicitud?.codigo, recSolicitud?.secreto, config.recordado?.token]);
+
+  useEffect(() => {
+    if (!pasoRegistro || !pasoRegistro.codigo || !pasoRegistro.secreto || pasoRegistro.passkeyLista) return;
+    let activo = true;
+    let timer = 0;
+    const p = pasoRegistro;
+    async function consultar() {
+      try {
+        const r = await pedir<{ estado: string }>(
+          p.limpio,
+          null,
+          `/api/v1/cuenta/escritorio/solicitudes/${encodeURIComponent(p.codigo!)}/resultado`,
+          { method: "POST", body: JSON.stringify({ secreto: p.secreto }) },
+        );
+        if (!activo) return;
+        if (r.estado === "aprobado") {
+          setPasoRegistro((prev) => (prev ? { ...prev, passkeyLista: true, esperando: false, error: "" } : prev));
+          return;
+        }
+        if (r.estado === "expirado") {
+          setPasoRegistro((prev) =>
+            prev ? { ...prev, esperando: false, error: "La ventana venció. Genera otra passkey o continúa." } : prev,
+          );
+          return;
+        }
+        timer = window.setTimeout(consultar, 1500);
+      } catch (e) {
+        if (activo) {
+          setPasoRegistro((prev) => (prev ? { ...prev, esperando: false, error: mensajeDe(e) } : prev));
+        }
+      }
+    }
+    timer = window.setTimeout(consultar, 1100);
+    return () => {
+      activo = false;
+      window.clearTimeout(timer);
+    };
+  }, [pasoRegistro?.codigo, pasoRegistro?.secreto, pasoRegistro?.passkeyLista]);
+
+  async function abrirVentanaPasskey(url: string) {
+    if (window.escritorio?.abrirPasskey) {
+      const r = await window.escritorio.abrirPasskey(url);
+      if (!r.ok) throw new Error(r.error || "No se pudo abrir la ventana de passkey.");
+      return;
+    }
+    window.open(url, "_blank", "width=540,height=760");
+  }
+
+  async function abrirEnNavegador(url: string) {
+    if (window.escritorio?.abrirNavegador) {
+      const r = await window.escritorio.abrirNavegador(url);
+      if (!r.ok) throw new Error(r.error || "No se pudo abrir el navegador.");
+      return;
+    }
+    window.open(url, "_blank", "width=540,height=760");
+  }
+
+  async function canjear(limpio: string, tokenCuenta: string, rfc: string, recordadoNuevo: Recordado | null) {
     const s = await pedir<{ token: string; usuario: Usuario; empresa: Empresa }>(limpio, tokenCuenta, "/api/v1/cuenta/acceso", {
       method: "POST",
       body: JSON.stringify({ empresa: rfc }),
@@ -155,7 +377,34 @@ function Login({
     setCodigo("");
     setAccesos([]);
     setCuentaToken(null);
-    await alEntrar(limpio, s, email.trim().toLowerCase());
+    setRecordadoDestino(null);
+    setPasoRegistro(null);
+    await alEntrar(limpio, s, email.trim().toLowerCase(), { recordado: recordadoNuevo });
+  }
+
+  async function continuarConAccesos(
+    limpio: string,
+    tokenBase: string,
+    nombreCuenta: string,
+    listaAccesos: AccesoEmpresa[],
+    recordadoNuevo: Recordado | null,
+  ) {
+    setCuentaNombre(nombreCuenta);
+    if (!listaAccesos.length) {
+      throw new Error(
+        "Tu cuenta base existe, pero este servicio todavía no tiene una empresa con la operación activa. Soporte técnico debe instalar el servicio (rol Dev), registrar tu empresa y subir tus datos fiscales.",
+      );
+    }
+    if (listaAccesos.length === 1) {
+      await canjear(limpio, tokenBase, listaAccesos[0].empresa.rfc, recordadoNuevo);
+      return;
+    }
+    setCuentaToken(tokenBase);
+    setAccesos(listaAccesos);
+    setRecordadoDestino(recordadoNuevo);
+    setPassword("");
+    setCodigo("");
+    setPasoRegistro(null);
   }
 
   async function enviar(evento: FormEvent) {
@@ -185,25 +434,50 @@ function Login({
         { method: "POST", body: JSON.stringify(cuerpo) },
       );
       setCuentaNombre(r.cuenta.nombre);
-      const acc = await pedir<{ accesos: Array<{ empresa: Empresa; rol: string; servicio: string }> }>(
-        limpio,
-        r.token,
-        "/api/v1/cuenta/accesos",
-      );
+      const acc = await pedir<{ accesos: AccesoEmpresa[] }>(limpio, r.token, "/api/v1/cuenta/accesos");
       if (!acc.accesos.length) {
         setError(
           "Tu cuenta base existe, pero este servicio todavía no tiene una empresa con la operación activa. Soporte técnico debe instalar el servicio (rol Dev), registrar tu empresa y subir tus datos fiscales.",
         );
         return;
       }
-      if (acc.accesos.length === 1) {
-        await canjear(limpio, r.token, acc.accesos[0].empresa.rfc);
+      if (recordar) {
+        const recData = await pedir<{
+          id: string;
+          token: string;
+          nombre_equipo: string;
+          servicio: string;
+          expira_en: string;
+          cuenta: { nombre: string; email: string };
+          tiene_pc: boolean;
+          tiene_movil: boolean;
+        }>(limpio, r.token, "/api/v1/cuenta/escritorio/recordar", {
+          method: "POST",
+          body: JSON.stringify({ nombre_equipo: nombreDeEsteEquipo(), plataforma: navigator.platform || null }),
+        });
+        const rec: Recordado = {
+          id: recData.id,
+          token: recData.token,
+          nombre_equipo: recData.nombre_equipo,
+          servicio: recData.servicio,
+          email: recData.cuenta.email,
+          nombre: recData.cuenta.nombre,
+          servidor: limpio,
+          expira_en: recData.expira_en,
+        };
+        setPasoRegistro({
+          recordado: rec,
+          limpio,
+          tokenBase: r.token,
+          accesos: acc.accesos,
+          tiene_pc: recData.tiene_pc,
+          tiene_movil: recData.tiene_movil,
+        });
+        setPassword("");
+        setCodigo("");
         return;
       }
-      setCuentaToken(r.token);
-      setAccesos(acc.accesos);
-      setPassword("");
-      setCodigo("");
+      await continuarConAccesos(limpio, r.token, r.cuenta.nombre, acc.accesos, null);
     } catch (e) {
       setError(mensajeDe(e));
     } finally {
@@ -216,7 +490,8 @@ function Login({
     setError("");
     setCargando(true);
     try {
-      await canjear(servidor.trim().replace(/\/+$/, ""), cuentaToken, rfc);
+      const limpio = (recordadoDestino?.servidor || servidor).trim().replace(/\/+$/, "");
+      await canjear(limpio, cuentaToken, rfc, recordadoDestino);
     } catch (e) {
       setError(mensajeDe(e));
     } finally {
@@ -224,17 +499,293 @@ function Login({
     }
   }
 
+  async function iniciarAccesoRecordado(metodo: "pc" | "movil") {
+    const rec = config.recordado;
+    if (!rec || !recEstado) return;
+    const base = (rec.servidor || config.servidor || SERVIDOR_INICIAL).trim().replace(/\/+$/, "");
+    setRecError("");
+    setRecEsperando(true);
+    try {
+      const sol = await pedir<SolicitudRecordado>(base, null, "/api/v1/cuenta/escritorio/recordar/acceso", {
+        method: "POST",
+        body: JSON.stringify({ token: rec.token, metodo, base_url: base }),
+      });
+      setRecSolicitud(sol);
+      if (metodo === "pc" && sol.url_pc) await abrirVentanaPasskey(sol.url_pc);
+    } catch (e) {
+      setRecEsperando(false);
+      setRecError(mensajeDe(e));
+    }
+  }
+
+  async function reintentarVentanaPc() {
+    const sol = recSolicitud;
+    if (!sol || !sol.url_pc) return;
+    setRecError("");
+    try {
+      await abrirVentanaPasskey(sol.url_pc);
+    } catch (e) {
+      setRecError(mensajeDe(e));
+    }
+  }
+
+  async function abrirPcEnNavegador() {
+    const sol = recSolicitud;
+    if (!sol || !sol.url_pc) return;
+    setRecError("");
+    try {
+      await abrirEnNavegador(sol.url_pc);
+    } catch (e) {
+      setRecError(mensajeDe(e));
+    }
+  }
+
+  function cancelarSolicitudRecordada() {
+    setRecSolicitud(null);
+    setRecEsperando(false);
+    setRecError("");
+  }
+
+  async function olvidarRecordado() {
+    setRecError("");
+    setRecSolicitud(null);
+    setRecEsperando(false);
+    await alOlvidarRecordado();
+  }
+
+  async function iniciarRegistroPasskey() {
+    const p = pasoRegistro;
+    if (!p) return;
+    if (p.codigo && p.url && p.esperando) {
+      try {
+        setPasoRegistro({ ...p, error: "" });
+        await abrirVentanaPasskey(p.url);
+      } catch (e) {
+        setPasoRegistro({ ...p, esperando: false, error: mensajeDe(e) });
+      }
+      return;
+    }
+    setPasoRegistro({ ...p, error: "", esperando: true });
+    try {
+      const r = await pedir<{ codigo: string; secreto: string; url_registro: string }>(
+        p.limpio,
+        p.tokenBase,
+        "/api/v1/cuenta/escritorio/recordar/registro",
+        { method: "POST", body: JSON.stringify({ recordado_id: p.recordado.id, base_url: p.limpio }) },
+      );
+      setPasoRegistro((prev) =>
+        prev
+          ? { ...prev, codigo: r.codigo, secreto: r.secreto, url: r.url_registro, esperando: true, error: "", passkeyLista: false }
+          : prev,
+      );
+      await abrirVentanaPasskey(r.url_registro);
+    } catch (e) {
+      setPasoRegistro((prev) => (prev ? { ...prev, esperando: false, error: mensajeDe(e) } : prev));
+    }
+  }
+
+  async function completarPaso(conservarRecordado: boolean) {
+    const p = pasoRegistro;
+    if (!p) return;
+    setCargando(true);
+    setError("");
+    try {
+      if (!conservarRecordado) {
+        try {
+          await pedir(p.limpio, null, "/api/v1/cuenta/escritorio/recordar/revocar", {
+            method: "POST",
+            body: JSON.stringify({ token: p.recordado.token }),
+          });
+        } catch {
+          /* si no se pudo revocar, la sesión recordada no se guarda igual */
+        }
+        setRecordar(false);
+      }
+      setPasoRegistro(null);
+      await continuarConAccesos(p.limpio, p.tokenBase, p.recordado.nombre, p.accesos, conservarRecordado ? p.recordado : null);
+    } catch (e) {
+      setError(mensajeDe(e));
+      setPasoRegistro(p);
+    } finally {
+      setCargando(false);
+    }
+  }
+
+  const marca = (
+    <div className="login-marca">
+      <div className="logo">{MARCA.iniciales}</div>
+      <div>
+        <h1>{MARCA.nombre}</h1>
+        <p>{MARCA.bajadaLogin}</p>
+      </div>
+    </div>
+  );
+
+  if (config.recordado && recEstado && accesos.length === 0) {
+    const qrSrc = recSolicitud?.qr_svg
+      ? "data:image/svg+xml;charset=utf-8," + encodeURIComponent(recSolicitud.qr_svg)
+      : "";
+    return (
+      <div className="login-fondo">
+        <div className="login-panel">
+          {marca}
+          <div className="formulario">
+            <div className="recordado-cabecera">
+              <div className="recordado-avatar" aria-hidden="true">{iniciales(recEstado.recordado.cuenta.nombre)}</div>
+              <div>
+                <strong>Hola, {recEstado.recordado.cuenta.nombre}</strong>
+                <small>{recEstado.recordado.cuenta.email}</small>
+                <small>Sesión recordada en {recEstado.recordado.nombre_equipo}</small>
+              </div>
+            </div>
+            <p className="login-registro-nota">
+              Esta sesión está recordada en este equipo. Para entrar solo pide tu passkey; no hace falta contraseña.
+            </p>
+            {recError && <div className="aviso aviso-error">{recError}</div>}
+            {recSolicitud ? (
+              <div className="recordado-solicitud">
+                {recSolicitud.metodo === "movil" ? (
+                  <>
+                    <div className="etiqueta-seccion">Pide la passkey a tu móvil de confianza</div>
+                    <img className="recordado-qr" alt="Código QR para aprobar el acceso desde el móvil de confianza" src={qrSrc} />
+                    <p className="login-registro-nota">
+                      Escanea el QR con tu teléfono de confianza o abre este enlace en él:
+                    </p>
+                    <code className="recordado-url">{recSolicitud.url_movil}</code>
+                    <p className="login-registro-nota">
+                      En el teléfono verás «Aprobar acceso en el escritorio»; confirma con tu biometría o passkey. El escritorio entra solo al aprobar.
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <div className="etiqueta-seccion">Passkey de esta PC</div>
+                    <p className="login-registro-nota">
+                      Se abrió una ventana para confirmar tu passkey en esta PC. Termina la confirmación ahí; el escritorio entra solo al aprobar.
+                    </p>
+                    {(recSolicitud.url_pc && (
+                      <div className="recordado-acciones">
+                        <button type="button" className="boton boton-primario boton-ancho" onClick={reintentarVentanaPc}>
+                          Volver a abrir la ventana
+                        </button>
+                        <button type="button" className="boton boton-borde boton-ancho" onClick={abrirPcEnNavegador}>
+                          Abrir en mi navegador
+                        </button>
+                      </div>
+                    ))}
+                  </>
+                )}
+                <button type="button" className="boton boton-borde boton-ancho" onClick={cancelarSolicitudRecordada}>
+                  Cancelar
+                </button>
+              </div>
+            ) : (
+              <>
+                {recEsperando && <p className="login-registro-nota">Preparando la solicitud de passkey…</p>}
+                {!recEstado.tiene_pc && (
+                  <p className="login-registro-nota">
+                    No hay una passkey de esta PC registrada en tu cuenta. Puedes pedirla a tu móvil de confianza o usar contraseña para crear una.
+                  </p>
+                )}
+                {!recEstado.tiene_movil && (
+                  <p className="login-registro-nota">
+                    No tienes un móvil de confianza cubriendo este servicio. Puedes usar la passkey de esta PC o entrar con contraseña.
+                  </p>
+                )}
+                <div className="recordado-acciones">
+                  <button
+                    type="button"
+                    className="boton boton-primario boton-ancho"
+                    disabled={!recEstado.tiene_pc || recEsperando || cargando}
+                    onClick={() => iniciarAccesoRecordado("pc")}
+                  >
+                    Entrar con la passkey de esta PC
+                  </button>
+                  <button
+                    type="button"
+                    className="boton boton-petroleo boton-ancho"
+                    disabled={!recEstado.tiene_movil || recEsperando || cargando}
+                    onClick={() => iniciarAccesoRecordado("movil")}
+                  >
+                    Pedir passkey al móvil de confianza
+                  </button>
+                </div>
+              </>
+            )}
+            <button type="button" className="boton-enlace" onClick={olvidarRecordado} disabled={cargando}>
+              Usar contraseña en este equipo
+            </button>
+          </div>
+          <p className="nota-pie">{MARCA.pieLogin}</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (config.recordado && recCargando && !recEstado && accesos.length === 0) {
+    return (
+      <div className="login-fondo">
+        <div className="login-panel">
+          {marca}
+          <p className="login-registro-nota">Comprobando tu sesión recordada…</p>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="login-fondo">
       <div className="login-panel">
-        <div className="login-marca">
-          <div className="logo">{MARCA.iniciales}</div>
-          <div>
-            <h1>{MARCA.nombre}</h1>
-            <p>{MARCA.bajadaLogin}</p>
+        {marca}
+        {pasoRegistro ? (
+          <div className="formulario">
+            <div className="etiqueta-seccion">Sesión recordada</div>
+            <p className="login-registro-nota">
+              La próxima vez que abras el escritorio te pediremos solo una passkey, ya sea la de esta PC o la de tu móvil de confianza. Tu contraseña no se guarda.
+            </p>
+            {pasoRegistro.passkeyLista ? (
+              <div className="aviso aviso-info">Passkey de esta PC lista. Ya puedes entrar.</div>
+            ) : (
+              <>
+                <p className="login-registro-nota">
+                  {pasoRegistro.tiene_pc
+                    ? "Ya tienes una passkey de cuenta para esta PC; puedes usar esa o registrar una nueva para este equipo."
+                    : "Aún no tienes una passkey de esta PC registrada en tu cuenta."}{" "}
+                  {pasoRegistro.tiene_movil
+                    ? "También tienes un móvil de confianza para desbloquearla."
+                    : "Todavía no tienes un móvil de confianza vinculado a este servicio."}
+                </p>
+                {pasoRegistro.error && <div className="aviso aviso-error">{pasoRegistro.error}</div>}
+                <button
+                  type="button"
+                  className="boton boton-petroleo boton-ancho"
+                  disabled={pasoRegistro.esperando && !pasoRegistro.url}
+                  onClick={iniciarRegistroPasskey}
+                >
+                  {pasoRegistro.codigo && pasoRegistro.esperando
+                    ? "Volver a abrir la ventana de passkey"
+                    : "Crear passkey de esta PC"}
+                </button>
+                {pasoRegistro.esperando && (
+                  <p className="login-registro-nota">
+                    Termina la confirmación en la ventana de passkey. Si la cierras, puedes volver a abrirla o continuar y usar tu móvil de confianza.
+                  </p>
+                )}
+              </>
+            )}
+            {error && <div className="aviso aviso-error">{error}</div>}
+            <button
+              type="button"
+              className="boton boton-primario boton-ancho"
+              disabled={cargando}
+              onClick={() => completarPaso(true)}
+            >
+              {cargando ? "Entrando…" : pasoRegistro.passkeyLista ? "Entrar" : "Continuar"}
+            </button>
+            <button type="button" className="boton-enlace" onClick={() => completarPaso(false)} disabled={cargando}>
+              Entrar sin recordar la sesión
+            </button>
           </div>
-        </div>
-        {accesos.length > 0 ? (
+        ) : accesos.length > 0 ? (
           <div className="formulario">
             <div className="login-empresas">
               <div className="etiqueta-seccion">Elige la empresa · {cuentaNombre || email}</div>
@@ -266,6 +817,7 @@ function Login({
               onClick={() => {
                 setAccesos([]);
                 setCuentaToken(null);
+                setRecordadoDestino(null);
                 setError("");
               }}
             >
@@ -306,6 +858,17 @@ function Login({
                 maxLength={6}
               />
             </label>
+            <label className="login-recordar">
+              <input
+                type="checkbox"
+                checked={recordar}
+                onChange={(e) => setRecordar(e.target.checked)}
+              />
+              <span>
+                <strong>Recordar sesión en este equipo</strong>
+                <small>La próxima vez entrarás solo con passkey, de esta PC o de tu móvil de confianza. No se guardan datos de acceso.</small>
+              </span>
+            </label>
             <p className="login-registro-nota">
               Entras con tu cuenta base: sin RFC ni datos de empresa. Si tu cuenta tiene MFA activo, escribe el código de 6 dígitos de tu app autenticadora. Si aún no tienes una empresa activa en este servicio, Soporte técnico termina la configuración.
             </p>
@@ -336,6 +899,7 @@ function Login({
     </div>
   );
 }
+
 
 function DetalleDrawer({
   servidor,
@@ -501,7 +1065,7 @@ function DetalleDrawer({
 }
 
 export default function App() {
-  const [config, setConfig] = useState<Config>({ servidor: SERVIDOR_INICIAL, conexiones: [], token: null });
+  const [config, setConfig] = useState<Config>({ servidor: SERVIDOR_INICIAL, conexiones: [], token: null, recordado: null });
   const [listo, setListo] = useState(false);
   const [sesion, setSesion] = useState<{ token: string; usuario: Usuario; empresa: Empresa } | null>(null);
   const [vista, setVista] = useState<Vista>(VISTA_INICIAL);
@@ -550,6 +1114,12 @@ export default function App() {
       const cargada = await leerConfig();
       if (!activo) return;
       setConfig(cargada);
+      if (cargada.recordado) {
+        // La sesión recordada siempre se desbloquea con passkey; nunca se
+        // reanuda sola con un token guardado.
+        if (activo) setListo(true);
+        return;
+      }
       const token = cargada.token;
       if (token) {
         try {
@@ -568,7 +1138,12 @@ export default function App() {
     };
   }, []);
 
-  async function entrar(servidor: string, s: { token: string; usuario: Usuario; empresa: Empresa }, email: string) {
+  async function entrar(
+    servidor: string,
+    s: { token: string; usuario: Usuario; empresa: Empresa },
+    email: string,
+    opciones: { recordado: Recordado | null },
+  ) {
     const limpio = servidor.replace(/\/+$/, "");
     const conexion = {
       servidor: limpio,
@@ -578,13 +1153,30 @@ export default function App() {
       nombre_empresa: s.empresa.nombre,
     };
     const conexiones = [conexion, ...config.conexiones.filter((c) => !(c.servidor === limpio && c.empresa === conexion.empresa && c.email === conexion.email && c.alias === conexion.alias))].slice(0, 8);
-    const nueva: Config = { ...config, servidor: limpio, conexiones, token: s.token };
+    const nueva: Config = { ...config, servidor: limpio, conexiones, token: null, recordado: opciones.recordado };
     setConfig(nueva);
     await guardarConfig(nueva);
     setSesion({ token: s.token, usuario: s.usuario, empresa: s.empresa });
     setVista(VISTA_INICIAL);
     setDetalle(null);
     setAviso("");
+  }
+
+  async function olvidarRecordado() {
+    const rec = config.recordado;
+    if (rec) {
+      try {
+        await pedir(rec.servidor || config.servidor, null, "/api/v1/cuenta/escritorio/recordar/revocar", {
+          method: "POST",
+          body: JSON.stringify({ token: rec.token }),
+        });
+      } catch {
+        /* si el servidor no responde, se borra igual del equipo */
+      }
+    }
+    const nueva: Config = { ...config, token: null, recordado: null };
+    setConfig(nueva);
+    await guardarConfig(nueva);
   }
 
   async function salir() {
@@ -595,7 +1187,17 @@ export default function App() {
         /* la sesión local se limpia igual */
       }
     }
-    const nueva: Config = { ...config, token: null };
+    if (config.recordado) {
+      try {
+        await pedir(config.recordado.servidor || config.servidor, null, "/api/v1/cuenta/escritorio/recordar/revocar", {
+          method: "POST",
+          body: JSON.stringify({ token: config.recordado.token }),
+        });
+      } catch {
+        /* la sesión recordada local se limpia igual */
+      }
+    }
+    const nueva: Config = { ...config, token: null, recordado: null };
     setConfig(nueva);
     await guardarConfig(nueva);
     setSesion(null);
@@ -708,7 +1310,7 @@ export default function App() {
   }
 
   if (!sesion) {
-    return <Login config={config} alEntrar={entrar} />;
+    return <Login config={config} alEntrar={entrar} alOlvidarRecordado={olvidarRecordado} />;
   }
 
   const puedeEditar = sesion.usuario.rol === "administrador" || sesion.usuario.rol === "fiscalista";

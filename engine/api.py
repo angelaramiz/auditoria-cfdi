@@ -69,7 +69,7 @@ from servicio import (
 )
 
 DSN_POR_OMISION = "postgresql://auditoria:auditoria@127.0.0.1:5433/auditoria"
-VERSION = "0.21.0"
+VERSION = "0.22.0"
 
 
 def _max_intentos() -> int:
@@ -1175,3 +1175,5 @@ if (_WEB / "aprobaciones").is_dir():
     aplicacion.mount(
         "/aprobaciones", _StaticFiles(directory=str(_WEB / "aprobaciones"), html=True), name="aprobaciones"
     )
+if (_WEB / "recordar").is_dir():
+    aplicacion.mount("/recordar", _StaticFiles(directory=str(_WEB / "recordar"), html=True), name="recordar")

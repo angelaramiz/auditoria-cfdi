@@ -132,6 +132,34 @@ class AccesoEntrada(BaseModel):
     empresa: str = Field(min_length=12, max_length=13, description="RFC de la empresa")
 
 
+class RecordadoEntrada(BaseModel):
+    nombre_equipo: str = Field(default="Este equipo", max_length=120)
+    plataforma: str | None = Field(default=None, max_length=120)
+
+
+class TokenRecordadoEntrada(BaseModel):
+    token: str = Field(min_length=1, max_length=256)
+
+
+class RecordadoAccesoEntrada(BaseModel):
+    token: str = Field(min_length=1, max_length=256)
+    metodo: str = Field(min_length=2, max_length=10)
+    base_url: str | None = Field(default=None, max_length=500)
+
+
+class RecordadoRegistroEntrada(BaseModel):
+    recordado_id: str = Field(min_length=1, max_length=64)
+    base_url: str | None = Field(default=None, max_length=500)
+
+
+class SolicitudResultadoEntrada(BaseModel):
+    secreto: str = Field(min_length=1, max_length=256)
+
+
+class SolicitudPasskeyEntrada(BaseModel):
+    credential: dict[str, Any]
+
+
 def _bearer(authorization: str | None) -> str:
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(status_code=401, detail="Sesión de cuenta requerida.")
@@ -482,5 +510,87 @@ def crear_router() -> APIRouter:
             "empresa": {"id": str(empresa["id"]), "nombre": empresa["nombre"], "rfc": empresa["rfc"]},
             "servicio": srv,
         }
+
+    # --- sesiones recordadas del escritorio (solo passkey) -------------------
+    @router.post("/escritorio/recordar", status_code=201)
+    def crear_sesion_recordada(entrada: RecordadoEntrada, sesion: dict = Depends(sesion_cuenta)) -> dict:
+        try:
+            with identidad.conexion() as con:
+                return identidad.crear_recordado(
+                    con, str(sesion["id"]), nombre_equipo=entrada.nombre_equipo,
+                    plataforma=entrada.plataforma, servicio=servicio(),
+                )
+        except identidad.ErrorIdentidad as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+
+    @router.post("/escritorio/recordar/estado")
+    def estado_sesion_recordada(entrada: TokenRecordadoEntrada) -> dict:
+        try:
+            with identidad.conexion() as con:
+                return identidad.estado_recordado(con, entrada.token, servicio())
+        except identidad.ErrorIdentidad as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+
+    @router.post("/escritorio/recordar/revocar")
+    def revocar_sesion_recordada(entrada: TokenRecordadoEntrada) -> dict:
+        try:
+            with identidad.conexion() as con:
+                return identidad.revocar_recordado(con, entrada.token, servicio())
+        except identidad.ErrorIdentidad as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+
+    @router.post("/escritorio/recordar/acceso", status_code=201)
+    def iniciar_acceso_recordado(entrada: RecordadoAccesoEntrada) -> dict:
+        try:
+            with identidad.conexion() as con:
+                return identidad.crear_solicitud_recordado(
+                    con, entrada.token, entrada.metodo, servicio(), base_url=entrada.base_url
+                )
+        except identidad.ErrorIdentidad as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+
+    @router.post("/escritorio/recordar/registro", status_code=201)
+    def iniciar_registro_passkey_equipo(entrada: RecordadoRegistroEntrada, sesion: dict = Depends(sesion_cuenta)) -> dict:
+        try:
+            with identidad.conexion() as con:
+                return identidad.crear_ticket_registro(
+                    con, str(sesion["id"]), entrada.recordado_id, servicio(), base_url=entrada.base_url
+                )
+        except identidad.ErrorIdentidad as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+
+    @router.get("/escritorio/solicitudes/{codigo}")
+    def info_solicitud_acceso_escritorio(codigo: str) -> dict:
+        try:
+            with identidad.conexion() as con:
+                return identidad.info_solicitud_escritorio(con, codigo, servicio())
+        except identidad.ErrorIdentidad as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+
+    @router.post("/escritorio/solicitudes/{codigo}/passkey/desafio")
+    def desafio_solicitud_acceso_escritorio(codigo: str) -> dict:
+        try:
+            with identidad.conexion() as con:
+                return identidad.desafio_solicitud_escritorio(con, codigo, servicio())
+        except identidad.ErrorIdentidad as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+
+    @router.post("/escritorio/solicitudes/{codigo}/passkey")
+    def confirmar_solicitud_acceso_escritorio(codigo: str, entrada: SolicitudPasskeyEntrada) -> dict:
+        try:
+            with identidad.conexion() as con:
+                return identidad.confirmar_solicitud_escritorio(con, codigo, servicio(), entrada.credential)
+        except identidad.ErrorIdentidad as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+        except psycopg.errors.UniqueViolation as error:
+            raise HTTPException(status_code=409, detail="Esta passkey ya está registrada.") from error
+
+    @router.post("/escritorio/solicitudes/{codigo}/resultado")
+    def resultado_solicitud_acceso_escritorio(codigo: str, entrada: SolicitudResultadoEntrada) -> dict:
+        try:
+            with identidad.conexion() as con:
+                return identidad.resultado_solicitud_escritorio(con, codigo, entrada.secreto, servicio())
+        except identidad.ErrorIdentidad as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
 
     return router
