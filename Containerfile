@@ -22,6 +22,10 @@ RUN pip install --no-cache-dir -r /app/requirements.txt
 COPY engine/ /app/engine/
 COPY db/ /app/db/
 
+# Los XSD oficiales del SAT no viven en el repositorio: se descargan y verifican
+# por su SHA-256 durante la construcción, para que la imagen los lleve dentro.
+RUN python /app/engine/esquemas.py
+
 # Usuario sin privilegios; el volumen de archivos debe ser escribible por él.
 RUN groupadd --system app \
  && useradd --system --gid app --no-create-home --shell /usr/sbin/nologin app \
