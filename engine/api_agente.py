@@ -25,6 +25,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field
 
+import identidad
 import verdad
 import webauthn as W
 from seguridad import (
@@ -32,6 +33,7 @@ from seguridad import (
     huella_token,
     nuevo_desafio_webauthn,
 )
+from servicio import servicio_actual
 
 VIGENCIA_SOLICITUD_AGENTE = 30 * 60
 
@@ -523,6 +525,15 @@ def crear_router_agente(conexion, bitacora, sesion_actual, verificar_totp_usuari
                 raise HTTPException(status_code=409, detail=f"La solicitud está en estado '{a['estado']}'.")
             if a["expira_en"] <= _ahora_utc():
                 raise HTTPException(status_code=400, detail="La solicitud expiró.")
+            if sesion.get("cuenta_id"):
+                try:
+                    with identidad.conexion() as icon:
+                        datos = identidad.crear_desafio_aprobacion(
+                            icon, str(sesion["cuenta_id"]), servicio_actual(), str(solicitud_id)
+                        )
+                except identidad.ErrorIdentidad as error:
+                    raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+                return {"desafio": datos["desafio"], "publicKey": datos["publicKey"]}
             passkeys = con.execute(
                 "SELECT credential_id FROM passkeys WHERE usuario_id = %s", (sesion["usuario_id"],)
             ).fetchall()
@@ -576,6 +587,15 @@ def crear_router_agente(conexion, bitacora, sesion_actual, verificar_totp_usuari
         return {"ok": True, "estado": "aprobada", "metodo": metodo}
 
     def _verificar_stepup_solicitud(con, sesion: dict, entrada: StepUpEntrada, solicitud_id: str) -> str:
+        if entrada.passkey is not None and sesion.get("cuenta_id"):
+            try:
+                with identidad.conexion() as icon:
+                    identidad.verificar_passkey_aprobacion(
+                        icon, str(sesion["cuenta_id"]), servicio_actual(), solicitud_id, entrada.passkey
+                    )
+            except identidad.ErrorIdentidad as error:
+                raise HTTPException(status_code=400, detail=error.mensaje) from error
+            return "passkey"
         if entrada.passkey is not None:
             passkey = entrada.passkey
             credencial_id = passkey.get("id") or passkey.get("rawId")

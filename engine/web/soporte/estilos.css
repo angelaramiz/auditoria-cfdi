@@ -203,3 +203,46 @@ tr:last-child td { border-bottom: none; }
   .barra { padding: 10px 14px; }
   .barra-derecha .tecnico { display: none; }
 }
+
+/* --- Alta guiada (cuenta → acceso → servicio → empresa → operación) ------- */
+.pasos-lista { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.pasos-lista li { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border: 1px solid var(--borde); border-radius: 10px; background: #fff; font-size: 13.5px; }
+.pasos-lista .num, .paso-btn .num {
+  flex: none; width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center;
+  background: var(--champagne); color: var(--ciruela-oscuro); font-weight: 700; font-size: 12px;
+}
+.progreso { display: flex; flex-wrap: wrap; gap: 6px; border-bottom: 1px solid var(--borde); margin: 14px 0 16px; padding-bottom: 12px; }
+.paso-btn {
+  display: inline-flex; align-items: center; gap: 7px; padding: 7px 11px; border-radius: 10px;
+  border: 1px solid var(--borde); background: #fff; cursor: pointer; font-weight: 600; color: var(--texto-suave); font-size: 13px;
+}
+.paso-btn:hover { border-color: #b9a98e; color: var(--ciruela); }
+.paso-btn.activo { border-color: var(--ciruela); background: #f7eff6; color: var(--ciruela-oscuro); box-shadow: inset 0 -2px 0 var(--ciruela); }
+.paso-btn.hecho .num { background: #dcefe6; color: var(--ok); }
+.rejilla-servicios { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+.servicio-card { border: 1px solid var(--borde); border-radius: 12px; padding: 14px; background: #fff; }
+.servicio-card.instalado { border-color: #a9c9c4; background: #f7fcfb; }
+.servicio-card-top { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; margin-bottom: 6px; }
+.servicio-card-top h3 { margin: 0; }
+.checklist { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.check-item { display: flex; gap: 10px; align-items: center; padding: 10px 12px; border: 1px solid var(--borde); border-radius: 10px; background: #fff; }
+.check-item.ok { border-color: #bfe0d0; background: #f4fbf7; }
+.check-item strong { display: block; font-size: 13.5px; }
+.check-item small { color: var(--texto-suave); font-size: 12.5px; }
+.check-item > div { flex: 1; }
+.check-ico { flex: none; width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center; font-weight: 800; }
+.check-ico.ok { background: #dcefe6; color: var(--ok); }
+.check-ico.no { background: #f6ecd6; color: var(--alerta); }
+.seguridad-fila { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; padding: 10px 0; border-bottom: 1px solid #efe7da; }
+.seguridad-fila:last-child { border-bottom: none; }
+.seguridad-fila strong { display: block; font-size: 14px; }
+.seguridad-fila small { color: var(--texto-suave); font-size: 12.5px; }
+.etiqueta-ok { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600; background: #e3f0ef; color: var(--petroleo); }
+.etiqueta-espera { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600; background: #fdf6e8; color: var(--alerta); }
+.mfa-caja { border: 1px dashed #9fb9b4; background: #eef7f5; border-radius: 10px; padding: 12px 13px; margin: 8px 0 12px; display: grid; gap: 8px; }
+.mfa-caja .secreto { font-family: "Cascadia Code", Consolas, monospace; background: #fff; border: 1px solid #bcd3cf; border-radius: 8px; padding: 8px 10px; word-break: break-all; display: block; }
+.form-linea { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.form-linea input { flex: 1 1 220px; padding: 9px 11px; border: 1px solid var(--borde); border-radius: 9px; background: #fff; }
+.enlace-caja { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
+.enlace-caja code { flex: 1 1 280px; background: #fff; border: 1px solid #bcd3cf; border-radius: 8px; padding: 8px 10px; word-break: break-all; display: block; font-size: 12px; }
+.biometria-nota { color: var(--texto-suave); font-size: 12.5px; margin: 8px 0 0; }

@@ -130,15 +130,15 @@ function Login({
   alEntrar,
 }: {
   config: Config;
-  alEntrar: (servidor: string, empresa: string, email: string, password: string) => Promise<void>;
+  alEntrar: (servidor: string, sesion: { token: string; usuario: Usuario; empresa: Empresa }, email: string) => Promise<void>;
 }) {
-  const hayConexiones = config.conexiones.length > 0;
-  const [modoRegistro, setModoRegistro] = useState(!hayConexiones);
-  const [indiceSeleccionado, setIndiceSeleccionado] = useState(0);
   const [servidor, setServidor] = useState(config.servidor || SERVIDOR_INICIAL);
-  const [empresa, setEmpresa] = useState(config.conexiones[0]?.empresa || "");
   const [email, setEmail] = useState(config.conexiones[0]?.email || "");
   const [password, setPassword] = useState("");
+  const [codigo, setCodigo] = useState("");
+  const [accesos, setAccesos] = useState<Array<{ empresa: Empresa; rol: string; servicio: string }>>([]);
+  const [cuentaToken, setCuentaToken] = useState<string | null>(null);
+  const [cuentaNombre, setCuentaNombre] = useState("");
   const [error, setError] = useState("");
   const [cargando, setCargando] = useState(false);
 
@@ -146,28 +146,64 @@ function Login({
     setServidor(config.servidor || SERVIDOR_INICIAL);
   }, [config.servidor]);
 
-  function nombreConexion(c: Config["conexiones"][number]) {
-    return (c.nombre_empresa || c.alias || c.empresa).trim();
+  async function canjear(limpio: string, tokenCuenta: string, rfc: string) {
+    const s = await pedir<{ token: string; usuario: Usuario; empresa: Empresa }>(limpio, tokenCuenta, "/api/v1/cuenta/acceso", {
+      method: "POST",
+      body: JSON.stringify({ empresa: rfc }),
+    });
+    setPassword("");
+    setCodigo("");
+    setAccesos([]);
+    setCuentaToken(null);
+    await alEntrar(limpio, s, email.trim().toLowerCase());
   }
 
   async function enviar(evento: FormEvent) {
     evento.preventDefault();
     setError("");
-    if (!servidor.trim()) {
+    const limpio = servidor.trim().replace(/\/+$/, "");
+    if (!limpio) {
       setError("Falta la dirección del servidor. Revísala en Soporte técnico.");
       return;
     }
-    if (modoRegistro && (!empresa.trim() || !email.trim())) {
-      setError("Completa RFC de la empresa, correo y contraseña.");
+    if (!email.trim()) {
+      setError("Escribe el correo de tu cuenta base.");
       return;
     }
     if (!password) {
-      setError(modoRegistro ? "Completa RFC de la empresa, correo y contraseña." : "Escribe tu contraseña.");
+      setError("Escribe tu contraseña.");
       return;
     }
     setCargando(true);
     try {
-      await alEntrar(servidor.trim(), empresa.trim(), email.trim(), password);
+      const cuerpo: Record<string, string> = { email: email.trim().toLowerCase(), password };
+      if (codigo.trim()) cuerpo.codigo = codigo.trim();
+      const r = await pedir<{ token: string; cuenta: { nombre: string; email: string; mfa_activo: boolean } }>(
+        limpio,
+        null,
+        "/api/v1/cuenta/sesiones",
+        { method: "POST", body: JSON.stringify(cuerpo) },
+      );
+      setCuentaNombre(r.cuenta.nombre);
+      const acc = await pedir<{ accesos: Array<{ empresa: Empresa; rol: string; servicio: string }> }>(
+        limpio,
+        r.token,
+        "/api/v1/cuenta/accesos",
+      );
+      if (!acc.accesos.length) {
+        setError(
+          "Tu cuenta base existe, pero este servicio todavía no tiene una empresa con la operación activa. Soporte técnico debe instalar el servicio (rol Dev), registrar tu empresa y subir tus datos fiscales.",
+        );
+        return;
+      }
+      if (acc.accesos.length === 1) {
+        await canjear(limpio, r.token, acc.accesos[0].empresa.rfc);
+        return;
+      }
+      setCuentaToken(r.token);
+      setAccesos(acc.accesos);
+      setPassword("");
+      setCodigo("");
     } catch (e) {
       setError(mensajeDe(e));
     } finally {
@@ -175,36 +211,16 @@ function Login({
     }
   }
 
-  function usarConexion(indice: number) {
-    const c = config.conexiones[indice];
-    if (!c) return;
-    setIndiceSeleccionado(indice);
-    setServidor(c.servidor);
-    setEmpresa(c.empresa);
-    setEmail(c.email);
-    setPassword("");
+  async function elegirEmpresa(rfc: string) {
+    if (!cuentaToken) return;
     setError("");
-    setModoRegistro(false);
-  }
-
-  function registrarOtra() {
-    setModoRegistro(true);
-    setEmpresa("");
-    setEmail("");
-    setPassword("");
-    setError("");
-  }
-
-  function volverEmpresas() {
-    const c = config.conexiones[indiceSeleccionado] || config.conexiones[0];
-    setModoRegistro(false);
-    setPassword("");
-    setError("");
-    if (c) {
-      setIndiceSeleccionado(config.conexiones.indexOf(c));
-      setServidor(c.servidor);
-      setEmpresa(c.empresa);
-      setEmail(c.email);
+    setCargando(true);
+    try {
+      await canjear(servidor.trim().replace(/\/+$/, ""), cuentaToken, rfc);
+    } catch (e) {
+      setError(mensajeDe(e));
+    } finally {
+      setCargando(false);
     }
   }
 
@@ -218,90 +234,87 @@ function Login({
             <p>{MARCA.bajadaLogin}</p>
           </div>
         </div>
-        <form onSubmit={enviar} className="formulario">
-          {!modoRegistro && hayConexiones && (
+        {accesos.length > 0 ? (
+          <div className="formulario">
             <div className="login-empresas">
-              <div className="etiqueta-seccion">Elige tu empresa</div>
+              <div className="etiqueta-seccion">Elige la empresa · {cuentaNombre || email}</div>
               <div className="tarjetas-empresa">
-                {config.conexiones.map((c, i) => (
+                {accesos.map((a) => (
                   <button
-                    key={`${c.servidor}-${c.empresa}-${c.email}`}
+                    key={a.empresa.rfc}
                     type="button"
-                    className={`tarjeta-empresa ${i === indiceSeleccionado ? "seleccionada" : ""}`}
-                    onClick={() => usarConexion(i)}
-                    aria-pressed={i === indiceSeleccionado}
+                    className="tarjeta-empresa"
+                    onClick={() => elegirEmpresa(a.empresa.rfc)}
+                    disabled={cargando}
                   >
                     <span className="tarjeta-empresa-icono" aria-hidden="true">
-                      {nombreConexion(c).charAt(0).toUpperCase() || "E"}
+                      {a.empresa.nombre.charAt(0).toUpperCase() || "E"}
                     </span>
                     <span className="tarjeta-empresa-texto">
-                      <strong>{nombreConexion(c)}</strong>
-                      <small>RFC {c.empresa}</small>
-                      <small>{c.email}</small>
+                      <strong>{a.empresa.nombre}</strong>
+                      <small>RFC {a.empresa.rfc}</small>
+                      <small>Tu rol: {a.rol}</small>
                     </span>
-                    {i === indiceSeleccionado && <span className="tarjeta-empresa-marca" aria-hidden="true">✓</span>}
                   </button>
                 ))}
               </div>
             </div>
-          )}
-          {(modoRegistro || !hayConexiones) && (
-            <>
-              <div className="fila-dos">
-                <label>
-                  RFC de la empresa
-                  <input
-                    value={empresa}
-                    onChange={(e) => setEmpresa(e.target.value.toUpperCase())}
-                    placeholder="GHA180912Q34"
-                    maxLength={13}
-                    autoComplete="organization"
-                  />
-                </label>
-                <label>
-                  Correo
-                  <input
-                    type="email"
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    placeholder="ana@empresa.mx"
-                    autoComplete="username"
-                  />
-                </label>
-              </div>
-              {hayConexiones && (
-                <p className="login-registro-nota">
-                  El RFC y el correo solo se piden una vez por empresa; después entras desde su tarjeta.
-                </p>
-              )}
-            </>
-          )}
-          <label>
-            Contraseña
-            <input
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="Tu contraseña"
-              autoComplete="current-password"
-            />
-          </label>
-          {error && <div className="aviso aviso-error">{error}</div>}
-          <button className="boton boton-primario boton-ancho" type="submit" disabled={cargando}>
-            {cargando ? "Entrando…" : "Entrar"}
-          </button>
-          {hayConexiones && (
-            modoRegistro ? (
-              <button type="button" className="boton-enlace" onClick={volverEmpresas}>
-                Volver a mis empresas
-              </button>
-            ) : (
-              <button type="button" className="boton-enlace" onClick={registrarOtra}>
-                Agregar otra empresa
-              </button>
-            )
-          )}
-        </form>
+            {error && <div className="aviso aviso-error">{error}</div>}
+            <button
+              type="button"
+              className="boton-enlace"
+              onClick={() => {
+                setAccesos([]);
+                setCuentaToken(null);
+                setError("");
+              }}
+            >
+              Volver al inicio de sesión
+            </button>
+          </div>
+        ) : (
+          <form onSubmit={enviar} className="formulario">
+            <label>
+              Correo de tu cuenta base
+              <input
+                type="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="ana@empresa.mx"
+                autoComplete="username"
+                spellCheck={false}
+              />
+            </label>
+            <label>
+              Contraseña
+              <input
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="Tu contraseña"
+                autoComplete="current-password"
+              />
+            </label>
+            <label>
+              Código MFA (si tu cuenta lo pide)
+              <input
+                value={codigo}
+                onChange={(e) => setCodigo(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                placeholder="123456"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                maxLength={6}
+              />
+            </label>
+            <p className="login-registro-nota">
+              Entras con tu cuenta base: sin RFC ni datos de empresa. Si tu cuenta tiene MFA activo, escribe el código de 6 dígitos de tu app autenticadora. Si aún no tienes una empresa activa en este servicio, Soporte técnico termina la configuración.
+            </p>
+            {error && <div className="aviso aviso-error">{error}</div>}
+            <button className="boton boton-primario boton-ancho" type="submit" disabled={cargando}>
+              {cargando ? "Entrando…" : "Entrar"}
+            </button>
+          </form>
+        )}
         <details className="soporte-tecnico">
           <summary>Soporte técnico</summary>
           <label>
@@ -555,16 +568,12 @@ export default function App() {
     };
   }, []);
 
-  async function entrar(servidor: string, empresa: string, email: string, password: string) {
+  async function entrar(servidor: string, s: { token: string; usuario: Usuario; empresa: Empresa }, email: string) {
     const limpio = servidor.replace(/\/+$/, "");
-    const s = await pedir<{ token: string; usuario: Usuario; empresa: Empresa }>(limpio, null, "/api/v1/sesiones", {
-      method: "POST",
-      body: JSON.stringify({ empresa, email, password }),
-    });
     const conexion = {
       servidor: limpio,
       empresa: s.empresa.rfc,
-      email: s.usuario.email,
+      email,
       alias: s.empresa.nombre,
       nombre_empresa: s.empresa.nombre,
     };

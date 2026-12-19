@@ -1,85 +1,216 @@
-# Soporte técnico, CLI de agentes y PWA de aprobaciones
+# Identidad base, Soporte técnico, CLI de agentes y PWA de aprobaciones
 
-Tres piezas que se apoyan en la identidad que ya existía (usuarios, MFA TOTP,
-passkeys WebAuthn y autorizaciones con segundo aprobador). La misma API y la
-misma imagen sirven a Auditoría y a Contabilidad; cada servicio tiene su propia
-base, sus técnicos, sus empresas y sus claves de agente.
+El alta quedó ordenada como debe ser: **primero la persona, luego su teléfono
+de confianza, después el servicio (rol Dev), después la empresa y sus datos
+fiscales, y al final se activa la operación.** La cuenta base no tiene RFC ni
+datos de empresa y es compartida por Auditoría CFDI y Contabilidad CFDI.
 
 ```text
- Técnico de soporte            Usuario final                     Responsable humano (móvil)
- ──────────────────            ─────────────                     ──────────────────────────
- /soporte/  ──► empresa        Escritorio / API                  PWA /aprobaciones/
-                usuarios      solo inicia sesión                passkey (biometría) o TOTP
-                e.firma       (lo que el técnico dejó)                 ▲
-                clave ag_...                                         │ aprueba / rechaza
-                     │                                               │
-                     ▼                                               │
-              CLI del agente ──► lee facturas/verdad ──► pide acción ─┘──► ejecuta (un solo uso)
+  /cuenta/  (cuenta base, sin empresa)          /soporte/  (equipo técnico)
+  ────────────────────────────────────          ──────────────────────────────
+   registro: nombre, correo, contraseña          1. Cuenta base (sin empresa)
+   MFA TOTP + passkeys                            2. Autenticación y teléfono
+   vincular teléfono ──► /aprobaciones/              de confianza (enlaces)
+     ?vincular=<código>  (un enlace por          3. Servicios: solo rol Dev
+     servicio; registra passkey del móvil)          instala Auditoría/Contabilidad
+                                                  4. Empresa (RFC) + membresía
+                                                     + e.firma en la bóveda
+                                                  5. Checklist completo →
+                                                     activar operación
+        │                                               │
+        ▼                                               ▼
+  Escritorio / PWA: login con correo, contraseña y segundo factor
+  → /api/v1/cuenta/accesos → elige empresa → /api/v1/cuenta/acceso
+  → sesión de empresa (los endpoints y RLS existentes no cambian)
 ```
 
-## 1. Cuenta de técnico de soporte
+## 1. Identidad base compartida (`identidad.py` + `/api/v1/cuenta/*`)
 
-Los técnicos viven en `tecnicos_soporte` (ámbito proveedor, sin empresa) y se
-crean desde la consola del servidor; no hay autorregistro en el panel.
+Vive en su propia base PostgreSQL, por omisión `identidad` en la misma
+instancia que los servicios. Se configura con `AUDITORIA_IDENTIDAD_URL`; si no
+se define, se deriva de `DATABASE_URL` cambiando el nombre de la base por
+`identidad` y se crea sola si el usuario tiene permiso (`CREATEDB`). En
+`compose.yaml` ambos servicios apuntan a la misma `identidad`; en Render ambos
+comparten la instancia `auditoria-db`, así que la derivación también coincide.
+
+| Tabla | Para qué |
+|---|---|
+| `cuentas` | Personas: correo, nombre, hash de contraseña, MFA TOTP, bloqueo por intentos |
+| `cuentas_sesiones` | Sesiones opacas de la cuenta base (solo hash SHA-256) |
+| `cuentas_desafios` | Desafíos WebAuthn de un solo uso (registro, acceso, vinculación, aprobación) |
+| `cuentas_dispositivos` | Teléfonos/dispositivos de confianza y si cubren los servicios habilitados |
+| `cuentas_credenciales` | Passkeys de la cuenta (una por dominio/servicio; también del navegador) |
+| `cuentas_vinculaciones` | Códigos de un solo uso para vincular el teléfono (vencen en 15 minutos) |
+| `cuentas_servicios` | Servicios instalados por un Dev: `instalado` u `operativo` |
+| `cuentas_membresias` | Cuenta ↔ empresa (tenant) de un servicio, con rol |
+| `tecnicos`, `tecnicos_sesiones` | Técnicos globales con rol `soporte`, `dev` o `admin` |
+| `identidad_eventos` | Bitácora global de identidad (altas, accesos, vínculos, servicios) |
+
+Rutas principales de `/api/v1/cuenta` (las sirve cualquiera de los dos
+servicios; la sesión base se manda como `Authorization: Bearer <token>`):
+
+- **Registro y acceso:** `POST /registro` (correo, nombre, contraseña; sin
+  empresa), `POST /sesiones` (correo, contraseña y `codigo` TOTP o `passkey`),
+  `POST /sesiones/passkey/desafio`, `POST /sesiones/passkey`,
+  `DELETE /sesiones/actual`, `GET/PATCH /yo`, `POST /yo/password`.
+- **Autenticación:** `POST /mfa/iniciar`, `/mfa/activar`, `/mfa/desactivar`;
+  `GET /yo/passkeys`, `POST /yo/passkeys/registro` y `/registro/confirmar`,
+  `DELETE /yo/passkeys/{id}`.
+- **Dispositivo de confianza:** `POST /dispositivos` (crea el dispositivo y un
+  enlace por servicio habilitado; si aún no hay servicios, uno para el servicio
+  actual), `POST /dispositivos/{id}/vinculaciones` (completa el enlace de otro
+  servicio para el mismo teléfono), `DELETE /dispositivos/{id}`.
+  Públicas con el código: `GET /vinculaciones/{codigo}`,
+  `POST /vinculaciones/{codigo}/passkey/desafio`, `POST /vinculaciones/{codigo}/confirmar`.
+- **Operación:** `GET /accesos` (empresas con servicio `operativo` y usuario
+  local activo) y `POST /acceso` `{empresa: RFC}` que canjea la sesión base por
+  una sesión de empresa normal (tabla `sesiones`). El escritorio, la PWA y todos
+  los endpoints existentes siguen usando esa sesión de empresa.
+
+Una passkey pertenece a su dominio (WebAuthn), por eso el mismo teléfono se
+vincula una vez por cada servicio que use: el dispositivo queda `confiable`
+cuando tiene credencial activa para todos los servicios habilitados de la
+cuenta. El código de vinculación es de un solo uso, vence en 15 minutos y el
+servicio que lo abre debe coincidir con el del enlace.
+
+## 2. Cuenta base en la web: `/cuenta/`
+
+Página pública servida por ambos servicios:
+
+- **Crear cuenta base** (nombre, correo, contraseña) o entrar con correo,
+  contraseña y, si está activo, código TOTP; también botón **Entrar con
+  biometría o passkey** si el navegador lo permite.
+- **Seguridad:** activar MFA TOTP (secreto y enlace `otpauth://` una sola vez),
+  registrar o borrar passkeys, cambiar contraseña.
+- **Dispositivo de confianza:** generar los enlaces de vinculación para el
+  teléfono, ver los dispositivos con el estado por servicio, generar el enlace
+  faltante del otro servicio y revocar dispositivos.
+- **Servicios y empresas:** estado de cada servicio y empresa vinculada; si aún
+  no hay servicios explica los cinco pasos del alta.
+
+## 3. Técnicos de soporte y roles
+
+Los técnicos viven en la identidad base (sirven para los dos servicios) y se
+crean desde la consola del servidor; no hay autorregistro:
 
 ```powershell
-$env:DATABASE_URL = "postgresql://auditoria:<clave>@127.0.0.1:5433/auditoria"
 .venv\Scripts\python.exe engine\api_cli.py tecnico --email soporte@tuempresa.mx --nombre "Ana Soporte" --mfa
+.venv\Scripts\python.exe engine\api_cli.py tecnico --email dev@tuempresa.mx --nombre "Dev Uno" --mfa --rol dev
 ```
 
-- `--mfa` activa TOTP de una vez y muestra el secreto y el enlace `otpauth://`
-  una sola vez. Sin `--mfa`, el técnico entra solo con contraseña (útil en
-  desarrollo; en producción usa `--mfa`).
-- Volver a ejecutar el comando con el mismo correo actualiza nombre, contraseña
-  y (si se pasa `--mfa`) reinicia el TOTP.
-- En Render, cada servicio tiene su propia base: crea el técnico en la consola
-  Shell de `auditoria-cfdi` y, si vendes Contabilidad aparte, otro en la de
-  `contabilidad-cfdi`.
-- Tras 5 intentos fallidos la cuenta se bloquea 15 minutos (configurable con
-  `AUDITORIA_MAX_INTENTOS` y `AUDITORIA_BLOQUEO_MIN`, igual que los usuarios).
+- `--rol soporte` (por omisión): altas de cuentas, empresas, usuarios, e.firma,
+  agentes y activación de la operación. **No** puede instalar ni quitar
+  servicios.
+- `--rol dev`: además instala o quita servicios para una cuenta y entrega el
+  instalador del escritorio. Es el rol que exige el paso 3.
+- `--rol admin`: ambos permisos.
 
-## 2. Panel de Soporte técnico: `/soporte/`
+Los técnicos entran en `/soporte/` con correo, contraseña y TOTP (si está
+activo). En Render hay que crear al menos un técnico en la consola Shell de
+cualquiera de los dos servicios: la identidad es compartida y el mismo técnico
+entra a los dos paneles.
 
-Se abre en el navegador del mismo dominio del servicio:
+## 4. Panel de Soporte técnico: `/soporte/` (alta guiada)
 
-- Local: `http://localhost:8080/soporte/` (Auditoría) y `http://localhost:8081/soporte/` (Contabilidad).
-- En línea: `https://auditoria-cfdi.onrender.com/soporte/` y `https://contabilidad-cfdi.onrender.com/soporte/`.
+- **Local:** `http://localhost:8080/soporte/` y `http://localhost:8081/soporte/`.
+- **En línea:** `https://auditoria-cfdi.onrender.com/soporte/` y `https://contabilidad-cfdi.onrender.com/soporte/`.
 
-El técnico inicia sesión con su correo, contraseña y código TOTP (si lo tiene
-activo). Desde el panel puede:
+La columna izquierda lista las **cuentas base** (no las empresas) y permite
+crear una cuenta nueva sin datos de empresa. Al elegir una cuenta se abre el
+asistente de cinco pasos:
 
-- **Empresas:** listar y crear una empresa con su nombre y RFC.
-- **Usuarios:** crear usuarios con correo, nombre, rol (`administrador`,
-  `fiscalista`, `auditor`, `capturista`) y contraseña inicial; restablecer la
-  contraseña (revoca sus sesiones abiertas); activar o desactivar (desactivar
-  revoca sus sesiones). El botón «Generar» propone una contraseña aleatoria.
-- **e.firma y bóveda:** subir el `.cer`, el `.key` y la contraseña de la
-  e.firma. El servidor los valida contra el RFC de la empresa con el mismo
-  módulo que usa el SAT directo, arma el paquete y lo guarda cifrado en
-  `secretos_boveda` (la contraseña de la llave no aparece en la bitácora ni en
-  respuestas). También muestra los metadatos (titular, certificado, vigencia) y
-  permite reemplazar o borrar la e.firma.
-- **Agentes CLI:** crear claves de agente por empresa y revocarlas. La clave
-  `ag_...` se muestra **una sola vez**; en la base solo queda su SHA-256. Al
-  revocar un agente, su clave deja de servir y sus solicitudes pendientes pasan
-  a `revocadas`.
+1. **Cuenta base:** datos, restablecer contraseña, activar/desactivar, estado
+   de MFA y credenciales, acceso a `Mi cuenta`.
+2. **Acceso y teléfono:** estado de MFA, lista de dispositivos de confianza con
+   su cobertura por servicio (confiable o vinculación incompleta), generación
+   de enlaces de vinculación (uno por servicio instalado), enlace faltante para
+   un dispositivo existente y revocación.
+3. **Servicios:** tarjetas de Auditoría CFDI y Contabilidad CFDI con botones
+   **Instalar** / **Quitar** (deshabilitados si el técnico no es Dev/Admin) y
+   acceso al panel del otro servicio para continuar ahí su empresa. Si se
+   configura `AUDITORIA_INSTALADOR_AUDITORIA` o
+   `AUDITORIA_INSTALADOR_CONTABILIDAD` aparece el botón de descarga del
+   instalador de escritorio.
+4. **Empresa y e.firma (del servicio de este panel):** alta de la empresa con
+   nombre, RFC y rol de la cuenta (crea el tenant, el usuario local ligado a la
+   cuenta base y la membresía); al abrir una empresa de la cuenta se cargan
+   e.firma y bóveda, agentes CLI y usuarios locales.
+   Desvincular una empresa desactiva su usuario local, revoca sus sesiones y
+   pausa la operación.
+5. **Operación:** checklist de seis requisitos (cuenta base, autenticación,
+   dispositivo de confianza, servicio instalado, empresa vinculada y e.firma en
+   la bóveda). **Activar operación** se habilita solo con el checklist completo
+   y marca el servicio como `operativo`; **Pausar operación** lo devuelve a
+   `instalado` y bloquea el acceso del cliente hasta reactivarlo. El otro
+   servicio se activa desde su propio panel.
 
-Cada acción del técnico queda en la bitácora de la empresa (`soporte_*`) con su
-correo en el detalle. El panel usa `api_cli` por dentro para crear empresas y
-usuarios, así que respeta las mismas reglas y el aislamiento por RLS.
+Rutas nuevas de soporte (además de las de empresas, usuarios, bóveda y
+agentes que ya existían): `GET/POST /api/v1/soporte/cuentas`,
+`GET/PATCH /api/v1/soporte/cuentas/{id}`,
+`POST /api/v1/soporte/cuentas/{id}/password`,
+`POST/DELETE /api/v1/soporte/cuentas/{id}/dispositivos[/{dispositivo_id}]`,
+`POST/DELETE /api/v1/soporte/cuentas/{id}/servicios[/{servicio}]`,
+`POST /api/v1/soporte/cuentas/{id}/servicios/{servicio}/activar|pausar`,
+`DELETE /api/v1/soporte/cuentas/{id}/membresias/{servicio}/{rfc}`.
+`POST /api/v1/soporte/empresas` acepta ahora `cuenta_id` y `rol` opcionales
+para crear la empresa ya vinculada a la cuenta base (exige el servicio
+instalado); sin `cuenta_id` sigue creando la empresa sola como antes.
 
-**Lo que ve el usuario final no cambia:** el escritorio sigue mostrando su
-pantalla de inicio de sesión (tarjeta de empresa o RFC/correo la primera vez y
-contraseña). La diferencia es que nadie tiene que entrar a una consola: el
-técnico dejó la empresa, el usuario, la contraseña y la e.firma listos.
+En la base de cada servicio, la migración `024_identidad_base.sql` agrega
+`usuarios.cuenta_id` y la función `tenant_publico(id)`. Los usuarios locales
+ligados a una cuenta base **no pueden** entrar por el login viejo de empresa
+(`POST /api/v1/sesiones` responde 401 y remite a la cuenta base), para que el
+MFA de la cuenta no se pueda saltar. Los usuarios locales sin cuenta (legado)
+conservan todas sus rutas.
 
-Rutas del panel: `/api/v1/soporte/sesiones`, `/api/v1/soporte/yo`,
-`/api/v1/soporte/empresas`, `/api/v1/soporte/empresas/{rfc}/usuarios`,
-`/api/v1/soporte/empresas/{rfc}/usuarios/{id}/password`,
-`/api/v1/soporte/empresas/{rfc}/boveda`, `/api/v1/soporte/empresas/{rfc}/boveda/fiel`,
-`/api/v1/soporte/empresas/{rfc}/agentes`. Documentación interactiva en `/docs`.
+## 5. PWA de aprobaciones: `/aprobaciones/`
 
-## 3. CLI de agentes: `cli/agente.py`
+- **Local:** `http://localhost:8080/aprobaciones/` y `http://localhost:8081/aprobaciones/`.
+- **En línea:** `https://auditoria-cfdi.onrender.com/aprobaciones/` y `https://contabilidad-cfdi.onrender.com/aprobaciones/`.
+- Instalable en el móvil (manifest + service worker + iconos propios).
+
+Flujo:
+
+1. **Vincular el teléfono (dispositivo de confianza):** el técnico o la propia
+   persona genera enlaces desde `/soporte/` o `/cuenta/`. Al abrir
+   `.../aprobaciones/?vincular=<código>` en el teléfono, la PWA muestra la
+   cuenta, el dispositivo y el servicio; el botón **Vincular con biometría o
+   passkey** crea la passkey del dominio (WebAuthn ES256), marca el dispositivo
+   como vinculado y deja la sesión base iniciada. Si hay dos servicios
+   instalados se abren los dos enlaces en el mismo teléfono.
+2. **Entrar:** correo de la cuenta base, contraseña y código TOTP (o
+   **Entrar con biometría o passkey**). Ya no se pide RFC de empresa.
+3. **Elegir empresa:** la PWA consulta `/api/v1/cuenta/accesos`; si hay una
+   sola empresa operativa entra directo, si hay varias muestra tarjetas, y si
+   no hay ninguna explica que falta terminar el setup. Canjea la sesión base
+   por la sesión de empresa del servicio.
+4. **Aprobar o rechazar:** las solicitudes de agentes y las autorizaciones de
+   usuarios se listan y aprueban igual que antes, pero el TOTP y la passkey se
+   validan contra la cuenta base (MFA y credenciales de la cuenta) y quedan
+   ligados al servicio actual. Una passkey de otro servicio no aprueba aquí.
+5. **Seguridad:** MFA, passkeys y dispositivos se administran sobre la cuenta
+   base; los cambios se reflejan en las dos PWAs.
+
+Las passkeys necesitan HTTPS o `localhost`. Configuración WebAuthn:
+`AUDITORIA_WEBAUTHN_RP_ID` es el dominio del servicio y
+`AUDITORIA_WEBAUTHN_ORIGENES` incluye su origen.
+
+## 6. Escritorio: login con cuenta base
+
+El login ya no pide RFC ni datos de empresa. Pide **correo de tu cuenta base**,
+**contraseña** y **código MFA** (si la cuenta lo pide). Si la cuenta tiene una
+sola empresa operativa en ese servicio, entra directo; si tiene varias, muestra
+tarjetas para elegir; si no tiene ninguna, explica que falta que Soporte
+instale el servicio, registre la empresa y active la operación. La dirección
+del servidor sigue dentro de **Soporte técnico**, colapsada.
+
+El token de empresa se guarda cifrado con el almacén seguro del sistema como
+antes (la sesión se reanuda al abrir la app). Al cerrar sesión se vuelve al
+login de la cuenta base con el último correo sugerido. Los instaladores
+actuales (`0.3.0`) ya traen este login; el servidor conserva el login viejo
+solo para usuarios locales de legado.
+
+## 7. CLI de agentes: `cli/agente.py`
 
 Solo usa la biblioteca estándar de Python. La URL y la clave se toman de
 `--url` / `--clave`, de `AUDITORIA_URL` / `AUDITORIA_AGENTE_CLAVE` o del archivo
@@ -120,95 +251,49 @@ python cli/agente.py ejecutar <solicitud_id>
   sin cabecera `403`. La solicitud se marca `usada` antes de ejecutar, así que
   no se puede reutilizar aunque la acción falle después.
 - Catálogo actual: `verdad:descartar` (recurso `<uuid_cfdi>/<clave_del_hecho>`,
-  dato `motivo` de 10 a 500 caracteres). Nuevas acciones se agregan en
-  `engine/api_agente.py` (`AGENTE_ACCIONES` y su ejecutor).
-- La clave de agente no es un usuario: no tiene contraseña, no inicia sesión y
-  no puede aprobar sus propias solicitudes. Quien aprueba es siempre un humano
-  con rol `administrador`.
+  dato `motivo` de 10 a 500 caracteres).
+- La clave de agente no es un usuario: no puede aprobar sus propias
+  solicitudes. Quien aprueba es un humano con rol `administrador` en la
+  empresa, con su MFA o su dispositivo de confianza.
 
-## 4. PWA de aprobaciones: `/aprobaciones/`
-
-Aplicación web instalable en el móvil (manifest + service worker + iconos
-propios) para usarla como llave de acceso:
-
-- Local: `http://localhost:8080/aprobaciones/` (Auditoría) y `http://localhost:8081/aprobaciones/` (Contabilidad).
-- En línea: `https://auditoria-cfdi.onrender.com/aprobaciones/` y `https://contabilidad-cfdi.onrender.com/aprobaciones/`.
-- Se instala desde el navegador («Agregar a la pantalla de inicio» o el botón
-  «Instalar app» cuando el navegador lo ofrece). El service worker cachea solo
-  el cascarón estático; las llamadas a `/api/` nunca se cachean.
-
-Flujo de uso:
-
-1. El administrador inicia sesión con RFC de la empresa, correo y contraseña
-   (los mismos que creó Soporte técnico).
-2. En **Seguridad** activa MFA (la app muestra el secreto y el enlace
-   `otpauth://` para su app autenticadora) y registra una passkey en el
-   dispositivo (biometría o PIN, WebAuthn ES256).
-3. En **Por aprobar** ve las solicitudes de agentes y las autorizaciones de
-   usuarios que esperan segundo aprobador. Cada tarjeta muestra quién pide, la
-   acción, el recurso y el motivo.
-4. Aprueba con **biometría/passkey** o con un **código TOTP**; rechaza con un
-   motivo opcional. Al aprobar, el agente puede ejecutar una sola vez.
-
-Detalles de seguridad:
-
-- Para aprobar, la sesión de contraseña no basta: el servidor exige TOTP válido
-  (con control de último paso usado) o una aserción WebAuthn firmada contra un
-  desafío de un solo uso atado a esa solicitud.
-- Las passkeys necesitan un contexto seguro (HTTPS o `localhost`). La PWA en
-  Render va por HTTPS; en una IP local por HTTP solo funciona TOTP.
-- Configuración WebAuthn: `AUDITORIA_WEBAUTHN_RP_ID` debe ser el dominio del
-  servicio y `AUDITORIA_WEBAUTHN_ORIGENES` incluir su origen (por ejemplo
-  `https://auditoria-cfdi.onrender.com`). En local, `localhost` con los puertos
-  5173, 8000, 8080 y 8081 ya vienen por omisión en `compose.yaml`.
-- Endpoints: `GET /api/v1/aprobaciones/pendientes`,
-  `POST /api/v1/aprobaciones/solicitudes/{id}/passkey/desafio`,
-  `POST /api/v1/aprobaciones/solicitudes/{id}/aprobar`,
-  `POST /api/v1/aprobaciones/solicitudes/{id}/rechazar`,
-  `POST /api/v1/aprobaciones/autorizaciones/{id}/rechazar`. Solo un
-  administrador puede listar, aprobar o rechazar; el resto recibe `403`.
-- La aprobación de autorizaciones de usuarios usa los endpoints WebAuthn/TOTP
-  que ya existían (`/api/v1/autorizaciones/{id}/passkey/desafio`,
-  `/aprobar`); la PWA solo agrega el listado y el rechazo.
-
-## 5. Base de datos (migración `023_soporte_agente.sql`)
-
-| Tabla | Para qué |
-|---|---|
-| `tecnicos_soporte` | Cuentas del equipo de soporte (global, con TOTP opcional) |
-| `sesiones_soporte` | Sesiones opacas de los técnicos (hash SHA-256) |
-| `agentes_api` | Claves de agente por empresa con RLS (hash, permisos, revocación) |
-| `agentes_solicitudes` | Acciones propuestas por agentes y su estado |
-| `desafios_aprobacion` | Desafíos WebAuthn de un solo uso para aprobar solicitudes |
-
-Funciones `SECURITY DEFINER` acotadas: `agente_tenant_por_token(hash)` (resuelve
-la empresa antes de fijar `app.tenant_id`) y `soporte_empresas()` (lista de
-empresas para el panel). Las tablas nuevas por empresa tienen RLS forzado.
-
-## 6. Pruebas
+## 8. Pruebas
 
 ```powershell
+$env:PYTHONIOENCODING = "utf-8"
+.venv\Scripts\python.exe engine\pruebas_identidad_base.py
 .venv\Scripts\python.exe engine\pruebas_soporte_agente.py
 ```
 
-La prueba cubre: técnico con MFA, alta de empresas y usuarios, activar y
-desactivar, restablecer contraseña, bóveda (rechazo de basura), alta y
-revocación de claves de agente, lecturas del agente, solicitud, bloqueo sin
-aprobación, aprobación por TOTP y por passkey (`AutenticadorFalso`), rechazo,
-consumo de un solo uso, listado y rechazo de autorizaciones de usuarios, los
-archivos estáticos del panel y de la PWA, y la CLI contra un `uvicorn` real.
+- `pruebas_identidad_base.py` cubre el flujo corregido completo: registro base
+  sin empresa, MFA, passkeys, enlace de vinculación del teléfono, passkey
+  ligada al dispositivo, rol Dev (soporte no instala, dev sí), instalación de
+  Auditoría y Contabilidad, empresa + membresía + e.firma, checklist,
+  activación, canje de sesión base por sesión de empresa, bloqueo del login
+  viejo para cuentas ligadas, aprobaciones con TOTP y passkey de la cuenta
+  base, rechazo de passkey de otro servicio, revocación, pausa y
+  desvinculación.
+- `pruebas_soporte_agente.py` conserva la cobertura de técnicos, bóveda,
+  agentes CLI, PWA y CLI contra un `uvicorn` real.
+- La regresión completa son los 27 archivos `engine/pruebas*.py` en verde, más
+  las dos suites E2E del escritorio (`escritorio/e2e/escritorio.spec.ts` y
+  `contabilidad.spec.ts`, que ahora entran con cuenta base) y un humo de UI de
+  `/cuenta/`, `/soporte/` y `/aprobaciones/`.
 
-La regresión completa son 26 archivos `engine/pruebas*.py` en verde.
+## 9. Límites conocidos de esta rebanada
 
-## 7. Límites conocidos de esta rebanada
-
-- La sesión de soporte no tiene aún recuperación de contraseña desde el panel;
-  se restablece con `api_cli.py tecnico` desde la consola del servidor.
-- El panel de soporte sube la e.firma pero no administra CIEC ni llaves del PAC
-  (esos secretos siguen cargándose por la API de bóveda existente); la bóveda
-  muestra los demás secretos solo como metadatos.
+- La recuperación de contraseña de la cuenta base se hace por Soporte
+  (`POST /api/v1/soporte/cuentas/{id}/password`) o desde `Mi cuenta` con la
+  contraseña actual; no hay correo de recuperación automático.
+- La PWA no manda notificaciones push: el aprobador abre la app o actualiza.
+- No hay passkey en el escritorio Electron (sandbox con `file://`): ahí el
+  segundo factor es TOTP; la biometría/passkey se usa en la PWA y en navegador.
 - El catálogo de acciones aprobables por agentes tiene por ahora una acción
   (`verdad:descartar`); las lecturas del agente son de facturas y verdad.
-- La PWA no manda notificaciones push: el aprobador abre la app o actualiza.
-- Los tokens del técnico vencen según `AUDITORIA_SESION_HORAS` (12 horas por
-  omisión), igual que las sesiones de usuario.
+- El panel de soporte sube la e.firma pero no administra CIEC ni llaves del PAC.
+- El botón de descarga del instalador solo aparece si se define
+  `AUDITORIA_INSTALADOR_AUDITORIA` / `AUDITORIA_INSTALADOR_CONTABILIDAD`; los
+  binarios se generan con `npm run empaquetar` en `escritorio/release/`.
+- Si el usuario de PostgreSQL de un despliegue no pudiera crear la base
+  `identidad`, la identidad se degrada a la base de cada servicio (cada uno con
+  sus propias cuentas); para compartir teléfono y cuenta entre ambos hay que
+  darle `CREATEDB` o definir `AUDITORIA_IDENTIDAD_URL` a una base común.

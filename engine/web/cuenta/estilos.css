@@ -1,0 +1,32 @@
+@import url("/soporte/estilos.css");
+
+/* Página de la cuenta base: reutiliza el tema del panel de soporte. */
+.cuenta-envoltura { max-width: 980px; margin: 0 auto; padding: 20px 22px 44px; display: grid; gap: 16px; }
+.cuenta-cabecera {
+  display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;
+}
+.cuenta-cabecera h2 { margin: 0; font-size: 19px; color: var(--ciruela-oscuro); }
+.cuenta-cabecera p { margin: 2px 0 0; color: var(--texto-suave); font-size: 13px; }
+.pasos-lista { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.pasos-lista li { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border: 1px solid var(--borde); border-radius: 10px; background: #fff; font-size: 13.5px; }
+.pasos-lista .num {
+  flex: none; width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center;
+  background: var(--champagne); color: var(--ciruela-oscuro); font-weight: 700; font-size: 12px;
+}
+.enlace-caja { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
+.enlace-caja code { flex: 1 1 280px; background: #fff; border: 1px solid #bcd3cf; border-radius: 8px; padding: 8px 10px; word-break: break-all; display: block; font-size: 12px; }
+.enlace-servicio { border: 1px dashed #9fb9b4; background: #eef7f5; border-radius: 10px; padding: 12px 13px; margin-top: 10px; }
+.enlace-servicio strong { display: block; color: var(--petroleo); font-size: 13.5px; margin-bottom: 2px; }
+.enlace-servicio small { color: var(--texto-suave); }
+.seguridad-fila { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; padding: 10px 0; border-bottom: 1px solid #efe7da; }
+.seguridad-fila:last-child { border-bottom: none; }
+.seguridad-fila strong { display: block; font-size: 14px; }
+.seguridad-fila small { color: var(--texto-suave); font-size: 12.5px; }
+.etiqueta-ok { background: #e3f0ef; color: var(--petroleo); }
+.etiqueta-espera { background: #fdf6e8; color: var(--alerta); }
+.mfa-caja { border: 1px dashed #9fb9b4; background: #eef7f5; border-radius: 10px; padding: 12px 13px; margin: 8px 0 12px; display: grid; gap: 8px; }
+.mfa-caja .secreto { font-family: "Cascadia Code", Consolas, monospace; background: #fff; border: 1px solid #bcd3cf; border-radius: 8px; padding: 8px 10px; word-break: break-all; display: block; }
+.form-linea { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.form-linea input { flex: 1 1 180px; padding: 9px 11px; border: 1px solid var(--borde); border-radius: 9px; background: #fff; }
+.pie-cuenta { text-align: center; color: var(--texto-suave); font-size: 12px; padding: 6px 0 18px; }
+@media (max-width: 640px) { .cuenta-envoltura { padding: 14px; } }

@@ -101,8 +101,7 @@ async function llenarLogin(page: Page, email: string, password: string): Promise
     await page.locator("summary", { hasText: "Soporte técnico" }).click();
   }
   await campoServidor.fill(SERVIDOR);
-  await page.getByLabel("RFC de la empresa").fill(datos.rfc);
-  await page.getByLabel("Correo").fill(email);
+  await page.getByLabel("Correo de tu cuenta base").fill(email);
   await page.getByLabel("Contraseña").fill(password);
 }
 
@@ -312,18 +311,19 @@ test("contabilidad: login, carga con e.firma/XML, cola de dudas, clasificación,
     await expect(page.getByText("Sin conectar")).toBeVisible();
   });
 
-  await test.step("cerrar sesión muestra la tarjeta de la empresa y permite entrar solo con contraseña", async () => {
+  await test.step("cerrar sesión regresa al login de la cuenta base (sin RFC) y permite entrar de nuevo", async () => {
     await page.getByRole("button", { name: "Cerrar sesión" }).click();
     await expect(page.getByRole("button", { name: "Entrar" })).toBeVisible();
-    const tarjeta = page.locator(".tarjeta-empresa");
-    await expect(tarjeta).toHaveCount(1);
-    await expect(tarjeta).toContainText(datos.rfc);
-    await expect(tarjeta).toHaveClass(/seleccionada/);
+    await expect(page.locator(".tarjeta-empresa")).toHaveCount(0);
     await expect(page.getByLabel("RFC de la empresa")).toHaveCount(0);
-    await expect(page.getByLabel("Correo", { exact: true })).toHaveCount(0);
+    await expect(page.getByLabel("Correo de tu cuenta base")).toHaveValue(datos.usuarios.administrador);
     await page.getByLabel("Contraseña").fill(datos.password);
     await page.getByRole("button", { name: "Entrar" }).click();
     await expect(page.locator(".principal header h1")).toHaveText("Contabilidad y resultados", { timeout: 20_000 });
+    await page.getByRole("button", { name: "Cerrar sesión" }).click();
+    await expect(page.getByLabel("Correo de tu cuenta base")).toBeVisible();
+    await expect(page.getByLabel("Correo de tu cuenta base")).toHaveValue(datos.usuarios.administrador);
+    await expect(page.locator(".tarjeta-empresa")).toHaveCount(0);
 
     expect(erroresPagina, "sin errores no capturados en la interfaz").toEqual([]);
     await app.close();

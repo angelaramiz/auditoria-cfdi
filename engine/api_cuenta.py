@@ -1,0 +1,486 @@
+"""API de la cuenta base (identidad sin empresa) y dispositivo de confianza.
+
+Rutas públicas bajo ``/api/v1/cuenta``:
+
+- registro y login de la persona (correo, contraseña, TOTP o passkey);
+- configuración de autenticación (MFA, passkeys);
+- vinculación del teléfono como dispositivo de confianza: enlaces de un solo
+  uso que se abren en la PWA del servicio y registran la biometría del móvil;
+- consulta de servicios/empresas habilitados y canje de la sesión base por una
+  sesión de empresa para operar en el escritorio o en la PWA.
+
+La identidad vive en la base compartida ``identidad`` (ver ``identidad.py``);
+los datos de empresa siguen en la base de cada servicio con RLS.
+"""
+
+from __future__ import annotations
+
+import os
+from contextlib import contextmanager
+from typing import Any, Iterator
+
+import psycopg
+from psycopg.rows import dict_row
+
+try:
+    from fastapi import APIRouter, Depends, Header, HTTPException
+    from pydantic import BaseModel, Field
+except ImportError as error:  # pragma: no cover
+    raise SystemExit("Faltan dependencias de la API: pip install fastapi uvicorn") from error
+
+import identidad
+from bitacora import registrar_evento as bitacora
+from seguridad import huella_token, nuevo_token
+from servicio import NOMBRES, servicio_actual
+
+DSN_POR_OMISION = "postgresql://auditoria:auditoria@localhost:5433/auditoria"
+
+
+def _dsn() -> str:
+    return os.environ.get("DATABASE_URL", DSN_POR_OMISION)
+
+
+def _horas_sesion() -> int:
+    try:
+        horas = int(os.environ.get("AUDITORIA_SESION_HORAS", "12"))
+    except ValueError:
+        horas = 12
+    return max(1, min(horas, 168))
+
+
+@contextmanager
+def _conexion_servicio(tenant_id: str | None = None) -> Iterator[dict]:
+    with psycopg.connect(_dsn(), row_factory=dict_row) as con:
+        con.execute("SET ROLE rol_app")
+        if tenant_id:
+            con.execute("SELECT set_config('app.tenant_id', %s, true)", (str(tenant_id),))
+        yield con
+
+
+def _empresa_local(tenant_id: str) -> dict | None:
+    with _conexion_servicio() as con:
+        fila = con.execute("SELECT id, nombre, rfc FROM tenant_publico(%s)", (tenant_id,)).fetchone()
+    if not fila:
+        return None
+    return {"id": str(fila["id"]), "nombre": fila["nombre"], "rfc": fila["rfc"]}
+
+
+def _usuario_local_activo(tenant_id: str, usuario_local_id: str) -> dict | None:
+    with _conexion_servicio(tenant_id) as con:
+        fila = con.execute(
+            "SELECT id, email, nombre, rol, mfa_activo, activo FROM usuarios WHERE id = %s AND activo",
+            (usuario_local_id,),
+        ).fetchone()
+    return dict(fila) if fila else None
+
+
+class RegistroEntrada(BaseModel):
+    email: str = Field(max_length=320)
+    nombre: str = Field(min_length=1, max_length=200)
+    password: str = Field(min_length=8, max_length=256)
+
+
+class SesionEntrada(BaseModel):
+    email: str = Field(max_length=320)
+    password: str = Field(max_length=256)
+    codigo: str | None = Field(default=None, max_length=16)
+    passkey: dict[str, Any] | None = None
+
+
+class PasskeyAccesoEntrada(BaseModel):
+    email: str = Field(max_length=320)
+    credential: dict[str, Any]
+
+
+class EmailEntrada(BaseModel):
+    email: str = Field(max_length=320)
+
+
+class CodigoEntrada(BaseModel):
+    codigo: str = Field(min_length=6, max_length=6)
+
+
+class PasswordEntrada(BaseModel):
+    actual: str = Field(max_length=256)
+    nueva: str = Field(min_length=8, max_length=256)
+
+
+class PerfilCambio(BaseModel):
+    nombre: str | None = Field(default=None, min_length=1, max_length=200)
+
+
+class PasskeyRegistroEntrada(BaseModel):
+    nombre: str = Field(default="Passkey", max_length=80)
+    credential: dict[str, Any]
+
+
+class DispositivoEntrada(BaseModel):
+    nombre: str = Field(min_length=1, max_length=80)
+    plataforma: str | None = Field(default=None, max_length=120)
+
+
+class VinculacionMasEntrada(BaseModel):
+    servicios: list[str] | None = None
+
+
+class VinculacionConfirmarEntrada(BaseModel):
+    credential: dict[str, Any]
+    nombre: str | None = Field(default=None, max_length=80)
+
+
+class AccesoEntrada(BaseModel):
+    empresa: str = Field(min_length=12, max_length=13, description="RFC de la empresa")
+
+
+def _bearer(authorization: str | None) -> str:
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Sesión de cuenta requerida.")
+    token = authorization.split(" ", 1)[1].strip()
+    if not token:
+        raise HTTPException(status_code=401, detail="Sesión de cuenta requerida.")
+    return token
+
+
+def crear_router() -> APIRouter:
+    router = APIRouter(prefix="/api/v1/cuenta", tags=["cuenta"])
+
+    def servicio() -> str:
+        return servicio_actual()
+
+    def sesion_cuenta(authorization: str | None = Header(default=None)) -> dict:
+        token = _bearer(authorization)
+        with identidad.conexion() as con:
+            fila = identidad.cuenta_por_token(con, token)
+        if not fila:
+            raise HTTPException(status_code=401, detail="La sesión de cuenta no existe, expiró o fue revocada.")
+        return {**fila, "token": token}
+
+    def _respuesta_sesion(cuenta: dict, sesion: dict) -> dict:
+        return {
+            "token": sesion["token"],
+            "expira_en": sesion["expira_en"],
+            "cuenta": identidad.cuenta_publica(cuenta),
+        }
+
+    def _resumen(cuenta_id: str) -> dict:
+        srv = servicio()
+        with identidad.conexion() as con:
+            resumen = identidad.resumen_cuenta(con, cuenta_id)
+            passkeys = identidad.listar_passkeys(con, cuenta_id, srv)
+        for m in resumen["membresias"]:
+            if m["servicio"] == srv:
+                empresa = _empresa_local(m["tenant_id"])
+                m["empresa"] = empresa
+            else:
+                m["empresa"] = None
+        for s in resumen["servicios"]:
+            url = identidad.url_servicio(s["servicio"])
+            s["url"] = url
+            s["pwa_url"] = url + "/aprobaciones/"
+            s["panel_url"] = url + "/soporte/"
+        resumen["passkeys"] = passkeys
+        resumen["accesos"] = [
+            m for m in resumen["membresias"]
+            if m["servicio"] == srv and m["servicio_estado"] == "operativo" and m["empresa"]
+            and _usuario_local_activo(m["tenant_id"], m["usuario_local_id"])
+        ]
+        resumen["servicio"] = srv
+        resumen["nombre_servicio"] = NOMBRES.get(srv, srv)
+        return resumen
+
+    # --- registro y sesiones -------------------------------------------------
+    @router.post("/registro", status_code=201)
+    def registrar(entrada: RegistroEntrada) -> dict:
+        rfc_servicio = servicio()
+        try:
+            with identidad.conexion() as con:
+                cuenta = identidad.crear_cuenta(con, entrada.email, entrada.nombre, entrada.password)
+                sesion = identidad.crear_sesion_cuenta(con, str(cuenta["id"]))
+        except identidad.ErrorIdentidad as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+        except psycopg.errors.UniqueViolation as error:
+            raise HTTPException(status_code=409, detail="Ya existe una cuenta con ese correo.") from error
+        return {"token": sesion["token"], "expira_en": sesion["expira_en"], "cuenta": identidad.cuenta_publica(cuenta), "servicio": rfc_servicio}
+
+    @router.post("/sesiones", status_code=201)
+    def iniciar_sesion(entrada: SesionEntrada) -> dict:
+        srv = servicio()
+        try:
+            with identidad.conexion() as con:
+                cuenta = identidad.autenticar_cuenta(
+                    con, entrada.email, entrada.password, codigo=entrada.codigo, passkey=entrada.passkey, servicio=srv
+                )
+                sesion = identidad.crear_sesion_cuenta(con, str(cuenta["id"]))
+        except identidad.ErrorIdentidad as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+        return _respuesta_sesion(cuenta, sesion)
+
+    @router.post("/sesiones/passkey/desafio")
+    def desafio_acceso_passkey(entrada: EmailEntrada) -> dict:
+        try:
+            with identidad.conexion() as con:
+                return identidad.desafio_acceso_passkey(con, entrada.email, servicio())
+        except identidad.ErrorIdentidad as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+
+    @router.post("/sesiones/passkey", status_code=201)
+    def acceso_passkey(entrada: PasskeyAccesoEntrada) -> dict:
+        srv = servicio()
+        try:
+            with identidad.conexion() as con:
+                cuenta = identidad.acceso_con_passkey(con, entrada.email, srv, entrada.credential)
+                sesion = identidad.crear_sesion_cuenta(con, str(cuenta["id"]))
+        except identidad.ErrorIdentidad as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+        return _respuesta_sesion(cuenta, sesion)
+
+    @router.delete("/sesiones/actual")
+    def cerrar_sesion(sesion: dict = Depends(sesion_cuenta)) -> dict:
+        with identidad.conexion() as con:
+            identidad.cerrar_sesion_cuenta(con, sesion["token"])
+        return {"ok": True}
+
+    # --- perfil, contraseña, MFA y passkeys ---------------------------------
+    @router.get("/yo")
+    def perfil(sesion: dict = Depends(sesion_cuenta)) -> dict:
+        return _resumen(str(sesion["id"]))
+
+    @router.patch("/yo")
+    def actualizar_perfil(entrada: PerfilCambio, sesion: dict = Depends(sesion_cuenta)) -> dict:
+        if entrada.nombre is None:
+            raise HTTPException(status_code=400, detail="No hay cambios que aplicar.")
+        try:
+            with identidad.conexion() as con:
+                identidad.actualizar_cuenta(con, str(sesion["id"]), nombre=entrada.nombre)
+        except identidad.ErrorIdentidad as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+        return {"ok": True}
+
+    @router.post("/yo/password")
+    def cambiar_password(entrada: PasswordEntrada, sesion: dict = Depends(sesion_cuenta)) -> dict:
+        try:
+            with identidad.conexion() as con:
+                identidad.cambiar_password_cuenta(
+                    con, str(sesion["id"]), entrada.actual, entrada.nueva, conservar_sesion_id=str(sesion["sesion_id"])
+                )
+        except identidad.ErrorIdentidad as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+        return {"ok": True}
+
+    @router.post("/mfa/iniciar")
+    def iniciar_mfa(sesion: dict = Depends(sesion_cuenta)) -> dict:
+        try:
+            with identidad.conexion() as con:
+                return identidad.iniciar_mfa(con, str(sesion["id"]))
+        except identidad.ErrorIdentidad as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+
+    @router.post("/mfa/activar")
+    def activar_mfa(entrada: CodigoEntrada, sesion: dict = Depends(sesion_cuenta)) -> dict:
+        try:
+            with identidad.conexion() as con:
+                return identidad.activar_mfa(con, str(sesion["id"]), entrada.codigo)
+        except identidad.ErrorIdentidad as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+
+    @router.post("/mfa/desactivar")
+    def desactivar_mfa(entrada: CodigoEntrada, sesion: dict = Depends(sesion_cuenta)) -> dict:
+        try:
+            with identidad.conexion() as con:
+                return identidad.desactivar_mfa(con, str(sesion["id"]), entrada.codigo)
+        except identidad.ErrorIdentidad as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+
+    @router.get("/yo/passkeys")
+    def listar_passkeys(sesion: dict = Depends(sesion_cuenta)) -> dict:
+        with identidad.conexion() as con:
+            return {"passkeys": identidad.listar_passkeys(con, str(sesion["id"]), servicio())}
+
+    @router.post("/yo/passkeys/registro")
+    def iniciar_registro_passkey(sesion: dict = Depends(sesion_cuenta)) -> dict:
+        try:
+            with identidad.conexion() as con:
+                return identidad.iniciar_registro_passkey(con, str(sesion["id"]), servicio())
+        except identidad.ErrorIdentidad as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+
+    @router.post("/yo/passkeys/registro/confirmar", status_code=201)
+    def confirmar_registro_passkey(entrada: PasskeyRegistroEntrada, sesion: dict = Depends(sesion_cuenta)) -> dict:
+        try:
+            with identidad.conexion() as con:
+                return identidad.confirmar_registro_passkey(
+                    con, str(sesion["id"]), servicio(), entrada.credential, entrada.nombre
+                )
+        except identidad.ErrorIdentidad as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+        except psycopg.errors.UniqueViolation as error:
+            raise HTTPException(status_code=409, detail="Esta passkey ya está registrada.") from error
+
+    @router.delete("/yo/passkeys/{credencial_id}")
+    def borrar_passkey(credencial_id: str, sesion: dict = Depends(sesion_cuenta)) -> dict:
+        try:
+            with identidad.conexion() as con:
+                identidad.borrar_credencial(con, str(sesion["id"]), credencial_id)
+        except identidad.ErrorIdentidad as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+        return {"ok": True}
+
+    # --- dispositivo de confianza -------------------------------------------
+    @router.get("/dispositivos")
+    def listar_dispositivos(sesion: dict = Depends(sesion_cuenta)) -> dict:
+        with identidad.conexion() as con:
+            return {"dispositivos": identidad.listar_dispositivos(con, str(sesion["id"]))}
+
+    @router.post("/dispositivos", status_code=201)
+    def vincular_dispositivo(entrada: DispositivoEntrada, sesion: dict = Depends(sesion_cuenta)) -> dict:
+        try:
+            with identidad.conexion() as con:
+                datos = identidad.crear_vinculaciones(
+                    con, str(sesion["id"]), nombre=entrada.nombre, plataforma=entrada.plataforma
+                )
+        except identidad.ErrorIdentidad as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+        return {
+            **datos,
+            "instrucciones": "Abre cada enlace en el mismo teléfono y activa la biometría o passkey; así queda como dispositivo de confianza.",
+        }
+
+    @router.post("/dispositivos/{dispositivo_id}/vinculaciones", status_code=201)
+    def vincular_servicio_faltante(dispositivo_id: str, entrada: VinculacionMasEntrada, sesion: dict = Depends(sesion_cuenta)) -> dict:
+        try:
+            with identidad.conexion() as con:
+                existente = con.execute(
+                    "SELECT nombre, plataforma FROM cuentas_dispositivos WHERE id = %s AND cuenta_id = %s AND revocado_en IS NULL",
+                    (dispositivo_id, str(sesion["id"])),
+                ).fetchone()
+                if not existente:
+                    raise identidad.ErrorIdentidad("Dispositivo no encontrado.", 404)
+                datos = identidad.crear_vinculaciones(
+                    con, str(sesion["id"]), nombre=existente["nombre"], plataforma=existente["plataforma"],
+                    dispositivo_id=dispositivo_id, servicios=entrada.servicios,
+                )
+        except identidad.ErrorIdentidad as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+        return datos
+
+    @router.delete("/dispositivos/{dispositivo_id}")
+    def revocar_dispositivo(dispositivo_id: str, sesion: dict = Depends(sesion_cuenta)) -> dict:
+        try:
+            with identidad.conexion() as con:
+                identidad.revocar_dispositivo(con, str(sesion["id"]), dispositivo_id)
+        except identidad.ErrorIdentidad as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+        return {"ok": True}
+
+    # --- vinculación desde la PWA (público con código de un solo uso) --------
+    @router.get("/vinculaciones/{codigo}")
+    def info_vinculacion(codigo: str) -> dict:
+        try:
+            with identidad.conexion() as con:
+                return identidad.info_vinculacion(con, codigo, servicio())
+        except identidad.ErrorIdentidad as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+
+    @router.post("/vinculaciones/{codigo}/passkey/desafio")
+    def desafio_vinculacion(codigo: str) -> dict:
+        try:
+            with identidad.conexion() as con:
+                return identidad.desafio_vinculacion(con, codigo, servicio())
+        except identidad.ErrorIdentidad as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+
+    @router.post("/vinculaciones/{codigo}/confirmar", status_code=201)
+    def confirmar_vinculacion(codigo: str, entrada: VinculacionConfirmarEntrada) -> dict:
+        try:
+            with identidad.conexion() as con:
+                datos = identidad.confirmar_vinculacion(
+                    con, codigo, servicio(), entrada.credential, entrada.nombre
+                )
+                sesion = identidad.crear_sesion_cuenta(con, str(datos["cuenta"]["id"]))
+        except identidad.ErrorIdentidad as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+        except psycopg.errors.UniqueViolation as error:
+            raise HTTPException(status_code=409, detail="Esta passkey ya está registrada.") from error
+        return {
+            "token": sesion["token"],
+            "expira_en": sesion["expira_en"],
+            "cuenta": identidad.cuenta_publica(datos["cuenta"]),
+            "dispositivo_id": datos["dispositivo_id"],
+            "servicio": servicio(),
+        }
+
+    # --- servicios y empresas habilitadas ------------------------------------
+    @router.get("/accesos")
+    def listar_accesos(sesion: dict = Depends(sesion_cuenta)) -> dict:
+        srv = servicio()
+        with identidad.conexion() as con:
+            membresias = identidad.listar_membresias(con, str(sesion["id"]), srv, solo_operativas=True)
+        accesos = []
+        for m in membresias:
+            empresa = _empresa_local(m["tenant_id"])
+            if not empresa or not _usuario_local_activo(m["tenant_id"], m["usuario_local_id"]):
+                continue
+            accesos.append(
+                {
+                    "servicio": srv,
+                    "empresa": empresa,
+                    "rol": m["rol"],
+                    "cuenta_id": str(sesion["id"]),
+                    "cuenta_nombre": sesion["nombre"],
+                    "cuenta_email": sesion["email"],
+                }
+            )
+        return {"servicio": srv, "nombre_servicio": NOMBRES.get(srv, srv), "accesos": accesos}
+
+    @router.post("/acceso", status_code=201)
+    def canjear_acceso(entrada: AccesoEntrada, sesion: dict = Depends(sesion_cuenta)) -> dict:
+        """Canjea la sesión base por una sesión de empresa del servicio actual."""
+        srv = servicio()
+        rfc = (entrada.empresa or "").strip().upper()
+        with identidad.conexion() as con:
+            membresias = identidad.listar_membresias(con, str(sesion["id"]), srv, solo_operativas=True)
+        with _conexion_servicio() as con_srv:
+            fila = con_srv.execute("SELECT tenant_por_rfc(%s) AS id", (rfc,)).fetchone()
+        tenant_id = str(fila["id"]) if fila and fila["id"] else None
+        membresia = next((m for m in membresias if m["tenant_id"] == tenant_id), None)
+        if not membresia:
+            raise HTTPException(
+                status_code=403,
+                detail="Tu cuenta no tiene acceso activo a esa empresa en este servicio. Revisa con Soporte técnico.",
+            )
+        with _conexion_servicio(tenant_id) as con:
+            usuario = con.execute(
+                "SELECT id, email, nombre, rol, mfa_activo, activo FROM usuarios WHERE id = %s AND activo FOR UPDATE",
+                (membresia["usuario_local_id"],),
+            ).fetchone()
+            if not usuario:
+                raise HTTPException(status_code=403, detail="Tu usuario de empresa está inactivo. Contacta a Soporte técnico.")
+            empresa = con.execute("SELECT id, nombre, rfc FROM tenants WHERE id = %s", (tenant_id,)).fetchone()
+            token = nuevo_token(tenant_id)
+            creada = con.execute(
+                """
+                INSERT INTO sesiones (tenant_id, usuario_id, token_hash, expira_en)
+                VALUES (%s, %s, %s, now() + make_interval(hours => %s))
+                RETURNING id, expira_en
+                """,
+                (tenant_id, usuario["id"], huella_token(token), _horas_sesion()),
+            ).fetchone()
+            bitacora(
+                con, tenant_id, usuario["id"], "sesion_iniciada",
+                {"sesion_id": str(creada["id"]), "via": "cuenta_base", "cuenta_id": str(sesion["id"])},
+            )
+        return {
+            "token": token,
+            "expira_en": creada["expira_en"].isoformat(),
+            "usuario": {
+                "id": str(usuario["id"]),
+                "email": usuario["email"],
+                "nombre": usuario["nombre"],
+                "rol": usuario["rol"],
+                "mfa_activo": usuario["mfa_activo"],
+            },
+            "empresa": {"id": str(empresa["id"]), "nombre": empresa["nombre"], "rfc": empresa["rfc"]},
+            "servicio": srv,
+        }
+
+    return router

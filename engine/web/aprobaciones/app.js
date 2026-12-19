@@ -1,16 +1,25 @@
-/* PWA de aprobaciones: passkeys (biometría), TOTP y aprobación de solicitudes. */
+/* PWA de aprobaciones: cuenta base (correo, MFA o biometría), vinculación del
+   teléfono como dispositivo de confianza y aprobación con TOTP o passkey. */
 (() => {
   "use strict";
 
-  const CLAVE_TOKEN = "aprobaciones_token";
+  const CLAVE_TOKEN = "aprobaciones_token";           // sesión de empresa (tenant)
+  const CLAVE_CUENTA = "aprobaciones_cuenta_token";   // sesión de la cuenta base
+  const CLAVE_EMPRESA = "aprobaciones_empresa";       // última empresa elegida
   const estado = {
     token: localStorage.getItem(CLAVE_TOKEN) || "",
+    cuentaToken: localStorage.getItem(CLAVE_CUENTA) || "",
+    cuenta: null,
+    acceso: null,
+    accesos: [],
     yo: null,
     servicio: "",
     pendientes: { solicitudes_agente: [], autorizaciones: [] },
     passkeys: [],
     hoja: null,
     mfa: null,
+    vinculo: null,
+    pantalla: "cargando",
     error: "",
     antesDeInstalar: null,
   };
@@ -37,15 +46,25 @@
   async function api(ruta, opciones = {}) {
     const headers = { ...(opciones.headers || {}) };
     if (opciones.body && typeof opciones.body === "string") headers["Content-Type"] = "application/json";
-    if (estado.token) headers.Authorization = "Bearer " + estado.token;
+    const publica = ruta.startsWith("/api/v1/cuenta/sesiones") || ruta.startsWith("/api/v1/cuenta/vinculaciones");
+    const usaCuenta = ruta.startsWith("/api/v1/cuenta/") && !ruta.startsWith("/api/v1/cuenta/vinculaciones");
+    const token = usaCuenta ? estado.cuentaToken : estado.token;
+    if (token && !publica) headers.Authorization = "Bearer " + token;
     const resp = await fetch(ruta, { ...opciones, headers });
     let datos = null;
     try { datos = await resp.json(); } catch (_) { datos = null; }
     if (!resp.ok) {
-      if (resp.status === 401 && !ruta.endsWith("/api/v1/sesiones")) {
-        estado.token = ""; localStorage.removeItem(CLAVE_TOKEN); estado.yo = null;
-        estado.error = "Tu sesión expiró. Vuelve a entrar.";
-        render();
+      if (resp.status === 401 && !publica) {
+        if (usaCuenta) {
+          estado.cuentaToken = ""; localStorage.removeItem(CLAVE_CUENTA);
+          estado.cuenta = null; estado.yo = null; estado.acceso = null; estado.accesos = [];
+          estado.pantalla = "login"; estado.error = "Tu sesión expiró. Vuelve a entrar.";
+          render();
+        } else if (!estado.cuentaToken) {
+          estado.token = ""; localStorage.removeItem(CLAVE_TOKEN); estado.yo = null;
+          estado.pantalla = "login"; estado.error = "Tu sesión expiró. Vuelve a entrar.";
+          render();
+        }
       }
       const d = datos && datos.detail;
       const msg = typeof d === "string" ? d : Array.isArray(d) ? d.map((x) => x.msg || JSON.stringify(x)).join("; ") : "Error " + resp.status;
@@ -68,10 +87,8 @@
     return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   }
 
-  async function registrarPasskey(nombre) {
+  async function crearPasskeyConOpciones(pk) {
     if (!biometriaDisponible()) throw new Error("Este navegador o contexto no permite passkeys (se necesita HTTPS o localhost).");
-    const inicio = await api("/api/v1/yo/passkeys/registro", { method: "POST" });
-    const pk = inicio.publicKey;
     const opciones = {
       ...pk,
       challenge: b64urlABytes(pk.challenge),
@@ -80,19 +97,21 @@
     };
     const cred = await navigator.credentials.create({ publicKey: opciones });
     if (!cred) throw new Error("No se creó la passkey.");
-    const cuerpo = {
-      nombre: nombre || "Este dispositivo",
-      credential: {
-        id: cred.id,
-        rawId: bytesAB64url(cred.rawId),
-        type: cred.type,
-        response: {
-          clientDataJSON: bytesAB64url(cred.response.clientDataJSON),
-          attestationObject: bytesAB64url(cred.response.attestationObject),
-        },
+    return {
+      id: cred.id,
+      rawId: bytesAB64url(cred.rawId),
+      type: cred.type,
+      response: {
+        clientDataJSON: bytesAB64url(cred.response.clientDataJSON),
+        attestationObject: bytesAB64url(cred.response.attestationObject),
       },
     };
-    await api("/api/v1/yo/passkeys/registro/confirmar", { method: "POST", body: JSON.stringify(cuerpo) });
+  }
+
+  async function registrarPasskey(nombre) {
+    const inicio = await api("/api/v1/cuenta/yo/passkeys/registro", { method: "POST" });
+    const credential = await crearPasskeyConOpciones(inicio.publicKey);
+    await api("/api/v1/cuenta/yo/passkeys/registro/confirmar", { method: "POST", body: JSON.stringify({ nombre: nombre || "Este dispositivo", credential }) });
   }
 
   async function firmarPasskey(publicKey) {
@@ -127,20 +146,95 @@
           <p class="bajada">Llave de acceso para autorizar operaciones sensibles${estado.servicio ? ` · <span class="servicio">${esc(estado.servicio)}</span>` : ""}.</p>
           <div id="login-error">${avisoHtml("error", estado.error)}</div>
           <form id="form-login" novalidate>
-            <label class="campo"><span>RFC de la empresa</span>
-              <input name="empresa" maxlength="13" autocapitalize="characters" autocomplete="organization" placeholder="AAA010101AA1" required>
-            </label>
-            <label class="campo"><span>Correo</span>
-              <input name="email" type="email" autocomplete="username" placeholder="ana@empresa.mx" required>
+            <label class="campo"><span>Correo de tu cuenta base</span>
+              <input name="email" type="email" autocapitalize="none" autocomplete="username" placeholder="ana@empresa.mx" required>
             </label>
             <label class="campo"><span>Contraseña</span>
               <input name="password" type="password" autocomplete="current-password" placeholder="Tu contraseña" required>
             </label>
+            <label class="campo"><span>Código de tu app autenticadora (si tienes MFA)</span>
+              <input name="codigo" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="123456">
+            </label>
             <button class="boton boton-primario boton-ancho" type="submit">Entrar</button>
           </form>
-          <p class="pie-login">Entra con un usuario <strong>administrador</strong> de la empresa. La cuenta la crea Soporte técnico; aquí puedes activar tu MFA y registrar la biometría de este dispositivo.</p>
+          ${biometriaDisponible() ? '<p style="margin:12px 0 0"><button type="button" class="boton boton-petroleo boton-ancho" data-accion="passkey-login">Entrar con biometría o passkey</button></p>' : ""}
+          <p class="pie-login">Entra con tu <strong>cuenta base</strong> (sin RFC). Si un técnico te dio un enlace para vincular este teléfono, ábrelo directamente en este dispositivo. Tu cuenta la crea Soporte o tú desde <strong>Mi cuenta</strong>; aquí puedes activar tu MFA y registrar la biometría.</p>
         </div>
       </div>`;
+  }
+
+  function vistaVinculo() {
+    const v = estado.vinculo || {};
+    const info = v.info;
+    return `
+      <div class="login-fondo">
+        <div class="login-panel">
+          <div class="login-logo"><img src="icon-192.png" alt=""></div>
+          <h1>Vincular este teléfono</h1>
+          <p class="bajada">Dispositivo de confianza para aprobar operaciones.</p>
+          ${avisoHtml("error", v.error || estado.error)}
+          ${info ? `
+            <div class="aviso aviso-info">
+              <strong>${esc(info.dispositivo)}</strong><br>
+              Cuenta: ${esc(info.cuenta.nombre)} · ${esc(info.cuenta.email)}<br>
+              Servicio: <strong>${esc(info.servicio === "auditoria" ? "Auditoría CFDI" : "Contabilidad CFDI")}</strong><br>
+              El enlace vence el ${esc(fmtHora(info.expira_en))} y sirve una sola vez.
+            </div>
+            <p class="pie-login" style="text-align:left;margin:0 0 14px">Al continuar, este teléfono pedirá tu huella, rostro o PIN para crear una passkey. Esa passkey será tu llave para aprobar en esta PWA y quedará ligada a tu cuenta base.</p>
+            <button type="button" class="boton boton-primario boton-ancho" data-accion="vincular-passkey" ${biometriaDisponible() ? "" : "disabled"}>Vincular con biometría o passkey</button>
+            ${biometriaDisponible() ? "" : '<p class="biometria-nota" style="margin-top:10px">Este navegador o dirección no permite passkeys. Abre el enlace por HTTPS (o localhost) en el teléfono.</p>'}
+          ` : (v.cargando ? '<p class="vacio">Revisando el enlace…</p>' : "")}
+          <p class="pie-login" style="margin-top:16px"><button type="button" class="boton boton-borde boton-pequeno" data-accion="cancelar-vinculo">Entrar con mi cuenta sin vincular</button></p>
+        </div>
+      </div>`;
+  }
+
+  function vistaElegirEmpresa() {
+    return `
+      <div class="login-fondo">
+        <div class="login-panel">
+          <div class="login-logo"><img src="icon-192.png" alt=""></div>
+          <h1>Elige la empresa</h1>
+          <p class="bajada">Tu cuenta tiene varias empresas habilitadas en este servicio.</p>
+          ${avisoHtml("error", estado.error)}
+          <div style="display:grid;gap:8px">
+            ${estado.accesos.map((a) => `
+              <button type="button" class="empresa-item" data-accion="elegir-empresa" data-rfc="${esc(a.empresa.rfc)}">
+                <span><strong>${esc(a.empresa.nombre)}</strong><small>RFC ${esc(a.empresa.rfc)} · ${esc(a.rol)}</small></span>
+                <span class="conteo">Entrar</span>
+              </button>`).join("")}
+          </div>
+          <p class="pie-login" style="margin-top:16px"><button type="button" class="boton boton-borde boton-pequeno" data-accion="cerrar-sesion">Salir</button></p>
+        </div>
+      </div>`;
+  }
+
+  function vistaSinAcceso() {
+    const c = estado.cuenta ? estado.cuenta.cuenta : null;
+    const servicios = (estado.cuenta && estado.cuenta.servicios) || [];
+    const membresias = (estado.cuenta && estado.cuenta.membresias) || [];
+    return `
+      <header class="cabecera">
+        <div class="cabecera-fila">
+          <div class="cabecera-marca"><img src="icon-192.png" alt=""><div><strong>Aprobaciones</strong><small>${esc(estado.servicio || "CFDI")}</small></div></div>
+          <button type="button" class="boton boton-borde" data-accion="cerrar-sesion">Salir</button>
+        </div>
+        <div class="cabecera-saludo">
+          <h1>Hola, ${esc(c ? c.nombre : "")}</h1>
+          <p>${esc(c ? c.email : "")} · cuenta base</p>
+        </div>
+      </header>
+      <main class="contenido">
+        ${avisoHtml("error", estado.error)}
+        <section class="tarjeta">
+          <h2>Este servicio aún no está habilitado para tu cuenta</h2>
+          <p class="subtitulo">Tu cuenta base existe, pero todavía no hay una empresa con la operación activa en ${esc(estado.servicio || "este servicio")}. El orden es: cuenta base → autenticación y teléfono de confianza → servicio instalado por un técnico con rol Dev → empresa y datos fiscales → activar operación.</p>
+          ${servicios.length ? `<p class="subtitulo"><strong>Servicios instalados:</strong> ${servicios.map((s) => `${esc(s.servicio)} (${s.estado === "operativo" ? "operación activa" : "en configuración"})`).join(" · ")}</p>` : ""}
+          ${membresias.length ? `<p class="subtitulo"><strong>Empresas vinculadas:</strong> ${membresias.map((m) => esc(m.servicio) + (m.empresa ? " · " + esc(m.empresa.nombre) : "")).join(" · ")}</p>` : ""}
+          <p><button type="button" class="boton boton-petroleo boton-pequeno" data-accion="reintentar-acceso">Ya me activaron: reintentar</button></p>
+          <p class="biometria-nota">Si ya tienes empresas pero la sesión venció, vuelve a entrar desde Salir.</p>
+        </section>
+      </main>`;
   }
 
   function tarjetaAgente(s) {
@@ -186,16 +280,19 @@
       </article>`;
   }
 
+  function usaCuentaBase() { return !!estado.cuentaToken && !!estado.cuenta; }
+
   function vistaSeguridad() {
     const usuario = estado.yo.usuario;
-    const mfa = usuario.mfa_activo;
+    const base = usaCuentaBase();
+    const mfa = base ? estado.cuenta.cuenta.mfa_activo : usuario.mfa_activo;
     const passkeys = estado.passkeys;
     return `
       <section class="tarjeta">
         <h2>Seguridad de tu cuenta</h2>
-        <p class="subtitulo">Tu sesión pide contraseña; para aprobar, este dispositivo pide además tu biometría o un código temporal.</p>
+        <p class="subtitulo">Tu sesión pide contraseña; para aprobar, este dispositivo pide además tu biometría o un código temporal. Esta configuración es de tu cuenta base y sirve para los dos servicios.</p>
         <div class="seguridad-fila">
-          <div><strong>MFA con app autenticadora</strong><small>${mfa ? "Activo: se pide un código TOTP al aprobar." : "Sin activar: actívalo para aprobar con código de 6 dígitos."}</small></div>
+          <div><strong>MFA con app autenticadora</strong><small>${mfa ? "Activo: se pide un código TOTP al entrar y al aprobar." : "Sin activar: actívalo para aprobar con código de 6 dígitos."}</small></div>
           ${mfa ? '<span class="etiqueta-ok">Activo</span>' : `<button type="button" class="boton boton-petroleo boton-pequeno" data-accion="mfa-iniciar">Activar MFA</button>`}
         </div>
         ${estado.mfa ? `
@@ -209,7 +306,7 @@
             </form>
           </div>` : ""}
         <div class="seguridad-fila">
-          <div><strong>Passkeys (biometría o PIN del dispositivo)</strong><small>${passkeys.length ? passkeys.map((p) => esc(p.nombre)).join(", ") : "Aún no hay passkeys registradas."}</small></div>
+          <div><strong>Passkeys (biometría o PIN del dispositivo)</strong><small>${passkeys.length ? passkeys.map((p) => esc(p.nombre) + (p.dispositivo ? " (dispositivo)" : "")).join(", ") : "Aún no hay passkeys registradas en este servicio."}</small></div>
           ${biometriaDisponible() ? "" : '<span class="etiqueta-espera">Requiere HTTPS</span>'}
         </div>
         ${passkeys.length ? passkeys.map((p) => `
@@ -253,7 +350,7 @@
             </label>
             <button class="boton ${usaPasskey ? "boton-petroleo" : "boton-primario"} boton-ancho" type="submit">Aprobar con código</button>
           </form>
-          ${!usaPasskey ? `<p class="biometria-nota">${estado.passkeys.length ? "Registra una passkey en este dispositivo para aprobar con biometría." : "Puedes registrar tu biometría en la sección Seguridad para no escribir códigos."}</p>` : ""}
+          ${!usaPasskey ? `<p class="biometria-nota">${estado.passkeys.length ? "Registra una passkey en este dispositivo para aprobar con biometría." : "Para aprobar con biometría, vincula este teléfono desde tu cuenta o registra una passkey en Seguridad."}</p>` : ""}
         </div>
       </div>`;
   }
@@ -264,6 +361,7 @@
     const esAdmin = usuario.rol === "administrador";
     const pendientes = estado.pendientes;
     const total = pendientes.solicitudes_agente.length + pendientes.autorizaciones.length;
+    const base = usaCuentaBase();
     return `
       <header class="cabecera">
         <div class="cabecera-fila">
@@ -277,6 +375,7 @@
           <h1>Hola, ${esc(usuario.nombre)}</h1>
           <p>${esc(empresa.nombre)} · RFC ${esc(empresa.rfc)}</p>
           <span class="rol">${esc(usuario.rol)}</span>
+          ${base && estado.cuenta ? `<p style="margin-top:6px;font-size:12px;opacity:.85">Cuenta base: ${esc(estado.cuenta.cuenta.email)}</p>` : ""}
         </div>
       </header>
       <main class="contenido">
@@ -293,7 +392,7 @@
           </section>` : `
           <section class="tarjeta">
             <h2>Solo lectura para tu rol</h2>
-            <p class="subtitulo">Tu rol (${esc(usuario.rol)}) no puede aprobar solicitudes. Aquí puedes activar tu MFA y registrar la biometría de este dispositivo.</p>
+            <p class="subtitulo">Tu rol (${esc(usuario.rol)}) no puede aprobar solicitudes. Aquí puedes configurar tu MFA y registrar la biometría de este dispositivo.</p>
           </section>`}
         ${vistaSeguridad()}
         <div class="instalar">
@@ -305,27 +404,98 @@
   }
 
   function render() {
-    if (!estado.yo) { app.innerHTML = vistaLogin(); return; }
-    app.innerHTML = vistaApp();
+    if (estado.pantalla === "vinculo") { app.innerHTML = vistaVinculo(); return; }
+    if (estado.pantalla === "elegir") { app.innerHTML = vistaElegirEmpresa(); return; }
+    if (estado.pantalla === "sin_acceso") { app.innerHTML = vistaSinAcceso(); return; }
+    if (estado.pantalla === "app" && estado.yo) { app.innerHTML = vistaApp(); return; }
+    if (estado.pantalla === "login") { app.innerHTML = vistaLogin(); return; }
+    app.innerHTML = '<div class="cargando">Cargando…</div>';
   }
 
   // ---------------------------------------------------------------- datos ----
+  async function cargarCuentaBase() {
+    estado.cuenta = await api("/api/v1/cuenta/yo");
+    estado.passkeys = estado.cuenta.passkeys || [];
+  }
+
   async function cargarDatos() {
     estado.yo = await api("/api/v1/yo");
-    estado.passkeys = (await api("/api/v1/yo/passkeys")).passkeys || [];
+    if (usaCuentaBase()) {
+      await cargarCuentaBase();
+      estado.acceso = (estado.cuenta.accesos || []).find((a) => a.empresa.rfc === estado.yo.empresa.rfc) || { empresa: estado.yo.empresa, rol: estado.yo.usuario.rol };
+    } else {
+      estado.passkeys = (await api("/api/v1/yo/passkeys")).passkeys || [];
+    }
     if (estado.yo.usuario.rol === "administrador") {
       estado.pendientes = await api("/api/v1/aprobaciones/pendientes");
     } else {
       estado.pendientes = { solicitudes_agente: [], autorizaciones: [] };
     }
   }
+
+  async function canjearEmpresa(rfc) {
+    const ses = await api("/api/v1/cuenta/acceso", { method: "POST", body: JSON.stringify({ empresa: rfc }) });
+    estado.token = ses.token;
+    localStorage.setItem(CLAVE_TOKEN, ses.token);
+    localStorage.setItem(CLAVE_EMPRESA, rfc);
+    await cargarDatos();
+    estado.acceso = null;
+    estado.pantalla = "app";
+  }
+
+  async function iniciarConCuenta() {
+    estado.error = "";
+    await cargarCuentaBase();
+    const r = await api("/api/v1/cuenta/accesos");
+    estado.accesos = r.accesos || [];
+    if (!estado.accesos.length) { estado.yo = null; estado.pantalla = "sin_acceso"; return; }
+    const guardada = localStorage.getItem(CLAVE_EMPRESA) || "";
+    let elegida = estado.accesos.find((a) => a.empresa.rfc === guardada);
+    if (!elegida && estado.accesos.length === 1) elegida = estado.accesos[0];
+    if (!elegida) { estado.yo = null; estado.pantalla = "elegir"; return; }
+    await canjearEmpresa(elegida.empresa.rfc);
+  }
+
   async function recargarPendientes() {
     if (estado.yo && estado.yo.usuario.rol === "administrador") {
       estado.pendientes = await api("/api/v1/aprobaciones/pendientes");
     }
   }
   async function recargarPasskeys() {
-    estado.passkeys = (await api("/api/v1/yo/passkeys")).passkeys || [];
+    if (usaCuentaBase()) {
+      await cargarCuentaBase();
+    } else {
+      estado.passkeys = (await api("/api/v1/yo/passkeys")).passkeys || [];
+    }
+  }
+
+  async function abrirVinculo(codigo) {
+    estado.pantalla = "vinculo";
+    estado.vinculo = { codigo, info: null, error: "", cargando: true };
+    render();
+    try {
+      estado.vinculo.info = await api("/api/v1/cuenta/vinculaciones/" + encodeURIComponent(codigo));
+    } catch (e) {
+      estado.vinculo.error = e && e.message ? e.message : String(e);
+    }
+    estado.vinculo.cargando = false;
+    render();
+  }
+
+  function limpiarUrlVinculo() {
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.delete("vincular");
+      window.history.replaceState({}, "", url.pathname + (url.search ? url.search : ""));
+    } catch (_) { /* sin History API */ }
+  }
+
+  async function cerrarSesion() {
+    try { if (estado.cuentaToken) await api("/api/v1/cuenta/sesiones/actual", { method: "DELETE" }); } catch (_) { /* vencida */ }
+    try { if (estado.token) await api("/api/v1/sesiones/actual", { method: "DELETE" }); } catch (_) { /* vencida */ }
+    estado.token = ""; estado.cuentaToken = ""; estado.cuenta = null; estado.yo = null; estado.acceso = null;
+    estado.accesos = []; estado.hoja = null; estado.mfa = null; estado.error = ""; estado.vinculo = null; estado.pantalla = "login";
+    localStorage.removeItem(CLAVE_TOKEN); localStorage.removeItem(CLAVE_CUENTA); localStorage.removeItem(CLAVE_EMPRESA);
   }
 
   // --------------------------------------------------------------- eventos ---
@@ -362,15 +532,15 @@
     const datos = new FormData(form);
     if (form.id === "form-login") {
       const cuerpo = {
-        empresa: String(datos.get("empresa") || "").trim().toUpperCase(),
         email: String(datos.get("email") || "").trim(),
         password: String(datos.get("password") || ""),
       };
-      const r = await api("/api/v1/sesiones", { method: "POST", body: JSON.stringify(cuerpo) });
-      estado.token = r.token;
-      localStorage.setItem(CLAVE_TOKEN, r.token);
+      const codigo = String(datos.get("codigo") || "").trim();
+      if (codigo) cuerpo.codigo = codigo;
+      const r = await api("/api/v1/cuenta/sesiones", { method: "POST", body: JSON.stringify(cuerpo) });
+      estado.cuentaToken = r.token; localStorage.setItem(CLAVE_CUENTA, r.token);
       estado.error = "";
-      await cargarDatos();
+      await iniciarConCuenta();
       render();
       return;
     }
@@ -378,33 +548,42 @@
       const h = estado.hoja;
       if (!h) return;
       const codigo = String(datos.get("codigo") || "").trim();
-      if (form.id === "form-aprobar") {
-        if (!codigo) throw new Error("Escribe el código de 6 dígitos.");
-        h.error = "";
-        if (h.tipo === "agente") {
-          await api(`/api/v1/aprobaciones/solicitudes/${encodeURIComponent(h.id)}/aprobar`, { method: "POST", body: JSON.stringify({ codigo }) });
-        } else {
-          await api(`/api/v1/autorizaciones/${encodeURIComponent(h.id)}/aprobar`, { method: "POST", body: JSON.stringify({ codigo }) });
-        }
-        estado.hoja = null;
-        await recargarPendientes();
-        toast("Aprobado. La acción quedó autorizada.");
-        render();
+      if (!codigo) throw new Error("Escribe el código de 6 dígitos.");
+      h.error = "";
+      if (h.tipo === "agente") {
+        await api(`/api/v1/aprobaciones/solicitudes/${encodeURIComponent(h.id)}/aprobar`, { method: "POST", body: JSON.stringify({ codigo }) });
+      } else {
+        await api(`/api/v1/autorizaciones/${encodeURIComponent(h.id)}/aprobar`, { method: "POST", body: JSON.stringify({ codigo }) });
       }
+      estado.hoja = null;
+      await recargarPendientes();
+      toast("Aprobado. La acción quedó autorizada.");
+      render();
       return;
     }
     if (form.id === "form-mfa") {
       const codigo = String(datos.get("codigo") || "").trim();
-      await api("/api/v1/yo/mfa/activar", { method: "POST", body: JSON.stringify({ codigo }) });
+      if (usaCuentaBase()) {
+        await api("/api/v1/cuenta/mfa/activar", { method: "POST", body: JSON.stringify({ codigo }) });
+        await cargarCuentaBase();
+      } else {
+        await api("/api/v1/yo/mfa/activar", { method: "POST", body: JSON.stringify({ codigo }) });
+        estado.yo.usuario.mfa_activo = true;
+      }
       estado.mfa = null;
-      estado.yo.usuario.mfa_activo = true;
       toast("MFA activado. Ya puedes aprobar con códigos de tu app autenticadora.");
       render();
       return;
     }
     if (form.id === "form-passkey") {
       const nombre = String(datos.get("nombre") || "").trim() || "Este dispositivo";
-      await registrarPasskey(nombre);
+      if (usaCuentaBase()) {
+        await registrarPasskey(nombre);
+      } else {
+        const inicio = await api("/api/v1/yo/passkeys/registro", { method: "POST" });
+        const credential = await crearPasskeyConOpciones(inicio.publicKey);
+        await api("/api/v1/yo/passkeys/registro/confirmar", { method: "POST", body: JSON.stringify({ nombre, credential }) });
+      }
       await recargarPasskeys();
       toast("Passkey registrada en este dispositivo.");
       render();
@@ -420,10 +599,40 @@
     if (!boton) return;
     const accion = boton.dataset.accion;
     try {
-      if (accion === "cerrar-sesion") {
-        try { await api("/api/v1/sesiones/actual", { method: "DELETE" }); } catch (_) { /* sesión vencida */ }
-        estado.token = ""; localStorage.removeItem(CLAVE_TOKEN); estado.yo = null; estado.hoja = null; estado.mfa = null; estado.error = "";
-        render(); return;
+      if (accion === "cerrar-sesion") { await cerrarSesion(); render(); return; }
+      if (accion === "cancelar-vinculo") { limpiarUrlVinculo(); estado.vinculo = null; estado.pantalla = (estado.cuentaToken || estado.token) ? "cargando" : "login"; render(); return; }
+      if (accion === "passkey-login") {
+        const form = document.getElementById("form-login");
+        const email = form ? String(new FormData(form).get("email") || "").trim() : "";
+        if (!email) throw new Error("Escribe tu correo arriba para usar tu passkey.");
+        boton.disabled = true;
+        const des = await api("/api/v1/cuenta/sesiones/passkey/desafio", { method: "POST", body: JSON.stringify({ email }) });
+        const credential = await firmarPasskey(des.publicKey);
+        const r = await api("/api/v1/cuenta/sesiones/passkey", { method: "POST", body: JSON.stringify({ email, credential }) });
+        estado.cuentaToken = r.token; localStorage.setItem(CLAVE_CUENTA, r.token);
+        estado.error = "";
+        await iniciarConCuenta(); render(); return;
+      }
+      if (accion === "vincular-passkey") {
+        const v = estado.vinculo; if (!v || !v.info) return;
+        boton.disabled = true; v.error = "";
+        const des = await api("/api/v1/cuenta/vinculaciones/" + encodeURIComponent(v.codigo) + "/passkey/desafio", { method: "POST" });
+        const credential = await crearPasskeyConOpciones(des.publicKey);
+        const r = await api("/api/v1/cuenta/vinculaciones/" + encodeURIComponent(v.codigo) + "/confirmar", {
+          method: "POST", body: JSON.stringify({ credential, nombre: v.info.dispositivo }),
+        });
+        estado.cuentaToken = r.token; localStorage.setItem(CLAVE_CUENTA, r.token);
+        estado.vinculo = null; limpiarUrlVinculo();
+        toast("Teléfono vinculado como dispositivo de confianza.");
+        await iniciarConCuenta(); render(); return;
+      }
+      if (accion === "elegir-empresa") {
+        boton.disabled = true; estado.error = "";
+        await canjearEmpresa(boton.dataset.rfc); render(); return;
+      }
+      if (accion === "reintentar-acceso") {
+        boton.disabled = true; estado.error = "";
+        await iniciarConCuenta(); render(); return;
       }
       if (accion === "abrir-aprobacion") {
         estado.hoja = { tipo: boton.dataset.tipo, id: boton.dataset.id, error: "" };
@@ -432,7 +641,7 @@
       if (accion === "cerrar-hoja") { estado.hoja = null; render(); return; }
       if (accion === "recargar") {
         boton.disabled = true; estado.error = "";
-        await recargarPendientes(); await recargarPasskeys();
+        if (usaCuentaBase()) { await cargarDatos(); } else { await recargarPendientes(); await recargarPasskeys(); }
         toast("Lista actualizada."); render(); return;
       }
       if (accion === "instalar" && estado.antesDeInstalar) {
@@ -440,13 +649,14 @@
       }
       if (accion === "mfa-iniciar") {
         boton.disabled = true;
-        estado.mfa = await api("/api/v1/yo/mfa/iniciar", { method: "POST" });
+        estado.mfa = await api(usaCuentaBase() ? "/api/v1/cuenta/mfa/iniciar" : "/api/v1/yo/mfa/iniciar", { method: "POST" });
         toast("Agrega la cuenta a tu app autenticadora y escribe el código.");
         render(); return;
       }
       if (accion === "passkey-borrar") {
         if (!window.confirm("¿Borrar la passkey «" + boton.dataset.nombre + "»?")) return;
-        await api("/api/v1/yo/passkeys/" + encodeURIComponent(boton.dataset.id), { method: "DELETE" });
+        const ruta = usaCuentaBase() ? "/api/v1/cuenta/yo/passkeys/" : "/api/v1/yo/passkeys/";
+        await api(ruta + encodeURIComponent(boton.dataset.id), { method: "DELETE" });
         await recargarPasskeys();
         toast("Passkey borrada.");
         render(); return;
@@ -480,7 +690,10 @@
         render(); return;
       }
     } catch (e) {
-      await manejarError(e, null);
+      if (estado.vinculo) estado.vinculo.error = e && e.message ? e.message : String(e);
+      estado.error = e && e.message ? e.message : String(e);
+      toast(estado.error, "error");
+      render();
     }
   });
 
@@ -491,18 +704,39 @@
   window.addEventListener("beforeinstallprompt", (evento) => {
     evento.preventDefault();
     estado.antesDeInstalar = evento;
-    if (estado.yo) render();
+    if (estado.pantalla === "app") render();
   });
 
   (async function iniciar() {
-    fetch("/salud").then((r) => r.json()).then((d) => { estado.servicio = d.nombre || ""; if (!estado.yo) render(); }).catch(() => {});
-    if (!estado.token) { render(); return; }
-    try {
-      await cargarDatos();
-    } catch (e) {
-      if (!estado.token) { /* api() ya cerró sesión y renderizó */ return; }
-      estado.error = e && e.message ? e.message : "No se pudo cargar la información.";
+    fetch("/salud").then((r) => r.json()).then((d) => { estado.servicio = d.nombre || ""; if (estado.pantalla === "login") render(); }).catch(() => {});
+    let codigo = "";
+    try { codigo = new URLSearchParams(window.location.search).get("vincular") || ""; } catch (_) { codigo = ""; }
+    if (codigo) { await abrirVinculo(codigo); return; }
+    estado.pantalla = "cargando"; render();
+    if (estado.cuentaToken) {
+      try {
+        await iniciarConCuenta();
+      } catch (e) {
+        if (estado.cuentaToken) {
+          estado.error = e && e.message ? e.message : "No se pudo iniciar con tu cuenta.";
+          estado.yo = null; estado.acceso = null;
+          estado.pantalla = estado.cuenta && (estado.cuenta.accesos || []).length ? "sin_acceso" : "login";
+        }
+      }
+      render();
+      return;
     }
+    if (estado.token) {
+      try {
+        await cargarDatos();
+        estado.pantalla = "app";
+      } catch (e) {
+        if (estado.token) { estado.error = e && e.message ? e.message : "No se pudo cargar la información."; estado.pantalla = "app"; }
+      }
+      render();
+      return;
+    }
+    estado.pantalla = "login";
     render();
   })();
 })();

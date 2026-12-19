@@ -33,6 +33,7 @@ try:  # FastAPI solo hace falta para el servidor HTTP, no para el motor.
 except ImportError as error:  # pragma: no cover
     raise SystemExit("Faltan dependencias de la API: pip install fastapi uvicorn") from error
 
+import identidad
 import webauthn as W
 from bitacora import hash_evento as _hash_bitacora, registrar_evento as _bitacora
 from boveda import cifrar_secreto, descifrar_secreto, es_sobre
@@ -67,7 +68,7 @@ from servicio import (
 )
 
 DSN_POR_OMISION = "postgresql://auditoria:auditoria@127.0.0.1:5433/auditoria"
-VERSION = "0.18.0"
+VERSION = "0.19.0"
 
 
 def _max_intentos() -> int:
@@ -221,6 +222,18 @@ class CambioPasswordEntrada(BaseModel):
 
 
 # --- dependencia de sesión -------------------------------------------------
+def _mfa_de_cuenta(cuenta_id) -> bool | None:
+    """Estado de MFA de la cuenta base ligada al usuario local (None si no hay)."""
+    if not cuenta_id:
+        return None
+    try:
+        with identidad.conexion() as icon:
+            fila = icon.execute("SELECT mfa_activo FROM cuentas WHERE id = %s", (str(cuenta_id),)).fetchone()
+        return bool(fila and fila["mfa_activo"])
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def sesion_actual(authorization: str | None = Header(default=None)) -> dict:
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(status_code=401, detail="Sesión requerida.")
@@ -232,7 +245,7 @@ def sesion_actual(authorization: str | None = Header(default=None)) -> dict:
         fila = con.execute(
             """
             SELECT s.id AS sesion_id, s.usuario_id, s.tenant_id, s.expira_en,
-                   u.email, u.nombre, u.rol, u.mfa_activo, u.activo,
+                   u.email, u.nombre, u.rol, u.mfa_activo, u.activo, u.cuenta_id,
                    t.nombre AS empresa_nombre, t.rfc AS empresa_rfc
             FROM sesiones s
             JOIN usuarios u ON u.id = s.usuario_id
@@ -245,7 +258,11 @@ def sesion_actual(authorization: str | None = Header(default=None)) -> dict:
         if not fila:
             raise HTTPException(status_code=401, detail="La sesión no existe, expiró o fue revocada.")
         con.execute("UPDATE sesiones SET ultima_actividad = now() WHERE id = %s", (fila["sesion_id"],))
-    return dict(fila)
+    resultado = dict(fila)
+    mfa_base = _mfa_de_cuenta(resultado.get("cuenta_id"))
+    if mfa_base is not None:
+        resultado["mfa_activo"] = mfa_base
+    return resultado
 
 
 # --- salud y sesiones ------------------------------------------------------
@@ -275,12 +292,13 @@ def iniciar_sesion(entrada: LoginEntrada) -> dict:
 
     fallo = False
     bloqueado_hasta: datetime | None = None
+    rechazo: HTTPException | None = None
     respuesta: dict = {}
     with conexion(tenant_id) as con:
         usuario = con.execute(
             """
             SELECT id, email, nombre, rol, password_hash, mfa_activo, activo,
-                   intentos_fallidos, bloqueado_hasta
+                   intentos_fallidos, bloqueado_hasta, cuenta_id
             FROM usuarios WHERE email = %s FOR UPDATE
             """,
             (email,),
@@ -289,6 +307,12 @@ def iniciar_sesion(entrada: LoginEntrada) -> dict:
         if not usuario or not usuario["activo"]:
             _bitacora(con, tenant_id, usuario["id"] if usuario else None, "sesion_fallida", {"email": email[:120]})
             fallo = True
+        elif usuario["cuenta_id"]:
+            _bitacora(con, tenant_id, usuario["id"], "sesion_fallida", {"email": email[:120], "motivo": "cuenta_base"})
+            rechazo = HTTPException(
+                status_code=401,
+                detail="Esta cuenta inicia sesión con su cuenta base (correo, contraseña y segundo factor).",
+            )
         elif usuario["bloqueado_hasta"] and usuario["bloqueado_hasta"] > ahora:
             bloqueado_hasta = usuario["bloqueado_hasta"]
             _bitacora(con, tenant_id, usuario["id"], "sesion_bloqueada", {"email": email[:120]})
@@ -338,6 +362,8 @@ def iniciar_sesion(entrada: LoginEntrada) -> dict:
                 "usuario": _usuario_publico(usuario),
                 "empresa": {"id": str(tenant_id), "nombre": empresa["nombre"], "rfc": empresa["rfc"]},
             }
+    if rechazo is not None:
+        raise rechazo
     if bloqueado_hasta is not None:
         espera = max(1, int((bloqueado_hasta - datetime.now(timezone.utc)).total_seconds()))
         raise HTTPException(
@@ -445,6 +471,8 @@ def perfil(sesion: dict = Depends(sesion_actual)) -> dict:
 # --- MFA -------------------------------------------------------------------
 @aplicacion.post("/api/v1/yo/mfa/iniciar")
 def iniciar_mfa(sesion: dict = Depends(sesion_actual)) -> dict:
+    if sesion.get("cuenta_id"):
+        raise HTTPException(status_code=409, detail="El MFA de esta cuenta se configura en la cuenta base (/api/v1/cuenta/mfa/iniciar).")
     if sesion["mfa_activo"]:
         raise HTTPException(status_code=409, detail="MFA ya está activo para este usuario.")
     secreto = nuevo_secreto_mfa()
@@ -456,6 +484,8 @@ def iniciar_mfa(sesion: dict = Depends(sesion_actual)) -> dict:
 
 @aplicacion.post("/api/v1/yo/mfa/activar")
 def activar_mfa(entrada: CodigoEntrada, sesion: dict = Depends(sesion_actual)) -> dict:
+    if sesion.get("cuenta_id"):
+        raise HTTPException(status_code=409, detail="El MFA de esta cuenta se configura en la cuenta base (/api/v1/cuenta/mfa/activar).")
     with conexion(sesion["tenant_id"]) as con:
         usuario = con.execute(
             "SELECT mfa_secreto, mfa_activo, mfa_ultimo_paso FROM usuarios WHERE id = %s FOR UPDATE",
@@ -477,6 +507,9 @@ def activar_mfa(entrada: CodigoEntrada, sesion: dict = Depends(sesion_actual)) -
 # --- passkeys (WebAuthn) ---------------------------------------------------
 @aplicacion.get("/api/v1/yo/passkeys")
 def listar_passkeys(sesion: dict = Depends(sesion_actual)) -> dict:
+    if sesion.get("cuenta_id"):
+        with identidad.conexion() as icon:
+            return {"passkeys": identidad.listar_passkeys(icon, str(sesion["cuenta_id"]), servicio_actual())}
     with conexion(sesion["tenant_id"]) as con:
         filas = con.execute(
             "SELECT id, nombre, creado_en, ultimo_uso_en FROM passkeys WHERE usuario_id = %s ORDER BY creado_en",
@@ -497,6 +530,12 @@ def listar_passkeys(sesion: dict = Depends(sesion_actual)) -> dict:
 
 @aplicacion.post("/api/v1/yo/passkeys/registro")
 def iniciar_registro_passkey(sesion: dict = Depends(sesion_actual)) -> dict:
+    if sesion.get("cuenta_id"):
+        try:
+            with identidad.conexion() as icon:
+                return identidad.iniciar_registro_passkey(icon, str(sesion["cuenta_id"]), servicio_actual())
+        except identidad.ErrorIdentidad as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
     with conexion(sesion["tenant_id"]) as con:
         existentes = con.execute(
             "SELECT credential_id FROM passkeys WHERE usuario_id = %s", (sesion["usuario_id"],)
@@ -517,6 +556,16 @@ def iniciar_registro_passkey(sesion: dict = Depends(sesion_actual)) -> dict:
 
 @aplicacion.post("/api/v1/yo/passkeys/registro/confirmar", status_code=201)
 def confirmar_registro_passkey(entrada: PasskeyRegistroEntrada, sesion: dict = Depends(sesion_actual)) -> dict:
+    if sesion.get("cuenta_id"):
+        try:
+            with identidad.conexion() as icon:
+                return identidad.confirmar_registro_passkey(
+                    icon, str(sesion["cuenta_id"]), servicio_actual(), entrada.credential, entrada.nombre
+                )
+        except identidad.ErrorIdentidad as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+        except psycopg.errors.UniqueViolation as error:
+            raise HTTPException(status_code=409, detail="Esta passkey ya está registrada.") from error
     with conexion(sesion["tenant_id"]) as con:
         try:
             desafio_cliente = W.desafio_de_credential(entrada.credential)
@@ -573,6 +622,13 @@ def confirmar_registro_passkey(entrada: PasskeyRegistroEntrada, sesion: dict = D
 
 @aplicacion.delete("/api/v1/yo/passkeys/{passkey_id}")
 def borrar_passkey(passkey_id: UUID, sesion: dict = Depends(sesion_actual)) -> dict:
+    if sesion.get("cuenta_id"):
+        try:
+            with identidad.conexion() as icon:
+                identidad.borrar_credencial(icon, str(sesion["cuenta_id"]), str(passkey_id))
+        except identidad.ErrorIdentidad as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+        return {"ok": True}
     with conexion(sesion["tenant_id"]) as con:
         fila = con.execute(
             "DELETE FROM passkeys WHERE id = %s AND usuario_id = %s RETURNING id, nombre",
@@ -643,6 +699,17 @@ def _autorizacion_propia(con, sesion: dict, autorizacion_id: UUID) -> dict:
 
 def _verificar_stepup(con, sesion: dict, proposito: str, entrada: StepUpEntrada, autorizacion_id: UUID | None) -> str:
     """Valida TOTP o passkey para un step-up. Devuelve el método usado."""
+    if entrada.passkey is not None and sesion.get("cuenta_id"):
+        if autorizacion_id is None:
+            raise HTTPException(status_code=400, detail="Falta la autorización para verificar la passkey.")
+        try:
+            with identidad.conexion() as icon:
+                identidad.verificar_passkey_aprobacion(
+                    icon, str(sesion["cuenta_id"]), servicio_actual(), str(autorizacion_id), entrada.passkey
+                )
+        except identidad.ErrorIdentidad as error:
+            raise HTTPException(status_code=400, detail=error.mensaje) from error
+        return "passkey"
     if entrada.passkey is not None:
         passkey = entrada.passkey
         credencial_id = passkey.get("id") or passkey.get("rawId")
@@ -685,6 +752,12 @@ def _verificar_stepup(con, sesion: dict, proposito: str, entrada: StepUpEntrada,
     codigo = (entrada.codigo or "").strip()
     if len(codigo) != 6 or not codigo.isdigit():
         raise HTTPException(status_code=400, detail="Código incorrecto o ya utilizado.")
+    if sesion.get("cuenta_id"):
+        with identidad.conexion() as icon:
+            valido = identidad.verificar_totp_cuenta(icon, str(sesion["cuenta_id"]), codigo)
+        if not valido:
+            raise HTTPException(status_code=400, detail="Código incorrecto o ya utilizado.")
+        return "totp"
     usuario = con.execute(
         "SELECT mfa_secreto, mfa_activo, mfa_ultimo_paso FROM usuarios WHERE id = %s FOR UPDATE",
         (sesion["usuario_id"],),
@@ -713,6 +786,10 @@ def _verificar_totp_usuario(con, usuario_id, codigo: str) -> bool:
     codigo = (codigo or "").strip()
     if len(codigo) != 6 or not codigo.isdigit():
         return False
+    fila_cuenta = con.execute("SELECT cuenta_id FROM usuarios WHERE id = %s", (usuario_id,)).fetchone()
+    if fila_cuenta and fila_cuenta.get("cuenta_id"):
+        with identidad.conexion() as icon:
+            return identidad.verificar_totp_cuenta(icon, str(fila_cuenta["cuenta_id"]), codigo)
     usuario = con.execute(
         "SELECT mfa_secreto, mfa_activo, mfa_ultimo_paso FROM usuarios WHERE id = %s FOR UPDATE",
         (usuario_id,),
@@ -752,6 +829,15 @@ def desafio_passkey_autorizacion(autorizacion_id: UUID, sesion: dict = Depends(s
             proposito = "aprobacion"
         if _vencida(a["expira_en"]):
             raise HTTPException(status_code=400, detail="La solicitud expiró.")
+        if sesion.get("cuenta_id"):
+            try:
+                with identidad.conexion() as icon:
+                    datos = identidad.crear_desafio_aprobacion(
+                        icon, str(sesion["cuenta_id"]), servicio_actual(), str(autorizacion_id)
+                    )
+            except identidad.ErrorIdentidad as error:
+                raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+            return {"desafio": datos["desafio"], "proposito": proposito, "publicKey": datos["publicKey"]}
         passkeys = con.execute(
             "SELECT credential_id FROM passkeys WHERE usuario_id = %s", (sesion["usuario_id"],)
         ).fetchall()
@@ -1065,23 +1151,25 @@ else:
 
     aplicacion.include_router(_crear_router_contabilidad(conexion, _bitacora, sesion_actual))
 
-# --- Soporte técnico, agentes CLI y PWA de aprobaciones --------------------
+# --- Cuenta base, soporte técnico, agentes CLI y PWA de aprobaciones -------
+from api_cuenta import crear_router as _crear_router_cuenta  # noqa: E402
 from api_soporte import crear_router as _crear_router_soporte  # noqa: E402
 from api_agente import crear_router_agente as _crear_router_agente  # noqa: E402
 
+aplicacion.include_router(_crear_router_cuenta())
 aplicacion.include_router(_crear_router_soporte())
 aplicacion.include_router(_crear_router_agente(conexion, _bitacora, sesion_actual, _verificar_totp_usuario))
 
-# Panel de soporte y PWA servidos por la misma API (sin rutas adicionales).
+# Mi cuenta, panel de soporte y PWA servidos por la misma API.
 _WEB = pathlib.Path(__file__).resolve().parent / "web"
 mimetypes.add_type("application/manifest+json", ".webmanifest")
-if (_WEB / "soporte").is_dir():
-    from fastapi.staticfiles import StaticFiles as _StaticFiles  # noqa: E402
+from fastapi.staticfiles import StaticFiles as _StaticFiles  # noqa: E402
 
+if (_WEB / "cuenta").is_dir():
+    aplicacion.mount("/cuenta", _StaticFiles(directory=str(_WEB / "cuenta"), html=True), name="cuenta")
+if (_WEB / "soporte").is_dir():
     aplicacion.mount("/soporte", _StaticFiles(directory=str(_WEB / "soporte"), html=True), name="soporte")
 if (_WEB / "aprobaciones").is_dir():
-    from fastapi.staticfiles import StaticFiles as _StaticFiles  # noqa: E402
-
     aplicacion.mount(
         "/aprobaciones", _StaticFiles(directory=str(_WEB / "aprobaciones"), html=True), name="aprobaciones"
     )

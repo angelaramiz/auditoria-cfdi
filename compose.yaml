@@ -12,6 +12,9 @@ x-entorno-comun: &entorno-comun
   AUDITORIA_ENTORNO: ${AUDITORIA_ENTORNO:-desarrollo}
   AUDITORIA_WEBAUTHN_RP_ID: ${AUDITORIA_WEBAUTHN_RP_ID:-localhost}
   AUDITORIA_WEBAUTHN_ORIGENES: ${AUDITORIA_WEBAUTHN_ORIGENES:-http://localhost:5173,http://127.0.0.1:5173,http://localhost:8000,http://127.0.0.1:8000,http://localhost:8080,http://127.0.0.1:8080,http://localhost:8081,http://127.0.0.1:8081}
+  # Enlaces de vinculación del teléfono (PWA de cada servicio).
+  AUDITORIA_URL_AUDITORIA: ${AUDITORIA_URL_AUDITORIA:-http://localhost:8080}
+  AUDITORIA_URL_CONTABILIDAD: ${AUDITORIA_URL_CONTABILIDAD:-http://localhost:8081}
 
 x-endurecimiento: &endurecimiento
   read_only: true
@@ -74,6 +77,9 @@ services:
       PORT: "8080"
       AUDITORIA_SERVICIO: auditoria
       DATABASE_URL: postgresql://auditoria:${POSTGRES_PASSWORD}@db:5432/auditoria
+      # Identidad base compartida por los dos servicios (cuentas sin empresa,
+      # MFA, passkeys, dispositivos de confianza y membresías).
+      AUDITORIA_IDENTIDAD_URL: postgresql://auditoria:${POSTGRES_PASSWORD}@db:5432/identidad
       AUDITORIA_ORIGENES: ${AUDITORIA_ORIGENES:-null,http://localhost:5173,http://127.0.0.1:5173}
     volumes:
       - archivos:/datos/archivos
@@ -132,11 +138,15 @@ services:
       PORT: "8080"
       AUDITORIA_SERVICIO: contabilidad
       DATABASE_URL: postgresql://auditoria:${POSTGRES_PASSWORD}@db-contabilidad:5432/contabilidad
+      # La identidad base es la misma del servicio de Auditoría.
+      AUDITORIA_IDENTIDAD_URL: postgresql://auditoria:${POSTGRES_PASSWORD}@db:5432/identidad
       AUDITORIA_ORIGENES: ${AUDITORIA_ORIGENES:-null,http://localhost:5173,http://127.0.0.1:5173}
     volumes:
       - archivos_contabilidad:/datos/archivos
     depends_on:
       db-contabilidad:
+        condition: service_healthy
+      db:
         condition: service_healthy
     <<: *endurecimiento
     healthcheck:

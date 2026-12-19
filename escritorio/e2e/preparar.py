@@ -8,10 +8,11 @@ Uso (lo llama la suite de Playwright; tambien se puede correr a mano):
     python escritorio/e2e/preparar.py limpiar  --rfc ZZA261218AB1
 
 Trabaja sobre la misma base que la API (DATABASE_URL o POSTGRES_PASSWORD de
-.env). Crea una empresa aislada con un RFC unico por corrida, copia el CFDI 4.0
-de ejemplo cambiando solo el RFC receptor para que la empresa sea la receptora,
-y permite alterar la copia local del IVA trasladado para provocar una
-contradiccion real desde la pantalla de fuente de verdad.
+.env) y sobre la base de identidad compartida. Crea la empresa aislada con un
+RFC unico por corrida y, para cada usuario E2E, una cuenta base con su MFA,
+instala el servicio (rol Dev simulado), vincula la cuenta a la empresa con su
+rol, siembra una e.firma de prueba y activa la operacion. Asi el escritorio
+entra con el login nuevo de cuenta base (correo, contraseña y codigo TOTP).
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ USUARIOS = (
     ("administrador", "admin@e2e.mx", "Admin E2E"),
     ("capturista", "capturista@e2e.mx", "Capturista E2E"),
 )
+TECNICO_E2E = {"email": "e2e@local", "id": None}
 
 
 def _dsn() -> str:
@@ -47,10 +49,17 @@ def _dsn() -> str:
     raise SystemExit("Falta DATABASE_URL o POSTGRES_PASSWORD en .env para las pruebas E2E.")
 
 
+def _servicio() -> str:
+    valor = (os.environ.get("AUDITORIA_SERVICIO") or "").strip().lower()
+    if valor in ("auditoria", "contabilidad"):
+        return valor
+    return "contabilidad" if ":5434/" in _dsn() else "auditoria"
+
+
 def _conectar():
     import psycopg
 
-    return psycopg.connect(_dsn())
+    return psycopg.connect(_dsn(), row_factory=psycopg.rows.dict_row)
 
 
 def _borrar_empresa(rfc: str) -> None:
@@ -58,26 +67,80 @@ def _borrar_empresa(rfc: str) -> None:
         con.execute("DELETE FROM tenants WHERE rfc = %s", (rfc,))
 
 
+def _borrar_cuentas() -> None:
+    sys.path.insert(0, str(MOTOR))
+    os.environ["DATABASE_URL"] = _dsn()
+    os.environ["AUDITORIA_SERVICIO"] = _servicio()
+    import identidad
+
+    with identidad.conexion() as ic:
+        for _, email, _ in USUARIOS:
+            ic.execute("DELETE FROM cuentas WHERE email = %s", (email,))
+
+
 def _tenant_id(con, rfc: str) -> str:
     fila = con.execute("SELECT id FROM tenants WHERE rfc = %s", (rfc,)).fetchone()
     if not fila:
         raise SystemExit(f"No existe la empresa de prueba {rfc}. Corriste 'preparar' primero?")
-    return str(fila[0])
+    return str(fila["id"])
+
+
+def _sembrar_fiel(tenant_id: str) -> None:
+    """Deja una e.firma de prueba en la boveda para que el checklist quede completo."""
+    import psycopg
+
+    with psycopg.connect(_dsn(), row_factory=psycopg.rows.dict_row) as con:
+        con.execute("SET ROLE rol_app")
+        con.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
+        con.execute(
+            """
+            INSERT INTO secretos_boveda (tenant_id, tipo, nombre, huella_sha256, tamano, contenido_cifrado, metadata)
+            VALUES (%s, 'fiel', 'e.firma prueba E2E', %s, 10, 'cifrado-de-prueba-e2e', '{}'::jsonb)
+            ON CONFLICT (tenant_id, tipo) DO NOTHING
+            """,
+            (tenant_id, "0" * 64),
+        )
 
 
 def preparar(args: argparse.Namespace) -> dict:
     sys.path.insert(0, str(MOTOR))
+    srv = _servicio()
     os.environ["DATABASE_URL"] = _dsn()
+    os.environ["AUDITORIA_SERVICIO"] = srv
     import api_cli
+    import identidad
 
     rfc = args.rfc.strip().upper()
     _borrar_empresa(rfc)
+    _borrar_cuentas()
     nombre = args.nombre or f"Prueba E2E {rfc}"
-    api_cli.crear_empresa(nombre, rfc)
+    tenant_id = api_cli.crear_empresa(nombre, rfc)
+
     correos: dict[str, str] = {}
     for rol, email, nombre_usuario in USUARIOS:
-        api_cli.crear_usuario(rfc, email, nombre_usuario, rol, PASSWORD)
+        with identidad.conexion() as ic:
+            cuenta = identidad.crear_cuenta(ic, email, nombre_usuario, PASSWORD)
+            cid = str(cuenta["id"])
+            identidad.instalar_servicio(ic, cid, srv, TECNICO_E2E, None)
+        with _conectar() as con:
+            con.execute("SET ROLE rol_app")
+            con.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
+            fila = con.execute(
+                """
+                INSERT INTO usuarios (tenant_id, email, nombre, rol, password_hash, cuenta_id)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                RETURNING id
+                """,
+                (tenant_id, email, nombre_usuario, rol, cuenta["password_hash"], cid),
+            ).fetchone()
+            usuario_local_id = str(fila["id"])
+        with identidad.conexion() as ic:
+            identidad.crear_membresia(ic, cid, srv, tenant_id, usuario_local_id, rol, TECNICO_E2E["email"])
+            identidad.activar_servicio(ic, cid, srv, TECNICO_E2E)
         correos[rol] = email
+
+    # La e.firma es de la empresa (no por usuario): se siembra una sola vez.
+    _sembrar_fiel(tenant_id)
 
     xml = FIXTURE_BASE.read_text(encoding="utf-8").replace(RFC_FIXTURE, rfc)
     uuid = re.search(r'UUID="([0-9a-f-]{36})"', xml)
@@ -119,6 +182,7 @@ def cambiar_iva(args: argparse.Namespace, valor: str) -> dict:
 def limpiar(args: argparse.Namespace) -> dict:
     rfc = args.rfc.strip().upper()
     _borrar_empresa(rfc)
+    _borrar_cuentas()
     return {"ok": True, "rfc": rfc}
 
 
