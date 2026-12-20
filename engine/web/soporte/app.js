@@ -36,6 +36,7 @@
     mensaje: null,
     claveNueva: null,
     actualizadoEn: null,
+    empresasExistentes: [],
   };
   const app = document.getElementById("app");
 
@@ -369,6 +370,7 @@
     const membresias = (d.membresias || []).filter((m) => m.servicio === srv);
     const emp = empresaSeleccionada();
     const otros = (d.servicios || []).filter((s) => s.servicio !== srv);
+    const disponibles = (estado.empresasExistentes || []).filter((e) => !membresias.some((m) => m.empresa && m.empresa.rfc === e.rfc));
     return `
       <div class="bloque">
         <h3>Empresas de esta cuenta en ${esc(nombreSrv)}</h3>
@@ -392,6 +394,16 @@
           <label class="campo"><span>Rol de la cuenta en la empresa</span><select name="rol">${ROLES.map((r) => `<option value="${r}">${r[0].toUpperCase() + r.slice(1)}</option>`).join("")}</select></label>
           <div class="campo-ancho formulario-acciones"><button class="boton boton-petroleo" type="submit">Crear empresa y vincular cuenta</button></div>
         </form>
+        ${disponibles.length ? `
+          <div style="border-top:1px solid var(--borde);margin-top:16px;padding-top:14px">
+            <h3>Vincular una empresa existente</h3>
+            <p class="subtitulo">Si la empresa ya se creó antes (por ejemplo, en una cuenta de prueba), vincúlala a esta cuenta sin duplicar el RFC. Conserva su e.firma en la bóveda, sus agentes y sus usuarios.</p>
+            <form id="form-vincular-empresa" class="formulario-rejilla" novalidate>
+              <label class="campo"><span>Empresa existente</span><select name="rfc" required>${disponibles.map((e) => `<option value="${esc(e.rfc)}">${esc(e.nombre)} · ${esc(e.rfc)}</option>`).join("")}</select></label>
+              <label class="campo"><span>Rol de la cuenta en la empresa</span><select name="rol">${ROLES.map((r) => `<option value="${r}">${r[0].toUpperCase() + r.slice(1)}</option>`).join("")}</select></label>
+              <div class="campo-ancho formulario-acciones"><button class="boton boton-petroleo" type="submit">Vincular empresa existente</button></div>
+            </form>
+          </div>` : ""}
       </div>
       ${emp ? `
         <div class="bloque">
@@ -553,6 +565,12 @@
     estado.boveda = boveda.secretos || [];
     estado.agentes = agentes.agentes || [];
   }
+  async function cargarEmpresasExistentes() {
+    try {
+      const datos = await api("/api/v1/soporte/empresas");
+      estado.empresasExistentes = datos.empresas || [];
+    } catch (_) { estado.empresasExistentes = []; }
+  }
   function pasoInicial(d) {
     const p = d.checklist.pasos;
     if (!(d.servicios || []).length) return "servicios";
@@ -568,6 +586,7 @@
     try {
       estado.detalle = await api("/api/v1/soporte/cuentas/" + encodeURIComponent(id));
       estado.actualizadoEn = new Date();
+      await cargarEmpresasExistentes();
       if (!conservarPaso) {
         estado.paso = pasoInicial(estado.detalle);
         estado.empresaRfc = "";
@@ -587,7 +606,7 @@
       const sigue = (estado.detalle.membresias || []).some((m) => m.servicio === srvActual() && m.empresa && m.empresa.rfc === estado.empresaRfc);
       if (sigue) await cargarEmpresa(estado.empresaRfc); else { estado.empresaRfc = ""; estado.usuarios = []; estado.boveda = []; estado.agentes = []; }
     }
-    await cargarCuentas();
+    await Promise.all([cargarCuentas(), cargarEmpresasExistentes()]);
   }
   function hayBorrador() {
     const activo = document.activeElement;
@@ -688,6 +707,21 @@
       estado.subTab = "fiel";
       await refrescarDetalle();
       ponerMensaje("ok", "Empresa creada y cuenta vinculada. Ahora sube su e.firma a la bóveda.");
+      render();
+      return;
+    }
+    if (form.id === "form-vincular-empresa") {
+      const rfc = String(datos.get("rfc") || "").trim().toUpperCase();
+      const rol = String(datos.get("rol") || "administrador");
+      if (!rfc) throw new Error("Elige la empresa existente que quieres vincular.");
+      const r = await api("/api/v1/soporte/cuentas/" + encodeURIComponent(estado.cuentaId) + "/empresas", {
+        method: "POST",
+        body: JSON.stringify({ rfc, rol }),
+      });
+      estado.empresaRfc = r.empresa.rfc;
+      estado.subTab = "fiel";
+      await refrescarDetalle();
+      ponerMensaje("ok", "Empresa existente vinculada a la cuenta. Conserva su e.firma y su bóveda; revisa el checklist y activa la operación.");
       render();
       return;
     }

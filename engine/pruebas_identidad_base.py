@@ -74,6 +74,7 @@ from autenticador_prueba import AutenticadorFalso  # noqa: E402
 RFC = "IDE260101AA1"
 CUENTA_EMAIL = "ana.base@prueba.mx"
 OTRA_EMAIL = "luis.base@prueba.mx"
+VINCULAR_EMAIL = "vincular.base@prueba.mx"
 PWD = "Clave-Identidad-2026"
 PWD2 = "Clave-Nueva-Base-2026"
 TEC_SOPORTE = "soporte.base@prueba.mx"
@@ -91,7 +92,7 @@ def cabecera(token: str) -> dict:
 def limpiar() -> None:
     identidad.asegurar()
     with identidad.conexion() as con:
-        con.execute("DELETE FROM cuentas WHERE email IN (%s, %s)", (CUENTA_EMAIL, OTRA_EMAIL))
+        con.execute("DELETE FROM cuentas WHERE email IN (%s, %s, %s)", (CUENTA_EMAIL, OTRA_EMAIL, VINCULAR_EMAIL))
         con.execute("DELETE FROM tecnicos WHERE email IN (%s, %s, %s)", (TEC_SOPORTE, TEC_DEV, TEC_ADMIN))
     with psycopg.connect(DSN, autocommit=True) as con:
         con.execute("DELETE FROM tenants WHERE rfc = %s", (RFC,))
@@ -282,6 +283,24 @@ def main() -> int:
     revisar(r.status_code == 200 and r.json()["detalle"]["operativo"] is True, "Soporte activa la operación de Auditoría")
     revisar(cliente.post(f"/api/v1/soporte/cuentas/{luis_id}/servicios/contabilidad/activar", headers=cabecera(tok_soporte)).status_code == 400, "Contabilidad se activa desde su propio panel, no desde Auditoría")
 
+    print("5b. Vincular una empresa existente a otra cuenta")
+    r = cliente.post("/api/v1/soporte/cuentas", json={"email": VINCULAR_EMAIL, "nombre": "Vínculo Base", "password": PWD}, headers=cabecera(tok_soporte))
+    revisar(r.status_code == 201, "Soporte crea una cuenta para vincular una empresa existente")
+    vincular_id = r.json()["cuenta"]["id"]
+    r = cliente.post(f"/api/v1/soporte/cuentas/{vincular_id}/empresas", json={"rfc": RFC, "rol": "fiscalista"}, headers=cabecera(tok_soporte))
+    revisar(r.status_code == 409 and "instalar" in r.json().get("detail", "").lower(), "no se vincula una empresa si la cuenta aún no tiene el servicio instalado")
+    cliente.post(f"/api/v1/soporte/cuentas/{vincular_id}/servicios", json={"servicio": "auditoria"}, headers=cabecera(tok_dev))
+    revisar(cliente.post(f"/api/v1/soporte/cuentas/{vincular_id}/empresas", json={"rfc": "AAA010101AA1", "rol": "fiscalista"}, headers=cabecera(tok_soporte)).status_code == 404, "vincular un RFC inexistente da 404")
+    revisar(cliente.post(f"/api/v1/soporte/cuentas/{vincular_id}/empresas", json={"rfc": RFC, "rol": "inventado"}, headers=cabecera(tok_soporte)).status_code == 400, "vincular con rol inválido da 400")
+    r = cliente.post(f"/api/v1/soporte/cuentas/{vincular_id}/empresas", json={"rfc": RFC, "rol": "fiscalista"}, headers=cabecera(tok_soporte))
+    revisar(r.status_code == 200 and r.json()["empresa"]["rfc"] == RFC and r.json()["membresia"]["rol"] == "fiscalista", "la empresa existente se vincula a la cuenta con el rol elegido")
+    pasos = r.json()["detalle"]["checklist"]["pasos"]
+    revisar(pasos["empresa_vinculada"]["ok"] is True and pasos["datos_fiscales"]["ok"] is True, "al vincular la empresa existente se conserva su e.firma en la bóveda")
+    usuarios = cliente.get(f"/api/v1/soporte/empresas/{RFC}/usuarios", headers=cabecera(tok_soporte)).json()["usuarios"]
+    revisar(any(u["email"] == VINCULAR_EMAIL and u["cuenta_id"] == vincular_id and u["activo"] and u["rol"] == "fiscalista" for u in usuarios), "se crea el usuario local de la empresa ligado a la nueva cuenta")
+    r = cliente.post(f"/api/v1/soporte/cuentas/{vincular_id}/empresas", json={"rfc": RFC, "rol": "auditor"}, headers=cabecera(tok_soporte))
+    revisar(r.status_code == 200 and r.json()["membresia"]["rol"] == "auditor", "volver a vincular la misma empresa actualiza el rol sin duplicar")
+
     print("6. Operación: canje de sesión base por sesión de empresa")
     r = cliente.post("/api/v1/cuenta/sesiones", json={"email": OTRA_EMAIL, "password": PWD, "codigo": S.codigo_totp(secreto_luis)})
     token_luis = r.json()["token"]
@@ -352,6 +371,7 @@ def main() -> int:
     revisar(r.status_code == 200 and "Mi cuenta" in r.text, "/cuenta/ sirve la página de la cuenta base")
     r = cliente.get("/soporte/app.js")
     revisar(r.status_code == 200 and 'cache: opciones.cache || "no-store"' in r.text and 'accion === "actualizar"' in r.text, "/soporte/ consulta sin caché y ofrece Actualizar datos")
+    revisar('id="form-vincular-empresa"' in r.text and 'Vincular empresa existente' in r.text, "/soporte/ permite vincular una empresa ya creada a la cuenta")
     revisar(cliente.get("/salud").json()["version"] == "0.22.3", "/salud reporta la versión 0.22.3")
     revisar(cliente.delete("/api/v1/cuenta/sesiones/actual", headers=cabecera(token_ana)).status_code == 200, "la cuenta base cierra su sesión")
     revisar(cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_ana)).status_code == 401, "la sesión base cerrada ya no sirve")

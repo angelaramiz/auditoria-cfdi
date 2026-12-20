@@ -158,8 +158,12 @@ asistente de cinco pasos:
    instalador de escritorio.
 4. **Empresa y e.firma (del servicio de este panel):** alta de la empresa con
    nombre, RFC y rol de la cuenta (crea el tenant, el usuario local ligado a la
-   cuenta base y la membresía); al abrir una empresa de la cuenta se cargan
-   e.firma y bóveda, agentes CLI y usuarios locales.
+   cuenta base y la membresía) o **Vincular empresa existente** para asociar a
+   la cuenta una empresa ya creada (por ejemplo, desde una cuenta de prueba)
+   sin duplicar el RFC y conservando su e.firma, bóveda, agentes y usuarios
+   (`POST /api/v1/soporte/cuentas/{id}/empresas` con `{rfc, rol}`); al abrir
+   una empresa de la cuenta se cargan e.firma y bóveda, agentes CLI y usuarios
+   locales.
    Desvincular una empresa desactiva su usuario local, revoca sus sesiones y
    pausa la operación.
 5. **Operación:** checklist de seis requisitos (cuenta base, autenticación,

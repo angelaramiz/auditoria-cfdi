@@ -155,6 +155,11 @@ class EmpresaEntrada(BaseModel):
     rol: str | None = Field(default=None, max_length=30)
 
 
+class VincularEmpresaEntrada(BaseModel):
+    rfc: str = Field(min_length=12, max_length=13)
+    rol: str = Field(default="administrador", max_length=30)
+
+
 class UsuarioEntrada(BaseModel):
     email: str = Field(max_length=320)
     nombre: str = Field(min_length=1, max_length=200)
@@ -611,6 +616,71 @@ def crear_router() -> APIRouter:
                     {"rfc": rfc, "nombre": nombre, "tecnico": tecnico["email"]},
                 )
         return resultado
+
+    @router.post("/cuentas/{cuenta_id}/empresas")
+    def vincular_empresa_existente(cuenta_id: str, entrada: VincularEmpresaEntrada, tecnico: dict = Depends(tecnico_actual)) -> dict:
+        """Vincula a la cuenta una empresa ya creada, sin duplicar RFC ni bóveda."""
+        srv = servicio_actual()
+        rfc = (entrada.rfc or "").strip().upper()
+        rol = (entrada.rol or "administrador").strip().lower()
+        if not RFC_RE.fullmatch(rfc):
+            raise HTTPException(status_code=400, detail="El RFC debe tener 12 o 13 caracteres con el formato del SAT.")
+        if rol not in ROLES:
+            raise HTTPException(status_code=400, detail=f"Rol inválido. Válidos: {', '.join(ROLES)}.")
+        try:
+            with identidad.conexion() as ic:
+                cuenta = identidad.obtener_cuenta(ic, cuenta_id)
+                servicios = identidad.listar_servicios(ic, cuenta_id)
+        except identidad.ErrorIdentidad as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+        if not cuenta["activo"]:
+            raise HTTPException(status_code=409, detail="La cuenta base está desactivada.")
+        if not any(s["servicio"] == srv for s in servicios):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Primero un técnico con rol Dev debe instalar {NOMBRES.get(srv, srv)} para esta cuenta.",
+            )
+        empresa = _empresa_local_por_rfc(rfc)
+        if not empresa:
+            raise HTTPException(status_code=404, detail="Empresa no encontrada en este servicio.")
+        tenant_id = empresa["id"]
+        with _conexion(tenant_id) as con:
+            fila = con.execute(
+                "SELECT id, email, nombre, rol, mfa_activo, activo, creado_en, cuenta_id FROM usuarios "
+                "WHERE cuenta_id = %s OR lower(email) = lower(%s) "
+                "ORDER BY (cuenta_id = %s) DESC, creado_en LIMIT 1 FOR UPDATE",
+                (cuenta_id, cuenta["email"], cuenta_id),
+            ).fetchone()
+            if fila:
+                fila = con.execute(
+                    "UPDATE usuarios SET email = %s, nombre = %s, rol = %s, password_hash = %s, cuenta_id = %s, activo = true "
+                    "WHERE id = %s RETURNING id, email, nombre, rol, mfa_activo, activo, creado_en, cuenta_id",
+                    (cuenta["email"], cuenta["nombre"], rol, cuenta["password_hash"], cuenta_id, fila["id"]),
+                ).fetchone()
+            else:
+                fila = con.execute(
+                    "INSERT INTO usuarios (tenant_id, email, nombre, rol, password_hash, cuenta_id) "
+                    "VALUES (%s, %s, %s, %s, %s, %s) "
+                    "RETURNING id, email, nombre, rol, mfa_activo, activo, creado_en, cuenta_id",
+                    (tenant_id, cuenta["email"], cuenta["nombre"], rol, cuenta["password_hash"], cuenta_id),
+                ).fetchone()
+            registrar_evento(
+                con, tenant_id, None, "soporte_empresa_vinculada",
+                {"rfc": rfc, "nombre": empresa["nombre"], "tecnico": tecnico["email"], "cuenta_id": cuenta_id, "rol": rol},
+            )
+        with identidad.conexion() as ic:
+            membresia = identidad.crear_membresia(ic, cuenta_id, srv, tenant_id, str(fila["id"]), rol, tecnico["email"])
+        return {
+            "empresa": empresa,
+            "usuario": _usuario_publico(fila),
+            "membresia": {
+                "cuenta_id": str(membresia["cuenta_id"]),
+                "servicio": membresia["servicio"],
+                "tenant_id": str(membresia["tenant_id"]),
+                "rol": membresia["rol"],
+            },
+            "detalle": _detalle_cuenta(cuenta_id),
+        }
 
     # --- usuarios locales de la empresa (compatibilidad y casos avanzados) ---
     @router.get("/empresas/{rfc}/usuarios")
