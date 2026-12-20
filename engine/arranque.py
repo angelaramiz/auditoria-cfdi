@@ -2,11 +2,12 @@
 
     python arranque.py api               # API + migraciones (modo Compose/VPS)
     python arranque.py worker            # worker + migraciones (misma imagen)
-    python arranque.py api-con-worker    # API y worker en un contenedor (Render)
+    python arranque.py api-con-worker    # API con worker en hilo (Render)
     python arranque.py migrar            # solo migraciones
 
 Variables: DATABASE_URL, PORT, AUDITORIA_ESPERA_DB_SEG (60), AUDITORIA_MIGRAR=1.
-Con el modo api, AUDITORIA_WORKER_EN_HILO=1 lanza tambien el worker hijo.
+Con el modo api, AUDITORIA_WORKER_EN_HILO=1 arranca el worker en un hilo
+demonio dentro de uvicorn; /salud publica su latido.
 """
 
 from __future__ import annotations
@@ -71,25 +72,23 @@ def main(argv: list[str] | None = None) -> int:
     _migrar()
     if modo == "migrar":
         return 0
-    if modo == "api":
+    def _lanzar_api() -> None:
         puerto = os.environ.get("PORT", "8080")
         os.execv(
             sys.executable,
             [sys.executable, "-m", "uvicorn", "api:aplicacion", "--host", "0.0.0.0", "--port", str(puerto), "--proxy-headers"],
         )
+
+    if modo == "api":
+        _lanzar_api()
     if modo == "worker":
         os.execv(sys.executable, [sys.executable, str(motor / "worker.py")])
     if modo == "api-con-worker":
-        hijo = subprocess.Popen([sys.executable, str(motor / "worker.py")], cwd=str(motor))
-        puerto = os.environ.get("PORT", "8080")
-        try:
-            os.execv(
-                sys.executable,
-                [sys.executable, "-m", "uvicorn", "api:aplicacion", "--host", "0.0.0.0", "--port", str(puerto), "--proxy-headers"],
-            )
-        finally:
-            if hijo.poll() is None:
-                hijo.terminate()
+        # El worker corre como hilo demonio dentro de uvicorn (lo arranca el
+        # evento startup de la API). Antes se lanzaba un proceso hijo antes del
+        # execv y en Render podía desaparecer mientras la API seguía viva.
+        os.environ["AUDITORIA_WORKER_EN_HILO"] = "1"
+        _lanzar_api()
     raise SystemExit(f"Modo desconocido: {modo!r}. Usa api, worker, api-con-worker o migrar.")
 
 

@@ -18,7 +18,8 @@ import json
 import mimetypes
 import os
 import pathlib
-from contextlib import contextmanager
+import sys
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator
 from uuid import UUID
@@ -69,7 +70,7 @@ from servicio import (
 )
 
 DSN_POR_OMISION = "postgresql://auditoria:auditoria@127.0.0.1:5433/auditoria"
-VERSION = "0.22.4"
+VERSION = "0.22.5"
 
 
 def _max_intentos() -> int:
@@ -85,6 +86,41 @@ def _minutos_bloqueo() -> int:
     except ValueError:
         return MINUTOS_BLOQUEO_LOGIN
 
+
+_WORKER_MOD: Any = None
+_WORKER_ERROR: str | None = None
+
+
+def _worker_en_hilo_configurado() -> bool:
+    return os.environ.get("AUDITORIA_WORKER_EN_HILO", "").strip().lower() in ("1", "true", "si")
+
+
+def _iniciar_worker_si_configurado() -> None:
+    """Arranca el worker como hilo de la API cuando el servicio lo pide.
+
+    En Render el plan gratuito no permite un worker de fondo aparte. El hilo
+    comparte proceso con uvicorn: si /salud responde, el worker sigue vivo.
+    """
+    global _WORKER_MOD, _WORKER_ERROR
+    if not _worker_en_hilo_configurado():
+        return
+    try:
+        import worker as modulo_worker
+
+        _WORKER_MOD = modulo_worker
+        hilo = modulo_worker.iniciar_worker_en_hilo()
+        print(f"Worker en hilo iniciado ({hilo.name}).", flush=True)
+    except Exception as error:  # noqa: BLE001
+        _WORKER_ERROR = f"{type(error).__name__}: {error}"[:500]
+        print(f"No se pudo iniciar el worker en hilo: {_WORKER_ERROR}", file=sys.stderr, flush=True)
+
+
+@asynccontextmanager
+async def _ciclo_vida(_aplicacion):
+    _iniciar_worker_si_configurado()
+    yield
+
+
 aplicacion = FastAPI(
     title=f"{NOMBRES[servicio_actual()]} API",
     version=VERSION,
@@ -92,6 +128,7 @@ aplicacion = FastAPI(
         f"{DESCRIPCIONES[servicio_actual()]}. Identidad, MFA y autorizaciones "
         "temporales sobre PostgreSQL con aislamiento por empresa."
     ),
+    lifespan=_ciclo_vida,
 )
 _origenes = [
     o.strip()
@@ -272,11 +309,20 @@ def salud() -> dict:
     with conexion() as con:
         con.execute("SELECT 1")
     servicio = servicio_actual()
+    if _WORKER_MOD is not None:
+        info_worker = _WORKER_MOD.estado_worker()
+    elif _worker_en_hilo_configurado():
+        info_worker = {"en_hilo": True, "vivo": False}
+    else:
+        info_worker = {"en_hilo": False, "vivo": None}
+    if _WORKER_ERROR:
+        info_worker["error"] = _WORKER_ERROR
     return {
         "estado": "ok",
         "version": VERSION,
         "servicio": servicio,
         "nombre": nombre_servicio(servicio),
+        "worker": info_worker,
     }
 
 

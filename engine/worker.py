@@ -17,6 +17,7 @@ import argparse
 import json
 import os
 import sys
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -37,6 +38,94 @@ from servicio import NOMBRES, es_contabilidad, servicio_actual
 import verdad
 
 DSN_POR_OMISION = "postgresql://auditoria:auditoria@127.0.0.1:5433/auditoria"
+
+# Estado del worker en hilo (cuando corre dentro de la API en Render). La API
+# lo publica en /salud para que un worker caído no pase inadvertido.
+_ESTADO_LOCK = threading.Lock()
+_ESTADO: dict[str, Any] = {
+    "iniciado_en": None,
+    "ultimo_latido": None,
+    "ultimo_error": None,
+    "trabajos_procesados": 0,
+    "intervalo_seg": None,
+    "hilo": None,
+}
+
+
+def _ahora_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _actualizar_estado(**cambios: Any) -> None:
+    with _ESTADO_LOCK:
+        _ESTADO.update(cambios)
+
+
+def _latir() -> None:
+    _actualizar_estado(ultimo_latido=_ahora_iso())
+
+
+def estado_worker() -> dict:
+    """Resumen público del worker en hilo para /salud."""
+    with _ESTADO_LOCK:
+        copia = dict(_ESTADO)
+    hilo = copia.pop("hilo", None)
+    return {
+        **copia,
+        "en_hilo": hilo is not None,
+        "vivo": bool(hilo.is_alive()) if hilo is not None else None,
+    }
+
+
+def _hilo_worker(intervalo: float, dsn: str | None) -> None:
+    """Corre el bucle del worker dentro del proceso de la API y lo reinicia si falla."""
+    while True:
+        try:
+            bucle(intervalo=intervalo, dsn=dsn)
+            return
+        except Exception as error:  # noqa: BLE001
+            mensaje = f"{type(error).__name__}: {error}"[:500]
+            _actualizar_estado(ultimo_error=mensaje)
+            print(f"Worker en hilo: error inesperado: {mensaje}", file=sys.stderr, flush=True)
+            time.sleep(max(1.0, min(intervalo, 5.0)))
+
+
+def iniciar_worker_en_hilo(intervalo: float | None = None, dsn: str | None = None) -> threading.Thread:
+    """Inicia el worker como hilo demonio de la API, una sola vez por proceso.
+
+    En Render el plan gratuito no permite un servicio de fondo aparte y el hijo
+    lanzado antes de reemplazar el proceso por uvicorn podía desaparecer mientras
+    la API seguía respondiendo. En el mismo proceso, si la API está viva el
+    worker también; /salud publica su latido.
+    """
+    with _ESTADO_LOCK:
+        actual = _ESTADO.get("hilo")
+        if isinstance(actual, threading.Thread) and actual.is_alive():
+            return actual
+    if intervalo is None:
+        try:
+            intervalo = max(0.2, float(os.environ.get("AUDITORIA_WORKER_INTERVALO", "2")))
+        except (TypeError, ValueError):
+            intervalo = 2.0
+    hilo = threading.Thread(
+        target=_hilo_worker,
+        args=(intervalo, dsn),
+        name=f"worker-{servicio_actual()}",
+        daemon=True,
+    )
+    with _ESTADO_LOCK:
+        _ESTADO.update(
+            {
+                "iniciado_en": _ahora_iso(),
+                "ultimo_latido": None,
+                "ultimo_error": None,
+                "trabajos_procesados": 0,
+                "intervalo_seg": intervalo,
+                "hilo": hilo,
+            }
+        )
+    hilo.start()
+    return hilo
 
 
 def _dsn(dsn: str | None = None) -> str:
@@ -517,6 +606,7 @@ def bucle(intervalo: float = 2.0, dsn: str | None = None) -> None:
         barrido = 30.0
     ultimo_barrido = 0.0
     while True:
+        _latir()
         try:
             if time.monotonic() - ultimo_barrido >= barrido:
                 ultimo_barrido = time.monotonic()
@@ -551,8 +641,12 @@ def bucle(intervalo: float = 2.0, dsn: str | None = None) -> None:
                     print(f"Worker: no se pudieron encolar solicitudes SAT: {error}", file=sys.stderr, flush=True)
             resultado = procesar_siguiente(dsn=dsn)
             if resultado is None:
+                _actualizar_estado(ultimo_error=None)
                 time.sleep(intervalo)
             else:
+                with _ESTADO_LOCK:
+                    _ESTADO["trabajos_procesados"] = int(_ESTADO.get("trabajos_procesados") or 0) + 1
+                _actualizar_estado(ultimo_error=None)
                 print(
                     f"trabajo {resultado['id']} -> {resultado['estado']}"
                     + (f" ({resultado['error']})" if resultado.get("error") else ""),
@@ -562,7 +656,9 @@ def bucle(intervalo: float = 2.0, dsn: str | None = None) -> None:
             print("Worker detenido.", flush=True)
             return
         except Exception as error:  # noqa: BLE001
-            print(f"Worker: error inesperado: {error}", file=sys.stderr, flush=True)
+            mensaje = f"{type(error).__name__}: {error}"[:500]
+            _actualizar_estado(ultimo_error=mensaje)
+            print(f"Worker: error inesperado: {mensaje}", file=sys.stderr, flush=True)
             time.sleep(intervalo)
 
 
