@@ -172,8 +172,8 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 
 | Producto | Instalador | Portable | URL por omisión (empaquetado) | Servidor local en desarrollo |
 |---|---|---|---|---|
-| Auditoría | `release/auditoria/Auditoria-CFDI-Setup-0.4.0.exe` | `Auditoria-CFDI-Portable-0.4.0.exe` | `https://auditoria-cfdi.onrender.com` | `http://127.0.0.1:8000` |
-| Contabilidad | `release/contabilidad/Contabilidad-CFDI-Setup-0.4.0.exe` | `Contabilidad-CFDI-Portable-0.4.0.exe` | `https://contabilidad-cfdi.onrender.com` | `http://127.0.0.1:8081` |
+| Auditoría | `release/auditoria/Auditoria-CFDI-Setup-0.5.0.exe` | `Auditoria-CFDI-Portable-0.5.0.exe` | `https://auditoria-cfdi.onrender.com` | `http://127.0.0.1:8000` |
+| Contabilidad | `release/contabilidad/Contabilidad-CFDI-Setup-0.5.0.exe` | `Contabilidad-CFDI-Portable-0.5.0.exe` | `https://contabilidad-cfdi.onrender.com` | `http://127.0.0.1:8081` |
 
 - Cada escritorio tiene su propio `name` de paquete, por lo que guarda su
   configuración y sus tarjetas de empresa en carpetas distintas.
@@ -197,18 +197,25 @@ npm run empaquetar         # release/auditoria y release/contabilidad
   incluido el caso de un peso de diferencia en la contabilidad.
 - `escritorio/e2e/escritorio.spec.ts` y `escritorio/e2e/contabilidad.spec.ts`:
   recorren cada escritorio real de punta a punta (login, menú propio, carga,
-  procesamiento con el worker, verdad o clasificación, Puente y tarjeta de
-  empresa en modo solo lectura).
+  procesamiento con el worker, Flujo en vivo con sus responsables y modal SMTP,
+  verdad o clasificación, Puente y tarjeta de empresa en modo solo lectura).
 - Las E2E necesitan los cuatro contenedores levantados:
   `docker compose up -d api worker api-contabilidad worker-contabilidad`.
 
-## Estado del despliegue en Render (actualizado el 19 de diciembre de 2026)
+## Estado del despliegue en Render (actualizado el 20 de diciembre de 2026)
 
 | Servicio | URL | Versión / servicio en `/salud` | Base |
 |---|---|---|---|
-| Auditoría | https://auditoria-cfdi.onrender.com | `0.22.2` · `auditoria` | `auditoria_hutk` + `identidad` en la instancia gestionada `auditoria-db` |
-| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.22.2` · `contabilidad` | `contabilidad` + `identidad` (bases lógicas separadas en la misma instancia `auditoria-db`; `identidad` es compartida) |
+| Auditoría | https://auditoria-cfdi.onrender.com | `0.23.0` · `auditoria` | `auditoria_hutk` + `identidad` en la instancia gestionada `auditoria-db` |
+| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.23.0` · `contabilidad` | `contabilidad` + `identidad` (bases lógicas separadas en la misma instancia `auditoria-db`; `identidad` es compartida) |
 
+- **20 dic 2026, versión 0.23.0:** panel
+  **Flujo en vivo** en el escritorio de Auditoría (`0.5.0`), avisos por correo a
+  los siete responsables y despacho SMTP desde el worker; migración
+  `027_flujo_avisos.sql`. El worker en hilo y la migración
+  `026_worker_sin_force_rls.sql` de las versiones `0.22.5` y `0.22.6` ya forman
+  parte de la misma entrega. `/salud` de ambos servicios responde `0.23.0` con
+  el heartbeat del worker vivo.
 - **19 dic 2026, versión 0.22.2 (commit `33e6e44`):** migración
   `025_tenant_publico_rls.sql`: `tenants` deja de tener `FORCE ROW LEVEL
   SECURITY` para que `tenant_publico` y `tenant_por_rfc` funcionen con el dueño

@@ -21,9 +21,10 @@ import BancoVista from "./BancoVista";
 import ContabilidadVista from "./ContabilidadVista";
 import VerdadVista from "./VerdadVista";
 import PuenteVista from "./PuenteVista";
+import FlujoVista from "./FlujoVista";
 import { ES_AUDITORIA, MARCA } from "./producto";
 
-type Vista = "facturas" | "excepciones" | "carga" | "sat" | "iva" | "banco" | "contabilidad" | "verdad" | "puente";
+type Vista = "facturas" | "flujo" | "excepciones" | "carga" | "sat" | "iva" | "banco" | "contabilidad" | "verdad" | "puente";
 
 const VISTA_INICIAL: Vista = ES_AUDITORIA ? "facturas" : "contabilidad";
 const SERVIDOR_INICIAL = MARCA.servidorLocal;
@@ -34,6 +35,15 @@ const ICONOS_NAV: Record<Vista, ReactElement> = {
       <path d="M7 3h7l4 4v14H7z" />
       <path d="M14 3v4h4" />
       <path d="M9.5 12h5M9.5 16h5" />
+    </>
+  ),
+  flujo: (
+    <>
+      <circle cx="5" cy="12" r="2.2" />
+      <circle cx="12" cy="6" r="2.2" />
+      <circle cx="12" cy="18" r="2.2" />
+      <circle cx="19" cy="12" r="2.2" />
+      <path d="M7.1 11.1l2.8-3.2M7.1 12.9l2.8 3.2M14.1 7.2l2.8 3.7M14.1 16.8l2.8-3.7" />
     </>
   ),
   excepciones: (
@@ -1316,6 +1326,7 @@ export default function App() {
   const puedeEditar = sesion.usuario.rol === "administrador" || sesion.usuario.rol === "fiscalista";
   const titulos: Record<Vista, { titulo: string; sub: string }> = {
     facturas: { titulo: "Bandeja de facturas", sub: "Facturas recibidas y su resultado en las seis puertas." },
+    flujo: { titulo: "Flujo en vivo", sub: "Cómo avanza cada factura por las etapas y a qué responsable se avisa en tiempo real." },
     excepciones: { titulo: "Excepciones", sub: "Bloqueos y alertas que necesitan a alguien del equipo." },
     carga: { titulo: "Cargar archivos", sub: "XML, ZIP, PDF, Excel o CSV; el servidor decide y procesa." },
     sat: { titulo: "Módulo SAT / PAC", sub: "Descargas de CFDI emitidos y recibidos con e.firma, programación mensual y estatus." },
@@ -1327,6 +1338,7 @@ export default function App() {
   };
   const navegacionAuditoria: Array<{ grupo: string; clave: Vista; etiqueta: string; descripcion: string; contador: string | number }> = [
     { grupo: "Día a día", clave: "facturas", etiqueta: "Facturas", descripcion: "Bandeja de facturas recibidas y su resultado", contador: vista === "facturas" ? totalFacturas : "→" },
+    { grupo: "Día a día", clave: "flujo", etiqueta: "Flujo en vivo", descripcion: "Facturas recorriendo las etapas y avisos a responsables en tiempo real", contador: "●" },
     { grupo: "Día a día", clave: "excepciones", etiqueta: "Excepciones", descripcion: "Bloqueos y alertas por resolver", contador: vista === "excepciones" ? excepciones.length : "→" },
     { grupo: "Día a día", clave: "carga", etiqueta: "Cargar archivo", descripcion: "Subir XML, ZIP, PDF, Excel o CSV", contador: "↑" },
     { grupo: "Día a día", clave: "verdad", etiqueta: "Fuente de verdad", descripcion: "Expediente por factura, evidencia y descartes", contador: "" },
@@ -1647,6 +1659,16 @@ export default function App() {
           </section>
         )}
 
+        {vista === "flujo" && (
+          <FlujoVista
+            servidor={config.servidor}
+            token={sesion.token}
+            rol={sesion.usuario.rol}
+            emailUsuario={sesion.usuario.email}
+            recarga={recarga}
+            alAbrirFactura={abrirDetalle}
+          />
+        )}
         {vista === "sat" && <SatVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />}
         {vista === "iva" && <IvaVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />}
         {vista === "banco" && <BancoVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />}

@@ -53,19 +53,23 @@ Luego prueba con `python scripts/humo.py --url https://auditoria.empresa.local -
 ## 2. Render
 
 El blueprint es `render.yaml`: un servicio web Docker con la imagen del repo y
-PostgreSQL gestionado. Con `AUDITORIA_WORKER_EN_HILO=1`, `engine/arranque.py`
-lanza el worker como proceso hijo dentro del mismo contenedor de la API; así
+PostgreSQL gestionado. Con `AUDITORIA_WORKER_EN_HILO=1`, el worker corre como
+hilo demonio dentro de la API, arranca en el lifespan de FastAPI, se reinicia
+si el bucle sale por un error inesperado y publica su latido en `/salud`; así
 comparten archivos y no hace falta separar servicios (Render no comparte discos
 entre servicios). La misma imagen atiende los dos productos con
 `AUDITORIA_SERVICIO=auditoria|contabilidad`.
 
-**Instancias desplegadas (actualizado el 19 dic 2026, plan gratuito):**
+**Instancias desplegadas (actualizado el 20 dic 2026, plan gratuito):**
 
 | Servicio | URL | `/salud` verificado | Base lógica |
 |---|---|---|---|
-| Auditoría | https://auditoria-cfdi.onrender.com | `200 {"estado":"ok","version":"0.22.2","servicio":"auditoria"}` | `auditoria_hutk` + base `identidad` en la instancia gestionada `auditoria-db` |
-| Contabilidad | https://contabilidad-cfdi.onrender.com | `200 {"estado":"ok","version":"0.22.2","servicio":"contabilidad"}` | `contabilidad` + base `identidad` en la misma instancia gestionada `auditoria-db` |
+| Auditoría | https://auditoria-cfdi.onrender.com | `200 {"estado":"ok","version":"0.23.0","servicio":"auditoria"}` | `auditoria_hutk` + base `identidad` en la instancia gestionada `auditoria-db` |
+| Contabilidad | https://contabilidad-cfdi.onrender.com | `200 {"estado":"ok","version":"0.23.0","servicio":"contabilidad"}` | `contabilidad` + base `identidad` en la misma instancia gestionada `auditoria-db` |
 
+- **20 dic 2026, versión 0.23.0:** panel **Flujo en vivo** en el escritorio de Auditoría (`0.5.0`), avisos por correo a los siete responsables y despacho SMTP desde el worker. La migración `027_flujo_avisos.sql` crea `flujo_eventos`, `flujo_responsables`, `flujo_avisos` y `flujo_correo_config`; `flujo_avisos` queda con `ENABLE ROW LEVEL SECURITY` sin `FORCE` para que el despachador recorra todas las empresas con la conexión de su dueño, mientras `rol_app` sigue aislado por empresa. Las direcciones `.example.mx` se bloquean en cualquier SMTP real y solo se permiten en un sandbox local (`127.0.0.1`/`localhost`). Verificado en local con `pruebas_flujo.py`, pruebas de regresión de worker/API/ingesta, E2E en Electron real y envío/confirmación por SMTP+IMAP contra el buzón sandbox; instaladores y portables `0.5.0` en `escritorio/release/auditoria/` y `escritorio/release/contabilidad/`. En Render, `/salud` de ambos servicios responde `0.23.0` con el worker en hilo y latido.
+- **20 dic 2026, versión 0.22.6 (commit `a58d0e1`):** la migración `026_worker_sin_force_rls.sql` quita `FORCE ROW LEVEL SECURITY` (no `ENABLE`) de las tablas que el worker recorre con la conexión de su dueño (`trabajos`, `canales_config`, `sat_solicitudes`, `sat_programacion`, `secretos_boveda` y `bitacora`). En PostgreSQL gestionado el usuario `auditoria` no es superusuario ni tiene `BYPASSRLS`, pero es dueño de las tablas, así que sin `app.tenant_id` sus consultas devolvían cero filas y los trabajos quedaban pendientes. `rol_app` sigue sujeto a RLS. Verificado en producción: `/salud` `0.22.6` y 3 trabajos visibles para el worker.
+- **20 dic 2026, versión 0.22.5 (commit `a22cd66`):** el worker dejó de ser un proceso hijo lanzado antes de `uvicorn` (podía desaparecer mientras la API seguía viva) y pasó a ser un hilo demonio dentro del lifespan de FastAPI, con reinicio si el bucle sale por un error inesperado y latido publicado en `/salud`. Se agregó `pruebas_worker_hilo.py`, que arranca `uvicorn` como en Render. `/salud` de Auditoría y Contabilidad respondió `0.22.5` con `en_hilo: true` y `vivo: true`.
 - **19 dic 2026, versión 0.22.2 (commit `33e6e44`):** la migración
   `025_tenant_publico_rls.sql` quita `FORCE ROW LEVEL SECURITY` de `tenants`
   para que las funciones `SECURITY DEFINER` `tenant_publico` y `tenant_por_rfc`

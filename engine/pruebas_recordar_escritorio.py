@@ -320,7 +320,7 @@ def main() -> int:
 
     print("7. Cierre")
     r = cliente.get("/salud")
-    revisar(r.status_code == 200 and r.json()["version"] == "0.22.6", "/salud reporta la versión 0.22.6")
+    revisar(r.status_code == 200 and r.json()["version"] == "0.23.0", "/salud reporta la versión 0.23.0")
     limpiar()
     print()
     if FALLOS:

@@ -17,6 +17,7 @@ try:
 except ImportError as error:  # pragma: no cover
     raise SystemExit('Falta el conector. Instala con: pip install "psycopg[binary]"') from error
 
+import flujo
 from cargador import Lote
 from configuracion import Setup
 from dominio import Factura
@@ -162,7 +163,7 @@ def _guardar_complementos(cursor, tenant_id, resultado) -> int:
     return guardados
 
 
-def _guardar_auditoria(cursor, tenant_id, factura_id, revision) -> int:
+def _guardar_auditoria(cursor, tenant_id, factura_id, revision) -> tuple[int, UUID]:
     """Guarda la foto de la última auditoría de la factura con sus hallazgos."""
     auditoria_id = cursor.execute(
         """
@@ -196,15 +197,93 @@ def _guardar_auditoria(cursor, tenant_id, factura_id, revision) -> int:
                 ),
             )
             guardados += 1
-    return guardados
+    return guardados, auditoria_id
 
 
-def guardar_lote(repo: Repositorio, tenant_id: str | UUID, lote: Lote, setup: Setup | None = None) -> dict[str, object]:
+def _datos_evento_factura(resultado, factura) -> dict:
+    """Datos mínimos para que el tablero pinte la ficha desde la recepción."""
+    datos: dict = {"archivo": resultado.nombre}
+    if factura is not None:
+        datos.update(
+            {
+                "uuid_cfdi": factura.uuid,
+                "tipo": factura.tipo or "I",
+                "nombre_emisor": factura.nombre_emisor,
+                "rfc_emisor": factura.rfc_emisor,
+                "total": str(factura.total) if factura.total is not None else "",
+                "moneda": factura.moneda or "MXN",
+                "fecha": str(factura.fecha) if factura.fecha is not None else "",
+            }
+        )
+    return datos
+
+
+def _eventos_de_revision(observador, uuid_cfdi: str, revision, resultado) -> None:
+    """Registra cada puerta y el dictamen con el resultado real de la auditoría."""
+    datos_base = _datos_evento_factura(resultado, resultado.factura)
+    for gate in revision.gates:
+        if gate.estado != "PASA":
+            estado = "bloqueo"
+        elif gate.hallazgos:
+            estado = "alerta"
+        else:
+            estado = "ok"
+        detalle = gate.hallazgos[0].mensaje if gate.hallazgos else "Sin observaciones"
+        observador.evento(
+            gate.codigo.lower(),
+            estado,
+            uuid_cfdi=uuid_cfdi,
+            etiqueta=gate.nombre,
+            detalle=detalle,
+            datos={
+                **datos_base,
+                "gate": gate.codigo,
+                "hallazgos": [
+                    {"codigo": h.codigo, "gravedad": h.gravedad, "mensaje": h.mensaje}
+                    for h in gate.hallazgos
+                ],
+            },
+        )
+    bloqueos = sum(1 for h in revision.hallazgos if h.gravedad == "BLOQUEO")
+    alertas = sum(1 for h in revision.hallazgos if h.gravedad == "ALERTA")
+    if revision.estado != "LISTO":
+        estado_dictamen = "excepcion"
+    elif alertas:
+        estado_dictamen = "alerta"
+    else:
+        estado_dictamen = "ok"
+    observador.evento(
+        "dictamen",
+        estado_dictamen,
+        uuid_cfdi=uuid_cfdi,
+        etiqueta="Dictamen",
+        detalle=f"{revision.estado} · {bloqueos} bloqueo(s), {alertas} alerta(s)",
+        datos={
+            **datos_base,
+            "dictamen": revision.estado,
+            "cuenta": revision.cuenta,
+            "bloqueos": bloqueos,
+            "alertas": alertas,
+        },
+    )
+
+
+def guardar_lote(
+    repo: Repositorio,
+    tenant_id: str | UUID,
+    lote: Lote,
+    setup: Setup | None = None,
+    *,
+    observador=None,
+    empresa_nombre: str | None = None,
+) -> dict[str, object]:
     """Escribe el lote y devuelve un resumen de lo que quedó en la base.
 
     Además de facturas y conceptos guarda la auditoría de la cadena de seis
     puertas y sus hallazgos, para que la API pueda mostrar la bandeja y el
-    detalle trazable sin recalcular nada.
+    detalle trazable sin recalcular nada. Si se pasa un ``observador`` de
+    flujo, registra cada etapa de las facturas para el tablero en vivo y crea
+    los avisos a los responsables que correspondan.
     """
     resumen = lote.resumen
     contexto = lote.contexto()
@@ -214,6 +293,7 @@ def guardar_lote(repo: Repositorio, tenant_id: str | UUID, lote: Lote, setup: Se
     complementos = 0
     auditorias = 0
     hallazgos = 0
+    avisos = 0
 
     with repo.sesion(tenant_id) as conexion:
         with conexion.cursor() as cursor:
@@ -237,6 +317,17 @@ def guardar_lote(repo: Repositorio, tenant_id: str | UUID, lote: Lote, setup: Se
             importacion_id = cursor.fetchone()[0]
 
             for resultado in lote.resultados:
+                factura = resultado.factura
+                uuid_cfdi = factura.uuid if factura is not None and factura.uuid else None
+                if observador is not None:
+                    observador.evento(
+                        "recepcion",
+                        "ok",
+                        uuid_cfdi=uuid_cfdi,
+                        etiqueta=resultado.nombre,
+                        detalle="Archivo recibido",
+                        datos=_datos_evento_factura(resultado, factura),
+                    )
                 cursor.execute(
                     """
                     INSERT INTO importacion_archivos (
@@ -256,8 +347,34 @@ def guardar_lote(repo: Repositorio, tenant_id: str | UUID, lote: Lote, setup: Se
                         or (resultado.bloqueos[0].mensaje if resultado.bloqueos else None),
                     ),
                 )
+                if observador is not None:
+                    datos_lectura = _datos_evento_factura(resultado, factura)
+                    if resultado.descartado:
+                        estado_lectura, detalle_lectura = "omitido", f"Descartado: {resultado.descartado}"
+                    elif factura is not None and uuid_cfdi:
+                        estado_lectura = "ok"
+                        detalle_lectura = (
+                            f"{factura.tipo or 'I'} · {factura.nombre_emisor or factura.rfc_emisor} · "
+                            f"{factura.total} {factura.moneda or 'MXN'}"
+                        )
+                    elif resultado.complementos:
+                        estado_lectura, detalle_lectura = "ok", "Complemento de pago reconocido"
+                    elif resultado.bloqueos:
+                        estado_lectura, detalle_lectura = "bloqueo", resultado.bloqueos[0].mensaje
+                    else:
+                        estado_lectura, detalle_lectura = "error", "Archivo rechazado por el lector"
+                    observador.evento(
+                        "lectura",
+                        estado_lectura,
+                        uuid_cfdi=uuid_cfdi,
+                        etiqueta=resultado.nombre,
+                        detalle=str(detalle_lectura)[:500],
+                        datos=datos_lectura,
+                    )
 
                 if resultado.descartado:
+                    if observador is not None:
+                        observador.volcar()
                     continue
 
                 try:
@@ -267,9 +384,22 @@ def guardar_lote(repo: Repositorio, tenant_id: str | UUID, lote: Lote, setup: Se
                             conceptos += _guardar_conceptos(cursor, tenant_id, factura_id, resultado.factura)
                             facturas += 1
                             revision = auditar(resultado.factura, contexto, setup=setup)
-                            hallazgos += _guardar_auditoria(cursor, tenant_id, factura_id, revision)
+                            guardados, auditoria_id = _guardar_auditoria(cursor, tenant_id, factura_id, revision)
+                            hallazgos += guardados
                             auditorias += 1
+                            avisos += flujo.crear_avisos(
+                                cursor,
+                                str(tenant_id),
+                                str(auditoria_id),
+                                resultado.factura,
+                                revision,
+                                empresa_nombre,
+                            )
+                            if observador is not None:
+                                _eventos_de_revision(observador, uuid_cfdi, revision, resultado)
                         complementos += _guardar_complementos(cursor, tenant_id, resultado)
+                    if observador is not None:
+                        observador.volcar()
                 except psycopg.Error as error:
                     # Un archivo que la base rechaza no tumba el lote completo.
                     cursor.execute(
@@ -280,6 +410,16 @@ def guardar_lote(repo: Repositorio, tenant_id: str | UUID, lote: Lote, setup: Se
                         """,
                         (str(error)[:500], str(tenant_id), str(importacion_id), resultado.nombre),
                     )
+                    if observador is not None:
+                        observador.evento(
+                            "dictamen",
+                            "error",
+                            uuid_cfdi=uuid_cfdi,
+                            etiqueta="Error al guardar",
+                            detalle=str(error)[:500],
+                            datos={**_datos_evento_factura(resultado, factura), "dictamen": "ERROR"},
+                        )
+                        observador.volcar()
 
     return {
         "importacion_id": str(importacion_id),
@@ -289,4 +429,5 @@ def guardar_lote(repo: Repositorio, tenant_id: str | UUID, lote: Lote, setup: Se
         "complementos_guardados": complementos,
         "auditorias_guardadas": auditorias,
         "hallazgos_guardados": hallazgos,
+        "avisos_creados": avisos,
     }

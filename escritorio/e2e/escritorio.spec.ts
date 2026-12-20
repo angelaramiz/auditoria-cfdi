@@ -256,6 +256,39 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
     await expect(page.locator(".drawer")).toHaveCount(0);
   });
 
+  await test.step("el flujo en vivo muestra la factura, los nueve nodos y los responsables", async () => {
+    await irASeccion(page, "Flujo en vivo", "Flujo en vivo");
+    await expect(page.locator(".flujo-mapa-svg")).toBeVisible();
+    await expect(page.locator(".flujo-nodo")).toHaveCount(9);
+    const filaFlujo = page.locator(".flujo-factura-fila").filter({ hasText: "NUBE DIGITAL SA DE CV" });
+    await expect(filaFlujo.first()).toBeVisible({ timeout: 25_000 });
+    await expect(filaFlujo.first()).toContainText("Dictamen");
+
+    await expect(page.locator(".flujo-resp-card")).toHaveCount(7);
+    await expect(page.locator(".flujo-resp-card").filter({ hasText: "Logística / Almacén" })).toBeVisible();
+    const tarjetaProveedor = page.locator(".flujo-resp-card.rol-proveedor");
+    await expect(tarjetaProveedor).toContainText("Ejemplo");
+    await expect(page.locator(".flujo-aviso-card").first()).toBeVisible({ timeout: 25_000 });
+    await expect(page.locator(".flujo-aviso-card").first()).toContainText("[Auditoría CFDI]");
+
+    await page.getByRole("button", { name: "Configurar correo" }).click();
+    await expect(page.getByRole("heading", { name: "Correo saliente" })).toBeVisible();
+    await page.getByRole("button", { name: "Cerrar", exact: true }).click();
+    await expect(page.locator(".flujo-modal")).toHaveCount(0);
+
+    await tarjetaProveedor.getByRole("button", { name: "Editar" }).click();
+    await page.getByLabel("Correo de Proveedor").fill("proveedor@empresa-e2e.mx");
+    await tarjetaProveedor.getByRole("button", { name: "Guardar" }).click();
+    await expect(tarjetaProveedor.locator(".flujo-resp-correo")).toContainText("proveedor@empresa-e2e.mx", { timeout: 15_000 });
+    await expect(tarjetaProveedor.locator(".flujo-resp-correo")).not.toContainText("Ejemplo");
+
+    await filaFlujo.first().click();
+    await expect(page.locator(".drawer")).toBeVisible();
+    await expect(page.locator(".drawer")).toContainText(datos.fixture.uuid);
+    await page.getByRole("button", { name: "Cerrar detalle" }).click();
+    await expect(page.locator(".drawer")).toHaveCount(0);
+  });
+
   await test.step("fuente de verdad muestra el expediente, sus hechos y la evidencia", async () => {
     await irAFuenteDeVerdad(page, datos.fixture.anio, datos.fixture.mes);
     await expect(tarjetaResumen(page, "Facturas del mes")).toHaveText("1", { timeout: 20_000 });
@@ -374,6 +407,11 @@ test("capturista: consulta la fuente de verdad en solo lectura", async () => {
   try {
     await entrar(page, datos.usuarios.capturista, datos.password);
     await expect(page.locator(".usuario-chip")).toContainText("capturista");
+
+    await irASeccion(page, "Flujo en vivo", "Flujo en vivo");
+    await expect(page.locator(".flujo-mapa-svg")).toBeVisible();
+    await expect(page.locator(".flujo-resp-card")).toHaveCount(7);
+    await expect(page.getByRole("button", { name: /Configurar correo|Editar correo|Editar|Reintentar/ })).toHaveCount(0);
 
     await irAFuenteDeVerdad(page, datos.fixture.anio, datos.fixture.mes);
     await expect(tarjetaResumen(page, "Facturas del mes")).toHaveText("1", { timeout: 20_000 });

@@ -1,0 +1,422 @@
+"""Pruebas de integración del flujo en vivo, responsables y correo saliente.
+
+    python engine/pruebas_flujo.py
+
+Requieren PostgreSQL local (mismo .env del proyecto). Cubren:
+- directorio de los 7 responsables con Auditoría como remitente;
+- registro de cada etapa real de una factura por el worker y snapshot /api/v1/flujo;
+- permisos de edición, aislamiento entre empresas y validaciones;
+- avisos creados por hallazgo, bloqueo de direcciones de ejemplo, reintento y
+  envío real por SMTP contra un servidor falso en memoria;
+- configuración de correo con contraseña cifrada que nunca sale por la API ni
+  queda en la bitácora.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import subprocess
+import sys
+
+sys.stdout.reconfigure(encoding="utf-8")
+RAIZ = pathlib.Path(__file__).resolve().parent.parent
+FALLOS: list[str] = []
+
+
+def revisar(condicion: bool, mensaje: str) -> None:
+    print(("  ok    " if condicion else "  FALLA ") + mensaje)
+    if not condicion:
+        FALLOS.append(mensaje)
+
+
+def _dsn() -> str | None:
+    if os.environ.get("DATABASE_URL"):
+        return os.environ["DATABASE_URL"]
+    env = RAIZ / ".env"
+    if env.exists():
+        for linea in env.read_text(encoding="utf-8").splitlines():
+            if linea.startswith("POSTGRES_PASSWORD="):
+                clave = linea.split("=", 1)[1].strip().strip('"').strip("'")
+                if clave:
+                    return f"postgresql://auditoria:{clave}@127.0.0.1:5433/auditoria"
+    return None
+
+
+DSN = _dsn()
+if not DSN:
+    print("Falta DATABASE_URL (o .env con POSTGRES_PASSWORD) para las pruebas de flujo.")
+    raise SystemExit(2)
+os.environ["DATABASE_URL"] = DSN
+os.environ.setdefault("AUDITORIA_SERVICIO", "auditoria")
+
+import psycopg  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+import api_cli  # noqa: E402
+import flujo  # noqa: E402
+import worker  # noqa: E402
+from api import aplicacion  # noqa: E402
+
+RFC_A = "FLU260220AA1"
+RFC_B = "FLU260220BB2"
+PWD = "Clave-Flujo-2026"
+PWD_SMTP = "Secreto-SMTP-Flujo-2026!"
+FIX = pathlib.Path(__file__).resolve().parent / "fixtures_cfdi"
+UUID_01 = "11111111-1111-1111-1111-111111111111"
+EMAILS_EJEMPLO = {
+    "proveedor": "proveedor@frigorificobajio.example.mx",
+    "fiscalista": "fiscalista@frigorificobajio.example.mx",
+    "tesoreria": "tesoreria@frigorificobajio.example.mx",
+    "compras": "compras@frigorificobajio.example.mx",
+    "rh": "rh@frigorificobajio.example.mx",
+    "direccion": "direccion@frigorificobajio.example.mx",
+    "logistica": "logistica@frigorificobajio.example.mx",
+}
+cliente = TestClient(aplicacion)
+
+
+class FakeSMTP:
+    enviados: list[dict] = []
+    inicios: list[dict] = []
+
+    def __init__(self, host, port, timeout=None, context=None, **kwargs):
+        self.host = host
+        self.port = port
+        self.context = context
+        self.quit_llamado = False
+        FakeSMTP.inicios.append({"host": host, "port": port, "ssl": context is not None})
+
+    def ehlo(self):
+        return 250, b"ok"
+
+    def starttls(self, context=None):
+        self.context = context or "starttls"
+
+    def login(self, usuario, password):
+        FakeSMTP.inicios[-1]["login"] = (usuario, password)
+
+    def send_message(self, mensaje):
+        FakeSMTP.enviados.append(
+            {
+                "de": str(mensaje["From"]),
+                "para": str(mensaje["To"]),
+                "asunto": str(mensaje["Subject"]),
+                "cuerpo": mensaje.get_content(),
+                "crudo": mensaje.as_string(),
+                "message_id": str(mensaje["Message-ID"]),
+            }
+        )
+
+    def quit(self):
+        self.quit_llamado = True
+
+    def close(self):
+        pass
+
+
+def cabecera(token: str) -> dict:
+    return {"Authorization": f"Bearer {token}"}
+
+
+def aplicar_migraciones() -> None:
+    resultado = subprocess.run(
+        [sys.executable, str(RAIZ / "db" / "aplicar.py")],
+        env={**os.environ, "DATABASE_URL": DSN},
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if resultado.returncode != 0:
+        raise RuntimeError(f"No se pudieron aplicar las migraciones: {resultado.stderr or resultado.stdout}")
+
+
+def limpiar() -> None:
+    with psycopg.connect(DSN, autocommit=True) as con:
+        con.execute("DELETE FROM tenants WHERE rfc IN (%s, %s)", (RFC_A, RFC_B))
+
+
+def login(empresa: str, email: str, password: str = PWD) -> str:
+    respuesta = cliente.post("/api/v1/sesiones", json={"empresa": empresa, "email": email, "password": password})
+    assert respuesta.status_code == 201, respuesta.text
+    return respuesta.json()["token"]
+
+
+def subir(token: str, nombre: str):
+    respuesta = cliente.post(
+        "/api/v1/archivos",
+        headers=cabecera(token),
+        files={"archivo": (nombre, (FIX / nombre).read_bytes(), "application/xml")},
+    )
+    assert respuesta.status_code == 202, respuesta.text
+    return respuesta.json()["trabajo"]
+
+
+def main() -> int:
+    aplicar_migraciones()
+    limpiar()
+    originales = {nombre: getattr(flujo.smtplib, nombre) for nombre in ("SMTP", "SMTP_SSL")}
+    flujo.smtplib.SMTP = FakeSMTP
+    flujo.smtplib.SMTP_SSL = FakeSMTP
+    print("Preparación")
+    empresa_a = str(api_cli.crear_empresa("Empacadora de Prueba Flujo", RFC_A))
+    api_cli.crear_empresa("Otra Empresa Flujo", RFC_B)
+    api_cli.crear_usuario(RFC_A, "admin.flujo@prueba.mx", "Admin Flujo", "administrador", PWD)
+    api_cli.crear_usuario(RFC_A, "fiscal.flujo@prueba.mx", "Fiscal Flujo", "fiscalista", PWD)
+    api_cli.crear_usuario(RFC_A, "auditor.flujo@prueba.mx", "Auditor Flujo", "auditor", PWD)
+    api_cli.crear_usuario(RFC_A, "captura.flujo@prueba.mx", "Captura Flujo", "capturista", PWD)
+    api_cli.crear_usuario(RFC_B, "admin.beta@prueba.mx", "Admin Beta Flujo", "administrador", PWD)
+    token_admin = login(RFC_A, "admin.flujo@prueba.mx")
+    token_fiscal = login(RFC_A, "fiscal.flujo@prueba.mx")
+    token_auditor = login(RFC_A, "auditor.flujo@prueba.mx")
+    token_captura = login(RFC_A, "captura.flujo@prueba.mx")
+    token_beta = login(RFC_B, "admin.beta@prueba.mx")
+
+    try:
+        print("Directorio de responsables")
+        r = cliente.get("/api/v1/flujo", headers=cabecera(token_auditor))
+        revisar(r.status_code == 200, "un auditor puede consultar el flujo en solo lectura")
+        estado = r.json()
+        responsables = {item["rol"]: item for item in estado["responsables"]}
+        revisar(list(responsables) == list(EMAILS_EJEMPLO), "el directorio tiene los 7 responsables en el orden esperado")
+        revisar("auditoria" not in responsables, "Auditoría no es destinatario: opera el sistema y firma los avisos")
+        revisar(all(responsables[rol]["email"] == email for rol, email in EMAILS_EJEMPLO.items()), "los correos iniciales son los 7 proporcionados")
+        revisar(all(responsables[rol]["es_ejemplo"] for rol in EMAILS_EJEMPLO), "las direcciones .example.mx se marcan como ejemplo")
+        revisar(estado["correo"]["configurado"] is False, "sin configuración SMTP el correo saliente no está listo")
+        revisar(estado["eventos"] == [] and estado["facturas"] == [], "un flujo nuevo empieza sin eventos ni facturas")
+        revisar(flujo.rol_para_hallazgo("proveedor", "FISCAL_TOTAL", "total") == "proveedor", "error del CFDI del emisor va al Proveedor")
+        revisar(flujo.rol_para_hallazgo("interno", "CONC_SIN_OC", "sin OC") == "compras", "falta de orden de compra va a Compras")
+        revisar(flujo.rol_para_hallazgo("interno", "CONC_PUE_SIN_PAGO", "pago") == "tesoreria", "pago pendiente va a Tesorería")
+        revisar(flujo.rol_para_hallazgo("interno", "CONC_OC_NO_APROBADA", "aprobación") == "direccion", "OC sin aprobar va a Dirección")
+        revisar(flujo.rol_para_hallazgo("interno", "CONC_DIFERENCIA_OC", "diferencia") == "compras", "diferencia contra OC va a Compras")
+        revisar(flujo.rol_para_hallazgo("fiscalista", "CAT_SIN_REGLA", "regla") == "fiscalista", "clasificación pendiente va al Fiscalista")
+        revisar(flujo.rol_para_hallazgo("proveedor", "REP_FALTANTE", "REP") == "proveedor", "complemento de pago faltante va al Proveedor")
+        revisar(flujo.rol_para_hallazgo("sistema", "CONC_TIPO_GASTO_NO_CONFIGURADO", "setup") == "fiscalista", "tipo de gasto sin configurar va al Fiscalista")
+        revisar(flujo.rol_para_hallazgo("interno", "NOMINA_TIMBRADO", "nómina") == "rh", "un hallazgo de nómina va a RH")
+        revisar(flujo.rol_para_hallazgo("interno", "ALM_ENTRADA_SIN_MERCANCIA", "almacén") == "logistica", "un hallazgo de almacén va a Logística")
+        revisar(flujo.es_email_de_ejemplo("proveedor@frigorificobajio.example.mx") and not flujo.es_email_de_ejemplo("proveedor@empresa.mx"), "el bloqueo de ejemplo solo aplica a dominios de ejemplo")
+        revisar(
+            flujo.es_host_local("127.0.0.1")
+            and flujo.es_host_local("::1")
+            and flujo.es_host_local("localhost")
+            and not flujo.es_host_local("127.0.0.1.correo.mx")
+            and not flujo.es_host_local("localhost.correo.mx")
+            and not flujo.es_host_local("smtp.empresa.mx"),
+            "solo un loopback real se considera sandbox local",
+        )
+        try:
+            flujo.enviar_correo_smtp(
+                {"host": "smtp.prueba.local", "remitente_email": "auditoria@empresa-prueba.mx"},
+                "proveedor@empresa.example.mx",
+                "prueba",
+                "cuerpo",
+            )
+            bloqueo_externo = False
+        except flujo.ErrorFlujo:
+            bloqueo_externo = True
+        revisar(bloqueo_externo, "el envío directo a una dirección de ejemplo se bloquea fuera del sandbox local")
+
+        revisar(cliente.patch("/api/v1/flujo/responsables/proveedor", headers=cabecera(token_auditor), json={"email": "proveedor@empresa-prueba.mx", "activo": True}).status_code == 403, "un auditor no puede editar responsables")
+        revisar(cliente.patch("/api/v1/flujo/responsables/proveedor", headers=cabecera(token_captura), json={"email": "proveedor@empresa-prueba.mx", "activo": True}).status_code == 403, "un capturista no puede editar responsables")
+        revisar(cliente.patch("/api/v1/flujo/responsables/proveedor", headers=cabecera(token_admin), json={"email": "no-es-correo", "activo": True}).status_code == 400, "un correo inválido da 400")
+        revisar(cliente.patch("/api/v1/flujo/responsables/inventado", headers=cabecera(token_admin), json={"email": "x@empresa-prueba.mx", "activo": True}).status_code == 404, "un área inexistente da 404")
+        revisar(cliente.put("/api/v1/flujo/correo", headers=cabecera(token_auditor), json={"host": "smtp.prueba.local", "puerto": 465, "remitente_email": "auditoria@empresa-prueba.mx"}).status_code == 403, "un auditor no puede configurar el correo saliente")
+
+        print("Eventos reales del procesamiento")
+        trabajo1 = subir(token_admin, "01_pue_correcta.xml")
+        trabajo2 = subir(token_admin, "02_iva_tasa_invalida.xml")
+        p1 = worker.procesar_siguiente(tenant_id=empresa_a)
+        p2 = worker.procesar_siguiente(tenant_id=empresa_a)
+        revisar(p1 is not None and p2 is not None and p1["estado"] == "terminado" and p2["estado"] == "terminado", "el worker procesa las dos facturas")
+        revisar(p1["resultado"]["facturas_guardadas"] == 1 and p2["resultado"]["facturas_guardadas"] == 1, "cada factura queda guardada")
+        total_avisos = int(p1["resultado"].get("avisos_creados", 0)) + int(p2["resultado"].get("avisos_creados", 0))
+        revisar(total_avisos > 0, f"las facturas con hallazgos generan avisos ({total_avisos})")
+        revisar(worker.procesar_siguiente(tenant_id=empresa_a) is None, "la cola queda vacía")
+
+        estado = cliente.get("/api/v1/flujo", headers=cabecera(token_admin)).json()
+        eventos_01 = sorted((e for e in estado["eventos"] if e["uuid_cfdi"] == UUID_01), key=lambda e: e["id"])
+        revisar(len(eventos_01) == 9, f"la factura 01 registra sus 9 etapas reales (registró {len(eventos_01)})")
+        revisar([e["etapa"] for e in eventos_01] == ["recepcion", "lectura", "g1", "g2", "g3", "g4", "g5", "g6", "dictamen"], "las etapas avanzan en orden: recepción, lectura, G1 a G6 y dictamen")
+        revisar(eventos_01 and eventos_01[0]["estado"] == "ok" and eventos_01[1]["estado"] == "ok", "recepción y lectura salen en verde")
+        revisar(all(e["estado"] in ("ok", "alerta", "bloqueo") for e in eventos_01[2:8]), "cada puerta reporta su estado real")
+        revisar(eventos_01 and eventos_01[-1]["etapa"] == "dictamen" and eventos_01[-1]["estado"] in ("ok", "alerta", "excepcion"), "el dictamen cierra el recorrido")
+        revisar(eventos_01 and eventos_01[1]["datos"].get("nombre_emisor") and eventos_01[1]["datos"].get("total"), "la ficha trae emisor e importe desde la lectura")
+        factura_01 = next((f for f in estado["facturas"] if f["uuid_cfdi"] == UUID_01), None)
+        revisar(factura_01 is not None and factura_01["etapa"] == "dictamen" and factura_01["total"] == "1160.00", "la factura aparece en el dictamen con su importe")
+        revisar(estado["etapas"]["recepcion"]["total"] >= 2 and estado["etapas"]["dictamen"]["total"] >= 2, "los contadores de nodos reflejan las facturas procesadas")
+        revisar(estado["resumen"]["recientes"] >= 2 and estado["resumen"]["en_proceso"] == 0, "el resumen distingue las facturas terminadas de las que siguen en proceso")
+        revisar(estado["ultimo_evento_id"] == max(e["id"] for e in estado["eventos"]), "el snapshot informa el último evento para el canal en vivo")
+        revisar(len(estado["avisos"]) == min(total_avisos, 80), "los avisos creados aparecen en el snapshot")
+        revisar(all(a["estado"] == "pendiente" for a in estado["avisos"]), "los avisos nacen pendientes de envío")
+        revisar(all(a["destinatario"] in EMAILS_EJEMPLO.values() for a in estado["avisos"]), "cada aviso se dirige al correo configurado de su responsable")
+        revisar(all(a["destinatario"] == EMAILS_EJEMPLO[a["rol"]] for a in estado["avisos"]), "el destinatario corresponde al área que puede resolver el hallazgo")
+        revisar(all(a["asunto"].startswith("[Auditoría CFDI]") and "Hola, equipo de" in a["cuerpo"] for a in estado["avisos"]), "Auditoría firma el asunto y el cuerpo del aviso")
+        revisar(all(isinstance(a["hallazgos"], list) and a["hallazgos"] for a in estado["avisos"]), "cada aviso incluye los hallazgos que lo originan")
+
+        estado_beta = cliente.get("/api/v1/flujo", headers=cabecera(token_beta)).json()
+        revisar(estado_beta["eventos"] == [] and estado_beta["facturas"] == [] and estado_beta["avisos"] == [], "otra empresa no ve eventos, facturas ni avisos ajenos")
+        revisar(cliente.get("/api/v1/flujo", headers=cabecera(token_beta)) is not None, "la otra empresa consulta su propio flujo")
+
+        print("Correo saliente y bloqueo de direcciones de ejemplo")
+        correo = {
+            "host": "smtp.prueba.local",
+            "puerto": 465,
+            "usuario": "auditoria@empresa-prueba.mx",
+            "password": PWD_SMTP,
+            "remitente_nombre": "Auditoría CFDI",
+            "remitente_email": "auditoria@empresa-prueba.mx",
+            "seguridad": "ssl",
+            "activo": True,
+        }
+        r = cliente.put("/api/v1/flujo/correo", headers=cabecera(token_admin), json=correo)
+        revisar(r.status_code == 200 and r.json()["correo"]["configurado"] is True, "el administrador guarda y activa el correo saliente")
+        revisar(r.json()["correo"]["password_configurada"] is True and "password" not in r.json()["correo"], "la API reporta que hay contraseña pero no la devuelve")
+        revisar(PWD_SMTP not in r.text, "la respuesta de configuración no contiene la contraseña")
+        r_mal = cliente.put("/api/v1/flujo/correo", headers=cabecera(token_admin), json={**correo, "remitente_email": "auditoria@empresa.example.mx"})
+        revisar(r_mal.status_code == 400, "el remitente no puede ser una dirección de ejemplo")
+        r_mal2 = cliente.put("/api/v1/flujo/correo", headers=cabecera(token_admin), json={**correo, "remitente_email": "correo-malo"})
+        revisar(r_mal2.status_code == 400, "un remitente inválido da 400")
+        with psycopg.connect(DSN) as con:
+            cifrado = con.execute("SELECT password_cifrado FROM flujo_correo_config WHERE tenant_id = %s", (empresa_a,)).fetchone()[0]
+        revisar(bool(cifrado) and PWD_SMTP not in cifrado and cifrado != PWD_SMTP, "la contraseña SMTP se guarda cifrada, no en texto plano")
+        with psycopg.connect(DSN) as con:
+            eventos_bitacora = con.execute(
+                "SELECT detalle::text FROM bitacora WHERE tenant_id = %s AND evento = 'flujo_correo_configurado'",
+                (empresa_a,),
+            ).fetchall()
+        revisar(bool(eventos_bitacora) and all(PWD_SMTP not in (fila[0] or "") for fila in eventos_bitacora), "la bitácora registra la configuración sin la contraseña")
+
+        estado = cliente.get("/api/v1/flujo", headers=cabecera(token_admin)).json()
+        revisar(estado["correo"]["configurado"] is True and estado["correo"]["password_configurada"] is True, "el snapshot muestra el correo listo y la contraseña guardada")
+        revisar(PWD_SMTP not in json.dumps(estado, ensure_ascii=False, default=str), "el snapshot completo nunca incluye la contraseña SMTP")
+
+        primer_rol = next(item for item in estado["responsables"] if item["conteos"]["omitidos"] == 0 and item["conteos"]["pendientes"] > 0)
+        r_ret = cliente.post(f"/api/v1/flujo/responsables/{primer_rol['rol']}/reintentar", headers=cabecera(token_admin))
+        revisar(r_ret.status_code == 409, "reintentar con una dirección de ejemplo da 409")
+
+        despacho = flujo.despachar_avisos(DSN, limite=100)
+        revisar(despacho["omitidos"] == total_avisos and despacho["enviados"] == 0, "con direcciones de ejemplo el despachador omite todos los avisos")
+        revisar(FakeSMTP.enviados == [], "ningún correo de ejemplo sale al servidor SMTP")
+        estado = cliente.get("/api/v1/flujo", headers=cabecera(token_admin)).json()
+        revisar(all(a["estado"] == "omitido" for a in estado["avisos"]), "los avisos quedan como omitidos y visibles en el panel")
+        revisar(all("ejemplo" in (a["ultimo_error"] or "").lower() for a in estado["avisos"]), "el motivo explica que la dirección es de ejemplo")
+        roles_con_avisos = [item for item in estado["responsables"] if item["conteos"]["omitidos"] > 0]
+        revisar(bool(roles_con_avisos), "las tarjetas de responsables muestran los avisos omitidos")
+
+        print("Sandbox local y corrección del directorio")
+        sandbox = {
+            **correo,
+            "host": "127.0.0.1",
+            "puerto": 2525,
+            "usuario": "auditoria@frigorificobajio.example.mx",
+            "password": PWD_SMTP,
+            "remitente_email": "auditoria@frigorificobajio.example.mx",
+            "seguridad": "ninguna",
+            "activo": True,
+        }
+        r = cliente.put("/api/v1/flujo/correo", headers=cabecera(token_admin), json=sandbox)
+        revisar(
+            r.status_code == 200 and r.json()["correo"]["configurado"] is True and r.json()["correo"]["sandbox_local"] is True,
+            "un SMTP local (sandbox) acepta el remitente de ejemplo y queda listo",
+        )
+        rol_sandbox = primer_rol["rol"]
+        avisos_sandbox = next(
+            item["conteos"]["omitidos"] for item in estado["responsables"] if item["rol"] == rol_sandbox
+        )
+        revisar(avisos_sandbox > 0, f"el rol {rol_sandbox} tiene avisos omitidos listos para el sandbox")
+        r_ret = cliente.post(f"/api/v1/flujo/responsables/{rol_sandbox}/reintentar", headers=cabecera(token_admin))
+        revisar(
+            r_ret.status_code == 200 and r_ret.json()["reintentados"] == avisos_sandbox,
+            "en sandbox local se pueden reintentar avisos a direcciones de ejemplo",
+        )
+        despacho = flujo.despachar_avisos(DSN, limite=100)
+        revisar(
+            despacho["enviados"] == avisos_sandbox and despacho["omitidos"] == 0,
+            f"el sandbox local envía sus {avisos_sandbox} aviso(s) de ejemplo sin omitirlos",
+        )
+        revisar(
+            len(FakeSMTP.enviados) == avisos_sandbox and FakeSMTP.enviados[0]["para"] == EMAILS_EJEMPLO[rol_sandbox],
+            "el correo de ejemplo se entrega al sandbox local y no se bloquea como dirección externa",
+        )
+        inicio_sandbox = FakeSMTP.inicios[-1]
+        revisar(
+            inicio_sandbox.get("ssl") is False
+            and inicio_sandbox.get("port") == 2525
+            and inicio_sandbox.get("login") == ("auditoria@frigorificobajio.example.mx", PWD_SMTP),
+            "el sandbox usa SMTP plano en el puerto 2525 con AUTH y la contraseña descifrada",
+        )
+
+        r = cliente.put("/api/v1/flujo/correo", headers=cabecera(token_admin), json={**correo, "password": None})
+        revisar(
+            r.status_code == 200 and r.json()["correo"]["configurado"] is True and r.json()["correo"]["sandbox_local"] is False,
+            "al volver a un SMTP real se desactiva el modo sandbox y se conserva la contraseña guardada",
+        )
+        total_reintentados = avisos_sandbox
+        for item in roles_con_avisos:
+            rol = item["rol"]
+            if rol == rol_sandbox:
+                continue
+            nuevo = f"{rol}@empresa-prueba.mx"
+            r = cliente.patch(f"/api/v1/flujo/responsables/{rol}", headers=cabecera(token_fiscal), json={"email": nuevo, "activo": True})
+            revisar(r.status_code == 200 and r.json()["email"] == nuevo and r.json()["es_ejemplo"] is False, f"el fiscalista corrige el correo de {rol}")
+            r = cliente.post(f"/api/v1/flujo/responsables/{rol}/reintentar", headers=cabecera(token_fiscal))
+            revisar(r.status_code == 200 and r.json()["reintentados"] == item["conteos"]["omitidos"], f"los {item['conteos']['omitidos']} avisos omitidos de {rol} vuelven a la cola")
+            total_reintentados += r.json()["reintentados"]
+        revisar(total_reintentados == total_avisos, "todos los avisos omitidos se reintentan")
+
+        esperados_directos = total_avisos - avisos_sandbox
+        despacho = flujo.despachar_avisos(DSN, limite=100)
+        revisar(
+            despacho["enviados"] == esperados_directos and despacho["fallidos"] == 0,
+            f"el despachador envía los {esperados_directos} avisos reintentados al SMTP real",
+        )
+        revisar(len(FakeSMTP.enviados) == total_reintentados, "el servidor SMTP recibe exactamente un correo por aviso")
+        normales = FakeSMTP.enviados[avisos_sandbox:]
+        revisar(all(item["para"].endswith("@empresa-prueba.mx") and ".example" not in item["para"] for item in normales), "ningún aviso se envía a direcciones de ejemplo fuera del sandbox local")
+        revisar(all("auditoria@empresa-prueba.mx" in item["de"] for item in normales), "los avisos salen de la cuenta configurada de Auditoría")
+        revisar(all(item["asunto"].startswith("[Auditoría CFDI]") for item in FakeSMTP.enviados), "el asunto identifica a Auditoría CFDI")
+        revisar(all("Hola, equipo de" in item["cuerpo"] and "UUID" in item["cuerpo"] for item in FakeSMTP.enviados), "el cuerpo saluda al área y trae los datos de la factura")
+        revisar(all(PWD_SMTP not in item["crudo"] for item in FakeSMTP.enviados), "ningún correo enviado contiene la contraseña SMTP")
+        revisar(any(inicio.get("login") == ("auditoria@empresa-prueba.mx", PWD_SMTP) for inicio in FakeSMTP.inicios), "el envío se autentica con el usuario y la contraseña descifrada")
+        revisar(any(inicio.get("ssl") and inicio.get("port") == 465 for inicio in FakeSMTP.inicios), "la configuración SSL se conecta por SMTP_SSL al puerto indicado")
+
+        estado = cliente.get("/api/v1/flujo", headers=cabecera(token_admin)).json()
+        revisar(all(a["estado"] == "enviado" and a["enviado_en"] and a["remitente"] for a in estado["avisos"]), "los avisos quedan como enviados con fecha y remitente")
+        revisar(estado["resumen"]["avisos_enviados"] == total_avisos and estado["resumen"]["avisos_pendientes"] == 0, "el resumen refleja todos los avisos enviados")
+        revisar(sum(item["conteos"]["enviados"] for item in estado["responsables"]) == total_avisos, "las tarjetas de responsables suman los avisos enviados")
+        revisar(all(int(item["conteos"]["fallidos"]) == 0 and int(item["conteos"]["omitidos"]) == 0 for item in estado["responsables"]), "ya no quedan avisos con error en los responsables")
+
+        print("Correo de prueba y permisos")
+        r = cliente.post("/api/v1/flujo/correo/probar", headers=cabecera(token_admin), json={})
+        revisar(r.status_code == 200 and len(FakeSMTP.enviados) == total_reintentados + 1, "el administrador envía un correo de prueba a su propia cuenta")
+        ultimo = FakeSMTP.enviados[-1]
+        revisar(ultimo["para"] == "admin.flujo@prueba.mx" and "Correo de prueba" in ultimo["asunto"] and "configuración del correo saliente funciona" in ultimo["cuerpo"], "el correo de prueba llega al usuario con un asunto claro")
+        revisar(PWD_SMTP not in ultimo["crudo"], "el correo de prueba tampoco contiene la contraseña")
+        r = cliente.post("/api/v1/flujo/correo/probar", headers=cabecera(token_admin), json={"destinatario": "proveedor@empresa.example.mx"})
+        revisar(r.status_code == 400, "no se puede mandar una prueba a una dirección de ejemplo")
+        r = cliente.post("/api/v1/flujo/correo/probar", headers=cabecera(token_auditor), json={})
+        revisar(r.status_code == 403, "un auditor no puede enviar correos de prueba")
+        r = cliente.post("/api/v1/flujo/responsables/proveedor/reintentar", headers=cabecera(token_auditor))
+        revisar(r.status_code == 403, "un auditor no puede reintentar avisos")
+
+        revisar(isinstance(flujo.mensaje_error_smtp(flujo.smtplib.SMTPAuthenticationError(535, b"bad")), str), "las fallas de autenticación SMTP se traducen a un mensaje claro")
+        mensaje_error = flujo.mensaje_error_smtp(flujo.smtplib.SMTPAuthenticationError(535, b"bad"))
+        revisar("credenciales" in mensaje_error and "535" in mensaje_error, "el error de autenticación menciona credenciales y el código 535")
+    finally:
+        flujo.smtplib.SMTP = originales["SMTP"]
+        flujo.smtplib.SMTP_SSL = originales["SMTP_SSL"]
+        limpiar()
+
+    if FALLOS:
+        print(f"\n{len(FALLOS)} prueba(s) fallaron:")
+        for fallo in FALLOS:
+            print(f" - {fallo}")
+        return 1
+    print("\nTodas las pruebas de flujo pasan")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

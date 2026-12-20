@@ -1,0 +1,950 @@
+"""Flujo en tiempo real, responsables y avisos por correo de Auditoría CFDI.
+
+El worker registra cada etapa real de una factura en ``flujo_eventos`` para que
+el escritorio dibuje su recorrido por los nodos. Cuando la auditoría encuentra
+hallazgos, aquí se decide qué área responsable debe atenderlos, se redacta el
+aviso y se guarda en ``flujo_avisos``. El despachador del worker lo envía por
+SMTP y deja rastro de intentos, entregas y errores.
+
+Auditoría es quien opera el sistema y firma los avisos; los destinatarios son
+las siete áreas responsables configuradas por empresa.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import re
+import smtplib
+import ssl
+import sys
+from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
+from email.utils import formataddr, make_msgid
+from typing import Any
+
+import psycopg
+from psycopg.rows import dict_row
+
+from boveda import cifrar_secreto, descifrar_secreto
+
+DSN_POR_OMISION = "postgresql://auditoria:auditoria@127.0.0.1:5433/auditoria"
+ETAPAS = ("recepcion", "lectura", "g1", "g2", "g3", "g4", "g5", "g6", "dictamen")
+NOMBRES_GATE = {
+    "g1": "G1 · Integridad",
+    "g2": "G2 · Vigencia",
+    "g3": "G3 · Cuadre aritmético",
+    "g4": "G4 · Conciliación y complementos",
+    "g5": "G5 · Categorización",
+    "g6": "G6 · Pre-flight",
+}
+
+# Directorio inicial. Las direcciones son de ejemplo (.example.mx): el panel
+# permite reemplazarlas por los correos reales de cada empresa. El despachador
+# nunca manda correo a dominios de ejemplo, aunque estén guardados.
+DIRECTORIO_BASE: dict[str, dict[str, str]] = {
+    "proveedor": {
+        "nombre": "Proveedor",
+        "email": "proveedor@frigorificobajio.example.mx",
+        "descripcion": "Corrige, aclara o sustituye el CFDI",
+    },
+    "fiscalista": {
+        "nombre": "Fiscalista",
+        "email": "fiscalista@frigorificobajio.example.mx",
+        "descripcion": "Dudas fiscales, clasificación y datos contables",
+    },
+    "tesoreria": {
+        "nombre": "Tesorería",
+        "email": "tesoreria@frigorificobajio.example.mx",
+        "descripcion": "Pagos, complementos de pago y conciliación",
+    },
+    "compras": {
+        "nombre": "Compras",
+        "email": "compras@frigorificobajio.example.mx",
+        "descripcion": "Órdenes de compra, cotizaciones y diferencias con el proveedor",
+    },
+    "rh": {
+        "nombre": "RH",
+        "email": "rh@frigorificobajio.example.mx",
+        "descripcion": "Nómina y asuntos de personal",
+    },
+    "direccion": {
+        "nombre": "Dirección",
+        "email": "direccion@frigorificobajio.example.mx",
+        "descripcion": "Aprobaciones y diferencias que requieren autorización",
+    },
+    "logistica": {
+        "nombre": "Logística / Almacén",
+        "email": "logistica@frigorificobajio.example.mx",
+        "descripcion": "Entradas de mercancía, Carta Porte y resguardos",
+    },
+}
+ROLES_ORDEN = tuple(DIRECTORIO_BASE)
+ROLES_VALIDOS = set(ROLES_ORDEN)
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+class ErrorFlujo(Exception):
+    """Error de flujo con mensaje claro para la persona y código HTTP sugerido."""
+
+    def __init__(self, mensaje: str, status: int = 400):
+        super().__init__(mensaje)
+        self.mensaje = mensaje
+        self.status = status
+
+
+# ---------------------------------------------------------------------------
+# Directorio y reglas de responsables
+# ---------------------------------------------------------------------------
+
+def validar_email(valor: str) -> str:
+    email = (valor or "").strip().lower()
+    if not email or len(email) > 254 or "\n" in email or "\r" in email or not _EMAIL_RE.match(email):
+        raise ErrorFlujo("El correo del responsable no tiene un formato válido.")
+    return email
+
+
+def es_email_de_ejemplo(valor: str) -> bool:
+    """True para direcciones reservadas o de ejemplo que no deben recibir correo."""
+    email = (valor or "").strip().lower()
+    if "@" not in email:
+        return False
+    dominio = email.rsplit("@", 1)[1].rstrip(".")
+    etiquetas = [etiqueta for etiqueta in dominio.split(".") if etiqueta]
+    if not etiquetas:
+        return True
+    if any(etiqueta in {"example", "invalid", "localhost"} for etiqueta in etiquetas):
+        return True
+    if etiquetas[-1] in {"test", "localhost", "invalid", "example"}:
+        return True
+    return False
+
+
+def es_host_local(host: str | None) -> bool:
+    """True solo para un servidor SMTP en loopback (sandbox local de pruebas).
+
+    Las direcciones .example.mx siguen bloqueadas en cualquier servidor real.
+    Solo se permiten cuando el envío se queda en la misma máquina (127.0.0.1,
+    ::1 o localhost), donde un buzón sandbox puede recibirlas sin salir a
+    internet. Así el panel sirve para probar el ciclo completo sin riesgo de
+    mandar correo a direcciones reservadas.
+    """
+    valor = (host or "").strip().lower()
+    if valor.startswith("[") and valor.endswith("]"):
+        valor = valor[1:-1]
+    if not valor:
+        return False
+    if valor == "localhost" or valor.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(valor).is_loopback
+    except ValueError:
+        return False
+
+
+def _filas_dict(cursor) -> list[dict]:
+    filas = cursor.fetchall()
+    if not filas:
+        return []
+    if isinstance(filas[0], dict):
+        return [dict(f) for f in filas]
+    columnas = [descripcion.name for descripcion in cursor.description]
+    return [dict(zip(columnas, fila)) for fila in filas]
+
+
+def _fila_dict(cursor) -> dict | None:
+    fila = cursor.fetchone()
+    if fila is None:
+        return None
+    if isinstance(fila, dict):
+        return dict(fila)
+    columnas = [descripcion.name for descripcion in cursor.description]
+    return dict(zip(columnas, fila))
+
+
+def _leer_directorio(cursor, tenant_id: str) -> dict[str, dict]:
+    cursor.execute(
+        "SELECT rol, nombre, email, activo FROM flujo_responsables WHERE tenant_id = %s",
+        (str(tenant_id),),
+    )
+    guardados = {fila["rol"]: fila for fila in _filas_dict(cursor)}
+    salida: dict[str, dict] = {}
+    for rol in ROLES_ORDEN:
+        base = DIRECTORIO_BASE[rol]
+        fila = guardados.get(rol) or {}
+        email = (fila.get("email") or base["email"]).strip().lower()
+        salida[rol] = {
+            "rol": rol,
+            "nombre": fila.get("nombre") or base["nombre"],
+            "email": email,
+            "descripcion": base["descripcion"],
+            "activo": bool(fila.get("activo", True)),
+            "es_ejemplo": es_email_de_ejemplo(email),
+            "guardado": rol in guardados,
+        }
+    return salida
+
+
+def directorio_efectivo(con, tenant_id: str) -> list[dict]:
+    with con.cursor() as cursor:
+        directorio = _leer_directorio(cursor, str(tenant_id))
+    return [directorio[rol] for rol in ROLES_ORDEN]
+
+
+def rol_para_hallazgo(causante: str | None, codigo: str | None, mensaje: str | None = None) -> str:
+    """Traduce un hallazgo de las seis puertas al área que puede resolverlo.
+
+    Las reglas parten del causante y afinan por código. Los causantes internos
+    se separan entre Compras (compromiso), Tesorería (pago), Dirección
+    (aprobación) y RH/Logística para los prefijos de sus materias.
+    """
+    codigo = (codigo or "").upper()
+    causante = (causante or "fiscalista").strip().lower()
+    texto = (mensaje or "").lower()
+
+    if codigo.startswith(("NOM_", "NOMINA_", "RH_")):
+        return "rh"
+    if codigo.startswith(("ALM_", "LOG_", "CARTA_", "CP_")):
+        return "logistica"
+    if codigo.startswith(("DIR_", "APROBACION_", "AUTORIZACION_")):
+        return "direccion"
+
+    if codigo in {"CONC_SIN_OC", "CONC_DIFERENCIA_OC"}:
+        return "compras"
+    if codigo == "CONC_OC_NO_APROBADA":
+        return "direccion"
+    if codigo in {
+        "CONC_SOBREPAGO",
+        "CONC_PUE_SIN_PAGO",
+        "CONC_PUE_PAGO_PARCIAL",
+        "CONC_PAGO_NO_COINCIDE",
+    }:
+        return "tesoreria"
+    if codigo in {"CONC_MONEDA_INVALIDA", "CONC_TIPO_CAMBIO_DISTINTO"}:
+        if causante == "proveedor":
+            return "proveedor"
+        if "cotizaci" in texto or "orden de compra" in texto:
+            return "compras"
+        if "pago" in texto or "tesorer" in texto:
+            return "tesoreria"
+        return "compras"
+    if codigo in {"PRE_CUENTA", "CONC_TOLERANCIA", "CONC_TIPO_GASTO_NO_CONFIGURADO", "CAT_SIN_REGLA", "PRE_RECEPTOR", "INT_RFC_RECEPTOR"}:
+        return "fiscalista"
+    if causante == "proveedor":
+        return "proveedor"
+    if causante in {"fiscalista", "sistema"}:
+        return "fiscalista"
+    if causante == "interno":
+        return "compras"
+    return "fiscalista"
+
+
+def _dinero(total: Any, moneda: str | None) -> str:
+    try:
+        texto = f"{total:,.2f}" if total is not None else ""
+    except (TypeError, ValueError):
+        texto = str(total or "")
+    return f"{moneda or 'MXN'} {texto}".strip()
+
+
+def _asunto_aviso(empresa: str, rol_nombre: str, factura, hallazgos: list[dict]) -> str:
+    bloqueos = sum(1 for h in hallazgos if h.get("gravedad") == "BLOQUEO")
+    tipo = f"{bloqueos} bloqueo(s)" if bloqueos else "alerta(s)"
+    emisor = (getattr(factura, "nombre_emisor", "") or getattr(factura, "rfc_emisor", "") or "proveedor").strip()
+    if len(emisor) > 48:
+        emisor = emisor[:45].rstrip() + "…"
+    return f"[Auditoría CFDI] {empresa}: {rol_nombre}, atender factura de {emisor} ({tipo})"
+
+
+def _cuerpo_aviso(empresa: str, rol: dict, factura, hallazgos: list[dict], cuenta: str | None) -> str:
+    lineas = [
+        f"Hola, equipo de {rol['nombre']}:",
+        "",
+        f"El sistema de auditoría de {empresa} revisó la factura {factura.uuid} "
+        f"de {factura.nombre_emisor or factura.rfc_emisor} ({factura.rfc_emisor}) "
+        f"por {_dinero(getattr(factura, 'total', ''), getattr(factura, 'moneda', 'MXN'))} "
+        f"y encontró {len(hallazgos)} hallazgo(s) que corresponden a tu área.",
+        "",
+    ]
+    for h in hallazgos:
+        lineas.append(f"[{h['gravedad']}] {h['gate']} · {h['codigo']}: {h['mensaje']}")
+        if h.get("esperado"):
+            lineas.append(f"  Esperado: {h['esperado']}")
+        if h.get("encontrado"):
+            lineas.append(f"  Encontrado: {h['encontrado']}")
+        if h.get("accion"):
+            lineas.append(f"  Acción sugerida: {h['accion']}")
+        lineas.append("")
+    lineas.extend(
+        [
+            "Datos de la factura:",
+            f"  UUID: {factura.uuid}",
+            f"  Emisor: {factura.nombre_emisor or factura.rfc_emisor} ({factura.rfc_emisor})",
+            f"  Fecha: {getattr(factura, 'fecha', '')}",
+            f"  Total: {_dinero(getattr(factura, 'total', ''), getattr(factura, 'moneda', 'MXN'))}",
+        ]
+    )
+    if cuenta:
+        lineas.append(f"  Cuenta contable: {cuenta}")
+    lineas.extend(
+        [
+            "",
+            f"Este aviso lo envía el área de Auditoría desde el sistema de auditoría de facturas de {empresa}.",
+            "Si ya lo atendiste o necesitas aclarar algo, responde a este correo para dar seguimiento.",
+        ]
+    )
+    return "\n".join(lineas) + "\n"
+
+
+def crear_avisos(
+    cursor,
+    tenant_id: str,
+    auditoria_id: str,
+    factura,
+    revision,
+    empresa_nombre: str | None = None,
+) -> int:
+    """Crea un aviso por cada área responsable con hallazgos en la auditoría.
+
+    Se llama dentro de la misma transacción que guarda la auditoría. La clave
+    única (auditoría, rol) evita duplicados si se reintenta el mismo guardado.
+    """
+    grupos: dict[str, list[dict]] = {}
+    for gate in revision.gates:
+        for hallazgo in gate.hallazgos:
+            rol = rol_para_hallazgo(hallazgo.causante, hallazgo.codigo, hallazgo.mensaje)
+            grupos.setdefault(rol, []).append(
+                {
+                    "gate": gate.codigo,
+                    "codigo": hallazgo.codigo,
+                    "gravedad": hallazgo.gravedad,
+                    "mensaje": hallazgo.mensaje,
+                    "esperado": hallazgo.esperado,
+                    "encontrado": hallazgo.encontrado,
+                    "causante": hallazgo.causante,
+                    "accion": hallazgo.accion,
+                }
+            )
+    if not grupos:
+        return 0
+    if not empresa_nombre:
+        cursor.execute("SELECT nombre FROM tenants WHERE id = %s", (str(tenant_id),))
+        fila = cursor.fetchone()
+        if fila:
+            empresa_nombre = fila["nombre"] if isinstance(fila, dict) else fila[0]
+        else:
+            empresa_nombre = "la empresa"
+    directorio = _leer_directorio(cursor, str(tenant_id))
+    creados = 0
+    for rol in ROLES_ORDEN:
+        hallazgos = grupos.get(rol)
+        if not hallazgos:
+            continue
+        destino = directorio[rol]
+        if not destino["activo"]:
+            continue
+        asunto = _asunto_aviso(empresa_nombre, destino["nombre"], factura, hallazgos)
+        cuerpo = _cuerpo_aviso(empresa_nombre, destino, factura, hallazgos, getattr(revision, "cuenta", None))
+        cursor.execute(
+            """
+            INSERT INTO flujo_avisos (
+                tenant_id, auditoria_id, uuid_cfdi, rol, destinatario, asunto, cuerpo, hallazgos
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+            ON CONFLICT (tenant_id, auditoria_id, rol) DO NOTHING
+            """,
+            (
+                str(tenant_id),
+                str(auditoria_id),
+                factura.uuid,
+                rol,
+                destino["email"],
+                asunto,
+                cuerpo,
+                json.dumps(hallazgos, ensure_ascii=False, default=str),
+            ),
+        )
+        if cursor.rowcount:
+            creados += 1
+    return creados
+
+
+# ---------------------------------------------------------------------------
+# Observador de etapas por factura
+# ---------------------------------------------------------------------------
+
+class ObservadorFlujo:
+    """Escribe eventos del flujo en una conexión aparte para que se vean en vivo.
+
+    ``guardar_lote`` trabaja dentro de una transacción que solo se confirma al
+    final del lote. Si los eventos se escribieran ahí, el escritorio los vería
+    todos juntos al terminar. Este observador abre su propia conexión, acumula
+    los eventos de cada factura y los confirma con ``volcar`` al terminar esa
+    factura. Un fallo al registrar el flujo nunca tumba la importación.
+    """
+
+    def __init__(self, dsn: str | None, tenant_id: str, trabajo_id: str | None = None):
+        self.dsn = dsn or os.environ.get("DATABASE_URL", DSN_POR_OMISION)
+        self.tenant_id = str(tenant_id)
+        self.trabajo_id = str(trabajo_id) if trabajo_id else None
+        self._con: psycopg.Connection | None = None
+        self._buffer: list[tuple] = []
+        self.vistos: set[str] = set()
+        self.con_dictamen: set[str] = set()
+        self._error_reportado = False
+
+    def _conectar(self) -> psycopg.Connection:
+        if self._con is None:
+            self._con = psycopg.connect(self.dsn)
+            self._con.execute("SET ROLE rol_app")
+            self._con.execute("SELECT set_config('app.tenant_id', %s, false)", (self.tenant_id,))
+            self._con.commit()
+        return self._con
+
+    def evento(
+        self,
+        etapa: str,
+        estado: str,
+        *,
+        uuid_cfdi: str | None = None,
+        etiqueta: str | None = None,
+        detalle: str | None = None,
+        datos: dict | None = None,
+    ) -> None:
+        if etapa not in ETAPAS:
+            raise ValueError(f"Etapa de flujo desconocida: {etapa}")
+        if uuid_cfdi:
+            self.vistos.add(str(uuid_cfdi))
+            if etapa == "dictamen":
+                self.con_dictamen.add(str(uuid_cfdi))
+        self._buffer.append(
+            (
+                self.tenant_id,
+                self.trabajo_id,
+                str(uuid_cfdi) if uuid_cfdi else None,
+                etapa,
+                estado,
+                etiqueta,
+                detalle,
+                json.dumps(datos or {}, ensure_ascii=False, default=str),
+            )
+        )
+        if len(self._buffer) >= 60:
+            self.volcar()
+
+    def volcar(self) -> None:
+        if not self._buffer:
+            return
+        pendientes = self._buffer
+        self._buffer = []
+        try:
+            con = self._conectar()
+            with con.cursor() as cursor:
+                cursor.executemany(
+                    """
+                    INSERT INTO flujo_eventos (
+                        tenant_id, trabajo_id, uuid_cfdi, etapa, estado, etiqueta, detalle, datos
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+                    """,
+                    pendientes,
+                )
+            con.commit()
+        except Exception as error:  # noqa: BLE001
+            try:
+                if self._con is not None:
+                    self._con.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+            if not self._error_reportado:
+                print(f"flujo: no se pudieron registrar eventos: {error}", file=sys.stderr, flush=True)
+                self._error_reportado = True
+
+    def fallar(self, mensaje: str) -> None:
+        """Cierra con dictamen de error las facturas que no alcanzaron dictamen."""
+        for uuid_cfdi in sorted(self.vistos - self.con_dictamen):
+            self.evento(
+                "dictamen",
+                "error",
+                uuid_cfdi=uuid_cfdi,
+                etiqueta="Procesamiento fallido",
+                detalle=str(mensaje)[:500],
+            )
+        self.volcar()
+
+    def cerrar(self) -> None:
+        self.volcar()
+        if self._con is not None:
+            try:
+                self._con.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._con = None
+
+
+# ---------------------------------------------------------------------------
+# Correo saliente (SMTP)
+# ---------------------------------------------------------------------------
+
+def _env_int(nombre: str, por_omision: int, minimo: int, maximo: int) -> int:
+    try:
+        valor = int(os.environ.get(nombre, str(por_omision)))
+    except (TypeError, ValueError):
+        valor = por_omision
+    return max(minimo, min(maximo, valor))
+
+
+def _publico_correo(fila: dict | None, origen: str | None) -> dict:
+    if not fila:
+        return {
+            "configurado": False,
+            "origen": None,
+            "host": "",
+            "puerto": 465,
+            "usuario": "",
+            "password_configurada": False,
+            "remitente_nombre": "Auditoría CFDI",
+            "remitente_email": "",
+            "seguridad": "ssl",
+            "activo": False,
+            "sandbox_local": False,
+            "actualizado_en": None,
+        }
+    activo = bool(fila.get("activo"))
+    host = (fila.get("host") or "").strip()
+    sandbox_local = es_host_local(host)
+    remitente = (fila.get("remitente_email") or "").strip()
+    listo = (
+        activo
+        and bool(host)
+        and bool(remitente)
+        and "@" in remitente
+        and (sandbox_local or not es_email_de_ejemplo(remitente))
+    )
+    actualizado = fila.get("actualizado_en")
+    return {
+        "configurado": listo,
+        "origen": origen,
+        "host": host,
+        "puerto": int(fila.get("puerto") or 465),
+        "usuario": fila.get("usuario") or "",
+        "password_configurada": bool(fila.get("password_cifrado") or fila.get("password")),
+        "remitente_nombre": fila.get("remitente_nombre") or "Auditoría CFDI",
+        "remitente_email": remitente,
+        "seguridad": fila.get("seguridad") or "ssl",
+        "activo": activo,
+        "sandbox_local": sandbox_local,
+        "actualizado_en": actualizado.isoformat() if hasattr(actualizado, "isoformat") else actualizado,
+    }
+
+
+def _config_entorno() -> dict | None:
+    host = (os.environ.get("AUDITORIA_SMTP_HOST") or "").strip()
+    if not host:
+        return None
+    try:
+        puerto = int(os.environ.get("AUDITORIA_SMTP_PUERTO") or os.environ.get("AUDITORIA_SMTP_PORT") or "465")
+    except ValueError:
+        puerto = 465
+    return {
+        "host": host,
+        "puerto": puerto,
+        "usuario": (os.environ.get("AUDITORIA_SMTP_USUARIO") or "").strip(),
+        "password": os.environ.get("AUDITORIA_SMTP_PASSWORD") or "",
+        "remitente_nombre": (os.environ.get("AUDITORIA_SMTP_REMITENTE_NOMBRE") or "Auditoría CFDI").strip(),
+        "remitente_email": (os.environ.get("AUDITORIA_SMTP_REMITENTE") or os.environ.get("AUDITORIA_SMTP_USUARIO") or "").strip(),
+        "seguridad": (os.environ.get("AUDITORIA_SMTP_SEGURIDAD") or "ssl").strip().lower(),
+        "activo": True,
+        "actualizado_en": None,
+        "origen": "entorno",
+    }
+
+
+def leer_config_correo(con, tenant_id: str, *, con_password: bool = False) -> dict | None:
+    """Configuración guardada de la empresa, o la del entorno si no hay fila."""
+    with con.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT host, puerto, usuario, password_cifrado, remitente_nombre, remitente_email,
+                   seguridad, activo, actualizado_en
+              FROM flujo_correo_config WHERE tenant_id = %s
+            """,
+            (str(tenant_id),),
+        )
+        fila = _fila_dict(cursor)
+    if fila is not None:
+        datos = dict(fila)
+        if con_password:
+            sobre = datos.get("password_cifrado")
+            datos["password"] = descifrar_secreto(sobre) if sobre else ""
+        datos["origen"] = "configuracion"
+        return datos
+    entorno = _config_entorno()
+    if entorno is None:
+        return None
+    if not con_password:
+        entorno = dict(entorno)
+        entorno["password"] = ""
+        entorno["password_cifrado"] = None
+    return entorno
+
+
+def config_correo_publica(con, tenant_id: str) -> dict:
+    fila = leer_config_correo(con, tenant_id, con_password=False)
+    return _publico_correo(fila, fila.get("origen") if fila else None)
+
+
+def config_correo_para_envio(con, tenant_id: str) -> dict | None:
+    fila = leer_config_correo(con, tenant_id, con_password=True)
+    if not fila:
+        return None
+    if not fila.get("activo"):
+        return {**fila, "activo": False}
+    return fila
+
+
+def guardar_config_correo(
+    con,
+    tenant_id: str,
+    *,
+    host: str,
+    puerto: int,
+    usuario: str | None,
+    password: str | None,
+    remitente_nombre: str,
+    remitente_email: str,
+    seguridad: str,
+    activo: bool,
+    usuario_id: str | None,
+) -> dict:
+    host = (host or "").strip()
+    if not host or any(c in host for c in " \t\r\n/\\") or len(host) > 255:
+        raise ErrorFlujo("El servidor SMTP no es válido. Escribe solo el nombre, por ejemplo smtp.gmail.com.")
+    if not isinstance(puerto, int) or not (1 <= puerto <= 65535):
+        raise ErrorFlujo("El puerto SMTP debe estar entre 1 y 65535.")
+    seguridad = (seguridad or "ssl").strip().lower()
+    if seguridad not in {"ssl", "starttls", "ninguna"}:
+        raise ErrorFlujo("La seguridad SMTP debe ser ssl, starttls o ninguna.")
+    remitente_email = validar_email(remitente_email)
+    if es_email_de_ejemplo(remitente_email) and not es_host_local(host):
+        raise ErrorFlujo(
+            "El correo remitente no puede ser una dirección de ejemplo. "
+            "Solo se permite con un servidor SMTP local de pruebas (sandbox)."
+        )
+    remitente_nombre = (remitente_nombre or "Auditoría CFDI").strip()[:120] or "Auditoría CFDI"
+    usuario = (usuario or "").strip() or None
+    with con.cursor() as cursor:
+        cursor.execute("SELECT password_cifrado FROM flujo_correo_config WHERE tenant_id = %s", (str(tenant_id),))
+        fila = _fila_dict(cursor)
+        cifrado = fila.get("password_cifrado") if fila else None
+        if password:
+            cifrado = cifrar_secreto(password)
+        cursor.execute(
+            """
+            INSERT INTO flujo_correo_config (
+                tenant_id, host, puerto, usuario, password_cifrado, remitente_nombre,
+                remitente_email, seguridad, activo, actualizado_por, actualizado_en
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
+            ON CONFLICT (tenant_id) DO UPDATE SET
+                host = EXCLUDED.host,
+                puerto = EXCLUDED.puerto,
+                usuario = EXCLUDED.usuario,
+                password_cifrado = EXCLUDED.password_cifrado,
+                remitente_nombre = EXCLUDED.remitente_nombre,
+                remitente_email = EXCLUDED.remitente_email,
+                seguridad = EXCLUDED.seguridad,
+                activo = EXCLUDED.activo,
+                actualizado_por = EXCLUDED.actualizado_por,
+                actualizado_en = now()
+            """,
+            (
+                str(tenant_id),
+                host,
+                puerto,
+                usuario,
+                cifrado,
+                remitente_nombre,
+                remitente_email,
+                seguridad,
+                bool(activo),
+                str(usuario_id) if usuario_id else None,
+            ),
+        )
+        # Si el correo saliente se acaba de activar, los avisos que esperaban
+        # configuración pueden intentarse en el siguiente ciclo del worker.
+        if activo:
+            cursor.execute(
+                """
+                UPDATE flujo_avisos
+                   SET proximo_intento_en = now(), actualizado_en = now()
+                 WHERE tenant_id = %s AND estado = 'pendiente'
+                """,
+                (str(tenant_id),),
+            )
+    return config_correo_publica(con, str(tenant_id))
+
+
+def mensaje_error_smtp(error: Exception) -> str:
+    """Traduce una falla de SMTP a un mensaje claro, sin exponer credenciales."""
+    if isinstance(error, smtplib.SMTPAuthenticationError):
+        return f"El servidor de correo rechazó las credenciales (código {error.smtp_code}). Revisa el usuario y la contraseña de aplicación."
+    if isinstance(error, smtplib.SMTPRecipientsRefused):
+        return "El servidor de correo rechazó al destinatario. Verifica que la dirección exista."
+    if isinstance(error, smtplib.SMTPSenderRefused):
+        return "El servidor de correo rechazó al remitente. Verifica que la cuenta pueda enviar desde esa dirección."
+    if isinstance(error, smtplib.SMTPNotSupportedError):
+        return f"El servidor de correo no admite la opción de seguridad elegida: {str(error)[:240]}"
+    texto = str(error).strip() or type(error).__name__
+    return f"No se pudo enviar el correo: {texto[:360]}"
+
+
+def enviar_correo_smtp(config: dict, destinatario: str, asunto: str, cuerpo: str) -> str:
+    """Envía un correo de texto por SMTP. Devuelve el Message-ID asignado."""
+    host = (config.get("host") or "").strip()
+    if not host:
+        raise ErrorFlujo("Falta el servidor SMTP en la configuración de correo saliente.")
+    sandbox_local = es_host_local(host)
+    destinatario = validar_email(destinatario)
+    if es_email_de_ejemplo(destinatario) and not sandbox_local:
+        raise ErrorFlujo("La dirección del destinatario es de ejemplo y no puede recibir correo real.")
+    remitente = validar_email(config.get("remitente_email") or "")
+    if es_email_de_ejemplo(remitente) and not sandbox_local:
+        raise ErrorFlujo("El correo remitente es de ejemplo; cambia a una cuenta real antes de enviar.")
+    try:
+        puerto = int(config.get("puerto") or 465)
+    except (TypeError, ValueError) as error:
+        raise ErrorFlujo("El puerto SMTP no es válido.") from error
+    seguridad = (config.get("seguridad") or "ssl").strip().lower()
+    timeout = _env_int("AUDITORIA_SMTP_TIMEOUT", 20, 3, 120)
+    contexto = ssl.create_default_context()
+    mensaje = EmailMessage()
+    mensaje["From"] = formataddr(((config.get("remitente_nombre") or "Auditoría CFDI"), remitente))
+    mensaje["To"] = destinatario
+    mensaje["Subject"] = asunto
+    mensaje["Message-ID"] = make_msgid(domain=remitente.rsplit("@", 1)[-1])
+    mensaje.set_content(cuerpo)
+
+    if seguridad == "ssl":
+        servidor = smtplib.SMTP_SSL(host, puerto, timeout=timeout, context=contexto)
+    elif seguridad == "starttls":
+        servidor = smtplib.SMTP(host, puerto, timeout=timeout)
+    elif seguridad == "ninguna":
+        servidor = smtplib.SMTP(host, puerto, timeout=timeout)
+    else:
+        raise ErrorFlujo("La seguridad SMTP debe ser ssl, starttls o ninguna.")
+    try:
+        servidor.ehlo()
+        if seguridad == "starttls":
+            servidor.starttls(context=contexto)
+            servidor.ehlo()
+        usuario = (config.get("usuario") or "").strip()
+        if usuario:
+            servidor.login(usuario, config.get("password") or "")
+        servidor.send_message(mensaje)
+    finally:
+        try:
+            servidor.quit()
+        except Exception:  # noqa: BLE001
+            try:
+                servidor.close()
+            except Exception:  # noqa: BLE001
+                pass
+    return str(mensaje["Message-ID"])
+
+
+def _con_tenant(dsn: str, tenant_id: str):
+    con = psycopg.connect(dsn, row_factory=dict_row)
+    con.execute("SET ROLE rol_app")
+    con.execute("SELECT set_config('app.tenant_id', %s, true)", (str(tenant_id),))
+    return con
+
+
+def despachar_avisos(dsn: str | None = None, limite: int = 20) -> dict:
+    """Reclama avisos pendientes y los envía por SMTP, con reintentos escalonados.
+
+    Los avisos con dirección de ejemplo quedan como ``omitido`` para que nadie
+    los confunda con un envío real. Si falta configurar el correo saliente, el
+    aviso sigue ``pendiente`` y se reintenta más tarde; al guardar la
+    configuración se adelanta el siguiente intento.
+    """
+    dsn = dsn or os.environ.get("DATABASE_URL", DSN_POR_OMISION)
+    resumen = {"revisados": 0, "enviados": 0, "omitidos": 0, "sin_correo": 0, "fallidos": 0, "reintentos": 0}
+    limite = max(1, min(int(limite), 100))
+    max_intentos = _env_int("AUDITORIA_FLUJO_MAX_INTENTOS", 5, 1, 50)
+    with psycopg.connect(dsn, row_factory=dict_row) as admin:
+        admin.execute(
+            """
+            UPDATE flujo_avisos
+               SET estado = 'pendiente', reclamado_en = NULL, actualizado_en = now()
+             WHERE estado = 'enviando' AND reclamado_en < now() - interval '10 minutes'
+            """
+        )
+        filas = admin.execute(
+            """
+            SELECT id, tenant_id FROM flujo_avisos
+             WHERE estado = 'pendiente'
+               AND (proximo_intento_en IS NULL OR proximo_intento_en <= now())
+             ORDER BY id
+             FOR UPDATE SKIP LOCKED
+             LIMIT %s
+            """,
+            (limite,),
+        ).fetchall()
+        if not filas:
+            admin.commit()
+            return resumen
+        ids = [fila["id"] for fila in filas]
+        admin.execute(
+            """
+            UPDATE flujo_avisos
+               SET estado = 'enviando', reclamado_en = now(), actualizado_en = now()
+             WHERE id = ANY(%s)
+            """,
+            (ids,),
+        )
+        admin.commit()
+    parejas = [(fila["id"], str(fila["tenant_id"])) for fila in filas]
+
+    for aviso_id, tenant_id in parejas:
+        resumen["revisados"] += 1
+        try:
+            with _con_tenant(dsn, tenant_id) as con:
+                aviso = con.execute("SELECT * FROM flujo_avisos WHERE id = %s", (aviso_id,)).fetchone()
+                if not aviso:
+                    con.commit()
+                    continue
+                directorio = _leer_directorio(con.cursor(), tenant_id)
+                destino = directorio.get(aviso["rol"])
+                if not destino or not destino["activo"]:
+                    _marcar_omitido(con, aviso_id, "El área responsable está inactiva en el directorio.", None)
+                    con.commit()
+                    resumen["omitidos"] += 1
+                    continue
+                destinatario = destino["email"]
+                if not _EMAIL_RE.match(destinatario):
+                    _marcar_omitido(
+                        con,
+                        aviso_id,
+                        "La dirección del responsable no es válida. Corrígela y pulsa Reintentar.",
+                        destinatario,
+                    )
+                    con.commit()
+                    resumen["omitidos"] += 1
+                    continue
+                config = config_correo_para_envio(con, tenant_id)
+                sandbox_local = bool(config and es_host_local(config.get("host")))
+                if es_email_de_ejemplo(destinatario) and not sandbox_local:
+                    _marcar_omitido(
+                        con,
+                        aviso_id,
+                        "La dirección del responsable es de ejemplo y no puede recibir correo real. "
+                        "Escribe su correo verdadero y pulsa Reintentar.",
+                        destinatario,
+                    )
+                    con.commit()
+                    resumen["omitidos"] += 1
+                    continue
+                if not config or not config.get("activo"):
+                    con.execute(
+                        """
+                        UPDATE flujo_avisos
+                           SET estado = 'pendiente', reclamado_en = NULL,
+                               destinatario = %s,
+                               ultimo_error = %s,
+                               proximo_intento_en = now() + interval '60 seconds',
+                               actualizado_en = now()
+                         WHERE id = %s
+                        """,
+                        (
+                            destinatario,
+                            "Falta configurar el correo saliente (SMTP). El aviso se enviará cuando lo actives.",
+                            aviso_id,
+                        ),
+                    )
+                    con.commit()
+                    resumen["sin_correo"] += 1
+                    continue
+                con.commit()
+            # El envío ocurre fuera de la transacción para no retener la fila
+            # mientras el servidor SMTP responde.
+            error_texto: str | None = None
+            try:
+                enviar_correo_smtp(config, destinatario, aviso["asunto"], aviso["cuerpo"])
+            except Exception as error:  # noqa: BLE001
+                error_texto = mensaje_error_smtp(error)
+            with _con_tenant(dsn, tenant_id) as con:
+                if error_texto is None:
+                    con.execute(
+                        """
+                        UPDATE flujo_avisos
+                           SET estado = 'enviado', destinatario = %s, remitente = %s,
+                               intentos = intentos + 1, ultimo_error = NULL,
+                               enviado_en = now(), proximo_intento_en = NULL,
+                               reclamado_en = NULL, actualizado_en = now()
+                         WHERE id = %s
+                        """,
+                        (destinatario, config.get("remitente_email"), aviso_id),
+                    )
+                    con.commit()
+                    resumen["enviados"] += 1
+                else:
+                    actual = con.execute(
+                        "SELECT intentos FROM flujo_avisos WHERE id = %s FOR UPDATE", (aviso_id,)
+                    ).fetchone()
+                    nuevos = int(actual["intentos"] if actual else 0) + 1
+                    if nuevos >= max_intentos:
+                        nuevo_estado = "fallido"
+                        proximo = None
+                    else:
+                        nuevo_estado = "pendiente"
+                        espera = min(60 * (2 ** (nuevos - 1)), 3600)
+                        proximo = datetime.now(timezone.utc) + timedelta(seconds=espera)
+                    con.execute(
+                        """
+                        UPDATE flujo_avisos
+                           SET estado = %s, destinatario = %s, remitente = %s,
+                               intentos = %s, ultimo_error = %s,
+                               proximo_intento_en = %s, reclamado_en = NULL,
+                               actualizado_en = now()
+                         WHERE id = %s
+                        """,
+                        (nuevo_estado, destinatario, config.get("remitente_email"), nuevos, error_texto, proximo, aviso_id),
+                    )
+                    con.commit()
+                    if nuevo_estado == "fallido":
+                        resumen["fallidos"] += 1
+                    else:
+                        resumen["reintentos"] += 1
+        except Exception as error:  # noqa: BLE001
+            # Si falla la base o el descifrado, el aviso no debe quedar colgado
+            # en 'enviando': vuelve a pendiente con el motivo visible.
+            try:
+                with _con_tenant(dsn, tenant_id) as con:
+                    con.execute(
+                        """
+                        UPDATE flujo_avisos
+                           SET estado = 'pendiente', reclamado_en = NULL,
+                               ultimo_error = %s,
+                               proximo_intento_en = now() + interval '60 seconds',
+                               actualizado_en = now()
+                         WHERE id = %s AND estado = 'enviando'
+                        """,
+                        (f"No se pudo preparar el envío: {str(error)[:300]}", aviso_id),
+                    )
+                    con.commit()
+            except Exception:  # noqa: BLE001
+                pass
+            resumen["reintentos"] += 1
+    return resumen
+
+
+def _marcar_omitido(con, aviso_id: int, motivo: str, destinatario: str | None) -> None:
+    con.execute(
+        """
+        UPDATE flujo_avisos
+           SET estado = 'omitido', ultimo_error = %s,
+               destinatario = COALESCE(%s, destinatario),
+               reclamado_en = NULL, proximo_intento_en = NULL, actualizado_en = now()
+         WHERE id = %s
+        """,
+        (motivo, destinatario, aviso_id),
+    )

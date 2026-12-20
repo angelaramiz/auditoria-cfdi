@@ -31,6 +31,7 @@ from bitacora import registrar_evento
 from boveda import descifrar_secreto
 from cargador import cargar
 from configuracion import Setup
+import flujo
 from ingesta import guardar_lote
 from repositorio import Repositorio
 import sat
@@ -519,12 +520,13 @@ def procesar_trabajo(trabajo: dict, dsn: str | None = None) -> dict:
     parametros = trabajo.get("parametros") or {}
     if isinstance(parametros, str):
         parametros = json.loads(parametros)
+    observador = flujo.ObservadorFlujo(dsn, tenant_id, trabajo_id)
     try:
         ruta = resolver(parametros.get("ruta_relativa", ""))
         with psycopg.connect(dsn, row_factory=dict_row) as con:
             con.execute("SET ROLE rol_app")
             con.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
-            empresa = con.execute("SELECT rfc FROM tenants WHERE id = %s", (tenant_id,)).fetchone()
+            empresa = con.execute("SELECT rfc, nombre FROM tenants WHERE id = %s", (tenant_id,)).fetchone()
             mapeo = _mapeo_de_trabajo(con, parametros)
         if not empresa:
             raise ValueError("La empresa del trabajo ya no existe.")
@@ -536,7 +538,14 @@ def procesar_trabajo(trabajo: dict, dsn: str | None = None) -> dict:
         )
         lote.origen = parametros.get("nombre_original") or str(ruta)
         repo = Repositorio(dsn)
-        resumen = guardar_lote(repo, tenant_id, lote, setup=Setup())
+        resumen = guardar_lote(
+            repo,
+            tenant_id,
+            lote,
+            setup=Setup(),
+            observador=observador,
+            empresa_nombre=empresa.get("nombre") or empresa["rfc"],
+        )
         resultado: dict[str, Any] = {
             "importacion_id": resumen["importacion_id"],
             "archivos": resumen["archivos"],
@@ -548,6 +557,7 @@ def procesar_trabajo(trabajo: dict, dsn: str | None = None) -> dict:
             "facturas_guardadas": resumen["facturas_guardadas"],
             "auditorias_guardadas": resumen["auditorias_guardadas"],
             "hallazgos_guardados": resumen["hallazgos_guardados"],
+            "avisos_creados": resumen.get("avisos_creados", 0),
             "omitidos": lote.omitidos[:100],
             "sha256": parametros.get("sha256"),
         }
@@ -572,12 +582,16 @@ def procesar_trabajo(trabajo: dict, dsn: str | None = None) -> dict:
                     resultado["verdad_expedientes"] = verificadas
             except Exception as error:  # noqa: BLE001
                 resultado["verdad_error"] = f"{type(error).__name__}: {error}"[:300]
+        observador.cerrar()
         _marcar(dsn, tenant_id, trabajo_id, "terminado", progreso=100, resultado=resultado, error=None)
         return {"id": trabajo_id, "tenant_id": tenant_id, "estado": "terminado", "resultado": resultado, "error": None}
     except Exception as error:  # noqa: BLE001
         mensaje = f"{type(error).__name__}: {error}"[:1000]
+        observador.fallar(mensaje)
         _marcar(dsn, tenant_id, trabajo_id, "fallido", progreso=0, resultado=None, error=mensaje)
         return {"id": trabajo_id, "tenant_id": tenant_id, "estado": "fallido", "resultado": None, "error": mensaje}
+    finally:
+        observador.cerrar()
 
 
 def procesar_siguiente(dsn: str | None = None, tenant_id: str | None = None) -> dict | None:
@@ -652,6 +666,17 @@ def bucle(intervalo: float = 2.0, dsn: str | None = None) -> None:
                     + (f" ({resultado['error']})" if resultado.get("error") else ""),
                     flush=True,
                 )
+            if not es_contabilidad():
+                try:
+                    enviados = flujo.despachar_avisos(dsn=dsn, limite=10)
+                    if enviados["enviados"] or enviados["fallidos"] or enviados["omitidos"]:
+                        print(
+                            f"flujo: {enviados['enviados']} aviso(s) enviado(s), "
+                            f"{enviados['omitidos']} omitido(s), {enviados['fallidos']} fallido(s)",
+                            flush=True,
+                        )
+                except Exception as error:  # noqa: BLE001
+                    print(f"Worker: no se pudieron despachar avisos: {error}", file=sys.stderr, flush=True)
         except KeyboardInterrupt:
             print("Worker detenido.", flush=True)
             return
