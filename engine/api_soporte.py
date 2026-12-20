@@ -392,6 +392,37 @@ def crear_router() -> APIRouter:
             raise HTTPException(status_code=error.status, detail=error.mensaje) from error
         return {"cuenta": _detalle_cuenta(cuenta_id)["cuenta"]}
 
+    @router.delete("/cuentas/{cuenta_id}")
+    def eliminar_cuenta_base(cuenta_id: str, tecnico: dict = Depends(tecnico_actual)) -> dict:
+        """Elimina una cuenta base y sus accesos sin tocar las empresas ni su e.firma."""
+        if tecnico.get("rol") != "admin":
+            raise HTTPException(status_code=403, detail="Solo un técnico con rol Admin puede eliminar una cuenta base.")
+        try:
+            with identidad.conexion() as ic:
+                cuenta = identidad.obtener_cuenta(ic, cuenta_id)
+                membresias = identidad.listar_membresias(ic, cuenta_id)
+            for m in membresias:
+                if m["servicio"] != servicio_actual():
+                    continue
+                with _conexion(m["tenant_id"]) as con:
+                    con.execute(
+                        "UPDATE usuarios SET activo = false WHERE id = %s AND cuenta_id = %s",
+                        (m["usuario_local_id"], cuenta_id),
+                    )
+                    con.execute(
+                        "UPDATE sesiones SET revocada_en = now() WHERE usuario_id = %s AND revocada_en IS NULL",
+                        (m["usuario_local_id"],),
+                    )
+                    registrar_evento(
+                        con, m["tenant_id"], None, "soporte_cuenta_eliminada",
+                        {"cuenta_id": cuenta_id, "email": cuenta["email"], "usuario_id": m["usuario_local_id"], "tecnico": tecnico["email"]},
+                    )
+            with identidad.conexion() as ic:
+                eliminada = identidad.eliminar_cuenta(ic, cuenta_id, tecnico=tecnico)
+        except identidad.ErrorIdentidad as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+        return {"ok": True, "cuenta": eliminada}
+
     @router.post("/cuentas/{cuenta_id}/password")
     def restablecer_password_cuenta(cuenta_id: str, entrada: PasswordEntrada, tecnico: dict = Depends(tecnico_actual)) -> dict:
         try:

@@ -299,6 +299,31 @@ def actualizar_cuenta(con, cuenta_id: str, *, nombre: str | None = None, activo:
     return fila
 
 
+def eliminar_cuenta(con, cuenta_id: str, *, tecnico: dict | None = None) -> dict:
+    """Borra la cuenta base y sus accesos (sesiones, passkeys, MFA, servicios y membresías).
+
+    Las empresas, su bóveda y sus usuarios locales no se borran: solo se pierde la
+    membresía de esta cuenta, para que otra cuenta pueda vincularlas después.
+    """
+    fila = obtener_cuenta(con, cuenta_id)
+    resumen = {
+        "id": str(fila["id"]),
+        "email": fila["email"],
+        "nombre": fila["nombre"],
+    }
+    con.execute(
+        "INSERT INTO identidad_eventos (cuenta_id, tecnico_id, evento, detalle) VALUES (%s, %s, %s, %s::jsonb)",
+        (
+            cuenta_id,
+            (tecnico or {}).get("tecnico_id") or (tecnico or {}).get("id"),
+            "cuenta_eliminada",
+            json.dumps({**resumen, "tecnico": (tecnico or {}).get("email")}, ensure_ascii=False),
+        ),
+    )
+    con.execute("DELETE FROM cuentas WHERE id = %s", (cuenta_id,))
+    return resumen
+
+
 def restablecer_password_cuenta(con, cuenta_id: str, nueva: str) -> None:
     obtener_cuenta(con, cuenta_id)
     try:

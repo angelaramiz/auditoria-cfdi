@@ -139,7 +139,11 @@ crear una cuenta nueva sin datos de empresa. Al elegir una cuenta se abre el
 asistente de cinco pasos:
 
 1. **Cuenta base:** datos, restablecer contraseña, activar/desactivar, estado
-   de MFA y credenciales, acceso a `Mi cuenta`.
+   de MFA y credenciales, acceso a `Mi cuenta`. Solo un técnico **Admin** ve
+   **Eliminar cuenta** (confirmación escribiendo `ELIMINAR`): borra la cuenta
+   base con sus sesiones, MFA, passkeys, servicios y membresías, y desactiva su
+   usuario local; las empresas, su e.firma y sus agentes se conservan para
+   vincularlas a otra cuenta.
 2. **Acceso y teléfono:** estado de MFA y de passkeys por separado (el paso se
    marca en verde con cualquiera de los dos; si solo hay passkey se muestra
    «Passkey registrada; MFA sin activar»), lista de dispositivos de confianza con
@@ -175,7 +179,7 @@ asistente de cinco pasos:
 
 Rutas nuevas de soporte (además de las de empresas, usuarios, bóveda y
 agentes que ya existían): `GET/POST /api/v1/soporte/cuentas`,
-`GET/PATCH /api/v1/soporte/cuentas/{id}`,
+`GET/PATCH/DELETE /api/v1/soporte/cuentas/{id}` (`DELETE` solo rol Admin),
 `POST /api/v1/soporte/cuentas/{id}/password`,
 `POST/DELETE /api/v1/soporte/cuentas/{id}/dispositivos[/{dispositivo_id}]`,
 `POST/DELETE /api/v1/soporte/cuentas/{id}/servicios[/{servicio}]`,

@@ -301,6 +301,19 @@ def main() -> int:
     r = cliente.post(f"/api/v1/soporte/cuentas/{vincular_id}/empresas", json={"rfc": RFC, "rol": "auditor"}, headers=cabecera(tok_soporte))
     revisar(r.status_code == 200 and r.json()["membresia"]["rol"] == "auditor", "volver a vincular la misma empresa actualiza el rol sin duplicar")
 
+    print("5c. Eliminar una cuenta base sin borrar sus empresas")
+    revisar(cliente.delete(f"/api/v1/soporte/cuentas/{vincular_id}", headers=cabecera(tok_soporte)).status_code == 403, "un técnico sin rol Admin no puede eliminar cuentas base")
+    r = cliente.delete(f"/api/v1/soporte/cuentas/{vincular_id}", headers=cabecera(tok_admin))
+    revisar(r.status_code == 200 and r.json()["cuenta"]["email"] == VINCULAR_EMAIL, "un Admin elimina la cuenta base y responde qué cuenta borró")
+    cuentas = cliente.get("/api/v1/soporte/cuentas", headers=cabecera(tok_admin)).json()["cuentas"]
+    revisar(all(c["id"] != vincular_id for c in cuentas), "la cuenta eliminada desaparece de la lista de Soporte")
+    revisar(cliente.get(f"/api/v1/soporte/cuentas/{vincular_id}", headers=cabecera(tok_admin)).status_code == 404, "el detalle de la cuenta eliminada ya no existe")
+    revisar(cliente.delete(f"/api/v1/soporte/cuentas/{vincular_id}", headers=cabecera(tok_admin)).status_code == 404, "eliminar dos veces la misma cuenta da 404")
+    empresas = cliente.get("/api/v1/soporte/empresas", headers=cabecera(tok_admin)).json()["empresas"]
+    revisar(any(e["rfc"] == RFC for e in empresas), "la empresa y su bóveda sobreviven a la eliminación de la cuenta")
+    usuarios = cliente.get(f"/api/v1/soporte/empresas/{RFC}/usuarios", headers=cabecera(tok_admin)).json()["usuarios"]
+    revisar(any(u["email"] == VINCULAR_EMAIL and u["activo"] is False for u in usuarios), "el usuario local ligado a la cuenta eliminada queda inactivo")
+
     print("6. Operación: canje de sesión base por sesión de empresa")
     r = cliente.post("/api/v1/cuenta/sesiones", json={"email": OTRA_EMAIL, "password": PWD, "codigo": S.codigo_totp(secreto_luis)})
     token_luis = r.json()["token"]
@@ -372,7 +385,8 @@ def main() -> int:
     r = cliente.get("/soporte/app.js")
     revisar(r.status_code == 200 and 'cache: opciones.cache || "no-store"' in r.text and 'accion === "actualizar"' in r.text, "/soporte/ consulta sin caché y ofrece Actualizar datos")
     revisar('id="form-vincular-empresa"' in r.text and 'Vincular empresa existente' in r.text, "/soporte/ permite vincular una empresa ya creada a la cuenta")
-    revisar(cliente.get("/salud").json()["version"] == "0.22.3", "/salud reporta la versión 0.22.3")
+    revisar('accion === "cuenta-eliminar"' in r.text and 'Eliminar cuenta' in r.text, "/soporte/ permite a un Admin eliminar una cuenta base")
+    revisar(cliente.get("/salud").json()["version"] == "0.22.4", "/salud reporta la versión 0.22.4")
     revisar(cliente.delete("/api/v1/cuenta/sesiones/actual", headers=cabecera(token_ana)).status_code == 200, "la cuenta base cierra su sesión")
     revisar(cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_ana)).status_code == 401, "la sesión base cerrada ya no sirve")
 

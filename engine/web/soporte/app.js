@@ -242,8 +242,10 @@
         <div class="acciones-fila" style="margin-top:14px">
           <button type="button" class="boton boton-borde boton-pequeno" data-accion="cuenta-password" data-email="${esc(c.email)}">Restablecer contraseña</button>
           <button type="button" class="boton boton-borde boton-pequeno" data-accion="cuenta-activo" data-activo="${c.activo ? "1" : "0"}">${c.activo ? "Desactivar cuenta" : "Activar cuenta"}</button>
+          ${estado.tecnico && estado.tecnico.rol === "admin" ? `<button type="button" class="boton boton-peligro boton-pequeno" data-accion="cuenta-eliminar" data-email="${esc(c.email)}">Eliminar cuenta</button>` : ""}
           <a class="boton boton-borde boton-pequeno" href="/cuenta/" target="_blank" rel="noopener">Abrir Mi cuenta</a>
         </div>
+        <p class="biometria-nota" style="margin-top:12px">Eliminar la cuenta borra su acceso, MFA, passkeys y sesiones. Las empresas, su e.firma y sus agentes no se borran: quedan libres para vincularlas a otra cuenta.</p>
         <p class="biometria-nota" style="margin-top:12px">El MFA y las passkeys se configuran en la cuenta base (el usuario desde <strong>Mi cuenta</strong>, o tú restableciendo su contraseña y pidiéndole que entre). El backend exige el segundo factor al entrar y al aprobar.</p>
       </div>
       <div class="acciones-fila">
@@ -804,6 +806,20 @@
         await api("/api/v1/soporte/cuentas/" + encodeURIComponent(estado.cuentaId), { method: "PATCH", body: JSON.stringify({ activo: !activo }) });
         await refrescarDetalle();
         ponerMensaje("ok", activo ? "Cuenta base desactivada." : "Cuenta base activada.");
+        render(); return;
+      }
+      if (accion === "cuenta-eliminar") {
+        const email = boton.dataset.email || "";
+        if (!window.confirm("¿Eliminar la cuenta base " + email + "? Se borrarán su acceso, MFA, passkeys y sesiones. Las empresas y su e.firma se conservan para vincularlas a otra cuenta.")) return;
+        const texto = window.prompt("Para confirmar, escribe ELIMINAR (en mayúsculas):", "");
+        if (texto === null) return;
+        if (texto.trim().toUpperCase() !== "ELIMINAR") { ponerMensaje("error", "No se eliminó la cuenta: la confirmación no coincide."); render(); return; }
+        boton.disabled = true;
+        const r = await api("/api/v1/soporte/cuentas/" + encodeURIComponent(estado.cuentaId), { method: "DELETE" });
+        estado.cuentaId = ""; estado.detalle = null; estado.empresaRfc = ""; estado.vinculo = null; estado.claveNueva = null;
+        await cargarCuentas();
+        await cargarEmpresasExistentes();
+        ponerMensaje("ok", "Cuenta base " + (r.cuenta && r.cuenta.email ? r.cuenta.email : email) + " eliminada. Sus empresas y e.firma se conservan para vincularlas a otra cuenta.");
         render(); return;
       }
       if (accion === "copiar-texto") {
