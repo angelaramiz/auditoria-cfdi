@@ -278,6 +278,8 @@ def main() -> int:
         revisar(r_mal.status_code == 400, "el remitente no puede ser una dirección de ejemplo")
         r_mal2 = cliente.put("/api/v1/flujo/correo", headers=cabecera(token_admin), json={**correo, "remitente_email": "correo-malo"})
         revisar(r_mal2.status_code == 400, "un remitente inválido da 400")
+        r_mal3 = cliente.put("/api/v1/flujo/correo", headers=cabecera(token_admin), json={**correo, "seguridad": "ninguna"})
+        revisar(r_mal3.status_code == 400, "un SMTP remoto no acepta envío sin cifrado")
         with psycopg.connect(DSN) as con:
             cifrado = con.execute("SELECT password_cifrado FROM flujo_correo_config WHERE tenant_id = %s", (empresa_a,)).fetchone()[0]
         revisar(bool(cifrado) and PWD_SMTP not in cifrado and cifrado != PWD_SMTP, "la contraseña SMTP se guarda cifrada, no en texto plano")
@@ -349,9 +351,16 @@ def main() -> int:
         )
 
         r = cliente.put("/api/v1/flujo/correo", headers=cabecera(token_admin), json={**correo, "password": None})
+        revisar(r.status_code == 400, "cambiar de servidor SMTP sin escribir la contraseña se rechaza para no filtrar la guardada")
+        r = cliente.put("/api/v1/flujo/correo", headers=cabecera(token_admin), json={**correo, "password": PWD_SMTP})
         revisar(
             r.status_code == 200 and r.json()["correo"]["configurado"] is True and r.json()["correo"]["sandbox_local"] is False,
-            "al volver a un SMTP real se desactiva el modo sandbox y se conserva la contraseña guardada",
+            "al volver a un SMTP real con su contraseña se desactiva el modo sandbox",
+        )
+        r = cliente.put("/api/v1/flujo/correo", headers=cabecera(token_admin), json={**correo, "password": None, "remitente_nombre": "Auditoría CFDI"})
+        revisar(
+            r.status_code == 200 and r.json()["correo"]["password_configurada"] is True,
+            "si el destino SMTP no cambia, dejar la contraseña vacía conserva la guardada",
         )
         total_reintentados = avisos_sandbox
         for item in roles_con_avisos:
@@ -404,6 +413,45 @@ def main() -> int:
         revisar(isinstance(flujo.mensaje_error_smtp(flujo.smtplib.SMTPAuthenticationError(535, b"bad")), str), "las fallas de autenticación SMTP se traducen a un mensaje claro")
         mensaje_error = flujo.mensaje_error_smtp(flujo.smtplib.SMTPAuthenticationError(535, b"bad"))
         revisar("credenciales" in mensaje_error and "535" in mensaje_error, "el error de autenticación menciona credenciales y el código 535")
+
+        print("Reimportación sin avisos duplicados y fallo de preparación")
+        with psycopg.connect(DSN, autocommit=True) as con:
+            avisos_antes = con.execute("SELECT count(*) FROM flujo_avisos WHERE tenant_id = %s", (empresa_a,)).fetchone()[0]
+        subir(token_admin, "01_pue_correcta.xml")
+        p_dup = worker.procesar_siguiente(tenant_id=empresa_a)
+        revisar(
+            p_dup is not None and p_dup["estado"] == "terminado" and p_dup["resultado"]["avisos_creados"] == 0,
+            "reimportar la misma factura no crea avisos duplicados",
+        )
+        with psycopg.connect(DSN, autocommit=True) as con:
+            avisos_despues = con.execute("SELECT count(*) FROM flujo_avisos WHERE tenant_id = %s", (empresa_a,)).fetchone()[0]
+        revisar(avisos_despues == avisos_antes, "la bandeja conserva un solo aviso vigente por factura y responsable")
+
+        # Un error al preparar el envío también cuenta intentos y termina en fallido.
+        with psycopg.connect(DSN, autocommit=True) as con:
+            con.execute(
+                "UPDATE flujo_correo_config SET password_cifrado = 'sobre-corrupto' WHERE tenant_id = %s",
+                (empresa_a,),
+            )
+            aviso_id = con.execute(
+                """
+                UPDATE flujo_avisos SET estado = 'pendiente', intentos = 4, proximo_intento_en = now(),
+                       reclamado_en = NULL, actualizado_en = now()
+                 WHERE id = (SELECT min(id) FROM flujo_avisos WHERE tenant_id = %s)
+                RETURNING id
+                """,
+                (empresa_a,),
+            ).fetchone()[0]
+        despacho = flujo.despachar_avisos(DSN, limite=100)
+        with psycopg.connect(DSN, autocommit=True) as con:
+            fila_fallo = con.execute(
+                "SELECT estado, intentos, ultimo_error FROM flujo_avisos WHERE id = %s", (aviso_id,)
+            ).fetchone()
+        revisar(
+            despacho["fallidos"] == 1 and fila_fallo[0] == "fallido" and fila_fallo[1] == 5,
+            "un fallo al preparar el envío cuenta intentos y pasa a fallido al llegar al máximo",
+        )
+        revisar("No se pudo preparar el envío" in (fila_fallo[2] or ""), "el fallo de preparación deja un motivo visible sin credenciales")
     finally:
         flujo.smtplib.SMTP = originales["SMTP"]
         flujo.smtplib.SMTP_SSL = originales["SMTP_SSL"]

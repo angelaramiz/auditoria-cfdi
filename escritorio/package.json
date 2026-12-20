@@ -1,6 +1,6 @@
 {
   "name": "auditoria-cfdi-escritorio",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "private": true,
   "description": "Clientes de escritorio para Auditoría CFDI y Contabilidad CFDI (Electron + React + TypeScript)",
   "author": "Auditoría CFDI",

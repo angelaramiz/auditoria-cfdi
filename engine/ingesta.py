@@ -373,8 +373,6 @@ def guardar_lote(
                     )
 
                 if resultado.descartado:
-                    if observador is not None:
-                        observador.volcar()
                     continue
 
                 try:
@@ -398,8 +396,6 @@ def guardar_lote(
                             if observador is not None:
                                 _eventos_de_revision(observador, uuid_cfdi, revision, resultado)
                         complementos += _guardar_complementos(cursor, tenant_id, resultado)
-                    if observador is not None:
-                        observador.volcar()
                 except psycopg.Error as error:
                     # Un archivo que la base rechaza no tumba el lote completo.
                     cursor.execute(
@@ -419,7 +415,12 @@ def guardar_lote(
                             detalle=str(error)[:500],
                             datos={**_datos_evento_factura(resultado, factura), "dictamen": "ERROR"},
                         )
-                        observador.volcar()
+
+    # Los eventos se publican hasta que la transacción principal quedó
+    # confirmada: así el panel nunca muestra una factura en dictamen antes de
+    # que existan sus filas, ni conserva etapas de un lote que falló al final.
+    if observador is not None:
+        observador.volcar()
 
     return {
         "importacion_id": str(importacion_id),

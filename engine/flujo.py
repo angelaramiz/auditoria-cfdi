@@ -351,7 +351,7 @@ def crear_avisos(
             INSERT INTO flujo_avisos (
                 tenant_id, auditoria_id, uuid_cfdi, rol, destinatario, asunto, cuerpo, hallazgos
             ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb)
-            ON CONFLICT (tenant_id, auditoria_id, rol) DO NOTHING
+            ON CONFLICT DO NOTHING
             """,
             (
                 str(tenant_id),
@@ -429,8 +429,6 @@ class ObservadorFlujo:
                 json.dumps(datos or {}, ensure_ascii=False, default=str),
             )
         )
-        if len(self._buffer) >= 60:
-            self.volcar()
 
     def volcar(self) -> None:
         if not self._buffer:
@@ -450,14 +448,24 @@ class ObservadorFlujo:
                 )
             con.commit()
         except Exception as error:  # noqa: BLE001
-            try:
-                if self._con is not None:
-                    self._con.rollback()
-            except Exception:  # noqa: BLE001
-                pass
+            # Cerrar la conexión rota permite que el siguiente volcar reconecte
+            # en vez de reutilizar una conexión que ya no sirve.
+            if self._con is not None:
+                try:
+                    self._con.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._con = None
+            # Conservar los eventos para reintentar en la siguiente conexión.
+            self._buffer = pendientes + self._buffer
             if not self._error_reportado:
                 print(f"flujo: no se pudieron registrar eventos: {error}", file=sys.stderr, flush=True)
                 self._error_reportado = True
+
+    def abortar(self) -> None:
+        """Descarta eventos pendientes cuando la transacción principal no se confirmó."""
+        self._buffer = []
+        self.con_dictamen.clear()
 
     def fallar(self, mensaje: str) -> None:
         """Cierra con dictamen de error las facturas que no alcanzaron dictamen."""
@@ -624,6 +632,10 @@ def guardar_config_correo(
     seguridad = (seguridad or "ssl").strip().lower()
     if seguridad not in {"ssl", "starttls", "ninguna"}:
         raise ErrorFlujo("La seguridad SMTP debe ser ssl, starttls o ninguna.")
+    if seguridad == "ninguna" and not es_host_local(host):
+        raise ErrorFlujo(
+            "El envío sin cifrado solo se permite con un servidor SMTP local de pruebas (127.0.0.1 o localhost)."
+        )
     remitente_email = validar_email(remitente_email)
     if es_email_de_ejemplo(remitente_email) and not es_host_local(host):
         raise ErrorFlujo(
@@ -633,11 +645,29 @@ def guardar_config_correo(
     remitente_nombre = (remitente_nombre or "Auditoría CFDI").strip()[:120] or "Auditoría CFDI"
     usuario = (usuario or "").strip() or None
     with con.cursor() as cursor:
-        cursor.execute("SELECT password_cifrado FROM flujo_correo_config WHERE tenant_id = %s", (str(tenant_id),))
+        cursor.execute(
+            """
+            SELECT host, puerto, usuario, seguridad, password_cifrado
+              FROM flujo_correo_config WHERE tenant_id = %s
+            """,
+            (str(tenant_id),),
+        )
         fila = _fila_dict(cursor)
         cifrado = fila.get("password_cifrado") if fila else None
         if password:
             cifrado = cifrar_secreto(password)
+        elif cifrado and fila:
+            mismo_destino = (
+                (fila.get("host") or "").strip() == host
+                and int(fila.get("puerto") or 0) == puerto
+                and ((fila.get("usuario") or "").strip() or None) == usuario
+                and (fila.get("seguridad") or "ssl") == seguridad
+            )
+            if not mismo_destino:
+                raise ErrorFlujo(
+                    "Si cambias el servidor, puerto, seguridad o usuario del correo, "
+                    "vuelve a escribir la contraseña SMTP. No se reutiliza la contraseña guardada en otro destino."
+                )
         cursor.execute(
             """
             INSERT INTO flujo_correo_config (
@@ -714,6 +744,10 @@ def enviar_correo_smtp(config: dict, destinatario: str, asunto: str, cuerpo: str
     except (TypeError, ValueError) as error:
         raise ErrorFlujo("El puerto SMTP no es válido.") from error
     seguridad = (config.get("seguridad") or "ssl").strip().lower()
+    if seguridad == "ninguna" and not sandbox_local:
+        raise ErrorFlujo("El envío sin cifrado solo se permite con un servidor SMTP local de pruebas.")
+    if seguridad not in {"ssl", "starttls", "ninguna"}:
+        raise ErrorFlujo("La seguridad SMTP debe ser ssl, starttls o ninguna.")
     timeout = _env_int("AUDITORIA_SMTP_TIMEOUT", 20, 3, 120)
     contexto = ssl.create_default_context()
     mensaje = EmailMessage()
@@ -774,9 +808,15 @@ def despachar_avisos(dsn: str | None = None, limite: int = 20) -> dict:
         admin.execute(
             """
             UPDATE flujo_avisos
-               SET estado = 'pendiente', reclamado_en = NULL, actualizado_en = now()
+               SET estado = CASE WHEN intentos + 1 >= %s THEN 'fallido' ELSE 'pendiente' END,
+                   intentos = intentos + 1,
+                   ultimo_error = 'El envío anterior no terminó a tiempo. Se programó un nuevo intento.',
+                   proximo_intento_en = CASE WHEN intentos + 1 >= %s THEN NULL ELSE now() + interval '60 seconds' END,
+                   reclamado_en = NULL,
+                   actualizado_en = now()
              WHERE estado = 'enviando' AND reclamado_en < now() - interval '10 minutes'
-            """
+            """,
+            (max_intentos, max_intentos),
         )
         filas = admin.execute(
             """
@@ -887,54 +927,79 @@ def despachar_avisos(dsn: str | None = None, limite: int = 20) -> dict:
                     con.commit()
                     resumen["enviados"] += 1
                 else:
-                    actual = con.execute(
-                        "SELECT intentos FROM flujo_avisos WHERE id = %s FOR UPDATE", (aviso_id,)
-                    ).fetchone()
-                    nuevos = int(actual["intentos"] if actual else 0) + 1
-                    if nuevos >= max_intentos:
-                        nuevo_estado = "fallido"
-                        proximo = None
-                    else:
-                        nuevo_estado = "pendiente"
-                        espera = min(60 * (2 ** (nuevos - 1)), 3600)
-                        proximo = datetime.now(timezone.utc) + timedelta(seconds=espera)
-                    con.execute(
-                        """
-                        UPDATE flujo_avisos
-                           SET estado = %s, destinatario = %s, remitente = %s,
-                               intentos = %s, ultimo_error = %s,
-                               proximo_intento_en = %s, reclamado_en = NULL,
-                               actualizado_en = now()
-                         WHERE id = %s
-                        """,
-                        (nuevo_estado, destinatario, config.get("remitente_email"), nuevos, error_texto, proximo, aviso_id),
+                    nuevo_estado = _programar_fallo(
+                        con,
+                        aviso_id,
+                        destinatario=destinatario,
+                        remitente=config.get("remitente_email"),
+                        error_texto=error_texto,
+                        max_intentos=max_intentos,
                     )
                     con.commit()
                     if nuevo_estado == "fallido":
                         resumen["fallidos"] += 1
-                    else:
+                    elif nuevo_estado == "pendiente":
                         resumen["reintentos"] += 1
         except Exception as error:  # noqa: BLE001
             # Si falla la base o el descifrado, el aviso no debe quedar colgado
-            # en 'enviando': vuelve a pendiente con el motivo visible.
+            # en 'enviando': se registra el intento con el mismo backoff y límite.
             try:
                 with _con_tenant(dsn, tenant_id) as con:
-                    con.execute(
-                        """
-                        UPDATE flujo_avisos
-                           SET estado = 'pendiente', reclamado_en = NULL,
-                               ultimo_error = %s,
-                               proximo_intento_en = now() + interval '60 seconds',
-                               actualizado_en = now()
-                         WHERE id = %s AND estado = 'enviando'
-                        """,
-                        (f"No se pudo preparar el envío: {str(error)[:300]}", aviso_id),
+                    nuevo_estado = _programar_fallo(
+                        con,
+                        aviso_id,
+                        destinatario=None,
+                        remitente=None,
+                        error_texto=f"No se pudo preparar el envío: {str(error)[:300]}",
+                        max_intentos=max_intentos,
                     )
                     con.commit()
+                    if nuevo_estado == "fallido":
+                        resumen["fallidos"] += 1
+                    elif nuevo_estado == "pendiente":
+                        resumen["reintentos"] += 1
             except Exception:  # noqa: BLE001
                 pass
-            resumen["reintentos"] += 1
     return resumen
+
+
+def _programar_fallo(
+    con,
+    aviso_id: int,
+    *,
+    destinatario: str | None,
+    remitente: str | None,
+    error_texto: str,
+    max_intentos: int,
+) -> str:
+    """Incrementa intentos con espera exponencial y devuelve el nuevo estado."""
+    actual = con.execute(
+        "SELECT intentos, estado FROM flujo_avisos WHERE id = %s FOR UPDATE", (aviso_id,)
+    ).fetchone()
+    if not actual:
+        return "perdido"
+    nuevos = int(actual["intentos"] or 0) + 1
+    if nuevos >= max_intentos:
+        nuevo_estado = "fallido"
+        proximo = None
+    else:
+        nuevo_estado = "pendiente"
+        espera = min(60 * (2 ** (nuevos - 1)), 3600)
+        proximo = datetime.now(timezone.utc) + timedelta(seconds=espera)
+    con.execute(
+        """
+        UPDATE flujo_avisos
+           SET estado = %s,
+               destinatario = COALESCE(%s, destinatario),
+               remitente = COALESCE(%s, remitente),
+               intentos = %s, ultimo_error = %s,
+               proximo_intento_en = %s, reclamado_en = NULL,
+               actualizado_en = now()
+         WHERE id = %s
+        """,
+        (nuevo_estado, destinatario, remitente, nuevos, error_texto, proximo, aviso_id),
+    )
+    return nuevo_estado
 
 
 def _marcar_omitido(con, aviso_id: int, motivo: str, destinatario: str | None) -> None:

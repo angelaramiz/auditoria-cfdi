@@ -43,6 +43,8 @@ DSN_POR_OMISION = "postgresql://auditoria:auditoria@127.0.0.1:5433/auditoria"
 # Estado del worker en hilo (cuando corre dentro de la API en Render). La API
 # lo publica en /salud para que un worker caído no pase inadvertido.
 _ESTADO_LOCK = threading.Lock()
+_AVISOS_LOCK = threading.Lock()
+_AVISOS_HILO: threading.Thread | None = None
 _ESTADO: dict[str, Any] = {
     "iniciado_en": None,
     "ultimo_latido": None,
@@ -587,6 +589,7 @@ def procesar_trabajo(trabajo: dict, dsn: str | None = None) -> dict:
         return {"id": trabajo_id, "tenant_id": tenant_id, "estado": "terminado", "resultado": resultado, "error": None}
     except Exception as error:  # noqa: BLE001
         mensaje = f"{type(error).__name__}: {error}"[:1000]
+        observador.abortar()
         observador.fallar(mensaje)
         _marcar(dsn, tenant_id, trabajo_id, "fallido", progreso=0, resultado=None, error=mensaje)
         return {"id": trabajo_id, "tenant_id": tenant_id, "estado": "fallido", "resultado": None, "error": mensaje}
@@ -610,6 +613,33 @@ def procesar_todos(dsn: str | None = None, tenant_id: str | None = None, limite:
             break
         resultados.append(resultado)
     return resultados
+
+
+def _despachar_avisos_en_hilo(dsn: str | None = None, limite: int = 10) -> bool:
+    """Despacha avisos en un hilo aparte para que un SMTP lento no frene la cola."""
+    global _AVISOS_HILO
+    if es_contabilidad():
+        return False
+    with _AVISOS_LOCK:
+        if _AVISOS_HILO is not None and _AVISOS_HILO.is_alive():
+            return False
+
+        def correr() -> None:
+            try:
+                enviados = flujo.despachar_avisos(dsn=dsn, limite=limite)
+                if enviados["enviados"] or enviados["fallidos"] or enviados["omitidos"]:
+                    print(
+                        f"flujo: {enviados['enviados']} aviso(s) enviado(s), "
+                        f"{enviados['omitidos']} omitido(s), {enviados['fallidos']} fallido(s)",
+                        flush=True,
+                    )
+            except Exception as error:  # noqa: BLE001
+                print(f"Worker: no se pudieron despachar avisos: {error}", file=sys.stderr, flush=True)
+
+        hilo = threading.Thread(target=correr, name="worker-avisos", daemon=True)
+        _AVISOS_HILO = hilo
+        hilo.start()
+    return True
 
 
 def bucle(intervalo: float = 2.0, dsn: str | None = None) -> None:
@@ -666,17 +696,10 @@ def bucle(intervalo: float = 2.0, dsn: str | None = None) -> None:
                     + (f" ({resultado['error']})" if resultado.get("error") else ""),
                     flush=True,
                 )
-            if not es_contabilidad():
-                try:
-                    enviados = flujo.despachar_avisos(dsn=dsn, limite=10)
-                    if enviados["enviados"] or enviados["fallidos"] or enviados["omitidos"]:
-                        print(
-                            f"flujo: {enviados['enviados']} aviso(s) enviado(s), "
-                            f"{enviados['omitidos']} omitido(s), {enviados['fallidos']} fallido(s)",
-                            flush=True,
-                        )
-                except Exception as error:  # noqa: BLE001
-                    print(f"Worker: no se pudieron despachar avisos: {error}", file=sys.stderr, flush=True)
+            try:
+                _despachar_avisos_en_hilo(dsn=dsn, limite=10)
+            except Exception as error:  # noqa: BLE001
+                print(f"Worker: no se pudieron despachar avisos: {error}", file=sys.stderr, flush=True)
         except KeyboardInterrupt:
             print("Worker detenido.", flush=True)
             return

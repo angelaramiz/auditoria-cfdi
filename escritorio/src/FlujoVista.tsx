@@ -292,7 +292,6 @@ export default function FlujoVista({
           vistosRef.current = datos.ultimo_evento_id;
           if (nuevos.length > 0) {
             colaRef.current.push(...nuevos);
-            if (colaRef.current.length > 120) colaRef.current = colaRef.current.slice(-90);
           }
         } else if (datos.ultimo_evento_id < vistosRef.current) {
           vistosRef.current = datos.ultimo_evento_id;
@@ -315,51 +314,58 @@ export default function FlujoVista({
 
   useEffect(() => {
     const timer = window.setInterval(() => {
-      const evento = colaRef.current.shift();
-      if (!evento) return;
-      const indice = NODOS_FLUJO.findIndex((nodo) => nodo.id === evento.etapa);
-      if (indice < 0 || !evento.uuid_cfdi) return;
-      const datos = evento.datos || {};
-      const monto = montoCorto(String(datos.total || ""), String(datos.moneda || "MXN"));
-      const etiqueta = String(datos.nombre_emisor || datos.rfc_emisor || datos.archivo || evento.etiqueta || "Factura");
-      const terminal = esTokenTerminal(evento.etapa, evento.estado);
-      const expiraEn = terminal ? Date.now() + 3400 : null;
-      const uuid = evento.uuid_cfdi;
+      const cola = colaRef.current;
+      if (!cola.length) return;
+      // Con poco tráfico se anima etapa por etapa; si llegó un lote grande se
+      // drenan varios eventos por tick para no retrasar el mapa ni descartarlos.
+      const cantidad = Math.max(1, Math.min(12, Math.ceil(cola.length / 12)));
+      const lote: EventoFlujo[] = [];
+      for (let i = 0; i < cantidad; i += 1) {
+        const evento = cola.shift();
+        if (!evento) break;
+        if (evento.uuid_cfdi && NODOS_FLUJO.some((nodo) => nodo.id === evento.etapa)) lote.push(evento);
+      }
+      if (!lote.length) return;
       setTokens((previos) => {
-        const existente = previos.some((tk) => tk.uuid === uuid);
-        if (existente) {
-          return previos.map((tk) =>
-            tk.uuid === uuid
-              ? {
-                  ...tk,
-                  etapa: evento.etapa,
-                  estado: evento.estado,
-                  etiqueta: monto ? etiqueta : tk.etiqueta,
-                  monto: monto || tk.monto,
-                  terminal,
-                  expiraEn,
-                }
-              : tk,
-          );
-        }
-        const nuevo: TokenInterno = {
-          clave: uuid,
-          uuid,
-          etapa: evento.etapa,
-          estado: evento.estado,
-          etiqueta,
-          monto,
-          terminal,
-          expiraEn,
-        };
-        let lista = [...previos, nuevo];
-        if (lista.length > 8) {
-          const terminalPrevio = lista.find((tk) => tk.terminal);
-          lista = terminalPrevio ? lista.filter((tk) => tk !== terminalPrevio) : lista.slice(1);
+        let lista = [...previos];
+        for (const evento of lote) {
+          const datos = evento.datos || {};
+          const monto = montoCorto(String(datos.total || ""), String(datos.moneda || "MXN"));
+          const etiqueta = String(datos.nombre_emisor || datos.rfc_emisor || datos.archivo || evento.etiqueta || "Factura");
+          const terminal = esTokenTerminal(evento.etapa, evento.estado);
+          const expiraEn = terminal ? Date.now() + 3400 : null;
+          const uuid = evento.uuid_cfdi as string;
+          const existente = lista.findIndex((tk) => tk.uuid === uuid);
+          if (existente >= 0) {
+            lista[existente] = {
+              ...lista[existente],
+              etapa: evento.etapa,
+              estado: evento.estado,
+              etiqueta: monto ? etiqueta : lista[existente].etiqueta,
+              monto: monto || lista[existente].monto,
+              terminal,
+              expiraEn,
+            };
+          } else {
+            lista.push({
+              clave: uuid,
+              uuid,
+              etapa: evento.etapa,
+              estado: evento.estado,
+              etiqueta,
+              monto,
+              terminal,
+              expiraEn,
+            });
+            if (lista.length > 8) {
+              const terminalPrevio = lista.find((tk) => tk.terminal);
+              lista = terminalPrevio ? lista.filter((tk) => tk !== terminalPrevio) : lista.slice(1);
+            }
+          }
         }
         return lista;
       });
-    }, 340);
+    }, 280);
     return () => window.clearInterval(timer);
   }, []);
 

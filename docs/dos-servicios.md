@@ -172,8 +172,8 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 
 | Producto | Instalador | Portable | URL por omisión (empaquetado) | Servidor local en desarrollo |
 |---|---|---|---|---|
-| Auditoría | `release/auditoria/Auditoria-CFDI-Setup-0.5.0.exe` | `Auditoria-CFDI-Portable-0.5.0.exe` | `https://auditoria-cfdi.onrender.com` | `http://127.0.0.1:8000` |
-| Contabilidad | `release/contabilidad/Contabilidad-CFDI-Setup-0.5.0.exe` | `Contabilidad-CFDI-Portable-0.5.0.exe` | `https://contabilidad-cfdi.onrender.com` | `http://127.0.0.1:8081` |
+| Auditoría | `release/auditoria/Auditoria-CFDI-Setup-0.5.1.exe` | `Auditoria-CFDI-Portable-0.5.1.exe` | `https://auditoria-cfdi.onrender.com` | `http://127.0.0.1:8000` |
+| Contabilidad | `release/contabilidad/Contabilidad-CFDI-Setup-0.5.1.exe` | `Contabilidad-CFDI-Portable-0.5.1.exe` | `https://contabilidad-cfdi.onrender.com` | `http://127.0.0.1:8081` |
 
 - Cada escritorio tiene su propio `name` de paquete, por lo que guarda su
   configuración y sus tarjetas de empresa en carpetas distintas.
@@ -206,9 +206,16 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 
 | Servicio | URL | Versión / servicio en `/salud` | Base |
 |---|---|---|---|
-| Auditoría | https://auditoria-cfdi.onrender.com | `0.23.0` · `auditoria` | `auditoria_hutk` + `identidad` en la instancia gestionada `auditoria-db` |
-| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.23.0` · `contabilidad` | `contabilidad` + `identidad` (bases lógicas separadas en la misma instancia `auditoria-db`; `identidad` es compartida) |
+| Auditoría | https://auditoria-cfdi.onrender.com | `0.23.1` · `auditoria` | `auditoria_hutk` + `identidad` en la instancia gestionada `auditoria-db` |
+| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.23.1` · `contabilidad` | `contabilidad` + `identidad` (bases lógicas separadas en la misma instancia `auditoria-db`; `identidad` es compartida) |
 
+- **20 dic 2026, versión 0.23.1:** revisión de seguridad y robustez del flujo:
+  la contraseña SMTP no se reutiliza si cambia el destino, no se permite envío
+  sin cifrado a un SMTP remoto, el despacho de avisos corre en hilo aparte, los
+  fallos de preparación cuentan intentos, los eventos se publican tras el commit
+  y la migración `028_flujo_avisos_dedupe.sql` evita avisos vigentes duplicados
+  por factura y rol. Escritorio `0.5.1` con animación de fichas corregida.
+  `/salud` de ambos servicios responde `0.23.1`.
 - **20 dic 2026, versión 0.23.0:** panel
   **Flujo en vivo** en el escritorio de Auditoría (`0.5.0`), avisos por correo a
   los siete responsables y despacho SMTP desde el worker; migración

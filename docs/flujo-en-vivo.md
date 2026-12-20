@@ -1,7 +1,7 @@
 # Flujo en vivo, responsables y avisos por correo
 
-Panel de la app de escritorio de **Auditoría CFDI** (versión `0.5.0`, backend
-`0.23.0`) que muestra cada factura recorriendo sus etapas reales y a qué área
+Panel de la app de escritorio de **Auditoría CFDI** (versión `0.5.1`, backend
+`0.23.1`) que muestra cada factura recorriendo sus etapas reales y a qué área
 responsable se avisa por correo cuando encuentra hallazgos. Auditoría opera el
 sistema y firma los avisos; los destinatarios son las siete áreas de la
 empresa.
@@ -26,9 +26,11 @@ La sección **Flujo en vivo** del menú *Día a día* se agregó en
   `G1 Integridad`, `G2 Vigencia`, `G3 Cuadre aritmético`, `G4 Conciliación y
   complementos`, `G5 Categorización`, `G6 Pre-flight` y `Dictamen`). Cada nodo
   muestra cuántas facturas lo cruzaron y el estado real de la última pasada.
-  Las fichas de facturas nuevas avanzan por los nodos con una animación breve;
-  si el sistema pide reducir movimiento, se desactiva. El mapa tiene
-  desplazamiento horizontal en ventanas angostas.
+  Las fichas de facturas nuevas avanzan por los nodos con una animación breve y
+  conservan su identidad visual al cambiar de etapa; si el sistema pide reducir
+  movimiento, la animación se desactiva. La cola de eventos drena por lotes
+  cuando llega mucho tráfico para no retrasar el mapa ni descartar fichas. El
+  mapa tiene desplazamiento horizontal en ventanas angostas.
 - **Responsables:** siete tarjetas (Proveedor, Fiscalista, Tesorería, Compras,
   RH, Dirección y Logística / Almacén) con su correo, estado activo, conteos de
   avisos enviados, por enviar y con error, y acciones para editar la dirección,
@@ -63,20 +65,32 @@ empresas con la conexión de su dueño. `rol_app`, con el que atiende la API cad
 petición, sigue aislado por `app.tenant_id`. Las demás tablas nuevas conservan
 `FORCE`.
 
+La migración `db/migraciones/028_flujo_avisos_dedupe.sql` agrega el índice único
+parcial `flujo_avisos_factura_rol_vigente_idx` sobre `(tenant_id, uuid_cfdi,
+rol)` para todos los estados distintos de `fallido`. Así reimportar la misma
+factura o reintentar un trabajo no vuelve a enviar avisos a las áreas que ya
+tienen uno vigente; si un aviso anterior quedó `fallido`, una nueva auditoría sí
+puede generar uno nuevo.
+
 ## Etapas reales y avisos
 
 `engine/ingesta.py` recibe un `ObservadorFlujo` (`engine/flujo.py`) al guardar
 el lote. Por cada resultado registra `recepcion`, `lectura`, las seis puertas
 `g1` a `g6` con su estado real (`ok`, `alerta`, `bloqueo`, `omitido` o `error`)
-y el `dictamen` final. El observador usa su propia conexión y confirma los
-eventos de cada factura al terminar esa factura, para que el escritorio los vea
-en vivo y no todos juntos al cerrar la transacción del lote. Un fallo al
-registrar el flujo se reporta en stderr y nunca tumba la importación.
+y el `dictamen` final. Los eventos se acumulan durante el lote y el observador
+los publica en su propia conexión hasta que la transacción principal quedó
+confirmada: el panel nunca muestra una factura en dictamen antes de que existan
+sus filas, ni conserva etapas de un lote que falló al confirmarse. Si el envío
+de eventos falla, el observador cierra la conexión rota, conserva los pendientes
+para reintentar con una conexión nueva y reporta el error en stderr sin tumbar
+la importación. Si el lote falla, el worker descarta los eventos pendientes y
+registra el dictamen de error correspondiente.
 
 En la misma transacción que guarda la auditoría se crea un aviso por cada área
 responsable con hallazgos, agrupando todos los de esa área en un solo correo.
-La clave única `(tenant_id, auditoria_id, rol)` evita duplicados si se reintenta
-el guardado. El asunto empieza con `[Auditoría CFDI]` y el cuerpo saluda al
+La clave única `(tenant_id, auditoria_id, rol)` y el índice parcial de la
+migración `028` evitan duplicados si se reintenta el guardado o se reimporta la
+misma factura. El asunto empieza con `[Auditoría CFDI]` y el cuerpo saluda al
 área, enumera los hallazgos con gravedad, esperado, encontrado y acción
 sugerida, e incluye UUID, emisor, fecha, total y cuenta contable.
 
@@ -94,22 +108,33 @@ sugerida, e incluye UUID, emisor, fecha, total y cuenta contable.
 
 ## Envío SMTP, reintentos y sandbox local
 
-El hilo del worker llama a `flujo.despachar_avisos` en cada ciclo cuando el
-servicio es Auditoría. El despachador:
+El worker de Auditoría lanza `flujo.despachar_avisos` en un hilo demonio
+aparte cada dos segundos, sin solaparse con un despacho anterior. Así un SMTP
+lento o caído no detiene la cola de importación ni el latido del worker. El
+despachador:
 
-1. Recupera avisos que quedaron en `enviando` por más de diez minutos y reclama
-   hasta 20 pendientes cuyo `proximo_intento_en` ya venció, con
-   `FOR UPDATE SKIP LOCKED`.
+1. Recupera avisos que quedaron en `enviando` por más de diez minutos: cuenta
+   ese intento, los devuelve a `pendiente` con espera o los marca `fallido` si
+   ya llegaron al máximo. Reclama hasta 20 pendientes cuyo
+   `proximo_intento_en` ya venció, con `FOR UPDATE SKIP LOCKED`.
 2. Si el responsable está inactivo, marca el aviso como `omitido` con el motivo.
 3. Si falta configuración SMTP o está inactiva, deja el aviso `pendiente` y lo
    reintenta más tarde; al guardar y activar el correo se adelanta el siguiente
    intento.
 4. Envía el correo fuera de la transacción para no retener la fila mientras
-   responde el servidor. Cada fallo incrementa `intentos` y programa una espera
-   exponencial (60 s, 120 s, y así hasta una hora) con un máximo configurable
-   (`AUDITORIA_FLUJO_MAX_INTENTOS`, por omisión 5) antes de pasar a `fallido`.
+   responde el servidor. Cada fallo de envío o de preparación (por ejemplo, una
+   contraseña que no se puede descifrar) incrementa `intentos` y programa una
+   espera exponencial (60 s, 120 s, y así hasta una hora) con un máximo
+   configurable (`AUDITORIA_FLUJO_MAX_INTENTOS`, por omisión 5) antes de pasar a
+   `fallido`.
 5. Guarda el `Message-ID` en la bitácora al enviar una prueba y registra en
    `flujo_avisos` remitente, destinatario, fecha de envío y último error.
+
+La contraseña SMTP guardada solo se conserva cuando el administrador o
+fiscalista deja el campo vacío y no cambia el servidor, el puerto, la seguridad
+ni el usuario. Si cambia el destino, la API rechaza el guardado y pide escribir
+la contraseña de nuevo, para no descifrar la anterior y enviarla a otro host.
+La opción `ninguna` (sin cifrado) solo se acepta con un host SMTP local.
 
 ### Direcciones de ejemplo y sandbox
 
@@ -157,16 +182,18 @@ Solo se montan en el servicio Auditoría:
 
 - `python engine/pruebas_flujo.py`: integración contra PostgreSQL local; cubre
   directorio, permisos, aislamiento entre empresas, nueve etapas reales,
-  enrutamiento, creación de avisos, bloqueo de direcciones de ejemplo en SMTP
-  real, modo sandbox local, reintento, envío con un SMTP falso en memoria,
-  contraseña cifrada, bitácora y correo de prueba.
+  enrutamiento, creación de avisos, reimportación sin avisos duplicados, bloqueo
+  de direcciones de ejemplo en SMTP real, rechazo de envío sin cifrado a un
+  servidor remoto, no reutilizar la contraseña en otro destino, modo sandbox
+  local, reintento, fallo de preparación con máximo de intentos, envío con un
+  SMTP falso en memoria, contraseña cifrada, bitácora y correo de prueba.
 - `python engine/pruebas_worker_hilo.py`, `pruebas_api.py` y `pruebas_m2.py`:
   regresión del worker en hilo, API e ingesta.
 - `npm run e2e:auditoria` en `escritorio/`: Electron real con Playwright;
   incluye abrir **Flujo en vivo**, verificar los nueve nodos, la factura en
   dictamen, los siete responsables, un aviso firmado, el modal de correo, la
   edición de un responsable, abrir el detalle de la factura y el modo de solo
-  lectura del capturista.
+  lectura del capturista. Verificado con el escritorio `0.5.1`.
 - Verificación local con el buzón sandbox del sistema auditor: se configuró
   SMTP `127.0.0.1:2525` sin TLS desde el panel/API, se envió el correo de prueba
   y los avisos pendientes, y se confirmó por IMAP en `127.0.0.1:1143` que los

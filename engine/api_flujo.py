@@ -388,12 +388,20 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                 )
             filas = con.execute(
                 """
-                UPDATE flujo_avisos
+                UPDATE flujo_avisos a
                    SET estado = 'pendiente', destinatario = %s, intentos = 0,
                        ultimo_error = NULL, reclamado_en = NULL, enviado_en = NULL,
                        proximo_intento_en = now(), actualizado_en = now()
-                 WHERE tenant_id = %s AND rol = %s AND estado IN ('fallido', 'omitido')
-                RETURNING id
+                 WHERE a.tenant_id = %s AND a.rol = %s AND a.estado IN ('fallido', 'omitido')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM flujo_avisos b
+                        WHERE b.tenant_id = a.tenant_id
+                          AND b.uuid_cfdi = a.uuid_cfdi
+                          AND b.rol = a.rol
+                          AND b.id <> a.id
+                          AND b.estado <> 'fallido'
+                   )
+                RETURNING a.id
                 """,
                 (destino["email"], tenant_id, rol),
             ).fetchall()

@@ -117,7 +117,7 @@ export default function FlujoMapa({ conteos, tokens, activo }: Props) {
         indice,
         x: centroX(indice),
         y: LANE_Y + desplazamiento,
-        clave: `${item.token.uuid}-${item.indice}`,
+        clave: item.token.uuid,
       });
     });
   });
