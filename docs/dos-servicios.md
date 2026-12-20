@@ -206,9 +206,15 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 
 | Servicio | URL | Versión / servicio en `/salud` | Base |
 |---|---|---|---|
-| Auditoría | https://auditoria-cfdi.onrender.com | `0.22.1` · `auditoria` | `auditoria_hutk` + `identidad` en la instancia gestionada `auditoria-db` |
-| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.22.1` · `contabilidad` | `contabilidad` + `identidad` (bases lógicas separadas en la misma instancia `auditoria-db`; `identidad` es compartida) |
+| Auditoría | https://auditoria-cfdi.onrender.com | `0.22.2` · `auditoria` | `auditoria_hutk` + `identidad` en la instancia gestionada `auditoria-db` |
+| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.22.2` · `contabilidad` | `contabilidad` + `identidad` (bases lógicas separadas en la misma instancia `auditoria-db`; `identidad` es compartida) |
 
+- **19 dic 2026, versión 0.22.2 (commit `33e6e44`):** migración
+  `025_tenant_publico_rls.sql`: `tenants` deja de tener `FORCE ROW LEVEL
+  SECURITY` para que `tenant_publico` y `tenant_por_rfc` funcionen con el dueño
+  de la tabla en PostgreSQL gestionado sin superusuario; `rol_app` conserva RLS.
+  Corrige la empresa recién creada mostrada como eliminada y el falso «ya existe»
+  al reintentar el alta. Verificado en producción en ambas bases.
 - **19 dic 2026, versión 0.22.1 (commit `05d95dd`):** interfaz de `/soporte/`
   corregida: la columna de cuentas ya no se encima al panel principal con
   correos largos y se apila en una columna en pantallas angostas; CSS y JS con

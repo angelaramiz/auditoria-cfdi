@@ -63,9 +63,17 @@ entre servicios). La misma imagen atiende los dos productos con
 
 | Servicio | URL | `/salud` verificado | Base lógica |
 |---|---|---|---|
-| Auditoría | https://auditoria-cfdi.onrender.com | `200 {"estado":"ok","version":"0.22.1","servicio":"auditoria"}` | `auditoria_hutk` + base `identidad` en la instancia gestionada `auditoria-db` |
-| Contabilidad | https://contabilidad-cfdi.onrender.com | `200 {"estado":"ok","version":"0.22.1","servicio":"contabilidad"}` | `contabilidad` + base `identidad` en la misma instancia gestionada `auditoria-db` |
+| Auditoría | https://auditoria-cfdi.onrender.com | `200 {"estado":"ok","version":"0.22.2","servicio":"auditoria"}` | `auditoria_hutk` + base `identidad` en la instancia gestionada `auditoria-db` |
+| Contabilidad | https://contabilidad-cfdi.onrender.com | `200 {"estado":"ok","version":"0.22.2","servicio":"contabilidad"}` | `contabilidad` + base `identidad` en la misma instancia gestionada `auditoria-db` |
 
+- **19 dic 2026, versión 0.22.2 (commit `33e6e44`):** la migración
+  `025_tenant_publico_rls.sql` quita `FORCE ROW LEVEL SECURITY` de `tenants`
+  para que las funciones `SECURITY DEFINER` `tenant_publico` y `tenant_por_rfc`
+  lean como dueño de la tabla en PostgreSQL gestionado sin superusuario;
+  `rol_app` sigue sujeto a RLS. Corrige que una empresa recién creada se viera
+  como «(empresa eliminada)» y que su RFC bloqueara un segundo alta. Verificado
+  en producción: ambas bases aplicaron la migración, las dos funciones responden
+  con `rol_app` y la empresa `EFB190312AB1` aparece vinculada a su cuenta.
 - **19 dic 2026, versión 0.22.1 (commit `05d95dd`):** ajuste de interfaz de
   `/soporte/`: la columna izquierda de cuentas ya no se expande ni se encima al
   panel principal cuando hay correos largos; las tarjetas respetan el ancho de
