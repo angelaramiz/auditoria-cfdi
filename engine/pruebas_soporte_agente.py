@@ -348,7 +348,7 @@ def main() -> int:
     revisar(r.status_code == 200 and "aprobaciones-v4" in r.text, "el service worker de la PWA se sirve")
     r = cliente.get("/aprobaciones/icon-192.png")
     revisar(r.status_code == 200 and r.headers.get("content-type", "").startswith("image/png") and r.content[:8] == b"\x89PNG\r\n\x1a\n", "los iconos PNG de la PWA se sirven")
-    revisar(cliente.get("/salud").json()["version"] == "0.22.2", "/salud reporta la versión 0.22.2")
+    revisar(cliente.get("/salud").json()["version"] == "0.22.3", "/salud reporta la versión 0.22.3")
 
     print("CLI cli/agente.py contra un servidor real")
     puerto = _puerto_libre()

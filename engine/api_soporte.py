@@ -295,7 +295,7 @@ def crear_router() -> APIRouter:
             "autenticacion": {
                 "ok": auth_ok,
                 "titulo": "Autenticación configurada",
-                "detalle": "MFA activo" if cuenta["mfa_activo"] else ("Passkey registrada" if auth_ok else "Falta activar MFA o registrar una passkey"),
+                "detalle": "MFA activo" if cuenta["mfa_activo"] else ("Passkey registrada; MFA sin activar" if auth_ok else "Falta activar MFA o registrar una passkey"),
             },
             "dispositivo_confiable": {
                 "ok": disp_ok,

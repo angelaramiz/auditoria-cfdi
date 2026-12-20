@@ -202,6 +202,7 @@ def main() -> int:
     r = cliente.post(f"/api/v1/soporte/cuentas/{luis_id}/servicios", json={"servicio": "auditoria"}, headers=cabecera(tok_dev))
     revisar(r.status_code == 201 and any(s["servicio"] == "auditoria" and s["estado"] == "instalado" for s in r.json()["detalle"]["servicios"]), "un técnico con rol Dev instala Auditoría para la cuenta")
     revisar(r.json()["detalle"]["checklist"]["pasos"]["autenticacion"]["ok"] is False, "el checklist marca pendiente la autenticación de la cuenta")
+    revisar(r.json()["detalle"]["checklist"]["pasos"]["autenticacion"]["detalle"] == "Falta activar MFA o registrar una passkey", "sin factores, el checklist explica que falta activar MFA o registrar una passkey")
     r = cliente.post(f"/api/v1/soporte/cuentas/{luis_id}/servicios", json={"servicio": "contabilidad"}, headers=cabecera(tok_admin))
     revisar(r.status_code == 201 and len(r.json()["detalle"]["servicios"]) == 2, "admin instala también Contabilidad para la misma cuenta")
     otro = next(s for s in r.json()["detalle"]["servicios"] if s["servicio"] == "contabilidad")
@@ -224,7 +225,20 @@ def main() -> int:
     revisar(r.status_code == 201, "Luis inicia sesión en su cuenta base")
     token_luis = r.json()["token"]
     revisar(cliente.get("/api/v1/cuenta/accesos", headers=cabecera(token_luis)).json()["accesos"] == [], "aún no hay acceso operativo antes de activar el servicio")
+    auth_luis = AutenticadorFalso(rp_id="localhost", origen="http://localhost:8080")
+    reg = cliente.post("/api/v1/cuenta/yo/passkeys/registro", headers=cabecera(token_luis))
+    r = cliente.post(
+        "/api/v1/cuenta/yo/passkeys/registro/confirmar",
+        json={"nombre": "Equipo de Luis", "credential": auth_luis.registro(reg.json()["desafio"])},
+        headers=cabecera(token_luis),
+    )
+    revisar(r.status_code == 201, "Luis registra una passkey antes de activar MFA")
+    detalle = cliente.get(f"/api/v1/soporte/cuentas/{luis_id}", headers=cabecera(tok_soporte)).json()
+    revisar(detalle["cuenta"]["mfa_activo"] is False and detalle["cuenta"]["credenciales"] == 1, "el detalle de Soporte refleja MFA inactivo y una credencial")
+    revisar(detalle["checklist"]["pasos"]["autenticacion"]["ok"] is True and detalle["checklist"]["pasos"]["autenticacion"]["detalle"] == "Passkey registrada; MFA sin activar", "con passkey y sin MFA el checklist distingue «Passkey registrada; MFA sin activar»")
     secreto_luis = activar_mfa_cuenta(token_luis)
+    detalle = cliente.get(f"/api/v1/soporte/cuentas/{luis_id}", headers=cabecera(tok_soporte)).json()
+    revisar(detalle["cuenta"]["mfa_activo"] is True and detalle["checklist"]["pasos"]["autenticacion"]["detalle"] == "MFA activo", "al activar MFA, el detalle de Soporte lo refleja de inmediato")
     cliente.post("/api/v1/cuenta/sesiones", json={"email": OTRA_EMAIL, "password": PWD, "codigo": S.codigo_totp(secreto_luis)})
 
     # El teléfono de Luis se vincula a los dos servicios
@@ -336,7 +350,9 @@ def main() -> int:
     print("9. Archivos estáticos y cierre")
     r = cliente.get("/cuenta/")
     revisar(r.status_code == 200 and "Mi cuenta" in r.text, "/cuenta/ sirve la página de la cuenta base")
-    revisar(cliente.get("/salud").json()["version"] == "0.22.2", "/salud reporta la versión 0.22.2")
+    r = cliente.get("/soporte/app.js")
+    revisar(r.status_code == 200 and 'cache: opciones.cache || "no-store"' in r.text and 'accion === "actualizar"' in r.text, "/soporte/ consulta sin caché y ofrece Actualizar datos")
+    revisar(cliente.get("/salud").json()["version"] == "0.22.3", "/salud reporta la versión 0.22.3")
     revisar(cliente.delete("/api/v1/cuenta/sesiones/actual", headers=cabecera(token_ana)).status_code == 200, "la cuenta base cierra su sesión")
     revisar(cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_ana)).status_code == 401, "la sesión base cerrada ya no sirve")
 

@@ -35,11 +35,13 @@
     vinculo: null,
     mensaje: null,
     claveNueva: null,
+    actualizadoEn: null,
   };
   const app = document.getElementById("app");
 
   const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const fmtFecha = (iso) => { try { return new Date(iso).toLocaleString("es-MX", { dateStyle: "short", timeStyle: "short" }); } catch (_) { return iso || ""; } };
+  const fmtHora = (fecha) => { try { return (fecha instanceof Date ? fecha : new Date(fecha)).toLocaleTimeString("es-MX", { hour: "2-digit", minute: "2-digit", second: "2-digit" }); } catch (_) { return ""; } };
   const srvActual = () => (estado.detalle && estado.detalle.servicio_actual) || "auditoria";
   const empresaSeleccionada = () => {
     if (!estado.detalle) return null;
@@ -57,7 +59,7 @@
     const headers = { ...(opciones.headers || {}) };
     if (opciones.body && typeof opciones.body === "string") headers["Content-Type"] = "application/json";
     if (estado.token) headers.Authorization = "Bearer " + estado.token;
-    const resp = await fetch(ruta, { ...opciones, headers });
+    const resp = await fetch(ruta, { ...opciones, cache: opciones.cache || "no-store", headers });
     let datos = null;
     try { datos = await resp.json(); } catch (_) { datos = null; }
     if (!resp.ok) {
@@ -212,7 +214,11 @@
             <h2>${esc(c.nombre)} <span class="rfc">${esc(c.email)}</span></h2>
             <p class="subtitulo" style="margin:4px 0 0">Cuenta base ${c.activo ? "activa" : "desactivada"} · creada ${esc(fmtFecha(c.creado_en))} · ${d.operativo ? '<strong style="color:var(--ok)">Operación activa en ' + esc(d.nombre_servicio) + "</strong>" : "Setup en curso"}</p>
           </div>
-          <span class="etiqueta ${c.activo ? "petroleo" : "apagada"}">${c.activo ? "Cuenta activa" : "Cuenta desactivada"}</span>
+          <div style="display:flex;flex-direction:column;align-items:flex-end;gap:6px">
+            <span class="etiqueta ${c.activo ? "petroleo" : "apagada"}">${c.activo ? "Cuenta activa" : "Cuenta desactivada"}</span>
+            <button type="button" class="boton boton-borde boton-pequeno" data-accion="actualizar" title="Volver a consultar el estado de esta cuenta">Actualizar datos</button>
+            <small class="subtitulo" style="margin:0">${estado.actualizadoEn ? "Actualizado " + esc(fmtHora(estado.actualizadoEn)) : ""}</small>
+          </div>
         </div>
         <div class="progreso" role="tablist">${pasosHtml}</div>
         ${estado.paso === "cuenta" ? panelCuenta(d) : estado.paso === "acceso" ? panelAcceso(d) : estado.paso === "servicios" ? panelServicios(d) : estado.paso === "empresa" ? panelEmpresa(d) : panelOperacion(d)}
@@ -255,10 +261,12 @@
         <h3>Autenticación de la cuenta</h3>
         <div class="seguridad-fila">
           <div><strong>MFA con app autenticadora ${etiqueta(d.cuenta.mfa_activo, "Activo", "Sin activar")}</strong><small>${esc(p.autenticacion.detalle)}</small></div>
+          ${d.cuenta.mfa_activo ? "" : `<a class="boton boton-borde boton-pequeno" href="/cuenta/" target="_blank" rel="noopener">${d.cuenta.credenciales > 0 ? "Activar MFA en Mi cuenta" : "Configurar en Mi cuenta"}</a>`}
         </div>
         <div class="seguridad-fila">
           <div><strong>Passkeys y dispositivos de confianza</strong><small>${d.cuenta.credenciales} credencial(es) registradas en cuentas base.</small></div>
         </div>
+        ${!d.cuenta.mfa_activo && d.cuenta.credenciales > 0 ? `<p class="biometria-nota">El paso ya está en verde por la passkey; el MFA con app es independiente. Si acabas de activarlo con QR y aquí sigue «Sin activar», confirma que entraste con <strong>${esc(d.cuenta.email)}</strong> en Mi cuenta o en la PWA y pulsa <strong>Actualizar datos</strong>.</p>` : ""}
       </div>
       <div class="bloque">
         <h3>Dispositivo de confianza (teléfono del responsable)</h3>
@@ -559,6 +567,7 @@
     ponerMensaje(null, "");
     try {
       estado.detalle = await api("/api/v1/soporte/cuentas/" + encodeURIComponent(id));
+      estado.actualizadoEn = new Date();
       if (!conservarPaso) {
         estado.paso = pasoInicial(estado.detalle);
         estado.empresaRfc = "";
@@ -573,12 +582,35 @@
   async function refrescarDetalle() {
     if (!estado.cuentaId) return;
     estado.detalle = await api("/api/v1/soporte/cuentas/" + encodeURIComponent(estado.cuentaId));
+    estado.actualizadoEn = new Date();
     if (estado.empresaRfc) {
       const sigue = (estado.detalle.membresias || []).some((m) => m.servicio === srvActual() && m.empresa && m.empresa.rfc === estado.empresaRfc);
       if (sigue) await cargarEmpresa(estado.empresaRfc); else { estado.empresaRfc = ""; estado.usuarios = []; estado.boveda = []; estado.agentes = []; }
     }
     await cargarCuentas();
   }
+  function hayBorrador() {
+    const activo = document.activeElement;
+    if (activo && ["INPUT", "TEXTAREA", "SELECT"].includes(activo.tagName)) return true;
+    return Array.from(app.querySelectorAll("input, textarea, select")).some((el) => {
+      if (el.type === "file") return !!(el.files && el.files.length);
+      if (el.tagName === "SELECT") return Array.from(el.options || []).some((o) => o.selected !== o.defaultSelected);
+      if (el.type === "checkbox" || el.type === "radio") return el.checked !== el.defaultChecked;
+      return String(el.value || "") !== String(el.defaultValue || "");
+    });
+  }
+  let ultimoAutoRefresco = 0;
+  async function refrescarEnSegundoPlano() {
+    if (!estado.token || !estado.cuentaId || document.visibilityState === "hidden") return;
+    if (hayBorrador()) return;
+    const ahora = Date.now();
+    if (ahora - ultimoAutoRefresco < 1500) return;
+    ultimoAutoRefresco = ahora;
+    try { await refrescarDetalle(); } catch (e) { ponerMensaje("error", e.message); }
+    render();
+  }
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") refrescarEnSegundoPlano(); });
+  window.addEventListener("focus", () => { refrescarEnSegundoPlano(); });
 
   // -------------------------------------------------------------- eventos ----
   app.addEventListener("submit", async (evento) => {
@@ -693,9 +725,21 @@
     const accion = boton.dataset.accion;
     try {
       if (accion === "seleccionar-cuenta") { await seleccionarCuenta(boton.dataset.id); return; }
+      if (accion === "actualizar") {
+        if (!estado.cuentaId) return;
+        boton.disabled = true;
+        await refrescarDetalle();
+        ponerMensaje("ok", "Datos actualizados desde el servidor.");
+        render(); return;
+      }
       if (accion === "paso" || accion === "ir-a-paso") {
         estado.paso = accion === "ir-a-paso" ? boton.dataset.destino : boton.dataset.paso;
-        ponerMensaje(null, ""); estado.vinculo = null; render(); return;
+        ponerMensaje(null, ""); estado.vinculo = null; render();
+        if (estado.cuentaId && !hayBorrador()) {
+          try { await refrescarDetalle(); } catch (e) { ponerMensaje("error", e.message); }
+          render();
+        }
+        return;
       }
       if (accion === "subtab") { estado.subTab = boton.dataset.tab; ponerMensaje(null, ""); render(); return; }
       if (accion === "cerrar-sesion") {

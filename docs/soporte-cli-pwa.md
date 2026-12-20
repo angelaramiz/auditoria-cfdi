@@ -140,10 +140,16 @@ asistente de cinco pasos:
 
 1. **Cuenta base:** datos, restablecer contraseña, activar/desactivar, estado
    de MFA y credenciales, acceso a `Mi cuenta`.
-2. **Acceso y teléfono:** estado de MFA, lista de dispositivos de confianza con
+2. **Acceso y teléfono:** estado de MFA y de passkeys por separado (el paso se
+   marca en verde con cualquiera de los dos; si solo hay passkey se muestra
+   «Passkey registrada; MFA sin activar»), lista de dispositivos de confianza con
    su cobertura por servicio (confiable o vinculación incompleta), generación
    de enlaces de vinculación (uno por servicio instalado), enlace faltante para
-   un dispositivo existente y revocación.
+   un dispositivo existente y revocación. El panel consulta con `cache:
+   "no-store"`, vuelve a pedir el detalle al cambiar de pestaña o al regresar a
+   la ventana (sin pisar formularios con cambios sin guardar) y tiene un botón
+   **Actualizar datos** con la hora de la última consulta; así refleja el MFA o
+   una passkey activados en Mi cuenta o en la PWA desde otra pestaña.
 3. **Servicios:** tarjetas de Auditoría CFDI y Contabilidad CFDI con botones
    **Instalar** / **Quitar** (deshabilitados si el técnico no es Dev/Admin) y
    acceso al panel del otro servicio para continuar ahí su empresa. Si se
