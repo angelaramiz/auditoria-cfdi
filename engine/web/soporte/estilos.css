@@ -64,7 +64,7 @@ code { font-family: "Cascadia Code", Consolas, monospace; font-size: 0.88em; }
 .campo { display: block; margin-bottom: 14px; }
 .campo span { display: block; font-size: 12.5px; font-weight: 600; color: var(--texto-suave); margin-bottom: 5px; letter-spacing: 0.01em; }
 .campo input, .campo select {
-  width: 100%; padding: 10px 12px; border: 1px solid var(--borde); border-radius: 9px;
+  width: 100%; min-width: 0; padding: 10px 12px; border: 1px solid var(--borde); border-radius: 9px;
   background: #fff; outline: none; transition: border-color 0.15s, box-shadow 0.15s;
 }
 .campo input:focus, .campo select:focus {
@@ -124,6 +124,7 @@ code { font-family: "Cascadia Code", Consolas, monospace; font-size: 0.88em; }
   gap: 20px; padding: 20px 22px 36px; max-width: 1320px; margin: 0 auto;
   align-items: start;
 }
+.disposicion > * { min-width: 0; }
 .tarjeta {
   background: var(--papel); border: 1px solid var(--borde);
   border-radius: var(--radio); box-shadow: var(--sombra); padding: 18px;
@@ -132,7 +133,7 @@ code { font-family: "Cascadia Code", Consolas, monospace; font-size: 0.88em; }
 .tarjeta h3 { margin: 0 0 10px; font-size: 15px; color: var(--ciruela-oscuro); }
 .tarjeta .subtitulo { color: var(--texto-suave); font-size: 13px; margin: 0 0 14px; }
 
-.lateral { position: sticky; top: 72px; display: grid; gap: 14px; }
+.lateral { position: sticky; top: 72px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
 .lista-empresas { display: grid; gap: 8px; margin: 12px 0 0; }
 .empresa-item {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
@@ -141,8 +142,9 @@ code { font-family: "Cascadia Code", Consolas, monospace; font-size: 0.88em; }
 }
 .empresa-item:hover { border-color: #b9a98e; }
 .empresa-item.activa { border-color: var(--ciruela); background: #f7eff6; box-shadow: inset 3px 0 0 var(--ciruela); }
-.empresa-item strong { display: block; font-size: 13.5px; color: var(--ciruela-oscuro); }
-.empresa-item small { display: block; color: var(--texto-suave); font-size: 11.5px; }
+.empresa-item > span:first-child { min-width: 0; flex: 1 1 auto; }
+.empresa-item strong { display: block; font-size: 13.5px; color: var(--ciruela-oscuro); overflow-wrap: anywhere; }
+.empresa-item small { display: block; color: var(--texto-suave); font-size: 11.5px; overflow-wrap: anywhere; }
 .empresa-item .conteo { flex: none; font-size: 11.5px; color: var(--petroleo); background: #e8f1f0; border-radius: 999px; padding: 2px 8px; }
 
 .cabecera-empresa {
@@ -150,9 +152,12 @@ code { font-family: "Cascadia Code", Consolas, monospace; font-size: 0.88em; }
   margin-bottom: 14px;
 }
 .cabecera-empresa h2 { margin: 0; }
+.cabecera-empresa > div { min-width: 0; }
 .cabecera-empresa .rfc {
+  display: inline-block; max-width: 100%; vertical-align: middle;
   font-family: "Cascadia Code", Consolas, monospace; font-size: 12px; letter-spacing: 0.04em;
   background: var(--champagne); color: var(--ciruela-oscuro); border-radius: 6px; padding: 2px 8px; margin-left: 6px;
+  overflow-wrap: anywhere;
 }
 .pestanas { display: flex; flex-wrap: wrap; gap: 6px; border-bottom: 1px solid var(--borde); margin-bottom: 16px; }
 .pestana {
