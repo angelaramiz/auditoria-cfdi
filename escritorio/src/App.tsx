@@ -22,6 +22,7 @@ import ContabilidadVista from "./ContabilidadVista";
 import VerdadVista from "./VerdadVista";
 import PuenteVista from "./PuenteVista";
 import FlujoVista from "./FlujoVista";
+import OtaActualizacion from "./OtaActualizacion";
 import { ES_AUDITORIA, MARCA } from "./producto";
 
 type Vista = "facturas" | "flujo" | "excepciones" | "carga" | "sat" | "iva" | "banco" | "contabilidad" | "verdad" | "puente";
@@ -725,6 +726,7 @@ function Login({
               Usar contraseña en este equipo
             </button>
           </div>
+          <OtaActualizacion servidor={servidor} variante="login-recordado" />
           <p className="nota-pie">{MARCA.pieLogin}</p>
         </div>
       </div>
@@ -902,6 +904,7 @@ function Login({
           </label>
           <p>Opción para soporte o desarrollo. Si no sabes qué dirección poner, no la cambies.</p>
         </details>
+        <OtaActualizacion servidor={servidor} variante="login" />
         <p className="nota-pie">
           {MARCA.pieLogin}
         </p>
@@ -1412,6 +1415,7 @@ export default function App() {
             </div>
           </div>
           <div className="servidor-chip" title={config.servidor}>{config.servidor.replace(/^https?:\/\//, "")}</div>
+          <OtaActualizacion servidor={config.servidor} variante="lateral" />
           <button className="boton boton-fantasma boton-ancho boton-salir" onClick={salir} aria-label="Cerrar sesión" title="Cerrar sesión">
             <svg className="boton-icono" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <path d="M10 5H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h4" />

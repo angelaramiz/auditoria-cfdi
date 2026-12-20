@@ -28,13 +28,14 @@ import psycopg
 from psycopg.rows import dict_row
 
 try:  # FastAPI solo hace falta para el servidor HTTP, no para el motor.
-    from fastapi import Depends, FastAPI, Header, HTTPException
+    from fastapi import Depends, FastAPI, Header, HTTPException, Query
     from fastapi.middleware.cors import CORSMiddleware
     from pydantic import BaseModel, Field
 except ImportError as error:  # pragma: no cover
     raise SystemExit("Faltan dependencias de la API: pip install fastapi uvicorn") from error
 
 import identidad
+import ota
 import webauthn as W
 from bitacora import hash_evento as _hash_bitacora, registrar_evento as _bitacora
 from boveda import cifrar_secreto, descifrar_secreto, es_sobre
@@ -70,7 +71,7 @@ from servicio import (
 )
 
 DSN_POR_OMISION = "postgresql://auditoria:auditoria@127.0.0.1:5433/auditoria"
-VERSION = "0.23.1"
+VERSION = "0.23.2"
 
 
 def _max_intentos() -> int:
@@ -324,6 +325,22 @@ def salud() -> dict:
         "nombre": nombre_servicio(servicio),
         "worker": info_worker,
     }
+
+
+@aplicacion.get("/api/v1/escritorio/actualizacion")
+def actualizacion_escritorio(
+    producto: str = Query(min_length=1, max_length=40),
+    version: str = Query(min_length=1, max_length=40),
+    plataforma: str = Query(default="win32", min_length=1, max_length=20),
+    forzar: bool = Query(default=False),
+) -> dict:
+    """Canal OTA público: indica si el escritorio tiene una versión más nueva."""
+    try:
+        producto_ok, version_ok, plataforma_ok = ota.validar_consulta(producto, version, plataforma)
+        manifiesto = ota.leer_manifiesto(forzar=forzar)
+        return ota.resolver_actualizacion(manifiesto, producto_ok, version_ok, plataforma_ok)
+    except ota.ErrorOTA as error:
+        raise HTTPException(status_code=error.estado, detail=str(error)) from error
 
 
 @aplicacion.post("/api/v1/sesiones", status_code=201)

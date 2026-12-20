@@ -3,10 +3,12 @@
 La app Electron + React de `escritorio/` amplía su mesa de trabajo con cinco
 secciones nuevas además de **Facturas**, **Excepciones** y **Cargar archivos**:
 **SAT / PAC**, **Libro de IVA**, **Banco**, **Contabilidad** y **Fuente de
-verdad**. Auditoría agrega **Flujo en vivo** (versión `0.5.1`): mapa de nueve
+verdad**. Auditoría agrega **Flujo en vivo** y **Actualización OTA** (versión `0.5.2`): mapa de nueve
 nodos con el avance real de cada factura, siete responsables y avisos por
 correo con envío SMTP desde el worker; el detalle está en
-[flujo-en-vivo.md](flujo-en-vivo.md). Todas usan el servidor configurado en el login, respetan los roles de
+[flujo-en-vivo.md](flujo-en-vivo.md). El botón OTA del login y de la barra
+lateral descarga, verifica e instala la versión nueva publicada en GitHub
+Releases; el detalle está en [ota-escritorio.md](ota-escritorio.md). Todas usan el servidor configurado en el login, respetan los roles de
 la sesión y muestran lo que el backend ya calculó; la app no recalcula
 impuestos, conciliaciones, sellos ni cruces contables.
 
@@ -67,10 +69,12 @@ npm run empaquetar  # instalador NSIS y portable para Windows x64 en release/
 `npm run empaquetar` usa `electron-builder` y deja en `escritorio/release/` dos
 ejecutables x64:
 
-- `Auditoria-CFDI-Setup-0.5.1.exe`: instalador NSIS asistido, con selección de
+- `Auditoria-CFDI-Setup-0.5.2.exe`: instalador NSIS asistido, con selección de
   carpeta, acceso directo en escritorio y menú Inicio, y desinstalador.
-- `Auditoria-CFDI-Portable-0.5.1.exe`: se abre sin instalar; se descomprime en
+- `Auditoria-CFDI-Portable-0.5.2.exe`: se abre sin instalar; se descomprime en
   una carpeta temporal mientras corre.
+- Equivalentes `Contabilidad-CFDI-Setup-0.5.2.exe` y
+  `Contabilidad-CFDI-Portable-0.5.2.exe` en `release/contabilidad/`.
 
 Reglas del ejecutable:
 
@@ -88,17 +92,26 @@ Reglas del ejecutable:
 - **Conexiones y token:** se guardan en `config.json` dentro de
   `app.getPath("userData")`; el token se cifra con `safeStorage` cuando el
   sistema lo permite.
-- **Pendientes del empaquetado:** no hay icono propio (usa el de Electron), no
-  hay firma de código (Windows puede mostrar advertencia de editor desconocido)
-  y no hay autoactualización. La app instalada ocupa unos 190 MB más el
-  instalador de ~88 MB y el portable de ~80 MB.
+- **Actualización OTA:** el botón **Actualización OTA** del login y de la barra
+  lateral consulta `/api/v1/escritorio/actualizacion`, detecta una release nueva
+  al arrancar, al enfocar la ventana y cada 60 segundos, descarga el instalador
+  o portable desde GitHub Releases, verifica tamaño y SHA-256, y lo aplica tras
+  confirmar. El workflow `.github/workflows/ota-escritorio.yml` empaqueta y
+  publica la release cuando cambia la versión; el detalle está en
+  [ota-escritorio.md](ota-escritorio.md).
+- **Pendientes del empaquetado:** no hay icono propio (usa el de Electron) ni
+  firma de código (Windows puede mostrar advertencia de editor desconocido). La
+  app instalada ocupa unos 190 MB más el instalador de ~88 MB y el portable de
+  ~80 MB.
 
-Las E2E (`escritorio/e2e/escritorio.spec.ts`, configuración en
-`escritorio/playwright.config.ts`) se ejecutan contra la API real y el worker
-levantados (`docker compose up -d api worker`). Antes de empezar crean una
+Las E2E (`escritorio/e2e/escritorio.spec.ts`, `contabilidad.spec.ts` y
+`ota.spec.ts`, configuración en `escritorio/playwright.config.ts`) se ejecutan
+contra la API real y el worker levantados (`docker compose up -d api worker
+api-contabilidad worker-contabilidad`); `ota.spec.ts` usa un servidor simulado y
+no necesita backends. Antes de empezar las suites de escritorio crean una
 empresa aislada con RFC único por corrida usando `escritorio/e2e/preparar.py`
-(que lee `DATABASE_URL` o `POSTGRES_PASSWORD` de `.env` y el Python de
-`.venv`), suben una copia del CFDI 4.0 de ejemplo con el RFC receptor cambiado
+(que lee `DATABASE_URL` o `POSTGRES_PASSWORD` de `.env`, usa la identidad
+compartida en 5433 y el Python de `.venv`), suben una copia del CFDI 4.0 de ejemplo con el RFC receptor cambiado
 a esa empresa y la borran al terminar. El servidor se puede cambiar con
 `AUDITORIA_E2E_SERVIDOR` y el intérprete con `AUDITORIA_PYTHON`; para conservar
 la empresa al fallar se usa `AUDITORIA_E2E_CONSERVAR=1`.

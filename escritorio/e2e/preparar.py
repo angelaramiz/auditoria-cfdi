@@ -23,6 +23,7 @@ import os
 import pathlib
 import re
 import sys
+from urllib.parse import urlsplit, urlunsplit
 
 RAIZ_REPO = pathlib.Path(__file__).resolve().parents[2]
 MOTOR = RAIZ_REPO / "engine"
@@ -49,6 +50,32 @@ def _dsn() -> str:
     raise SystemExit("Falta DATABASE_URL o POSTGRES_PASSWORD en .env para las pruebas E2E.")
 
 
+def _valor_env(nombre: str) -> str:
+    directo = (os.environ.get(nombre) or "").strip()
+    if directo:
+        return directo
+    env = RAIZ_REPO / ".env"
+    if env.exists():
+        for linea in env.read_text(encoding="utf-8").splitlines():
+            if linea.startswith(nombre + "="):
+                return linea.split("=", 1)[1].strip().strip('"').strip("'")
+    return ""
+
+
+def _identidad_url() -> str:
+    """URL de la base compartida de identidad, igual que la usa cada API."""
+    explicita = _valor_env("AUDITORIA_IDENTIDAD_URL")
+    if explicita:
+        return explicita
+    partes = urlsplit(_dsn())
+    netloc = partes.netloc
+    # En el compose local la identidad compartida vive en el PostgreSQL de
+    # Auditoria (publicado en 5433), no en la instancia de Contabilidad (5434).
+    if partes.hostname in ("127.0.0.1", "localhost") and partes.port == 5434:
+        netloc = netloc.replace(":5434", ":5433")
+    return urlunsplit((partes.scheme, netloc, "/identidad", partes.query, ""))
+
+
 def _servicio() -> str:
     valor = (os.environ.get("AUDITORIA_SERVICIO") or "").strip().lower()
     if valor in ("auditoria", "contabilidad"):
@@ -71,6 +98,7 @@ def _borrar_cuentas() -> None:
     sys.path.insert(0, str(MOTOR))
     os.environ["DATABASE_URL"] = _dsn()
     os.environ["AUDITORIA_SERVICIO"] = _servicio()
+    os.environ["AUDITORIA_IDENTIDAD_URL"] = _identidad_url()
     import identidad
 
     with identidad.conexion() as ic:

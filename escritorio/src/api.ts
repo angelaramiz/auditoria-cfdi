@@ -115,6 +115,41 @@ export type Trabajo = {
   terminado_en: string | null;
 };
 
+export type OtaEstado = {
+  estado: "inactivo" | "actualizado" | "disponible" | "descargando" | "verificando" | "lista" | "instalando" | "error";
+  revisando: boolean;
+  version_actual: string;
+  version_disponible: string | null;
+  notas: string;
+  publicado_en: string | null;
+  tamano: number;
+  nombre_archivo: string | null;
+  progreso: number;
+  bytes_descargados: number;
+  total_bytes: number;
+  error: string | null;
+  ultima_consulta: string | null;
+  simulada?: boolean;
+  es_portable?: boolean;
+  es_electron?: boolean;
+};
+
+export const OTA_INICIAL: OtaEstado = {
+  estado: "inactivo",
+  revisando: false,
+  version_actual: "",
+  version_disponible: null,
+  notas: "",
+  publicado_en: null,
+  tamano: 0,
+  nombre_archivo: null,
+  progreso: 0,
+  bytes_descargados: 0,
+  total_bytes: 0,
+  error: null,
+  ultima_consulta: null,
+};
+
 export type Config = {
   servidor: string;
   conexiones: Array<{ servidor: string; empresa: string; email: string; alias: string; nombre_empresa?: string }>;
@@ -130,6 +165,10 @@ declare global {
       guardarConfig: (datos: Config) => Promise<boolean>;
       abrirPasskey?: (url: string) => Promise<{ ok: boolean; error?: string }>;
       abrirNavegador?: (url: string) => Promise<{ ok: boolean; error?: string }>;
+      otaEstado?: () => Promise<OtaEstado>;
+      otaBuscar?: (servidor: string, forzar?: boolean) => Promise<OtaEstado>;
+      otaDescargarInstalar?: () => Promise<OtaEstado>;
+      otaSuscribir?: (callback: ((estado: OtaEstado) => void) | null) => (() => void) | void;
     };
   }
 }

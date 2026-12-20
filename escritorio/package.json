@@ -1,6 +1,6 @@
 {
   "name": "auditoria-cfdi-escritorio",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "private": true,
   "description": "Clientes de escritorio para Auditoría CFDI y Contabilidad CFDI (Electron + React + TypeScript)",
   "author": "Auditoría CFDI",
@@ -13,6 +13,7 @@
     "build:contabilidad": "tsc --noEmit && cross-env PRODUCTO=contabilidad vite build",
     "start": "electron electron/main.cjs",
     "typecheck": "tsc --noEmit",
+    "test:ota": "node scripts/pruebas_ota.cjs",
     "e2e": "npm run build && playwright test",
     "e2e:auditoria": "npm run build:auditoria && cross-env AUDITORIA_E2E_PRODUCTO=auditoria playwright test e2e/escritorio.spec.ts",
     "e2e:contabilidad": "npm run build:contabilidad && cross-env AUDITORIA_E2E_PRODUCTO=contabilidad playwright test e2e/contabilidad.spec.ts",

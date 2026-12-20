@@ -172,8 +172,8 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 
 | Producto | Instalador | Portable | URL por omisión (empaquetado) | Servidor local en desarrollo |
 |---|---|---|---|---|
-| Auditoría | `release/auditoria/Auditoria-CFDI-Setup-0.5.1.exe` | `Auditoria-CFDI-Portable-0.5.1.exe` | `https://auditoria-cfdi.onrender.com` | `http://127.0.0.1:8000` |
-| Contabilidad | `release/contabilidad/Contabilidad-CFDI-Setup-0.5.1.exe` | `Contabilidad-CFDI-Portable-0.5.1.exe` | `https://contabilidad-cfdi.onrender.com` | `http://127.0.0.1:8081` |
+| Auditoría | `release/auditoria/Auditoria-CFDI-Setup-0.5.2.exe` | `Auditoria-CFDI-Portable-0.5.2.exe` | `https://auditoria-cfdi.onrender.com` | `http://127.0.0.1:8000` |
+| Contabilidad | `release/contabilidad/Contabilidad-CFDI-Setup-0.5.2.exe` | `Contabilidad-CFDI-Portable-0.5.2.exe` | `https://contabilidad-cfdi.onrender.com` | `http://127.0.0.1:8081` |
 
 - Cada escritorio tiene su propio `name` de paquete, por lo que guarda su
   configuración y sus tarjetas de empresa en carpetas distintas.
@@ -185,6 +185,11 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 - La sección **Puente** de cada escritorio permite generar tokens, conectar con
   el servicio par, sincronizar un mes y ver el último resultado. Solo el
   administrador puede escribir; los demás roles la consultan en solo lectura.
+- El botón **Actualización OTA** consulta `/api/v1/escritorio/actualizacion` en
+  el servidor de cada producto, descarga su instalador o portable desde GitHub
+  Releases y verifica el SHA-256 antes de instalar. Al cambiar la versión en
+  `escritorio/package.json`, el workflow publica la release para ambos
+  productos; ver [ota-escritorio.md](ota-escritorio.md).
 - En desarrollo, para abrir el escritorio contable con `npm run dev` o con
   Electron directo: `AUDITORIA_PRODUCTO=contabilidad`.
 
@@ -195,19 +200,35 @@ npm run empaquetar         # release/auditoria y release/contabilidad
   separadas, e.firma/SAT en ambos, cola automática de Contabilidad, idempotencia,
   claves revocadas, permisos y el ciclo completo del puente en ambos sentidos,
   incluido el caso de un peso de diferencia en la contabilidad.
-- `escritorio/e2e/escritorio.spec.ts` y `escritorio/e2e/contabilidad.spec.ts`:
-  recorren cada escritorio real de punta a punta (login, menú propio, carga,
-  procesamiento con el worker, Flujo en vivo con sus responsables y modal SMTP,
-  verdad o clasificación, Puente y tarjeta de empresa en modo solo lectura).
-- Las E2E necesitan los cuatro contenedores levantados:
-  `docker compose up -d api worker api-contabilidad worker-contabilidad`.
+- `escritorio/e2e/escritorio.spec.ts`, `escritorio/e2e/contabilidad.spec.ts` y
+  `escritorio/e2e/ota.spec.ts`: recorren cada escritorio real de punta a punta
+  (login, menú propio, carga, procesamiento con el worker, Flujo en vivo con sus
+  responsables y modal SMTP, verdad o clasificación, Puente y tarjeta de empresa
+  en modo solo lectura) y prueban la descarga y verificación OTA con un servidor
+  simulado.
+- Las E2E de escritorio necesitan los cuatro contenedores levantados:
+  `docker compose up -d api worker api-contabilidad worker-contabilidad`; la de
+  OTA no necesita backends.
+- `python pruebas_ota.py` valida el canal OTA, el manifiesto y la API sin base
+  de datos.
 
 ## Estado del despliegue en Render (actualizado el 20 de diciembre de 2026)
 
 | Servicio | URL | Versión / servicio en `/salud` | Base |
 |---|---|---|---|
-| Auditoría | https://auditoria-cfdi.onrender.com | `0.23.1` · `auditoria` | `auditoria_hutk` + `identidad` en la instancia gestionada `auditoria-db` |
-| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.23.1` · `contabilidad` | `contabilidad` + `identidad` (bases lógicas separadas en la misma instancia `auditoria-db`; `identidad` es compartida) |
+| Auditoría | https://auditoria-cfdi.onrender.com | `0.23.2` · `auditoria` | `auditoria_hutk` + `identidad` en la instancia gestionada `auditoria-db` |
+| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.23.2` · `contabilidad` | `contabilidad` + `identidad` (bases lógicas separadas en la misma instancia `auditoria-db`; `identidad` es compartida) |
+
+- **20 dic 2026, versión 0.23.2:** canal OTA público en
+  `GET /api/v1/escritorio/actualizacion` (producto, versión y plataforma), que
+  lee con caché el manifiesto `ota-escritorio.json` de GitHub Releases y valida
+  URLs HTTPS, tamaños y SHA-256. En el escritorio `0.5.2`, botón
+  **Actualización OTA** en login y barra lateral, detección automática al abrir,
+  enfocar y cada 60 segundos, descarga con progreso, verificación SHA-256 e
+  instalación silenciosa con relanzamiento (o reemplazo del portable). El
+  workflow `.github/workflows/ota-escritorio.yml` empaqueta y publica la release
+  `escritorio-v0.5.2` al cambiar la versión. Verificado con `pruebas_ota.py` y
+  seis E2E en Electron (cuatro de escritorios y dos de OTA).
 
 - **20 dic 2026, versión 0.23.1:** revisión de seguridad y robustez del flujo:
   la contraseña SMTP no se reutiliza si cambia el destino, no se permite envío

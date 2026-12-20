@@ -1,6 +1,7 @@
 const { app, BrowserWindow, ipcMain, safeStorage, shell } = require("electron");
 const fs = require("node:fs");
 const path = require("node:path");
+const { registrarOta } = require("./ota.cjs");
 
 let ventana = null;
 let ventanaPasskey = null;
@@ -214,12 +215,34 @@ ipcMain.handle("auth:abrir-navegador", async (_evento, url) => {
   }
 });
 
-app.whenReady().then(() => {
-  crearVentana();
-  app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) crearVentana();
+const bloqueoInstancia = app.requestSingleInstanceLock();
+
+if (!bloqueoInstancia) {
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    if (ventana && !ventana.isDestroyed()) {
+      if (ventana.isMinimized()) ventana.restore();
+      ventana.show();
+      ventana.focus();
+    }
   });
-});
+
+  app.whenReady().then(() => {
+    registrarOta({
+      app,
+      ipcMain,
+      obtenerVentana: () => ventana,
+      producto: PRODUCTO,
+      marca: MARCA,
+      servidorPorOmision,
+    });
+    crearVentana();
+    app.on("activate", () => {
+      if (BrowserWindow.getAllWindows().length === 0) crearVentana();
+    });
+  });
+}
 
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();

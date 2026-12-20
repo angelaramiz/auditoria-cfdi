@@ -1,7 +1,7 @@
 # Flujo en vivo, responsables y avisos por correo
 
-Panel de la app de escritorio de **Auditoría CFDI** (versión `0.5.1`, backend
-`0.23.1`) que muestra cada factura recorriendo sus etapas reales y a qué área
+Panel de la app de escritorio de **Auditoría CFDI** (versión `0.5.2`, backend
+`0.23.2`) que muestra cada factura recorriendo sus etapas reales y a qué área
 responsable se avisa por correo cuando encuentra hallazgos. Auditoría opera el
 sistema y firma los avisos; los destinatarios son las siete áreas de la
 empresa.
@@ -193,7 +193,7 @@ Solo se montan en el servicio Auditoría:
   incluye abrir **Flujo en vivo**, verificar los nueve nodos, la factura en
   dictamen, los siete responsables, un aviso firmado, el modal de correo, la
   edición de un responsable, abrir el detalle de la factura y el modo de solo
-  lectura del capturista. Verificado con el escritorio `0.5.1`.
+  lectura del capturista. Verificado con el escritorio `0.5.2`.
 - Verificación local con el buzón sandbox del sistema auditor: se configuró
   SMTP `127.0.0.1:2525` sin TLS desde el panel/API, se envió el correo de prueba
   y los avisos pendientes, y se confirmó por IMAP en `127.0.0.1:1143` que los
