@@ -63,9 +63,16 @@ entre servicios). La misma imagen atiende los dos productos con
 
 | Servicio | URL | `/salud` verificado | Base lógica |
 |---|---|---|---|
-| Auditoría | https://auditoria-cfdi.onrender.com | `200 {"estado":"ok","version":"0.22.0","servicio":"auditoria"}` | `auditoria_hutk` + base `identidad` en la instancia gestionada `auditoria-db` |
-| Contabilidad | https://contabilidad-cfdi.onrender.com | `200 {"estado":"ok","version":"0.22.0","servicio":"contabilidad"}` | `contabilidad` + base `identidad` en la misma instancia gestionada `auditoria-db` |
+| Auditoría | https://auditoria-cfdi.onrender.com | `200 {"estado":"ok","version":"0.22.1","servicio":"auditoria"}` | `auditoria_hutk` + base `identidad` en la instancia gestionada `auditoria-db` |
+| Contabilidad | https://contabilidad-cfdi.onrender.com | `200 {"estado":"ok","version":"0.22.1","servicio":"contabilidad"}` | `contabilidad` + base `identidad` en la misma instancia gestionada `auditoria-db` |
 
+- **19 dic 2026, versión 0.22.1 (commit `05d95dd`):** ajuste de interfaz de
+  `/soporte/`: la columna izquierda de cuentas ya no se expande ni se encima al
+  panel principal cuando hay correos largos; las tarjetas respetan el ancho de
+  su columna, los correos largos se parten y en pantallas angostas todo se
+  apila en una sola columna. Los recursos CSS y JS llevan `?v=0.22.1` para
+  evitar caché vieja. Verificado en navegador real de 1692 a 390 px de ancho y
+  desplegado con **Manual Deploy → Deploy latest commit** en ambos servicios.
 - **19 dic 2026, versión 0.22.0 (commit `6506208`):** sesión recordada del
   escritorio protegida solo con passkey. La casilla **Recordar sesión en este
   equipo** guarda cifrado el token del equipo recordado, que no abre sesión por

@@ -206,9 +206,13 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 
 | Servicio | URL | Versión / servicio en `/salud` | Base |
 |---|---|---|---|
-| Auditoría | https://auditoria-cfdi.onrender.com | `0.22.0` · `auditoria` | `auditoria_hutk` + `identidad` en la instancia gestionada `auditoria-db` |
-| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.22.0` · `contabilidad` | `contabilidad` + `identidad` (bases lógicas separadas en la misma instancia `auditoria-db`; `identidad` es compartida) |
+| Auditoría | https://auditoria-cfdi.onrender.com | `0.22.1` · `auditoria` | `auditoria_hutk` + `identidad` en la instancia gestionada `auditoria-db` |
+| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.22.1` · `contabilidad` | `contabilidad` + `identidad` (bases lógicas separadas en la misma instancia `auditoria-db`; `identidad` es compartida) |
 
+- **19 dic 2026, versión 0.22.1 (commit `05d95dd`):** interfaz de `/soporte/`
+  corregida: la columna de cuentas ya no se encima al panel principal con
+  correos largos y se apila en una columna en pantallas angostas; CSS y JS con
+  `?v=0.22.1`. Verificado de 1692 a 390 px y desplegado en ambos servicios.
 - **19 dic 2026, versión 0.22.0 (commit `6506208`):** sesión recordada del
   escritorio con passkey: la PC registra su passkey desde `/recordar/` o el
   móvil de confianza aprueba el acceso con el QR de `/aprobaciones/?escritorio=`.
