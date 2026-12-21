@@ -63,6 +63,7 @@ os.environ["AUDITORIA_URL_CONTABILIDAD"] = "http://localhost:8081"
 from fastapi.testclient import TestClient  # noqa: E402
 
 import identidad  # noqa: E402
+import seguridad as S  # noqa: E402
 from api import VERSION, aplicacion  # noqa: E402
 from autenticador_prueba import AutenticadorFalso  # noqa: E402
 from webauthn import b64url  # noqa: E402
@@ -101,6 +102,15 @@ def main() -> int:
     r = cliente.post("/api/v1/cuenta/registro", json={"email": EMAIL, "nombre": "Ana Recordada", "password": PWD})
     revisar(r.status_code == 201 and r.json()["cuenta"]["email"] == EMAIL, "se crea la cuenta base sin RFC ni empresa")
     token_cuenta = r.json()["token"]
+    revisar(
+        cliente.post("/api/v1/cuenta/escritorio/recordar", json={"nombre_equipo": "X"}, headers=cabecera(token_cuenta)).status_code == 403,
+        "una sesión recién registrada solo con contraseña no puede crear equipos recordados hasta tener segundo factor",
+    )
+    inicio_mfa = cliente.post("/api/v1/cuenta/mfa/iniciar", headers=cabecera(token_cuenta))
+    revisar(inicio_mfa.status_code == 200, "la sesión de alta permite iniciar MFA")
+    secreto_cuenta = inicio_mfa.json()["secreto"]
+    r_act = cliente.post("/api/v1/cuenta/mfa/activar", json={"codigo": S.codigo_totp(secreto_cuenta)}, headers=cabecera(token_cuenta))
+    revisar(r_act.status_code == 200, "al activar MFA la misma sesión se promueve a completa")
     rec = crear_recordado(token_cuenta)
     token_rec = rec["token"]
     recordado_id = rec["id"]
@@ -315,8 +325,8 @@ def main() -> int:
     revisar(r.status_code == 200, "se cambia la contraseña de la cuenta base")
     revisar(cliente.post("/api/v1/cuenta/escritorio/recordar/estado", json={"token": token_rec}).status_code == 401, "cambiar la contraseña revoca los equipos recordados")
     revisar(cliente.post("/api/v1/cuenta/escritorio/recordar/acceso", json={"token": token_rec, "metodo": "pc"}).status_code == 401, "un equipo recordado revocado no puede pedir acceso")
-    r = cliente.post("/api/v1/cuenta/sesiones", json={"email": EMAIL, "password": PWD2})
-    revisar(r.status_code == 201, "la cuenta sigue entrando con la contraseña nueva")
+    r = cliente.post("/api/v1/cuenta/sesiones", json={"email": EMAIL, "password": PWD2, "codigo": S.codigo_totp(secreto_cuenta)})
+    revisar(r.status_code == 201, "la cuenta sigue entrando con la contraseña nueva y su TOTP")
 
     print("7. Cierre")
     r = cliente.get("/salud")

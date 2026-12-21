@@ -72,7 +72,7 @@ from servicio import (
 )
 
 DSN_POR_OMISION = "postgresql://auditoria:auditoria@127.0.0.1:5433/auditoria"
-VERSION = "0.24.0"
+VERSION = "0.25.0"
 
 
 def _max_intentos() -> int:
@@ -242,6 +242,7 @@ class LoginEntrada(BaseModel):
     empresa: str = Field(min_length=12, max_length=13, description="RFC de la empresa")
     email: str = Field(max_length=320)
     password: str = Field(max_length=256)
+    codigo: str | None = Field(default=None, max_length=16, description="Código TOTP si el usuario tiene MFA activo")
 
 
 class CodigoEntrada(BaseModel):
@@ -393,7 +394,7 @@ def iniciar_sesion(entrada: LoginEntrada) -> dict:
     with conexion(tenant_id) as con:
         usuario = con.execute(
             """
-            SELECT id, email, nombre, rol, password_hash, mfa_activo, activo,
+            SELECT id, email, nombre, rol, password_hash, mfa_activo, mfa_secreto, mfa_ultimo_paso, activo,
                    intentos_fallidos, bloqueado_hasta, cuenta_id
             FROM usuarios WHERE email = %s FOR UPDATE
             """,
@@ -436,28 +437,66 @@ def iniciar_sesion(entrada: LoginEntrada) -> dict:
                 )
                 fallo = True
         else:
-            con.execute(
-                "UPDATE usuarios SET intentos_fallidos = 0, bloqueado_hasta = NULL WHERE id = %s",
-                (usuario["id"],),
-            )
-            empresa = con.execute("SELECT nombre, rfc FROM tenants WHERE id = %s", (tenant_id,)).fetchone()
-            token = nuevo_token(str(tenant_id))
-            horas = _horas_sesion()
-            creada = con.execute(
-                """
-                INSERT INTO sesiones (tenant_id, usuario_id, token_hash, expira_en)
-                VALUES (%s, %s, %s, now() + make_interval(hours => %s))
-                RETURNING id, expira_en
-                """,
-                (str(tenant_id), usuario["id"], huella_token(token), horas),
-            ).fetchone()
-            _bitacora(con, tenant_id, usuario["id"], "sesion_iniciada", {"sesion_id": str(creada["id"])})
-            respuesta = {
-                "token": token,
-                "expira_en": creada["expira_en"].isoformat(),
-                "usuario": _usuario_publico(usuario),
-                "empresa": {"id": str(tenant_id), "nombre": empresa["nombre"], "rfc": empresa["rfc"]},
-            }
+            mfa_ok = True
+            if usuario["mfa_activo"]:
+                secreto = _secreto_mfa(usuario["mfa_secreto"])
+                paso = (
+                    verificar_totp(secreto, (entrada.codigo or "").strip(), ultimo_paso=usuario["mfa_ultimo_paso"])
+                    if secreto
+                    else None
+                )
+                if paso is None:
+                    mfa_ok = False
+                    fallo = True
+                    intentos = (usuario["intentos_fallidos"] or 0) + 1
+                    if intentos >= _max_intentos():
+                        minutos = _minutos_bloqueo()
+                        bloqueado_hasta = ahora + timedelta(minutes=minutos)
+                        con.execute(
+                            "UPDATE usuarios SET intentos_fallidos = %s, bloqueado_hasta = %s WHERE id = %s",
+                            (intentos, bloqueado_hasta, usuario["id"]),
+                        )
+                        _bitacora(
+                            con, tenant_id, usuario["id"], "sesion_bloqueada",
+                            {"email": email[:120], "intentos": intentos, "minutos": minutos, "motivo": "mfa"},
+                        )
+                    else:
+                        con.execute(
+                            "UPDATE usuarios SET intentos_fallidos = %s WHERE id = %s",
+                            (intentos, usuario["id"]),
+                        )
+                        _bitacora(
+                            con, tenant_id, usuario["id"], "sesion_fallida",
+                            {"email": email[:120], "intentos": intentos, "motivo": "mfa"},
+                        )
+                else:
+                    if es_sobre(usuario["mfa_secreto"]):
+                        con.execute("UPDATE usuarios SET mfa_ultimo_paso = %s WHERE id = %s", (paso, usuario["id"]))
+                    else:
+                        _guardar_secreto_mfa(con, usuario["id"], secreto, ultimo_paso=paso)
+            if mfa_ok:
+                con.execute(
+                    "UPDATE usuarios SET intentos_fallidos = 0, bloqueado_hasta = NULL WHERE id = %s",
+                    (usuario["id"],),
+                )
+                empresa = con.execute("SELECT nombre, rfc FROM tenants WHERE id = %s", (tenant_id,)).fetchone()
+                token = nuevo_token(str(tenant_id))
+                horas = _horas_sesion()
+                creada = con.execute(
+                    """
+                    INSERT INTO sesiones (tenant_id, usuario_id, token_hash, expira_en)
+                    VALUES (%s, %s, %s, now() + make_interval(hours => %s))
+                    RETURNING id, expira_en
+                    """,
+                    (str(tenant_id), usuario["id"], huella_token(token), horas),
+                ).fetchone()
+                _bitacora(con, tenant_id, usuario["id"], "sesion_iniciada", {"sesion_id": str(creada["id"])})
+                respuesta = {
+                    "token": token,
+                    "expira_en": creada["expira_en"].isoformat(),
+                    "usuario": _usuario_publico(usuario),
+                    "empresa": {"id": str(tenant_id), "nombre": empresa["nombre"], "rfc": empresa["rfc"]},
+                }
     if rechazo is not None:
         raise rechazo
     if bloqueado_hasta is not None:

@@ -113,9 +113,15 @@ Los técnicos viven en la identidad base (sirven para los dos servicios) y se
 crean desde la consola del servidor; no hay autorregistro:
 
 ```powershell
-.venv\Scripts\python.exe engine\api_cli.py tecnico --email soporte@tuempresa.mx --nombre "Ana Soporte" --mfa
-.venv\Scripts\python.exe engine\api_cli.py tecnico --email dev@tuempresa.mx --nombre "Dev Uno" --mfa --rol dev
+.venv\Scripts\python.exe engine\api_cli.py tecnico --email soporte@tuempresa.mx --nombre "Ana Soporte"
+.venv\Scripts\python.exe engine\api_cli.py tecnico --email dev@tuempresa.mx --nombre "Dev Uno" --rol dev
 ```
+
+- **MFA obligatorio:** todo técnico nace con TOTP activo y el secreto se muestra
+  una sola vez (la bandera `--mfa` se conserva por compatibilidad, pero ya no
+  es opcional). Un técnico heredado con `mfa_activo = false` no puede iniciar
+  sesión ni usar una sesión anterior; un Admin debe regenerar su alta con el
+  comando anterior.
 
 - `--rol soporte` (por omisión): altas de cuentas, empresas, usuarios, e.firma,
   agentes y activación de la operación. **No** puede instalar ni quitar
@@ -124,8 +130,8 @@ crean desde la consola del servidor; no hay autorregistro:
   instalador del escritorio. Es el rol que exige el paso 3.
 - `--rol admin`: ambos permisos.
 
-Los técnicos entran en `/soporte/` con correo, contraseña y TOTP (si está
-activo). En Render hay que crear al menos un técnico en la consola Shell de
+Los técnicos entran en `/soporte/` con correo, contraseña y TOTP, siempre
+obligatorio. En Render hay que crear al menos un técnico en la consola Shell de
 cualquiera de los dos servicios: la identidad es compartida y el mismo técnico
 entra a los dos paneles.
 

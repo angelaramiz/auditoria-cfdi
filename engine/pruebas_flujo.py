@@ -21,6 +21,7 @@ import pathlib
 import subprocess
 import sys
 import urllib.error
+from datetime import datetime, timezone
 
 sys.stdout.reconfigure(encoding="utf-8")
 RAIZ = pathlib.Path(__file__).resolve().parent.parent
@@ -119,6 +120,7 @@ class FakeSMTP:
                 "html": html,
                 "crudo": mensaje.as_string(),
                 "message_id": str(mensaje["Message-ID"]),
+                "reply_to": str(mensaje["Reply-To"] or ""),
             }
         )
 
@@ -160,13 +162,15 @@ class FakeHTTPS:
                 "timeout": timeout,
             }
         )
-        estado, cuerpo = FakeHTTPS.respuestas.pop(0) if FakeHTTPS.respuestas else (200, {"id": "re_fake_000", "messageId": "brevo-fake-000"})
+        respuesta = FakeHTTPS.respuestas.pop(0) if FakeHTTPS.respuestas else (200, {"id": "re_fake_000", "messageId": "brevo-fake-000"})
+        estado, cuerpo = respuesta[0], respuesta[1]
+        cabeceras_respuesta = respuesta[2] if len(respuesta) > 2 else None
         if estado >= 400:
             raise urllib.error.HTTPError(
                 solicitud.full_url,
                 estado,
                 "Error",
-                hdrs=None,
+                hdrs=cabeceras_respuesta,
                 fp=io.BytesIO(json.dumps(cuerpo).encode("utf-8")),
             )
         return FakeRespuestaHTTPS(cuerpo, estado)
@@ -218,9 +222,17 @@ def main() -> int:
     flujo.smtplib.SMTP = FakeSMTP
     flujo.smtplib.SMTP_SSL = FakeSMTP
     flujo._abrir_https = FakeHTTPS.abrir
+    resolver_real = flujo.red_segura.resolver_direcciones
+
+    def resolver_prueba(host, puerto, *, permitir_local=None):
+        if host in ("smtp.prueba.local",):
+            return ["93.184.216.34"]
+        return resolver_real(host, puerto, permitir_local=permitir_local)
+
+    flujo.red_segura.resolver_direcciones = resolver_prueba
     print("Preparación")
     empresa_a = str(api_cli.crear_empresa("Empacadora de Prueba Flujo", RFC_A))
-    api_cli.crear_empresa("Otra Empresa Flujo", RFC_B)
+    empresa_b = str(api_cli.crear_empresa("Otra Empresa Flujo", RFC_B))
     api_cli.crear_usuario(RFC_A, "admin.flujo@prueba.mx", "Admin Flujo", "administrador", PWD)
     api_cli.crear_usuario(RFC_A, "fiscal.flujo@prueba.mx", "Fiscal Flujo", "fiscalista", PWD)
     api_cli.crear_usuario(RFC_A, "auditor.flujo@prueba.mx", "Auditor Flujo", "auditor", PWD)
@@ -307,10 +319,16 @@ def main() -> int:
         revisar(estado["resumen"]["recientes"] >= 2 and estado["resumen"]["en_proceso"] == 0, "el resumen distingue las facturas terminadas de las que siguen en proceso")
         revisar(estado["ultimo_evento_id"] == max(e["id"] for e in estado["eventos"]), "el snapshot informa el último evento para el canal en vivo")
         revisar(len(estado["avisos"]) == min(total_avisos, 80), "los avisos creados aparecen en el snapshot")
-        revisar(all(a["estado"] == "pendiente" for a in estado["avisos"]), "los avisos nacen pendientes de envío")
+        avisos_proveedor = [a for a in estado["avisos"] if a["rol"] == "proveedor"]
+        avisos_otros = [a for a in estado["avisos"] if a["rol"] != "proveedor"]
+        total_proveedor = len(avisos_proveedor)
+        revisar(total_proveedor > 0 and all(a["estado"] == "por_aprobar" for a in avisos_proveedor), "los avisos al proveedor nacen por_aprobar y no salen solos")
+        revisar(all(a["estado"] == "pendiente" for a in avisos_otros), "los avisos de las demás áreas nacen pendientes de envío")
         revisar(all(a["destinatario"] in EMAILS_EJEMPLO.values() for a in estado["avisos"]), "cada aviso se dirige al correo configurado de su responsable")
         revisar(all(a["destinatario"] == EMAILS_EJEMPLO[a["rol"]] for a in estado["avisos"]), "el destinatario corresponde al área que puede resolver el hallazgo")
         revisar(all(a["asunto"].startswith("[Auditoría CFDI]") and "Hola, equipo de" in a["cuerpo"] for a in estado["avisos"]), "Auditoría firma el asunto y el cuerpo del aviso")
+        revisar(estado["resumen"]["avisos_por_aprobar"] == total_proveedor, "el resumen separa los avisos por aprobar")
+        total_despachable = total_avisos - total_proveedor
         revisar(all(isinstance(a["hallazgos"], list) and a["hallazgos"] for a in estado["avisos"]), "cada aviso incluye los hallazgos que lo originan")
 
         estado_beta = cliente.get("/api/v1/flujo", headers=cabecera(token_beta)).json()
@@ -338,6 +356,8 @@ def main() -> int:
         revisar(r_mal2.status_code == 400, "un remitente inválido da 400")
         r_mal3 = cliente.put("/api/v1/flujo/correo", headers=cabecera(token_admin), json={**correo, "seguridad": "ninguna"})
         revisar(r_mal3.status_code == 400, "un SMTP remoto no acepta envío sin cifrado")
+        r_mal4 = cliente.put("/api/v1/flujo/correo", headers=cabecera(token_admin), json={**correo, "remitente_nombre": "Malo\r\nBcc: otro@empresa.mx"})
+        revisar(r_mal4.status_code == 400, "el nombre del remitente rechaza saltos de línea")
         with psycopg.connect(DSN) as con:
             cifrado = con.execute("SELECT password_cifrado FROM flujo_correo_config WHERE tenant_id = %s", (empresa_a,)).fetchone()[0]
         revisar(bool(cifrado) and PWD_SMTP not in cifrado and cifrado != PWD_SMTP, "la contraseña SMTP se guarda cifrada, no en texto plano")
@@ -357,11 +377,13 @@ def main() -> int:
         revisar(r_ret.status_code == 409, "reintentar con una dirección de ejemplo da 409")
 
         despacho = flujo.despachar_avisos(DSN, limite=100)
-        revisar(despacho["omitidos"] == total_avisos and despacho["enviados"] == 0, "con direcciones de ejemplo el despachador omite todos los avisos")
+        revisar(despacho["omitidos"] == total_despachable and despacho["enviados"] == 0, "con direcciones de ejemplo el despachador omite los avisos despachables")
+        revisar(despacho["revisados"] == total_despachable, "los avisos por aprobar del proveedor no los toca el despachador")
         revisar(FakeSMTP.enviados == [], "ningún correo de ejemplo sale al servidor SMTP")
         estado = cliente.get("/api/v1/flujo", headers=cabecera(token_admin)).json()
-        revisar(all(a["estado"] == "omitido" for a in estado["avisos"]), "los avisos quedan como omitidos y visibles en el panel")
-        revisar(all("ejemplo" in (a["ultimo_error"] or "").lower() for a in estado["avisos"]), "el motivo explica que la dirección es de ejemplo")
+        revisar(all(a["estado"] == "omitido" for a in estado["avisos"] if a["rol"] != "proveedor"), "los avisos despachables quedan como omitidos y visibles en el panel")
+        revisar(all(a["estado"] == "por_aprobar" for a in estado["avisos"] if a["rol"] == "proveedor"), "los del proveedor siguen retenidos aunque no haya correo configurado")
+        revisar(all("ejemplo" in (a["ultimo_error"] or "").lower() for a in estado["avisos"] if a["rol"] != "proveedor"), "el motivo explica que la dirección es de ejemplo")
         roles_con_avisos = [item for item in estado["responsables"] if item["conteos"]["omitidos"] > 0]
         revisar(bool(roles_con_avisos), "las tarjetas de responsables muestran los avisos omitidos")
 
@@ -436,9 +458,9 @@ def main() -> int:
             r = cliente.post(f"/api/v1/flujo/responsables/{rol}/reintentar", headers=cabecera(token_fiscal))
             revisar(r.status_code == 200 and r.json()["reintentados"] == item["conteos"]["omitidos"], f"los {item['conteos']['omitidos']} avisos omitidos de {rol} vuelven a la cola")
             total_reintentados += r.json()["reintentados"]
-        revisar(total_reintentados == total_avisos, "todos los avisos omitidos se reintentan")
+        revisar(total_reintentados == total_despachable, "todos los avisos omitidos despachables se reintentan")
 
-        esperados_directos = total_avisos - avisos_sandbox
+        esperados_directos = total_despachable - avisos_sandbox
         despacho = flujo.despachar_avisos(DSN, limite=100)
         revisar(
             despacho["enviados"] == esperados_directos and despacho["fallidos"] == 0,
@@ -472,12 +494,43 @@ def main() -> int:
         revisar(all(PWD_SMTP not in item["crudo"] for item in FakeSMTP.enviados), "ningún correo enviado contiene la contraseña SMTP")
         revisar(any(inicio.get("login") == ("auditoria@empresa-prueba.mx", PWD_SMTP) for inicio in FakeSMTP.inicios), "el envío se autentica con el usuario y la contraseña descifrada")
         revisar(any(inicio.get("ssl") and inicio.get("port") == 465 for inicio in FakeSMTP.inicios), "la configuración SSL se conecta por SMTP_SSL al puerto indicado")
+        revisar(
+            FakeSMTP.enviados[0]["reply_to"] == "auditoria@frigorificobajio.example.mx"
+            and all(item["reply_to"] == "auditoria@empresa-prueba.mx" for item in normales),
+            "los correos llevan Reply-To a la cuenta remitente",
+        )
+        revisar(all(item["message_id"] for item in FakeSMTP.enviados), "cada correo SMTP sale con Message-ID")
 
         estado = cliente.get("/api/v1/flujo", headers=cabecera(token_admin)).json()
-        revisar(all(a["estado"] == "enviado" and a["enviado_en"] and a["remitente"] for a in estado["avisos"]), "los avisos quedan como enviados con fecha y remitente")
-        revisar(estado["resumen"]["avisos_enviados"] == total_avisos and estado["resumen"]["avisos_pendientes"] == 0, "el resumen refleja todos los avisos enviados")
-        revisar(sum(item["conteos"]["enviados"] for item in estado["responsables"]) == total_avisos, "las tarjetas de responsables suman los avisos enviados")
-        revisar(all(int(item["conteos"]["fallidos"]) == 0 and int(item["conteos"]["omitidos"]) == 0 for item in estado["responsables"]), "ya no quedan avisos con error en los responsables")
+        revisar(all(a["estado"] == "enviado" and a["enviado_en"] and a["remitente"] for a in estado["avisos"] if a["rol"] != "proveedor"), "los avisos despachables quedan como enviados con fecha y remitente")
+        revisar(estado["resumen"]["avisos_enviados"] == total_despachable and estado["resumen"]["avisos_pendientes"] == 0, "el resumen refleja todos los avisos despachables enviados")
+        revisar(estado["resumen"]["avisos_por_aprobar"] == total_proveedor, "el resumen mantiene los avisos del proveedor por aprobar")
+        revisar(sum(item["conteos"]["enviados"] for item in estado["responsables"]) == total_despachable, "las tarjetas de responsables suman los avisos enviados")
+        revisar(all(int(item["conteos"]["fallidos"]) == 0 and int(item["conteos"]["omitidos"]) == 0 for item in estado["responsables"] if item["rol"] != "proveedor"), "ya no quedan avisos con error en los responsables")
+        with psycopg.connect(DSN) as con:
+            ids_sm = con.execute("SELECT id, mensaje_id FROM flujo_avisos WHERE tenant_id = %s AND estado = 'enviado'", (empresa_a,)).fetchall()
+        mensajes_enviados = {str(fila[1]) for fila in ids_sm if fila[1]}
+        revisar(bool(ids_sm) and all(fila[1] for fila in ids_sm) and all(item["message_id"] in mensajes_enviados for item in FakeSMTP.enviados), "el Message-ID de cada paquete queda persistido en flujo_avisos")
+
+        print("Aprobación previa de avisos al proveedor")
+        r_sin = cliente.post("/api/v1/flujo/responsables/proveedor/aprobar", headers=cabecera(token_auditor))
+        revisar(r_sin.status_code == 403, "un auditor no puede aprobar avisos al proveedor")
+        revisar(cliente.post("/api/v1/flujo/responsables/compras/aprobar", headers=cabecera(token_admin)).status_code == 400, "solo el proveedor requiere aprobación previa")
+        revisar(all(item["para"] != EMAILS_EJEMPLO["proveedor"] for item in FakeSMTP.enviados), "ningún aviso al proveedor salió antes de aprobarse")
+        r_ap = cliente.post("/api/v1/flujo/responsables/proveedor/aprobar", headers=cabecera(token_fiscal))
+        revisar(r_ap.status_code == 200 and r_ap.json()["aprobados"] == total_proveedor, "el fiscalista aprueba todos los avisos retenidos del proveedor")
+        estado = cliente.get("/api/v1/flujo", headers=cabecera(token_admin)).json()
+        revisar(estado["resumen"]["avisos_por_aprobar"] == 0 and any(item["rol"] == "proveedor" and item["conteos"]["pendientes"] == total_proveedor for item in estado["responsables"]), "al aprobar, los avisos del proveedor pasan a pendientes de envío")
+        revisar(cliente.post("/api/v1/flujo/responsables/proveedor/aprobar", headers=cabecera(token_admin)).json()["aprobados"] == 0, "aprobar dos veces no duplica la autorización")
+        r_email_prov = cliente.patch("/api/v1/flujo/responsables/proveedor", headers=cabecera(token_admin), json={"email": "proveedor@empresa-prueba.mx", "activo": True})
+        revisar(r_email_prov.status_code == 200, "se corrige la dirección real del proveedor antes de enviar")
+        proveedor_enviados_antes = len(FakeSMTP.enviados)
+        despacho = flujo.despachar_avisos(DSN, limite=100)
+        revisar(despacho["enviados"] == total_proveedor and despacho["correos"] >= 1, "tras aprobar y corregir el correo, los avisos del proveedor salen en paquetes")
+        nuevos_prov = FakeSMTP.enviados[proveedor_enviados_antes:]
+        revisar(len(nuevos_prov) == despacho["correos"] and all(item["para"] == "proveedor@empresa-prueba.mx" for item in nuevos_prov), "los correos aprobados del proveedor llegan a la dirección real y no a la de ejemplo")
+        estado = cliente.get("/api/v1/flujo", headers=cabecera(token_admin)).json()
+        revisar(estado["resumen"]["avisos_enviados"] == total_avisos and estado["resumen"]["avisos_pendientes"] == 0, "todos los avisos quedan enviados tras la aprobación del proveedor")
 
         print("Paquetes del tamaño configurado por empresa")
         r_mal = cliente.put(
@@ -488,7 +541,7 @@ def main() -> int:
         revisar(r_mal.status_code == 422, "el tamaño de paquete fuera de 1..100 se rechaza")
         with psycopg.connect(DSN, autocommit=True) as con:
             rol_doble = con.execute(
-                "SELECT rol FROM flujo_avisos WHERE tenant_id = %s GROUP BY rol HAVING count(*) >= 2 ORDER BY rol LIMIT 1",
+                "SELECT rol FROM flujo_avisos WHERE tenant_id = %s AND rol <> 'proveedor' GROUP BY rol HAVING count(*) >= 2 ORDER BY rol LIMIT 1",
                 (empresa_a,),
             ).fetchone()
         revisar(rol_doble is not None, "hay un responsable con al menos dos avisos para probar el tamaño de paquete")
@@ -543,6 +596,8 @@ def main() -> int:
         revisar(PWD_SMTP not in ultimo["crudo"], "el correo de prueba tampoco contiene la contraseña")
         r = cliente.post("/api/v1/flujo/correo/probar", headers=cabecera(token_admin), json={"destinatario": "proveedor@empresa.example.mx"})
         revisar(r.status_code == 400, "no se puede mandar una prueba a una dirección de ejemplo")
+        r = cliente.post("/api/v1/flujo/correo/probar", headers=cabecera(token_admin), json={"destinatario": "proveedor@empresa-prueba.mx"})
+        revisar(r.status_code == 400 and "propia cuenta" in r.json().get("detail", ""), "el correo de prueba solo se envía a la cuenta de la sesión")
         r = cliente.post("/api/v1/flujo/correo/probar", headers=cabecera(token_auditor), json={})
         revisar(r.status_code == 403, "un auditor no puede enviar correos de prueba")
         r = cliente.post("/api/v1/flujo/responsables/proveedor/reintentar", headers=cabecera(token_auditor))
@@ -551,6 +606,13 @@ def main() -> int:
         revisar(isinstance(flujo.mensaje_error_smtp(flujo.smtplib.SMTPAuthenticationError(535, b"bad")), str), "las fallas de autenticación SMTP se traducen a un mensaje claro")
         mensaje_error = flujo.mensaje_error_smtp(flujo.smtplib.SMTPAuthenticationError(535, b"bad"))
         revisar("credenciales" in mensaje_error and "535" in mensaje_error, "el error de autenticación menciona credenciales y el código 535")
+        revisar(flujo.clasificar_fallo_envio(flujo.smtplib.SMTPAuthenticationError(535, b"bad")) == (True, None), "un 535 de SMTP se clasifica como fallo permanente")
+        revisar(flujo.clasificar_fallo_envio(flujo.smtplib.SMTPRecipientsRefused({"a@b.mx": (550, b"no existe")}))[0] is True, "un rechazo 5xx del destinatario es permanente")
+        revisar(flujo.clasificar_fallo_envio(flujo.smtplib.SMTPRecipientsRefused({"a@b.mx": (450, b"intenta luego")}))[0] is False, "un 4xx del destinatario es transitorio")
+        revisar(flujo.clasificar_fallo_envio(flujo.smtplib.SMTPResponseException(451, b"try later")) == (False, None), "un 451 de SMTP es transitorio")
+        revisar(flujo.clasificar_fallo_envio(flujo.ErrorCorreoHTTPS(422, "invalid", "resend")) == (True, None), "un 422 del proveedor HTTPS es permanente")
+        revisar(flujo.clasificar_fallo_envio(flujo.ErrorCorreoHTTPS(500, "boom", "resend")) == (False, None), "un 500 del proveedor HTTPS es transitorio")
+        revisar(flujo.clasificar_fallo_envio(flujo.ErrorCorreoHTTPS(429, "rate", "resend", reintento_en=120)) == (False, 120), "un 429 conserva su Retry-After")
 
         print("Correo saliente por API HTTPS (Resend y Brevo)")
         resend = {
@@ -670,11 +732,18 @@ def main() -> int:
             and "<th>Factura (UUID)</th>" in peticion["cuerpo"].get("htmlContent", ""),
             "el cuerpo de Brevo lleva remitente, destinatario real, asunto firmado, texto y tabla HTML del aviso",
         )
-        with psycopg.connect(DSN, autocommit=True) as con:
+        with psycopg.connect(DSN) as con:
             estado_aviso = con.execute(
-                "SELECT estado, remitente, ultimo_error, enviado_en FROM flujo_avisos WHERE id = %s",
+                "SELECT estado, remitente, ultimo_error, enviado_en, mensaje_id, proveedor_id FROM flujo_avisos WHERE id = %s",
                 (aviso_https[0],),
             ).fetchone()
+        revisar(
+            peticion["cuerpo"].get("headers", {}).get("Message-ID") == estado_aviso[4]
+            and peticion["cuerpo"].get("replyTo") == {"email": "auditoria@empresa-prueba.mx"}
+            and estado_aviso[5] == "brevo-aviso-1@brevo"
+            and bool(estado_aviso[4]),
+            "Brevo recibe Message-ID determinista y Reply-To, y se guarda el id devuelto por el proveedor",
+        )
         revisar(
             estado_aviso[0] == "enviado"
             and estado_aviso[1] == "auditoria@empresa-prueba.mx"
@@ -718,6 +787,17 @@ def main() -> int:
             r.status_code == 200 and r.json()["correo"]["proveedor"] == "resend",
             "se puede volver a Resend escribiendo su clave API",
         )
+        FakeHTTPS.respuestas.append((200, {"id": "re_directo_idem"}))
+        devuelto_resend = flujo.enviar_correo(
+            {**resend}, "admin.flujo@prueba.mx", "Asunto", "Cuerpo", mensaje_id="<idem@empresa-prueba.mx>"
+        )
+        peticion_idem = FakeHTTPS.peticiones[-1]
+        revisar(
+            devuelto_resend == "re_directo_idem"
+            and peticion_idem["cabeceras"].get("idempotency-key") == "<idem@empresa-prueba.mx>"
+            and peticion_idem["cuerpo"].get("reply_to") == "auditoria@empresa-prueba.mx",
+            "Resend recibe Idempotency-Key y reply_to, y devuelve el id del proveedor",
+        )
         FakeHTTPS.respuestas.append((200, {"id": "re_prueba_1"}))
         r = cliente.post("/api/v1/flujo/correo/probar", headers=cabecera(token_admin), json={})
         revisar(
@@ -733,6 +813,7 @@ def main() -> int:
             and peticion["cuerpo"]["from"] == "Auditoría CFDI <auditoria@empresa-prueba.mx>"
             and "Correo de prueba" in peticion["cuerpo"]["subject"]
             and "configuración del correo saliente funciona" in peticion["cuerpo"]["text"]
+            and peticion["cuerpo"].get("reply_to") == "auditoria@empresa-prueba.mx"
             and PWD_API_RESEND not in r.text,
             "Resend recibe POST HTTPS con Bearer, remitente, destinatario, asunto y texto sin exponer la clave",
         )
@@ -746,6 +827,12 @@ def main() -> int:
             and PWD_API_RESEND not in r.text,
             "una clave API rechazada (401) se explica con claridad y sin exponer la clave",
         )
+        FakeHTTPS.respuestas.append((200, {"id": "re_prueba_limite"}))
+        peticiones_antes_lim = len(FakeHTTPS.peticiones)
+        r_lim_ok = cliente.post("/api/v1/flujo/correo/probar", headers=cabecera(token_admin), json={})
+        revisar(r_lim_ok.status_code == 200, "la quinta prueba válida de la hora todavía se envía")
+        r_lim = cliente.post("/api/v1/flujo/correo/probar", headers=cabecera(token_admin), json={})
+        revisar(r_lim.status_code == 429 and r_lim.headers.get("Retry-After") and len(FakeHTTPS.peticiones) == peticiones_antes_lim + 1, "la sexta prueba en la hora se corta con 429 y Retry-After sin llamar al proveedor")
         mensaje_429 = flujo.mensaje_error_correo(flujo.ErrorCorreoHTTPS(429, "rate limit", "brevo"))
         revisar("limitó" in mensaje_429 and "429" in mensaje_429, "el límite de envíos del proveedor (429) se explica para reintentar")
         revisar(
@@ -763,11 +850,104 @@ def main() -> int:
             "la bitácora registra el proveedor HTTPS sin guardar las claves API",
         )
 
+        print("Fallos permanentes, Retry-After e idempotencia del despacho")
+        with psycopg.connect(DSN) as con:
+            aviso_prueba = con.execute(
+                "SELECT id FROM flujo_avisos WHERE tenant_id = %s AND estado = 'enviado' AND destinatario LIKE '%%@empresa-prueba.mx' ORDER BY id LIMIT 1",
+                (empresa_a,),
+            ).fetchone()[0]
+
+        def reabrir_aviso(aviso_id: int) -> None:
+            with psycopg.connect(DSN, autocommit=True) as con:
+                con.execute(
+                    """
+                    UPDATE flujo_avisos
+                       SET estado = 'pendiente', intentos = 0, proximo_intento_en = now(),
+                           reclamado_en = NULL, enviado_en = NULL, ultimo_error = NULL, proveedor_id = NULL
+                     WHERE id = %s
+                    """,
+                    (aviso_id,),
+                )
+
+        reabrir_aviso(aviso_prueba)
+        FakeHTTPS.respuestas.append((401, {"message": "API key is invalid"}))
+        despacho = flujo.despachar_avisos(DSN, limite=100)
+        with psycopg.connect(DSN) as con:
+            estado_p, intentos_p, prox_p, error_p = con.execute(
+                "SELECT estado, intentos, proximo_intento_en, ultimo_error FROM flujo_avisos WHERE id = %s",
+                (aviso_prueba,),
+            ).fetchone()
+        revisar(
+            despacho["fallidos"] == 1 and estado_p == "fallido" and intentos_p == 1 and prox_p is None and "clave API" in (error_p or ""),
+            "un 401 del proveedor pasa directo a fallido sin reintentar",
+        )
+
+        reabrir_aviso(aviso_prueba)
+        FakeHTTPS.respuestas.append((429, {"message": "rate limit"}, {"Retry-After": "7200"}))
+        ahora_429 = datetime.now(timezone.utc)
+        despacho = flujo.despachar_avisos(DSN, limite=100)
+        with psycopg.connect(DSN) as con:
+            estado_t, intentos_t, prox_t, error_t = con.execute(
+                "SELECT estado, intentos, proximo_intento_en, ultimo_error FROM flujo_avisos WHERE id = %s",
+                (aviso_prueba,),
+            ).fetchone()
+        espera_t = (prox_t - ahora_429).total_seconds() if prox_t else 0
+        revisar(
+            despacho["reintentos"] == 1 and estado_t == "pendiente" and intentos_t == 1 and espera_t > 3600 and "429" in (error_t or ""),
+            "un 429 deja el aviso pendiente y respeta Retry-After por encima de la espera normal",
+        )
+
+        with psycopg.connect(DSN) as con:
+            rol_aviso = con.execute("SELECT rol FROM flujo_avisos WHERE id = %s", (aviso_prueba,)).fetchone()[0]
+        mid_esperado = flujo._mensaje_id_paquete(empresa_a, rol_aviso, [aviso_prueba], "auditoria@empresa-prueba.mx")
+        revisar(
+            mid_esperado == flujo._mensaje_id_paquete(empresa_a, rol_aviso, [aviso_prueba], "auditoria@empresa-prueba.mx")
+            and mid_esperado.startswith("<") and mid_esperado.endswith("@empresa-prueba.mx>"),
+            "el Message-ID del paquete es determinista y usa el dominio del remitente",
+        )
+        reabrir_aviso(aviso_prueba)
+        with psycopg.connect(DSN, autocommit=True) as con:
+            con.execute(
+                """
+                UPDATE flujo_avisos
+                   SET estado = 'enviando', intentos = 0, mensaje_id = %s,
+                       reclamado_en = now() - interval '20 minutes', proximo_intento_en = NULL
+                 WHERE id = %s
+                """,
+                (mid_esperado, aviso_prueba),
+            )
+        despacho = flujo.despachar_avisos(DSN, limite=100)
+        with psycopg.connect(DSN) as con:
+            est_r, int_r, mid_r = con.execute(
+                "SELECT estado, intentos, mensaje_id FROM flujo_avisos WHERE id = %s", (aviso_prueba,)
+            ).fetchone()
+        revisar(
+            est_r == "pendiente" and int_r == 1 and mid_r == mid_esperado,
+            "el rescate de un envío colgado conserva su intento y su Message-ID",
+        )
+        with psycopg.connect(DSN, autocommit=True) as con:
+            con.execute("UPDATE flujo_avisos SET proximo_intento_en = now() WHERE id = %s", (aviso_prueba,))
+        FakeHTTPS.respuestas.append((200, {"id": "re_rescatado"}))
+        despacho = flujo.despachar_avisos(DSN, limite=100)
+        peticion_rescate = FakeHTTPS.peticiones[-1]
+        with psycopg.connect(DSN) as con:
+            prov_r, mid_r2 = con.execute(
+                "SELECT proveedor_id, mensaje_id FROM flujo_avisos WHERE id = %s", (aviso_prueba,)
+            ).fetchone()
+        revisar(
+            despacho["enviados"] == 1
+            and peticion_rescate["cabeceras"].get("idempotency-key") == mid_esperado
+            and peticion_rescate["cuerpo"].get("reply_to") == "auditoria@empresa-prueba.mx"
+            and prov_r == "re_rescatado" and mid_r2 == mid_esperado,
+            "el reenvío rescatado usa el mismo Message-ID/Idempotency-Key y guarda el id del proveedor",
+        )
+
         entorno_previo = {
             clave: os.environ.get(clave)
-            for clave in ("AUDITORIA_CORREO_PROVEEDOR", "AUDITORIA_RESEND_API_KEY", "AUDITORIA_CORREO_REMITENTE")
+            for clave in ("AUDITORIA_CORREO_PROVEEDOR", "AUDITORIA_RESEND_API_KEY", "AUDITORIA_CORREO_REMITENTE", "AUDITORIA_CORREO_PERMITIR_GLOBAL")
         }
         try:
+            os.environ.pop("AUDITORIA_CORREO_PERMITIR_GLOBAL", None)
             os.environ["AUDITORIA_CORREO_PROVEEDOR"] = "resend"
             os.environ["AUDITORIA_RESEND_API_KEY"] = "re_env_prueba"
             os.environ["AUDITORIA_CORREO_REMITENTE"] = "auditoria@empresa-prueba.mx"
@@ -778,6 +958,20 @@ def main() -> int:
                 and cfg_entorno["password"] == "re_env_prueba"
                 and cfg_entorno["host"] == "api.resend.com",
                 "las variables de entorno también configuran Resend por HTTPS",
+            )
+            with psycopg.connect(DSN) as con:
+                con.execute("SET ROLE rol_app")
+                con.execute("SELECT set_config('app.tenant_id', %s, true)", (empresa_b,))
+                cfg_sin_bandera = flujo.leer_config_correo(con, empresa_b)
+            revisar(cfg_sin_bandera is None, "sin bandera explícita una empresa sin configuración no hereda la cuenta global del entorno")
+            os.environ["AUDITORIA_CORREO_PERMITIR_GLOBAL"] = "1"
+            with psycopg.connect(DSN) as con:
+                con.execute("SET ROLE rol_app")
+                con.execute("SELECT set_config('app.tenant_id', %s, true)", (empresa_b,))
+                cfg_con_bandera = flujo.leer_config_correo(con, empresa_b)
+            revisar(
+                cfg_con_bandera is not None and cfg_con_bandera.get("origen") == "entorno" and cfg_con_bandera.get("proveedor") == "resend",
+                "con AUDITORIA_CORREO_PERMITIR_GLOBAL=1 se habilita el respaldo global de forma explícita",
             )
         finally:
             for clave, valor in entorno_previo.items():
@@ -828,6 +1022,7 @@ def main() -> int:
         flujo.smtplib.SMTP = originales["SMTP"]
         flujo.smtplib.SMTP_SSL = originales["SMTP_SSL"]
         flujo._abrir_https = original_abrir_https
+        flujo.red_segura.resolver_direcciones = resolver_real
         limpiar()
 
     if FALLOS:

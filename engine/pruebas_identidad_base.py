@@ -225,7 +225,9 @@ def main() -> int:
     r = cliente.post("/api/v1/cuenta/sesiones", json={"email": OTRA_EMAIL, "password": PWD})
     revisar(r.status_code == 201, "Luis inicia sesión en su cuenta base")
     token_luis = r.json()["token"]
-    revisar(cliente.get("/api/v1/cuenta/accesos", headers=cabecera(token_luis)).json()["accesos"] == [], "aún no hay acceso operativo antes de activar el servicio")
+    r_restringida = cliente.get("/api/v1/cuenta/accesos", headers=cabecera(token_luis))
+    revisar(r_restringida.status_code == 403 and "MFA" in r_restringida.json().get("detail", ""), "una cuenta base sin segundo factor solo obtiene una sesión para configurar MFA o passkey")
+    revisar(cliente.post("/api/v1/cuenta/acceso", json={"empresa": RFC}, headers=cabecera(token_luis)).status_code == 403, "la sesión de alta no puede canjearse por una sesión de empresa")
     auth_luis = AutenticadorFalso(rp_id="localhost", origen="http://localhost:8080")
     reg = cliente.post("/api/v1/cuenta/yo/passkeys/registro", headers=cabecera(token_luis))
     r = cliente.post(

@@ -69,6 +69,7 @@ import psycopg  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 import api_cli  # noqa: E402
+import identidad  # noqa: E402
 import seguridad as S  # noqa: E402
 from api import VERSION, aplicacion  # noqa: E402
 from autenticador_prueba import AutenticadorFalso  # noqa: E402
@@ -78,6 +79,7 @@ RFC_B = "SOP260101BB2"
 PWD = "Clave-Soporte-2026"
 PWD2 = "Clave-Nueva-2026"
 TEC_EMAIL = "tecnico.prueba@example.mx"
+LEGACY_TEC = "legacy.tecnico@example.mx"
 ADMIN = "admin@prueba.mx"
 ADMIN2 = "aprobador@prueba.mx"
 FISCAL = "fiscal@prueba.mx"
@@ -104,6 +106,8 @@ def limpiar() -> None:
     with psycopg.connect(DSN, autocommit=True) as con:
         con.execute("DELETE FROM tenants WHERE rfc IN (%s, %s)", (RFC_A, RFC_B))
         con.execute("DELETE FROM tecnicos_soporte WHERE email = %s", (TEC_EMAIL,))
+    with identidad.conexion() as icon:
+        icon.execute("DELETE FROM tecnicos WHERE email = %s", (LEGACY_TEC,))
 
 
 def login_usuario(empresa: str, email: str, password: str = PWD):
@@ -167,6 +171,12 @@ def main() -> int:
     revisar(r.status_code == 201 and r.json().get("token"), "técnico entra con contraseña y TOTP")
     tok_tec = r.json()["token"]
     revisar(cliente.get("/api/v1/soporte/yo", headers=cabecera(tok_tec)).json()["tecnico"]["email"] == TEC_EMAIL, "/soporte/yo devuelve al técnico")
+    legacy = api_cli.crear_tecnico(LEGACY_TEC, "Técnico Legado", PWD, con_mfa=False)
+    revisar(legacy["mfa_activo"] is True and bool(legacy.get("secreto")), "aunque se pida sin MFA, todo técnico nace con TOTP activo")
+    with identidad.conexion() as icon:
+        icon.execute("UPDATE tecnicos SET mfa_activo = false WHERE email = %s", (LEGACY_TEC,))
+    r_legacy = cliente.post("/api/v1/soporte/sesiones", json={"email": LEGACY_TEC, "password": PWD})
+    revisar(r_legacy.status_code == 403 and "MFA" in r_legacy.json().get("detail", ""), "un técnico heredado sin MFA no puede entrar a /soporte/")
     revisar(cliente.get("/api/v1/soporte/empresas").status_code == 401, "sin sesión de soporte no se listan empresas")
 
     print("Soporte técnico: empresas y usuarios")

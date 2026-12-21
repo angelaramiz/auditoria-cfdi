@@ -167,7 +167,7 @@ def main() -> int:
     cliente.post("/api/v1/cuenta/mfa/activar", json={"codigo": S.codigo_totp(secreto)}, headers=cabecera(token))
 
     datos_dev = api_cli.crear_tecnico(TEC, "Dev Dos Servicios", PWD, rol="dev")
-    r = cliente.post("/api/v1/soporte/sesiones", json={"email": TEC, "password": PWD})
+    r = cliente.post("/api/v1/soporte/sesiones", json={"email": TEC, "password": PWD, "codigo": S.codigo_totp(datos_dev["secreto"])})
     tok_dev = r.json()["token"]
     revisar(cliente.post(f"/api/v1/soporte/cuentas/{cid}/servicios", json={"servicio": "auditoria"}, headers=cabecera(tok_dev)).status_code == 201, "el Dev instala Auditoría para la cuenta")
     r = cliente.post(f"/api/v1/soporte/cuentas/{cid}/servicios", json={"servicio": "contabilidad"}, headers=cabecera(tok_dev))

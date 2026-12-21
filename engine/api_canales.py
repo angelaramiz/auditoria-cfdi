@@ -12,7 +12,11 @@ import base64
 import hashlib
 import hmac
 import json
+import os
 import secrets
+import threading
+import time
+from collections import deque
 from uuid import uuid4  # noqa: F401  (compatibilidad con pruebas que parchean)
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
@@ -25,6 +29,28 @@ from cargador import clasificar
 from contrato_ingesta import recibir_archivo
 from tabular import ErrorMapeo, detectar_tabla, leer_csv, leer_xlsx, normalizar_mapeo
 
+_PRUEBAS_IMAP: dict[str, deque[float]] = {}
+_PRUEBAS_IMAP_LOCK = threading.Lock()
+_PRUEBAS_IMAP_VENTANA = 3600.0
+
+
+def _permitir_prueba_imap(clave: str) -> tuple[bool, int]:
+    try:
+        maximo = int(os.environ.get("AUDITORIA_IMAP_PRUEBAS_MAX", "5"))
+    except (TypeError, ValueError):
+        maximo = 5
+    maximo = max(1, min(maximo, 50))
+    ahora = time.monotonic()
+    with _PRUEBAS_IMAP_LOCK:
+        cola = _PRUEBAS_IMAP.setdefault(clave, deque())
+        while cola and ahora - cola[0] >= _PRUEBAS_IMAP_VENTANA:
+            cola.popleft()
+        if len(cola) >= maximo:
+            espera = max(1, int(_PRUEBAS_IMAP_VENTANA - (ahora - cola[0])) + 1)
+            return False, espera
+        cola.append(ahora)
+        return True, 0
+
 
 class ClaveEntrada(BaseModel):
     nombre: str = Field(min_length=1, max_length=80)
@@ -34,6 +60,7 @@ class ConfigEntrada(BaseModel):
     tipo: str = Field(pattern="^(imap|excel_mapeo|webhook)$")
     nombre: str = Field(min_length=1, max_length=80)
     config: dict
+    conservar_password: bool = False
 
 
 class VistaPreviaEntrada(BaseModel):
@@ -191,8 +218,47 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             except ErrorMapeo as error:
                 raise HTTPException(status_code=400, detail=str(error)) from error
         elif entrada.tipo == "imap":
+            config_bruta = dict(entrada.config) if isinstance(entrada.config, dict) else entrada.config
+            if (
+                entrada.conservar_password
+                and isinstance(config_bruta, dict)
+                and not config_bruta.get("password")
+                and (config_bruta.get("autenticacion") or "password") == "password"
+            ):
+                # Conservar la contraseña guardada solo si el destino (host,
+                # puerto, usuario y seguridad) no cambia; así no se reenvía a
+                # otro servidor.
+                with conexion(sesion["tenant_id"]) as con:
+                    previa = con.execute(
+                        "SELECT config_cifrada FROM canales_config WHERE tenant_id = %s AND tipo = 'imap' AND nombre = %s",
+                        (str(sesion["tenant_id"]), entrada.nombre.strip()),
+                    ).fetchone()
+                if not previa:
+                    raise HTTPException(status_code=400, detail="No hay una contraseña guardada para este buzón; escríbela.")
+                try:
+                    anterior = json.loads(descifrar_secreto(previa["config_cifrada"]))
+                except Exception as error:  # noqa: BLE001
+                    raise HTTPException(status_code=400, detail="La contraseña guardada no se pudo leer; escríbela de nuevo.") from error
+                seg_ant = anterior.get("seguridad") or "ssl"
+                seg_nueva = (config_bruta.get("seguridad") or "ssl")
+                puerto_def_ant = 993 if seg_ant == "ssl" else (1143 if seg_ant == "ninguna" else 143)
+                puerto_def_nue = 993 if seg_nueva == "ssl" else (1143 if seg_nueva == "ninguna" else 143)
+                mismo_destino = (
+                    anterior.get("autenticacion") == "password"
+                    and bool(anterior.get("password"))
+                    and str(anterior.get("host") or "").strip().lower() == str(config_bruta.get("host") or "").strip().lower()
+                    and int(anterior.get("puerto") or puerto_def_ant) == int(config_bruta.get("puerto") or puerto_def_nue)
+                    and str(anterior.get("usuario") or "").strip() == str(config_bruta.get("usuario") or "").strip()
+                    and seg_ant == seg_nueva
+                )
+                if not mismo_destino:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Si cambias servidor, puerto, usuario o seguridad del buzón, vuelve a escribir la contraseña.",
+                    )
+                config_bruta["password"] = anterior["password"]
             try:
-                config_a_guardar = correo.validar_config_imap(entrada.config)
+                config_a_guardar = correo.validar_config_imap(config_bruta)
             except correo.ErrorCorreo as error:
                 raise HTTPException(status_code=400, detail=str(error)) from error
         try:
@@ -327,6 +393,52 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             "creado_en": fila["creado_en"].isoformat() if fila.get("creado_en") else None,
             "iniciado_en": fila["iniciado_en"].isoformat() if fila.get("iniciado_en") else None,
             "terminado_en": fila["terminado_en"].isoformat() if fila.get("terminado_en") else None,
+        }
+
+    @router.post("/correo/{config_id}/probar")
+    def probar_buzon(config_id: str, sesion: dict = Depends(sesion_actual)) -> dict:
+        """Prueba conexión, TLS y autenticación de un buzón sin leer mensajes."""
+        if sesion["rol"] not in ("administrador", "fiscalista"):
+            raise HTTPException(status_code=403, detail="Solo administrador o fiscalista prueban buzones de correo.")
+        with conexion(sesion["tenant_id"]) as con:
+            buzon = con.execute(
+                "SELECT id, nombre, config_cifrada FROM canales_config WHERE id = %s AND tipo = 'imap' AND activo",
+                (config_id,),
+            ).fetchone()
+        if not buzon:
+            raise HTTPException(status_code=404, detail="Buzón de correo no encontrado o inactivo.")
+        try:
+            config = json.loads(descifrar_secreto(buzon["config_cifrada"]))
+        except Exception as error:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail="La configuración del buzón no se pudo descifrar.") from error
+        permitido, espera = _permitir_prueba_imap(f"{sesion['tenant_id']}:{config_id}")
+        if not permitido:
+            raise HTTPException(
+                status_code=429,
+                detail="Ya probaste este buzón varias veces en la última hora. Espera antes de volver a intentarlo.",
+                headers={"Retry-After": str(espera)},
+            )
+        try:
+            datos = correo.validar_config_imap(config)
+            with correo.abrir_buzon_imap(datos) as cliente_imap:
+                uids = cliente_imap.buscar_no_leidos()
+        except correo.ErrorCorreo as error:
+            raise HTTPException(status_code=502, detail=str(error)) from error
+        except Exception as error:  # noqa: BLE001
+            raise HTTPException(
+                status_code=502,
+                detail="No se pudo probar el buzón. Revisa el servidor, el puerto, la seguridad y las credenciales.",
+            ) from error
+        with conexion(sesion["tenant_id"]) as con:
+            bitacora(
+                con, sesion["tenant_id"], sesion["usuario_id"], "correo_buzon_prueba",
+                {"config_id": str(buzon["id"]), "nombre": buzon["nombre"], "ok": True},
+            )
+        return {
+            "ok": True,
+            "config_id": str(buzon["id"]),
+            "nombre": buzon["nombre"],
+            "mensajes_no_leidos": len(uids[: int(datos.get("max_mensajes") or correo.MAX_MENSAJES)]),
         }
 
     @router.post("/correo/{config_id}/revisar", status_code=202)

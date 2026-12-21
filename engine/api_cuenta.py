@@ -23,7 +23,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 try:
-    from fastapi import APIRouter, Depends, Header, HTTPException
+    from fastapi import APIRouter, Depends, Header, HTTPException, Request
     from pydantic import BaseModel, Field
 except ImportError as error:  # pragma: no cover
     raise SystemExit("Faltan dependencias de la API: pip install fastapi uvicorn") from error
@@ -175,12 +175,31 @@ def crear_router() -> APIRouter:
     def servicio() -> str:
         return servicio_actual()
 
-    def sesion_cuenta(authorization: str | None = Header(default=None)) -> dict:
+    # Con solo contraseña la sesión sirve para dar de alta el segundo factor,
+    # no para operar ni canjear accesos. Activar MFA o registrar una passkey
+    # promueve la misma sesión a completa.
+    _RUTAS_ALTA_SEGUNDO_FACTOR = {
+        ("GET", "/api/v1/cuenta/yo"),
+        ("GET", "/api/v1/cuenta/yo/passkeys"),
+        ("POST", "/api/v1/cuenta/mfa/iniciar"),
+        ("POST", "/api/v1/cuenta/mfa/activar"),
+        ("POST", "/api/v1/cuenta/yo/passkeys/registro"),
+        ("POST", "/api/v1/cuenta/yo/passkeys/registro/confirmar"),
+        ("DELETE", "/api/v1/cuenta/sesiones/actual"),
+    }
+
+    def sesion_cuenta(request: Request, authorization: str | None = Header(default=None)) -> dict:
         token = _bearer(authorization)
         with identidad.conexion() as con:
             fila = identidad.cuenta_por_token(con, token)
         if not fila:
             raise HTTPException(status_code=401, detail="La sesión de cuenta no existe, expiró o fue revocada.")
+        if not fila.get("sesion_segundo_factor"):
+            if (request.method.upper(), request.url.path) not in _RUTAS_ALTA_SEGUNDO_FACTOR:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Activa MFA o registra una passkey antes de continuar. Esta sesión solo sirve para configurar tu segundo factor.",
+                )
         return {**fila, "token": token}
 
     def _respuesta_sesion(cuenta: dict, sesion: dict) -> dict:
@@ -223,7 +242,7 @@ def crear_router() -> APIRouter:
         try:
             with identidad.conexion() as con:
                 cuenta = identidad.crear_cuenta(con, entrada.email, entrada.nombre, entrada.password)
-                sesion = identidad.crear_sesion_cuenta(con, str(cuenta["id"]))
+                sesion = identidad.crear_sesion_cuenta(con, str(cuenta["id"]), segundo_factor=False)
         except identidad.ErrorIdentidad as error:
             raise HTTPException(status_code=error.status, detail=error.mensaje) from error
         except psycopg.errors.UniqueViolation as error:
@@ -238,7 +257,9 @@ def crear_router() -> APIRouter:
                 cuenta = identidad.autenticar_cuenta(
                     con, entrada.email, entrada.password, codigo=entrada.codigo, passkey=entrada.passkey, servicio=srv
                 )
-                sesion = identidad.crear_sesion_cuenta(con, str(cuenta["id"]))
+                sesion = identidad.crear_sesion_cuenta(
+                    con, str(cuenta["id"]), segundo_factor=cuenta.get("metodo") in ("totp", "passkey")
+                )
         except identidad.ErrorIdentidad as error:
             raise HTTPException(status_code=error.status, detail=error.mensaje) from error
         return _respuesta_sesion(cuenta, sesion)
@@ -257,7 +278,7 @@ def crear_router() -> APIRouter:
         try:
             with identidad.conexion() as con:
                 cuenta = identidad.acceso_con_passkey(con, entrada.email, srv, entrada.credential)
-                sesion = identidad.crear_sesion_cuenta(con, str(cuenta["id"]))
+                sesion = identidad.crear_sesion_cuenta(con, str(cuenta["id"]), segundo_factor=True)
         except identidad.ErrorIdentidad as error:
             raise HTTPException(status_code=error.status, detail=error.mensaje) from error
         return _respuesta_sesion(cuenta, sesion)
@@ -307,7 +328,9 @@ def crear_router() -> APIRouter:
     def activar_mfa(entrada: CodigoEntrada, sesion: dict = Depends(sesion_cuenta)) -> dict:
         try:
             with identidad.conexion() as con:
-                return identidad.activar_mfa(con, str(sesion["id"]), entrada.codigo)
+                resultado = identidad.activar_mfa(con, str(sesion["id"]), entrada.codigo)
+                identidad.marcar_sesion_segundo_factor(con, str(sesion["sesion_id"]))
+                return resultado
         except identidad.ErrorIdentidad as error:
             raise HTTPException(status_code=error.status, detail=error.mensaje) from error
 
@@ -336,9 +359,11 @@ def crear_router() -> APIRouter:
     def confirmar_registro_passkey(entrada: PasskeyRegistroEntrada, sesion: dict = Depends(sesion_cuenta)) -> dict:
         try:
             with identidad.conexion() as con:
-                return identidad.confirmar_registro_passkey(
+                resultado = identidad.confirmar_registro_passkey(
                     con, str(sesion["id"]), servicio(), entrada.credential, entrada.nombre
                 )
+                identidad.marcar_sesion_segundo_factor(con, str(sesion["sesion_id"]))
+                return resultado
         except identidad.ErrorIdentidad as error:
             raise HTTPException(status_code=error.status, detail=error.mensaje) from error
         except psycopg.errors.UniqueViolation as error:

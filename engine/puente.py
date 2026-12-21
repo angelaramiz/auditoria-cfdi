@@ -19,13 +19,12 @@ from __future__ import annotations
 
 import json
 import secrets
-import urllib.error
 import urllib.parse
-import urllib.request
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
 
+import red_segura
 from boveda import cifrar_secreto, descifrar_secreto
 from seguridad import huella_token
 from servicio import NOMBRES, SERVICIO_PAR, SERVICIOS, nombre_servicio, servicio_actual
@@ -147,8 +146,12 @@ def guardar_conexion(con, tenant_id, usuario_id, servicio_remoto: str, url: str,
             f"El servicio de {nombre_servicio(actual)} solo se puede conectar con {nombre_servicio(SERVICIO_PAR[actual])}."
         )
     url = (url or "").strip().rstrip("/")
-    if not (url.startswith("http://") or url.startswith("https://")) or len(url) > 300:
-        raise ErrorPuente("La URL del servicio remoto debe empezar con http:// o https://.")
+    try:
+        red_segura.validar_url_publica(url, exigir_https=True)
+    except red_segura.ErrorRed as error:
+        raise ErrorPuente(str(error)) from error
+    if len(url) > 300:
+        raise ErrorPuente("La URL del servicio remoto es demasiado larga.")
     token = (token or "").strip()
     if len(token) < 20:
         raise ErrorPuente("El token de enlace no es válido.")
@@ -633,26 +636,33 @@ def traer_paquete(url: str, token: str, servicio_remoto: str, anio: int, mes: in
     """Pide al servicio remoto el paquete de datos del periodo."""
     consulta = urllib.parse.urlencode({"anio": int(anio), "mes": int(mes)})
     destino = f"{url.rstrip('/')}/api/v1/puente/datos/{servicio_remoto}?{consulta}"
-    peticion = urllib.request.Request(
-        destino,
-        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
-        method="GET",
-    )
     try:
-        with urllib.request.urlopen(peticion, timeout=timeout) as respuesta:
-            cuerpo = respuesta.read()
-    except urllib.error.HTTPError as error:
+        estado, _cabeceras, cuerpo = red_segura.pedir_http_publica(
+            destino,
+            metodo="GET",
+            cabeceras={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+            timeout=timeout,
+            exigir_https=True,
+        )
+    except red_segura.ErrorRed as error:
+        mensaje = str(error)
+        if "No se pudo conectar" in mensaje:
+            raise ErrorPuente("No se pudo conectar con el servicio remoto. Revisa la URL y que esté encendido.") from error
+        raise ErrorPuente(mensaje) from error
+    if 300 <= estado < 400:
+        raise ErrorPuente("El servicio remoto respondió con una redirección no permitida.")
+    if estado == 401 or estado == 403:
+        raise ErrorPuente("El servicio remoto rechazó el token de enlace. Revisa que sea la clave correcta y que siga activa.")
+    if estado >= 400:
         detalle = ""
         try:
-            datos_error = json.loads(error.read().decode("utf-8", errors="replace"))
-            detalle = str(datos_error.get("detail") or "")
+            datos_error = json.loads(cuerpo.decode("utf-8", errors="replace"))
+            detalle = str(datos_error.get("detail") or "")[:240]
         except Exception:  # noqa: BLE001
             detalle = ""
-        if error.code in (401, 403):
-            raise ErrorPuente("El servicio remoto rechazó el token de enlace. Revisa que sea la clave correcta y que siga activa.") from error
-        raise ErrorPuente(f"El servicio remoto respondió {error.code}: {detalle or 'sin detalle'}") from error
-    except (urllib.error.URLError, TimeoutError, OSError) as error:
-        raise ErrorPuente("No se pudo conectar con el servicio remoto. Revisa la URL y que esté encendido.") from error
+        raise ErrorPuente(f"El servicio remoto respondió {estado}: {detalle or 'sin detalle'}")
+    if estado < 200 or estado >= 300:
+        raise ErrorPuente("El servicio remoto no devolvió un paquete válido.")
     try:
         datos = json.loads(cuerpo.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as error:

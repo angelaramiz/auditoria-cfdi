@@ -359,17 +359,22 @@ def cambiar_password_cuenta(con, cuenta_id: str, actual: str, nueva: str, *, con
     registrar_evento(con, "password_cambiada", cuenta_id=cuenta_id)
 
 
-def crear_sesion_cuenta(con, cuenta_id: str, *, horas: int | None = None) -> dict:
+def crear_sesion_cuenta(con, cuenta_id: str, *, horas: int | None = None, segundo_factor: bool = True) -> dict:
     token = secrets.token_urlsafe(32)
     fila = con.execute(
         """
-        INSERT INTO cuentas_sesiones (cuenta_id, token_hash, expira_en)
-        VALUES (%s, %s, now() + make_interval(hours => %s))
+        INSERT INTO cuentas_sesiones (cuenta_id, token_hash, expira_en, segundo_factor)
+        VALUES (%s, %s, now() + make_interval(hours => %s), %s)
         RETURNING id, expira_en
         """,
-        (cuenta_id, huella_token(token), horas or _horas_sesion()),
+        (cuenta_id, huella_token(token), horas or _horas_sesion(), bool(segundo_factor)),
     ).fetchone()
     return {"token": token, "expira_en": fila["expira_en"].isoformat(), "sesion_id": str(fila["id"])}
+
+
+def marcar_sesion_segundo_factor(con, sesion_id: str) -> None:
+    """Promueve a sesion completa una sesion de alta tras activar MFA o passkey."""
+    con.execute("UPDATE cuentas_sesiones SET segundo_factor = true WHERE id = %s", (str(sesion_id),))
 
 
 def cuenta_por_token(con, token: str) -> dict | None:
@@ -382,7 +387,8 @@ def cuenta_por_token(con, token: str) -> dict | None:
           FROM cuentas c
          WHERE s.token_hash = %s AND s.cuenta_id = c.id
            AND s.revocada_en IS NULL AND s.expira_en > now() AND c.activo
-        RETURNING c.*, s.id AS sesion_id, s.expira_en AS sesion_expira_en
+        RETURNING c.*, s.id AS sesion_id, s.expira_en AS sesion_expira_en,
+                  s.segundo_factor AS sesion_segundo_factor
         """,
         (huella_token(token),),
     ).fetchone()
@@ -1618,39 +1624,42 @@ def verificar_passkey_aprobacion(con, cuenta_id: str, servicio: str, referencia:
 
 
 # --- técnicos de soporte (globales) ----------------------------------------
-def crear_tecnico(email: str, nombre: str, password: str, *, con_mfa: bool = False, rol: str = "soporte") -> dict:
+def crear_tecnico(email: str, nombre: str, password: str, *, con_mfa: bool = True, rol: str = "soporte") -> dict:
+    """Crea o actualiza un técnico. El MFA TOTP es obligatorio siempre."""
     email = normalizar_email(email)
     nombre = validar_nombre(nombre)
     rol = (rol or "soporte").strip().lower()
     if rol not in ROLES_TECNICO:
         raise ValueError(f"Rol inválido: {rol!r}. Válidos: {', '.join(ROLES_TECNICO)}.")
     hash_ = hash_password(password or "")
-    secreto = nuevo_secreto_mfa() if con_mfa else None
-    sobre = cifrar_secreto(secreto) if secreto else None
+    # Todo técnico de soporte nace con TOTP activo: con_mfa se conserva por
+    # compatibilidad de la CLI, pero ya no se puede crear un técnico sin MFA.
+    del con_mfa
+    secreto = nuevo_secreto_mfa()
+    sobre = cifrar_secreto(secreto)
     with conexion() as con:
         fila = con.execute(
             """
             INSERT INTO tecnicos (email, nombre, password_hash, rol, mfa_secreto, mfa_activo, mfa_ultimo_paso)
-            VALUES (%s, %s, %s, %s, %s, %s, NULL)
+            VALUES (%s, %s, %s, %s, %s, true, NULL)
             ON CONFLICT (email) DO UPDATE SET
                 nombre = EXCLUDED.nombre,
                 password_hash = EXCLUDED.password_hash,
                 rol = EXCLUDED.rol,
                 mfa_secreto = EXCLUDED.mfa_secreto,
-                mfa_activo = EXCLUDED.mfa_activo,
+                mfa_activo = true,
                 mfa_ultimo_paso = NULL,
                 activo = true,
                 intentos_fallidos = 0,
                 bloqueado_hasta = NULL
             RETURNING id, email, nombre, rol, mfa_activo
             """,
-            (email, nombre, hash_, rol, sobre, bool(secreto)),
+            (email, nombre, hash_, rol, sobre),
         ).fetchone()
-        registrar_evento(con, "tecnico_guardado", tecnico_id=str(fila["id"]), detalle={"email": email, "rol": rol})
+        registrar_evento(con, "tecnico_guardado", tecnico_id=str(fila["id"]), detalle={"email": email, "rol": rol, "mfa": True})
     resultado = tecnico_publico(fila)
-    if secreto:
-        resultado["secreto"] = secreto
-        resultado["otpauth"] = uri_otpauth(secreto, email, "Soporte CFDI")
+    resultado["secreto"] = secreto
+    resultado["otpauth"] = uri_otpauth(secreto, email, "Soporte CFDI")
     return resultado
 
 
@@ -1665,7 +1674,14 @@ def autenticar_tecnico(con, email: str, password: str, codigo: str | None = None
         restan = max(1, int((tecnico["bloqueado_hasta"] - ahora).total_seconds() // 60) + 1)
         raise ErrorIdentidad(f"Demasiados intentos. Intenta de nuevo en {restan} minuto(s).", 429)
     valido = verificar_password(password or "", tecnico["password_hash"])
-    if valido and tecnico["mfa_activo"]:
+    if valido and (not tecnico["mfa_activo"] or not tecnico["mfa_secreto"]):
+        # Un técnico dado de alta antes de que el MFA fuera obligatorio no
+        # puede entrar a /soporte/ hasta que un Admin regenere su alta.
+        raise ErrorIdentidad(
+            "Tu cuenta de soporte no tiene MFA configurado. Pide a un Admin que regenere tu alta con api_cli.py tecnico.",
+            403,
+        )
+    if valido:
         secreto = _secreto_mfa(tecnico["mfa_secreto"])
         paso = verificar_totp(secreto, (codigo or "").strip(), ultimo_paso=tecnico["mfa_ultimo_paso"]) if secreto else None
         if paso is None:
@@ -1711,6 +1727,7 @@ def tecnico_por_token(con, token: str) -> dict | None:
           FROM tecnicos t
          WHERE s.token_hash = %s AND s.tecnico_id = t.id
            AND s.revocada_en IS NULL AND s.expira_en > now() AND t.activo
+           AND t.mfa_activo AND t.mfa_secreto IS NOT NULL
         RETURNING t.id, t.email, t.nombre, t.rol, t.mfa_activo, s.id AS sesion_id
         """,
         (huella_token(token),),

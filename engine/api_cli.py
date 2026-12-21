@@ -156,11 +156,12 @@ def crear_recuperacion(rfc: str, email: str) -> dict:
     return {"token": token, "expira_en": fila["expira_en"], "email": email}
 
 
-def crear_tecnico(email: str, nombre: str, password: str, *, con_mfa: bool = False, rol: str = "soporte") -> dict:
+def crear_tecnico(email: str, nombre: str, password: str, *, con_mfa: bool = True, rol: str = "soporte") -> dict:
     """Crea o actualiza un técnico del panel de soporte (identidad global).
 
     Roles: ``soporte`` (altas y configuración), ``dev`` (además instala o quita
-    servicios para una cuenta) o ``admin`` (ambos).
+    servicios para una cuenta) o ``admin`` (ambos). El MFA TOTP es obligatorio;
+    ``con_mfa`` se acepta por compatibilidad pero siempre queda activo.
     """
     import identidad
 
@@ -178,7 +179,7 @@ def main(argv: list[str] | None = None) -> int:
     p_tecnico.add_argument("--email", required=True)
     p_tecnico.add_argument("--nombre", required=True)
     p_tecnico.add_argument("--password", help="Si se omite, se pide de forma oculta")
-    p_tecnico.add_argument("--mfa", action="store_true", help="Activar TOTP y mostrar el secreto una sola vez")
+    p_tecnico.add_argument("--mfa", action="store_true", help="Se conserva por compatibilidad; el MFA TOTP siempre es obligatorio")
     p_tecnico.add_argument(
         "--rol", default="soporte", choices=("soporte", "dev", "admin"),
         help="soporte (altas), dev (además instala servicios) o admin (ambos)",

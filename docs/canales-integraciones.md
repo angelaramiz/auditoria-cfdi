@@ -142,7 +142,14 @@ Detalles de correo:
 - **Configuración del buzón** (`PUT /api/v1/canales/configuracion` con
   `tipo: "imap"`): guarda cifrado el host, puerto, usuario, carpeta, remitentes
   permitidos (correo exacto o dominio, obligatorio al menos uno), plantilla de
-  mapeo opcional, intervalo de sondeo y credenciales. Autenticación:
+  mapeo opcional, intervalo de sondeo y credenciales. `seguridad` puede ser
+  `ssl` (puerto 993), `starttls` (puerto 143) o `ninguna` (solo loopback con
+  `AUDITORIA_PERMITIR_RED_LOCAL=1`, puerto 1024..65535). El host se resuelve y
+  solo se conectan IPs públicas: se bloquean privadas, loopback, link-local,
+  metadatos de nube, IPv6 local y respuestas DNS mixtas; el error de conexión
+  se devuelve saneado. `conservar_password: true` reutiliza la contraseña
+  guardada solo si no cambian host, puerto, usuario ni seguridad; si cambian,
+  la API exige escribirla de nuevo. Autenticación:
   - `password`: contraseña de aplicación del buzón.
   - `oauth2`: `proveedor` `gmail` o `microsoft365`, con `access_token` o
     `refresh_token` + `client_id` (+ `client_secret`). El worker renueva el
@@ -153,11 +160,22 @@ Detalles de correo:
 - **Revisión del buzón** (`POST /api/v1/canales/correo/{config_id}/revisar`):
   administrador o fiscalista encolan un trabajo `tipo: "correo"`. Si ya hay
   una revisión pendiente para ese buzón, responde 200 con la existente.
-- **Worker de correo** (`engine/correo.py`): se conecta por IMAP sobre TLS,
+- **Prueba del buzón** (`POST /api/v1/canales/correo/{config_id}/probar`):
+  conecta, aplica TLS y autentica sin leer ni marcar mensajes; devuelve
+  `mensajes_no_leidos` y limita los intentos por buzón. El error devuelto es
+  genérico y no expone el detalle crudo del socket.
+- **Worker de correo** (`engine/correo.py`): se conecta por IMAP con TLS,
+  consulta `RFC822.SIZE` antes de descargar y manda a cuarentena
+  `mensaje_grande` si excede `AUDITORIA_CORREO_MAX_BYTES` (25 MB por omisión),
   busca solo los mensajes `UNSEEN`, lee cabecera y adjuntos, y por cada
   mensaje:
   - remitente no permitido: cuarentena `remitente_desconocido`, no entra a la
     cola y el mensaje se marca leído para no repetirlo;
+  - `Authentication-Results` con SPF, DKIM o DMARC fallido/softfail:
+    cuarentena `remitente_no_autenticado` (si el buzón no agrega esa cabecera,
+    no se puede evaluar y se permite);
+  - más adjuntos que `AUDITORIA_CORREO_MAX_ADJUNTOS` (20 por omisión):
+    cuarentena `demasiados_adjuntos` para el mensaje completo;
   - sin adjuntos: cuarentena `correo_sin_adjuntos` (el cuerpo con datos aún no
     se interpreta);
   - adjunto con extensión peligrosa, ejecutable o macros (`vbaProject.bin`):
@@ -168,8 +186,12 @@ Detalles de correo:
     contrato único que la API (`engine/contrato_ingesta.py`), con origen
     `correo`, deduplicación por SHA-256, trabajo en cola y auditoría en el
     motor. Si el buzón tiene plantilla de mapeo, el Excel/CSV la usa.
-  - Solo al terminar bien el mensaje se marca como leído; si el proceso falla
-    antes, queda sin leer y el reintento no duplica lo ya ingresado.
+  - **Commit por mensaje antes de marcar leído:** al confirmar cada mensaje se
+    hace `commit` y solo después `\Seen`. Si un mensaje posterior falla, los
+    anteriores quedan confirmados y marcados; el que falló sigue `UNSEEN` y el
+    reintento no duplica gracias al SHA-256. Tras el commit se reafirma
+    `app.tenant_id` a nivel de sesión para que la cuarentena y la bitácora
+    sigan pasando `FORCE RLS`.
 - **Sondeo automático**: el bucle del worker encola la revisión de cada buzón
   activo cuando pasó su `intervalo_segundos` (por omisión 300); el barrido se
   controla con `AUDITORIA_CORREO_BARRIDO` (segundos, por omisión 30).
@@ -179,9 +201,14 @@ Detalles de correo:
 
 ### Pendiente de M4
 
-- Probar el worker de correo contra un buzón real de Gmail, Microsoft 365 y
-  un IMAP con contraseña de aplicación; aquí se validó la secuencia IMAP con
-  un servidor simulado y la renovación OAuth2 con transporte simulado.
+- Pantalla de escritorio para configurar, ver el estado y probar el buzón IMAP
+  (U1): hoy se configura por API y el endpoint de prueba ya existe, pero falta
+  la vista en la app.
+- Falta una prueba de entrega real del correo saliente por Resend o Brevo con
+  clave y remitente verificados, además de la prueba de IMAP contra buzones
+  reales de Gmail, Microsoft 365 y un IMAP con contraseña de aplicación; aquí
+  se validó la secuencia IMAP con un servidor simulado y la renovación OAuth2
+  con transporte simulado.
 - Interpretar facturas cuyos datos vienen en el cuerpo del correo (hoy solo
   adjuntos).
 - Carpetas compartidas, Drive, WhatsApp y webhooks de salida.

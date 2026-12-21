@@ -9,12 +9,40 @@ administrador y fiscalista.
 
 from __future__ import annotations
 
+import os
+import threading
+import time
+from collections import deque
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 import flujo
+
+# Límite en memoria por usuario para el correo de prueba (5 envíos por hora
+# por omisión). Evita usar /correo/probar como relay.
+_PRUEBAS_CORREO: dict[str, deque[float]] = {}
+_PRUEBAS_CORREO_LOCK = threading.Lock()
+_PRUEBAS_CORREO_VENTANA = 3600.0
+
+
+def _permitir_prueba_correo(clave: str) -> tuple[bool, int]:
+    try:
+        maximo = int(os.environ.get("AUDITORIA_CORREO_PRUEBAS_MAX", "5"))
+    except (TypeError, ValueError):
+        maximo = 5
+    maximo = max(1, min(maximo, 100))
+    ahora = time.monotonic()
+    with _PRUEBAS_CORREO_LOCK:
+        cola = _PRUEBAS_CORREO.setdefault(clave, deque())
+        while cola and ahora - cola[0] >= _PRUEBAS_CORREO_VENTANA:
+            cola.popleft()
+        if len(cola) >= maximo:
+            espera = max(1, int(_PRUEBAS_CORREO_VENTANA - (ahora - cola[0])) + 1)
+            return False, espera
+        cola.append(ahora)
+        return True, 0
 
 
 class ResponsableCambio(BaseModel):
@@ -254,7 +282,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
         responsables = []
         for entrada in directorio:
             rol = entrada["rol"]
-            contadores = {"enviados": 0, "pendientes": 0, "fallidos": 0, "omitidos": 0, "total": 0}
+            contadores = {"enviados": 0, "pendientes": 0, "por_aprobar": 0, "fallidos": 0, "omitidos": 0, "total": 0}
             for fila in por_rol:
                 if fila["rol"] != rol:
                     continue
@@ -265,6 +293,8 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                     contadores["enviados"] += n
                 elif estado in ("pendiente", "enviando"):
                     contadores["pendientes"] += n
+                elif estado == "por_aprobar":
+                    contadores["por_aprobar"] += n
                 elif estado == "fallido":
                     contadores["fallidos"] += n
                 elif estado == "omitido":
@@ -305,6 +335,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                 "omitidas": omitidas,
                 "avisos_enviados": conteo_avisos.get("enviado", 0),
                 "avisos_pendientes": conteo_avisos.get("pendiente", 0) + conteo_avisos.get("enviando", 0),
+                "avisos_por_aprobar": conteo_avisos.get("por_aprobar", 0),
                 "avisos_fallidos": conteo_avisos.get("fallido", 0),
                 "avisos_omitidos": conteo_avisos.get("omitido", 0),
             },
@@ -352,7 +383,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                     """
                     UPDATE flujo_avisos
                        SET destinatario = %s, proximo_intento_en = now(), actualizado_en = now()
-                     WHERE tenant_id = %s AND rol = %s AND estado = 'pendiente'
+                     WHERE tenant_id = %s AND rol = %s AND estado IN ('pendiente', 'por_aprobar')
                     """,
                     (email, tenant_id, rol),
                 )
@@ -422,6 +453,39 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                 )
         return {"ok": True, "rol": rol, "reintentados": len(filas)}
 
+    @router.post("/responsables/{rol}/aprobar")
+    def aprobar_avisos(rol: str, sesion: dict = Depends(sesion_actual)) -> dict:
+        """Autoriza el envío de los avisos retenidos al proveedor."""
+        _exigir_config(sesion)
+        if rol not in flujo.ROLES_VALIDOS:
+            raise HTTPException(status_code=404, detail="El área responsable no existe.")
+        if rol != "proveedor":
+            raise HTTPException(status_code=400, detail="Solo los avisos al proveedor requieren aprobación previa.")
+        tenant_id = str(sesion["tenant_id"])
+        with conexion(tenant_id) as con:
+            destino = next((d for d in flujo.directorio_efectivo(con, tenant_id) if d["rol"] == rol), None)
+            if not destino or not destino["activo"]:
+                raise HTTPException(status_code=409, detail="Activa primero el área proveedor en el directorio.")
+            filas = con.execute(
+                """
+                UPDATE flujo_avisos
+                   SET estado = 'pendiente', destinatario = %s, proximo_intento_en = now(),
+                       ultimo_error = NULL, actualizado_en = now()
+                 WHERE tenant_id = %s AND rol = 'proveedor' AND estado = 'por_aprobar'
+                RETURNING id
+                """,
+                (destino["email"], tenant_id),
+            ).fetchall()
+            if filas:
+                bitacora(
+                    con,
+                    tenant_id,
+                    sesion["usuario_id"],
+                    "flujo_avisos_aprobados",
+                    {"rol": rol, "cantidad": len(filas), "destinatario": destino["email"]},
+                )
+        return {"ok": True, "rol": rol, "aprobados": len(filas)}
+
     @router.put("/correo")
     def guardar_correo(entrada: CorreoEntrada, sesion: dict = Depends(sesion_actual)) -> dict:
         _exigir_config(sesion)
@@ -468,7 +532,13 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
     def probar_correo(entrada: PruebaEntrada, sesion: dict = Depends(sesion_actual)) -> dict:
         _exigir_config(sesion)
         tenant_id = str(sesion["tenant_id"])
-        destinatario = _validar_email_o_400(entrada.destinatario or sesion["email"])
+        propio = _validar_email_o_400(sesion["email"])
+        destinatario = _validar_email_o_400(entrada.destinatario or propio)
+        if destinatario != propio:
+            raise HTTPException(
+                status_code=400,
+                detail="El correo de prueba solo puede enviarse a tu propia cuenta. Para avisos a otras direcciones usa el directorio de responsables.",
+            )
         with conexion(tenant_id) as con:
             config = flujo.config_correo_para_envio(con, tenant_id)
             if not config or not config.get("activo"):
@@ -481,6 +551,13 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                     detail="La dirección de prueba es de ejemplo y no puede recibir correo real. Escribe un correo verdadero.",
                 )
             correo_publico = flujo.config_correo_publica(con, tenant_id)
+        permitido, espera = _permitir_prueba_correo(f"{tenant_id}:{sesion['usuario_id']}")
+        if not permitido:
+            raise HTTPException(
+                status_code=429,
+                detail="Ya enviaste varios correos de prueba en la última hora. Espera antes de volver a intentarlo.",
+                headers={"Retry-After": str(espera)},
+            )
         asunto = f"[Auditoría CFDI] Correo de prueba · {sesion.get('empresa_nombre') or sesion['empresa_rfc']}"
         proveedor_publico = (correo_publico.get("proveedor") or "smtp")
         if proveedor_publico in flujo.PROVEEDORES_HTTPS:

@@ -87,8 +87,11 @@ def limpiar() -> None:
         con.execute("DELETE FROM tenants WHERE rfc IN (%s, %s)", (RFC_A, RFC_B))
 
 
-def login(empresa: str, email: str, password: str = PWD) -> dict:
-    respuesta = cliente.post("/api/v1/sesiones", json={"empresa": empresa, "email": email, "password": password})
+def login(empresa: str, email: str, password: str = PWD, codigo_totp: str | None = None) -> dict:
+    cuerpo = {"empresa": empresa, "email": email, "password": password}
+    if codigo_totp:
+        cuerpo["codigo"] = codigo_totp
+    respuesta = cliente.post("/api/v1/sesiones", json=cuerpo)
     return respuesta
 
 
@@ -211,8 +214,10 @@ def main() -> int:
         revisar(cliente.post(f"/api/v1/autorizaciones/{aut_id}/aprobar", json={"codigo": "123456"}, headers=cabecera(token_fiscal)).status_code == 403, "un no administrador no puede aprobar")
         revisar(cliente.post(f"/api/v1/autorizaciones/{aut_id}/token", headers=cabecera(token_admin)).status_code == 409, "sin segundo aprobador no hay token")
 
-        secreto_admin2 = activar_mfa(login(RFC_A, "aprobador.a@prueba.mx").json()["token"])
         token_admin2 = login(RFC_A, "aprobador.a@prueba.mx").json()["token"]
+        secreto_admin2 = activar_mfa(token_admin2)
+        revisar(login(RFC_A, "aprobador.a@prueba.mx").status_code == 401, "el login heredado pide TOTP cuando el usuario tiene MFA activo")
+        token_admin2 = login(RFC_A, "aprobador.a@prueba.mx", codigo_totp=codigo(secreto_admin2)).json()["token"]
         r_apr = cliente.post(f"/api/v1/autorizaciones/{aut_id}/aprobar", json={"codigo": codigo(secreto_admin2)}, headers=cabecera(token_admin2))
         revisar(r_apr.status_code == 200 and r_apr.json()["estado"] == "aprobada", "otro administrador con su MFA aprueba")
 

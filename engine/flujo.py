@@ -12,6 +12,7 @@ las siete áreas responsables configuradas por empresa.
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import os
@@ -19,8 +20,10 @@ import re
 import smtplib
 import ssl
 import sys
+import threading
 import urllib.error
 import urllib.request
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from email.utils import formataddr, make_msgid
@@ -30,6 +33,7 @@ from typing import Any
 import psycopg
 from psycopg.rows import dict_row
 
+import red_segura
 from boveda import cifrar_secreto, descifrar_secreto
 
 DSN_POR_OMISION = "postgresql://auditoria:auditoria@127.0.0.1:5433/auditoria"
@@ -119,11 +123,40 @@ class ErrorFlujo(Exception):
 class ErrorCorreoHTTPS(Exception):
     """Falla devuelta por la API HTTPS del proveedor de correo."""
 
-    def __init__(self, status: int, detalle: str, proveedor: str):
+    def __init__(self, status: int, detalle: str, proveedor: str, *, reintento_en: int | None = None):
         super().__init__(detalle)
         self.status = status
         self.detalle = detalle
         self.proveedor = proveedor
+        self.reintento_en = reintento_en
+
+
+def _env_bool(nombre: str, por_omision: bool = False) -> bool:
+    valor = os.environ.get(nombre)
+    if valor is None:
+        return por_omision
+    return valor.strip().lower() in ("1", "true", "si", "sí", "yes", "on")
+
+
+def _segundos_retry_after(valor: Any) -> int | None:
+    """Interpreta Retry-After en segundos o fecha HTTP y lo acota a 24 horas."""
+    if valor is None:
+        return None
+    texto = str(valor).strip()
+    if not texto:
+        return None
+    if texto.isdigit():
+        return max(1, min(int(texto), 86400))
+    try:
+        from email.utils import parsedate_to_datetime
+
+        fecha = parsedate_to_datetime(texto)
+        if fecha.tzinfo is None:
+            fecha = fecha.replace(tzinfo=timezone.utc)
+        segundos = int((fecha - datetime.now(timezone.utc)).total_seconds())
+        return max(1, min(segundos, 86400))
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -378,11 +411,14 @@ def crear_avisos(
             continue
         asunto = _asunto_aviso(empresa_nombre, destino["nombre"], factura, hallazgos)
         cuerpo = _cuerpo_aviso(empresa_nombre, destino, factura, hallazgos, getattr(revision, "cuenta", None))
+        # Los avisos al proveedor contienen datos fiscales de la empresa y
+        # salen solo con aprobacion previa de administrador o fiscalista.
+        estado_inicial = "por_aprobar" if rol == "proveedor" else "pendiente"
         cursor.execute(
             """
             INSERT INTO flujo_avisos (
-                tenant_id, auditoria_id, uuid_cfdi, rol, destinatario, asunto, cuerpo, hallazgos
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+                tenant_id, auditoria_id, uuid_cfdi, rol, destinatario, asunto, cuerpo, hallazgos, estado
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)
             ON CONFLICT DO NOTHING
             """,
             (
@@ -394,6 +430,7 @@ def crear_avisos(
                 asunto,
                 cuerpo,
                 json.dumps(hallazgos, ensure_ascii=False, default=str),
+                estado_inicial,
             ),
         )
         if cursor.rowcount:
@@ -701,6 +738,10 @@ def leer_config_correo(con, tenant_id: str, *, con_password: bool = False) -> di
             datos["password"] = descifrar_secreto(sobre) if sobre else ""
         datos["origen"] = "configuracion"
         return datos
+    # La cuenta global del entorno no se comparte en silencio entre empresas:
+    # solo se usa si la instalación lo pide de forma explícita (monoempresa).
+    if not _env_bool("AUDITORIA_CORREO_PERMITIR_GLOBAL", False):
+        return None
     entorno = _config_entorno()
     if entorno is None:
         return None
@@ -766,12 +807,22 @@ def guardar_config_correo(
             raise ErrorFlujo(
                 "El envío sin cifrado solo se permite con un servidor SMTP local de pruebas (127.0.0.1 o localhost)."
             )
+        try:
+            literal_ip = ipaddress.ip_address(host)
+        except ValueError:
+            literal_ip = None
+        if literal_ip is not None and not red_segura.es_ip_publica(str(literal_ip)) and not (
+            seguridad == "ninguna" and red_segura.es_ip_loopback(str(literal_ip))
+        ):
+            raise ErrorFlujo("El servidor SMTP apunta a una dirección de red no permitida.")
     remitente_email = validar_email(remitente_email)
     if es_email_de_ejemplo(remitente_email) and not es_host_local(host):
         raise ErrorFlujo(
             "El correo remitente no puede ser una dirección de ejemplo. "
             "Solo se permite con un servidor SMTP local de pruebas (sandbox)."
         )
+    if any(c in (remitente_nombre or "") for c in "\r\n"):
+        raise ErrorFlujo("El nombre del remitente no puede tener saltos de línea.")
     remitente_nombre = (remitente_nombre or "Auditoría CFDI").strip()[:120] or "Auditoría CFDI"
     usuario = (usuario or "").strip() or None
     with con.cursor() as cursor:
@@ -873,13 +924,49 @@ def mensaje_error_smtp(error: Exception) -> str:
     if isinstance(error, smtplib.SMTPSenderRefused):
         return "El servidor de correo rechazó al remitente. Verifica que la cuenta pueda enviar desde esa dirección."
     if isinstance(error, smtplib.SMTPNotSupportedError):
-        return f"El servidor de correo no admite la opción de seguridad elegida: {str(error)[:240]}"
-    texto = str(error).strip() or type(error).__name__
-    return f"No se pudo enviar el correo: {texto[:360]}"
+        return "El servidor de correo no admite la opción de seguridad elegida. Revisa el puerto y el modo SSL o STARTTLS."
+    if isinstance(error, (smtplib.SMTPConnectError, smtplib.SMTPServerDisconnected, TimeoutError, OSError)):
+        return "No se pudo conectar con el servidor de correo. Revisa el servidor, el puerto y la seguridad."
+    if isinstance(error, smtplib.SMTPResponseException) and error.smtp_code >= 500:
+        return f"El servidor de correo rechazó el envío (código {error.smtp_code}). Revisa la configuración de la cuenta."
+    return "No se pudo enviar el correo. Revisa la configuración del servidor de correo."
+
+
+def _permitir_local_smtp(host: str, seguridad: str) -> bool:
+    return (seguridad == "ninguna" and es_host_local(host)) or red_segura.permitir_red_local()
+
+
+def _nombre_remitente_limpio(valor: Any) -> str:
+    texto = str(valor or "Auditoría CFDI").replace("\r", " ").replace("\n", " ")
+    return " ".join(texto.split())[:120] or "Auditoría CFDI"
+
+
+def _validar_par_smtp(servidor, permitir_local: bool) -> None:
+    sock = getattr(servidor, "sock", None)
+    if sock is None:
+        return
+    try:
+        par = sock.getpeername()
+        ip = par[0] if isinstance(par, (tuple, list)) and par else ""
+    except OSError:
+        return
+    if ip and not red_segura.ip_permitida(str(ip), permitir_local=permitir_local):
+        try:
+            servidor.close()
+        except Exception:  # noqa: BLE001
+            pass
+        raise ErrorFlujo("El servidor SMTP apunta a una dirección de red no permitida.")
 
 
 def enviar_correo_smtp(
-    config: dict, destinatario: str, asunto: str, cuerpo: str, html: str | None = None
+    config: dict,
+    destinatario: str,
+    asunto: str,
+    cuerpo: str,
+    html: str | None = None,
+    *,
+    mensaje_id: str | None = None,
+    reply_to: str | None = None,
 ) -> str:
     """Envía un correo de texto (y alternativa HTML opcional) por SMTP."""
     host = (config.get("host") or "").strip()
@@ -896,30 +983,36 @@ def enviar_correo_smtp(
         puerto = int(config.get("puerto") or 465)
     except (TypeError, ValueError) as error:
         raise ErrorFlujo("El puerto SMTP no es válido.") from error
+    if not (1 <= puerto <= 65535):
+        raise ErrorFlujo("El puerto SMTP no es válido.")
     seguridad = (config.get("seguridad") or "ssl").strip().lower()
     if seguridad == "ninguna" and not sandbox_local:
         raise ErrorFlujo("El envío sin cifrado solo se permite con un servidor SMTP local de pruebas.")
     if seguridad not in {"ssl", "starttls", "ninguna"}:
         raise ErrorFlujo("La seguridad SMTP debe ser ssl, starttls o ninguna.")
+    permitir_local = _permitir_local_smtp(host, seguridad)
+    try:
+        red_segura.resolver_direcciones(host, puerto, permitir_local=permitir_local)
+    except red_segura.ErrorRed as error:
+        raise ErrorFlujo(str(error)) from error
     timeout = _env_int("AUDITORIA_SMTP_TIMEOUT", 20, 3, 120)
     contexto = ssl.create_default_context()
     mensaje = EmailMessage()
-    mensaje["From"] = formataddr(((config.get("remitente_nombre") or "Auditoría CFDI"), remitente))
+    mensaje["From"] = formataddr((_nombre_remitente_limpio(config.get("remitente_nombre")), remitente))
     mensaje["To"] = destinatario
+    mensaje["Reply-To"] = validar_email(reply_to) if reply_to else remitente
     mensaje["Subject"] = asunto
-    mensaje["Message-ID"] = make_msgid(domain=remitente.rsplit("@", 1)[-1])
+    dominio = remitente.rsplit("@", 1)[-1]
+    mensaje["Message-ID"] = mensaje_id or make_msgid(domain=dominio)
     mensaje.set_content(cuerpo)
     if html:
         mensaje.add_alternative(html, subtype="html")
 
     if seguridad == "ssl":
         servidor = smtplib.SMTP_SSL(host, puerto, timeout=timeout, context=contexto)
-    elif seguridad == "starttls":
-        servidor = smtplib.SMTP(host, puerto, timeout=timeout)
-    elif seguridad == "ninguna":
-        servidor = smtplib.SMTP(host, puerto, timeout=timeout)
     else:
-        raise ErrorFlujo("La seguridad SMTP debe ser ssl, starttls o ninguna.")
+        servidor = smtplib.SMTP(host, puerto, timeout=timeout)
+    _validar_par_smtp(servidor, permitir_local)
     try:
         servidor.ehlo()
         if seguridad == "starttls":
@@ -953,7 +1046,7 @@ def mensaje_error_correo(error: Exception) -> str:
         if error.status in (401, 403):
             return (
                 f"{nombre} rechazó la clave API (código {error.status}). "
-                "Revisa la clave y que la cuenta esté activa."
+                "Revisa la clave y que la cuenta est? activa."
             )
         if error.status == 429:
             return f"{nombre} limitó los envíos por ahora (código 429). El aviso se reintentará más adelante."
@@ -961,20 +1054,65 @@ def mensaje_error_correo(error: Exception) -> str:
             sufijo = f": {detalle}" if detalle else ""
             return (
                 f"{nombre} rechazó el mensaje (código {error.status}){sufijo}. "
-                "Revisa que el correo remitente esté verificado en el proveedor."
+                "Revisa que el correo remitente est? verificado en el proveedor."
             )
+        if error.status in (400, 401, 403, 404, 422):
+            return f"{nombre} rechazó la solicitud (código {error.status}). Revisa la configuración de la cuenta."
         sufijo = f": {detalle}" if detalle else ""
         return f"{nombre} respondió con error (código {error.status}){sufijo}"
     if isinstance(error, (urllib.error.URLError, TimeoutError, OSError)) and not isinstance(
         error, smtplib.SMTPException
     ):
-        motivo = getattr(error, "reason", None) or str(error)
-        return f"No se pudo conectar con el proveedor de correo: {str(motivo)[:240]}"
+        return "No se pudo conectar con el proveedor de correo. Revisa la conexión e inténtalo de nuevo."
     return mensaje_error_smtp(error)
 
 
+def _clasificar_error_https(error: ErrorCorreoHTTPS) -> tuple[bool, int | None]:
+    """(permanente, espera_segundos). Los 4xx de cuota/red se reintentan."""
+    if error.status in (400, 401, 403, 404, 405, 411, 413, 414, 415, 422):
+        return True, None
+    return False, error.reintento_en
+
+
+def _clasificar_error_smtp(error: Exception) -> tuple[bool, int | None]:
+    if isinstance(error, smtplib.SMTPAuthenticationError):
+        return True, None
+    if isinstance(error, smtplib.SMTPNotSupportedError):
+        return True, None
+    if isinstance(error, smtplib.SMTPRecipientsRefused):
+        codigos = [int(datos[0]) for datos in (error.recipients or {}).values() if isinstance(datos, (tuple, list)) and datos]
+        return (True, None) if codigos and all(500 <= c < 600 for c in codigos) else (False, None)
+    if isinstance(error, smtplib.SMTPSenderRefused):
+        return (True, None) if 500 <= int(error.smtp_code or 0) < 600 else (False, None)
+    if isinstance(error, smtplib.SMTPResponseException):
+        return (True, None) if int(error.smtp_code or 0) >= 500 else (False, None)
+    if isinstance(error, ssl.SSLCertVerificationError):
+        return True, None
+    if isinstance(error, ErrorFlujo):
+        return True, None
+    return False, None
+
+
+def clasificar_fallo_envio(error: Exception) -> tuple[bool, int | None]:
+    """Separa fallos permanentes de transitorios y respeta Retry-After."""
+    if isinstance(error, ErrorCorreoHTTPS):
+        return _clasificar_error_https(error)
+    if isinstance(error, smtplib.SMTPException) or isinstance(error, ErrorFlujo):
+        return _clasificar_error_smtp(error)
+    if isinstance(error, ssl.SSLCertVerificationError):
+        return True, None
+    return False, None
+
+
 def enviar_correo_https(
-    config: dict, destinatario: str, asunto: str, cuerpo: str, html: str | None = None
+    config: dict,
+    destinatario: str,
+    asunto: str,
+    cuerpo: str,
+    html: str | None = None,
+    *,
+    mensaje_id: str | None = None,
+    reply_to: str | None = None,
 ) -> str:
     """Envía un correo de texto (y alternativa HTML opcional) por la API HTTPS de Resend o Brevo."""
     proveedor = _proveedor_correo(config.get("proveedor") or "smtp")
@@ -991,7 +1129,8 @@ def enviar_correo_https(
     remitente = validar_email(config.get("remitente_email") or "")
     if es_email_de_ejemplo(remitente):
         raise ErrorFlujo("El correo remitente es de ejemplo; cambia a una cuenta real antes de enviar.")
-    remitente_nombre = (config.get("remitente_nombre") or "Auditoría CFDI").strip()[:120] or "Auditoría CFDI"
+    remitente_nombre = _nombre_remitente_limpio(config.get("remitente_nombre"))
+    respuesta_a = validar_email(reply_to) if reply_to else remitente
     timeout = _env_int("AUDITORIA_CORREO_TIMEOUT", _env_int("AUDITORIA_SMTP_TIMEOUT", 20, 3, 120), 3, 120)
     if proveedor == "resend":
         cabeceras = {
@@ -1000,11 +1139,14 @@ def enviar_correo_https(
             "Accept": "application/json",
             "User-Agent": "AuditoriaCFDI/1.0",
         }
+        if mensaje_id:
+            cabeceras["Idempotency-Key"] = mensaje_id
         carga = {
             "from": f"{remitente_nombre} <{remitente}>",
             "to": [destinatario],
             "subject": asunto,
             "text": cuerpo,
+            "reply_to": respuesta_a,
         }
         if html:
             carga["html"] = html
@@ -1020,7 +1162,10 @@ def enviar_correo_https(
             "to": [{"email": destinatario}],
             "subject": asunto,
             "textContent": cuerpo,
+            "replyTo": {"email": respuesta_a},
         }
+        if mensaje_id:
+            carga["headers"] = {"Message-ID": mensaje_id}
         if html:
             carga["htmlContent"] = html
     solicitud = urllib.request.Request(
@@ -1053,7 +1198,8 @@ def enviar_correo_https(
                     detalle = str(cuerpo_error)
             except (TypeError, ValueError):
                 detalle = crudo_error
-        raise ErrorCorreoHTTPS(int(error.code or 0), detalle or str(error.reason or ""), proveedor) from error
+        reintento = _segundos_retry_after(getattr(error, "headers", {}).get("Retry-After") if getattr(error, "headers", None) else None)
+        raise ErrorCorreoHTTPS(int(error.code or 0), detalle or str(error.reason or ""), proveedor, reintento_en=reintento) from error
     if estado < 200 or estado >= 300:
         raise ErrorCorreoHTTPS(estado, crudo[:240], proveedor)
     try:
@@ -1064,17 +1210,24 @@ def enviar_correo_https(
         identificador = respuesta_json.get("id") if isinstance(respuesta_json, dict) else None
     else:
         identificador = respuesta_json.get("messageId") if isinstance(respuesta_json, dict) else None
-    return str(identificador or make_msgid(domain=remitente.rsplit("@", 1)[-1]))
+    return str(identificador or mensaje_id or make_msgid(domain=remitente.rsplit("@", 1)[-1]))
 
 
 def enviar_correo(
-    config: dict, destinatario: str, asunto: str, cuerpo: str, html: str | None = None
+    config: dict,
+    destinatario: str,
+    asunto: str,
+    cuerpo: str,
+    html: str | None = None,
+    *,
+    mensaje_id: str | None = None,
+    reply_to: str | None = None,
 ) -> str:
     """Envía por el transporte configurado: SMTP o API HTTPS (Resend/Brevo)."""
     proveedor = _proveedor_correo(config.get("proveedor") or "smtp")
     if proveedor == "smtp":
-        return enviar_correo_smtp(config, destinatario, asunto, cuerpo, html=html)
-    return enviar_correo_https(config, destinatario, asunto, cuerpo, html=html)
+        return enviar_correo_smtp(config, destinatario, asunto, cuerpo, html=html, mensaje_id=mensaje_id, reply_to=reply_to)
+    return enviar_correo_https(config, destinatario, asunto, cuerpo, html=html, mensaje_id=mensaje_id, reply_to=reply_to)
 
 
 def _con_tenant(dsn: str, tenant_id: str):
@@ -1292,15 +1445,25 @@ def _marcar_grupo_omitido(con, ids: list[int], motivo: str, destinatario: str | 
     )
 
 
+def _mensaje_id_paquete(tenant_id: str, rol: str, ids: list[int], remitente: str | None) -> str:
+    """Message-ID determinista del paquete para que un rescate no duplique."""
+    dominio = (remitente or "").rsplit("@", 1)[-1].strip().lower() or "auditoria.local"
+    huella = hashlib.sha256(
+        f"{tenant_id}:{rol}:{','.join(str(i) for i in sorted(ids))}".encode("utf-8")
+    ).hexdigest()[:32]
+    return f"<{huella}@{dominio}>"
+
+
 def despachar_avisos(dsn: str | None = None, limite: int = 200) -> dict:
     """Reclama avisos pendientes y los envía por paquetes por empresa y responsable.
 
     Cada paquete reúne hasta ``avisos_por_paquete`` avisos (configurable por
     empresa; 25 por omisión) en un solo correo con una tabla. Los avisos con
     dirección de ejemplo quedan como ``omitido``; si falta configurar el correo
-    saliente quedan ``pendiente`` para el siguiente ciclo. Los contadores
-    ``enviados``, ``omitidos``, ``fallidos`` y ``reintentos`` cuentan avisos;
-    ``correos`` cuenta los correos físicos enviados.
+    saliente quedan ``pendiente`` para el siguiente ciclo. Los avisos al
+    proveedor no entran aqu? hasta que se aprueban (estado ``por_aprobar``).
+    Los contadores ``enviados``, ``omitidos``, ``fallidos`` y ``reintentos``
+    cuentan avisos; ``correos`` cuenta los correos físicos enviados.
     """
     dsn = dsn or os.environ.get("DATABASE_URL", DSN_POR_OMISION)
     resumen = {
@@ -1364,14 +1527,16 @@ def despachar_avisos(dsn: str | None = None, limite: int = 200) -> dict:
 
     for tenant_id, rol, ids_grupo in grupos:
         resumen["revisados"] += len(ids_grupo)
+        ids_finalizados: set[int] = set()
         try:
             with _con_tenant(dsn, tenant_id) as con:
                 directorio = _leer_directorio(con.cursor(), tenant_id)
                 destino = directorio.get(rol)
                 if not destino or not destino["activo"]:
-                    _marcar_grupo_omitido(con, ids_grupo, "El área responsable está inactiva en el directorio.", None)
+                    _marcar_grupo_omitido(con, ids_grupo, "El ?rea responsable est? inactiva en el directorio.", None)
                     con.commit()
                     resumen["omitidos"] += len(ids_grupo)
+                    ids_finalizados.update(ids_grupo)
                     continue
                 destinatario = destino["email"]
                 if not _EMAIL_RE.match(destinatario):
@@ -1383,6 +1548,7 @@ def despachar_avisos(dsn: str | None = None, limite: int = 200) -> dict:
                     )
                     con.commit()
                     resumen["omitidos"] += len(ids_grupo)
+                    ids_finalizados.update(ids_grupo)
                     continue
                 config = config_correo_para_envio(con, tenant_id)
                 sandbox_local = bool(
@@ -1400,6 +1566,7 @@ def despachar_avisos(dsn: str | None = None, limite: int = 200) -> dict:
                     )
                     con.commit()
                     resumen["omitidos"] += len(ids_grupo)
+                    ids_finalizados.update(ids_grupo)
                     continue
                 if not config or not config.get("activo"):
                     con.execute(
@@ -1414,12 +1581,13 @@ def despachar_avisos(dsn: str | None = None, limite: int = 200) -> dict:
                         """,
                         (
                             destinatario,
-                            "Falta configurar el correo saliente (SMTP o API HTTPS). El aviso se enviará cuando lo actives.",
+                            "Falta configurar el correo saliente (SMTP o API HTTPS). El aviso se enviar? cuando lo actives.",
                             ids_grupo,
                         ),
                     )
                     con.commit()
                     resumen["sin_correo"] += len(ids_grupo)
+                    ids_finalizados.update(ids_grupo)
                     continue
                 fila_empresa = con.execute("SELECT nombre FROM tenants WHERE id = %s", (tenant_id,)).fetchone()
                 empresa_nombre = (fila_empresa["nombre"] if fila_empresa else None) or "la empresa"
@@ -1444,10 +1612,22 @@ def despachar_avisos(dsn: str | None = None, limite: int = 200) -> dict:
                 paquete = avisos_filas[inicio : inicio + tamano]
                 ids_paquete = [int(a["id"]) for a in paquete]
                 asunto, cuerpo, html = _armar_paquete_aviso(empresa_nombre, destino["nombre"], paquete)
+                mensaje_id = _mensaje_id_paquete(tenant_id, rol, ids_paquete, config.get("remitente_email"))
+                with _con_tenant(dsn, tenant_id) as con:
+                    con.execute(
+                        "UPDATE flujo_avisos SET mensaje_id = %s, actualizado_en = now() WHERE id = ANY(%s)",
+                        (mensaje_id, ids_paquete),
+                    )
+                    con.commit()
+                proveedor_id: str | None = None
+                error_obj: Exception | None = None
                 error_texto: str | None = None
                 try:
-                    enviar_correo(config, destinatario, asunto, cuerpo, html=html)
+                    proveedor_id = enviar_correo(
+                        config, destinatario, asunto, cuerpo, html=html, mensaje_id=mensaje_id
+                    )
                 except Exception as error:  # noqa: BLE001
+                    error_obj = error
                     error_texto = mensaje_error_correo(error)
                 with _con_tenant(dsn, tenant_id) as con:
                     if error_texto is None:
@@ -1455,18 +1635,23 @@ def despachar_avisos(dsn: str | None = None, limite: int = 200) -> dict:
                             """
                             UPDATE flujo_avisos
                                SET estado = 'enviado', destinatario = %s, remitente = %s,
-                                   asunto = %s, cuerpo = %s,
+                                   asunto = %s, cuerpo = %s, mensaje_id = %s, proveedor_id = %s,
                                    intentos = intentos + 1, ultimo_error = NULL,
                                    enviado_en = now(), proximo_intento_en = NULL,
                                    reclamado_en = NULL, actualizado_en = now()
                              WHERE id = ANY(%s)
                             """,
-                            (destinatario, config.get("remitente_email"), asunto, cuerpo, ids_paquete),
+                            (
+                                destinatario, config.get("remitente_email"), asunto, cuerpo,
+                                mensaje_id, proveedor_id, ids_paquete,
+                            ),
                         )
                         con.commit()
                         resumen["enviados"] += len(ids_paquete)
                         resumen["correos"] += 1
+                        ids_finalizados.update(ids_paquete)
                     else:
+                        permanente, espera = clasificar_fallo_envio(error_obj) if error_obj else (False, None)
                         for aviso_id in ids_paquete:
                             nuevo_estado = _programar_fallo(
                                 con,
@@ -1475,17 +1660,22 @@ def despachar_avisos(dsn: str | None = None, limite: int = 200) -> dict:
                                 remitente=config.get("remitente_email"),
                                 error_texto=error_texto,
                                 max_intentos=max_intentos,
+                                permanente=permanente,
+                                espera_segundos=espera,
                             )
                             if nuevo_estado == "fallido":
                                 resumen["fallidos"] += 1
                             elif nuevo_estado == "pendiente":
                                 resumen["reintentos"] += 1
+                            ids_finalizados.add(aviso_id)
                         con.commit()
         except Exception as error:  # noqa: BLE001
             # Si falla la base, el descifrado o el armado del paquete, ningún
-            # aviso debe quedar colgado en 'enviando'.
+            # aviso debe quedar colgado en 'enviando'. Los paquetes ya
+            # finalizados de este grupo no se tocan.
             motivo = f"No se pudo preparar el envío: {str(error)[:300]}"
-            for aviso_id in ids_grupo:
+            pendientes = [i for i in ids_grupo if i not in ids_finalizados]
+            for aviso_id in pendientes:
                 try:
                     with _con_tenant(dsn, tenant_id) as con:
                         nuevo_estado = _programar_fallo(
@@ -1514,20 +1704,29 @@ def _programar_fallo(
     remitente: str | None,
     error_texto: str,
     max_intentos: int,
+    permanente: bool = False,
+    espera_segundos: int | None = None,
 ) -> str:
-    """Incrementa intentos con espera exponencial y devuelve el nuevo estado."""
+    """Incrementa intentos con espera exponencial y devuelve el nuevo estado.
+
+    Un fallo permanente (credenciales rechazadas, 5xx, 400/401/403/422) pasa
+    directo a ``fallido``. En los transitorios se respeta ``Retry-After`` si
+    el proveedor lo envía, sin bajar de la espera exponencial normal.
+    """
     actual = con.execute(
         "SELECT intentos, estado FROM flujo_avisos WHERE id = %s FOR UPDATE", (aviso_id,)
     ).fetchone()
     if not actual:
         return "perdido"
     nuevos = int(actual["intentos"] or 0) + 1
-    if nuevos >= max_intentos:
+    if permanente or nuevos >= max_intentos:
         nuevo_estado = "fallido"
         proximo = None
     else:
         nuevo_estado = "pendiente"
         espera = min(60 * (2 ** (nuevos - 1)), 3600)
+        if espera_segundos is not None:
+            espera = max(espera, max(1, min(int(espera_segundos), 86400)))
         proximo = datetime.now(timezone.utc) + timedelta(seconds=espera)
     con.execute(
         """
@@ -1543,4 +1742,3 @@ def _programar_fallo(
         (nuevo_estado, destinatario, remitente, nuevos, error_texto, proximo, aviso_id),
     )
     return nuevo_estado
-

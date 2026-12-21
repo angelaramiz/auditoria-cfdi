@@ -26,6 +26,7 @@ import hashlib
 import imaplib
 import io
 import json
+import ipaddress
 import os
 import re
 import ssl
@@ -35,6 +36,7 @@ import urllib.request
 import zipfile
 from email.utils import parseaddr
 
+import red_segura
 import almacen
 from contrato_ingesta import recibir_archivo
 
@@ -60,6 +62,25 @@ PROVEEDORES_OAUTH = {
 }
 INTERVALO_SONDEO = 300
 MAX_MENSAJES = 50
+MAX_ADJUNTOS_CORREO = 20
+MAX_BYTES_MENSAJE = 25 * 1024 * 1024
+_SEGURIDADES_IMAP = ("ssl", "starttls", "ninguna")
+
+
+def _max_adjuntos_correo() -> int:
+    try:
+        valor = int(os.environ.get("AUDITORIA_CORREO_MAX_ADJUNTOS", str(MAX_ADJUNTOS_CORREO)))
+    except (TypeError, ValueError):
+        valor = MAX_ADJUNTOS_CORREO
+    return max(1, min(valor, 100))
+
+
+def _max_bytes_mensaje() -> int:
+    try:
+        valor = int(os.environ.get("AUDITORIA_CORREO_MAX_BYTES", str(MAX_BYTES_MENSAJE)))
+    except (TypeError, ValueError):
+        valor = MAX_BYTES_MENSAJE
+    return max(1024 * 1024, min(valor, 100 * 1024 * 1024))
 
 
 class ErrorCorreo(ValueError):
@@ -91,9 +112,38 @@ def validar_config_imap(config: object) -> dict:
     host = _texto(config.get("host"), "host", maximo=253)
     if not RE_HOST.match(host):
         raise ErrorCorreo("El servidor IMAP (host) no tiene un formato válido.")
-    puerto = config.get("puerto", 993)
+    seguridad = config.get("seguridad") or "ssl"
+    if not isinstance(seguridad, str) or seguridad.strip().lower() not in _SEGURIDADES_IMAP:
+        raise ErrorCorreo("La seguridad IMAP debe ser ssl, starttls o ninguna.")
+    seguridad = seguridad.strip().lower()
+    puerto = config.get("puerto")
+    if puerto in (None, ""):
+        puerto = 993 if seguridad == "ssl" else (1143 if seguridad == "ninguna" else 143)
     if isinstance(puerto, bool) or not isinstance(puerto, int) or not (1 <= puerto <= 65535):
         raise ErrorCorreo("El puerto IMAP debe ser un número entre 1 y 65535.")
+    if seguridad == "ssl" and puerto != 993:
+        raise ErrorCorreo("El puerto IMAP con SSL debe ser 993.")
+    if seguridad == "starttls" and puerto != 143:
+        raise ErrorCorreo("El puerto IMAP con STARTTLS debe ser 143.")
+    if seguridad == "ninguna":
+        if not red_segura.es_host_loopback(host):
+            raise ErrorCorreo("El IMAP sin cifrado solo se permite con un servidor local de pruebas (127.0.0.1 o localhost).")
+        if not red_segura.permitir_red_local():
+            raise ErrorCorreo(
+                "El IMAP sin cifrado es un sandbox local: activa AUDITORIA_PERMITIR_RED_LOCAL=1 en este equipo para usarlo."
+            )
+        if not (1024 <= puerto <= 65535):
+            raise ErrorCorreo("El puerto IMAP local sin cifrado debe estar entre 1024 y 65535.")
+    literal = None
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+    if literal is not None:
+        if not red_segura.es_ip_publica(str(literal)) and not (
+            red_segura.es_ip_loopback(str(literal)) and red_segura.permitir_red_local()
+        ):
+            raise ErrorCorreo("El servidor IMAP apunta a una dirección de red no permitida.")
     usuario = _texto(config.get("usuario"), "usuario", maximo=320)
     autenticacion = config.get("autenticacion")
     if autenticacion is None:
@@ -104,6 +154,7 @@ def validar_config_imap(config: object) -> dict:
     normalizada: dict = {
         "host": host,
         "puerto": puerto,
+        "seguridad": seguridad,
         "usuario": usuario,
         "autenticacion": autenticacion,
     }
@@ -254,16 +305,42 @@ class BuzonIMAP:
         self.tiempo_limite = tiempo_limite
         self._imap = None
 
+    @staticmethod
+    def _verificar_par(imap, permitir_local: bool) -> None:
+        sock = getattr(imap, "sock", None)
+        if sock is None:
+            return
+        try:
+            par = sock.getpeername()
+            ip = par[0] if isinstance(par, (tuple, list)) and par else ""
+        except OSError:
+            return
+        if ip and not red_segura.ip_permitida(str(ip), permitir_local=permitir_local):
+            raise ErrorCorreo("El servidor IMAP apunta a una dirección de red no permitida.")
+
     def conectar(self) -> None:
         config = self.config
+        host = config["host"]
+        puerto = int(config.get("puerto", 993))
+        seguridad = (config.get("seguridad") or "ssl").strip().lower()
+        permitir_local = red_segura.permitir_red_local()
         try:
-            imap = imaplib.IMAP4_SSL(
-                config["host"], int(config.get("puerto", 993)), timeout=self.tiempo_limite,
-                ssl_context=ssl.create_default_context(),
-            )
-        except (imaplib.IMAP4.error, OSError) as error:
-            raise ErrorCorreo(f"No se pudo conectar al buzón {config['host']}: {error}") from error
+            red_segura.resolver_direcciones(host, puerto, permitir_local=permitir_local)
+        except red_segura.ErrorRed as error:
+            raise ErrorCorreo(str(error)) from error
+        contexto = ssl.create_default_context()
+        imap = None
         try:
+            if seguridad == "ssl":
+                imap = imaplib.IMAP4_SSL(
+                    host, puerto, timeout=self.tiempo_limite, ssl_context=contexto,
+                )
+                self._verificar_par(imap, permitir_local)
+            else:
+                imap = imaplib.IMAP4(host, puerto, timeout=self.tiempo_limite)
+                self._verificar_par(imap, permitir_local)
+                if seguridad == "starttls":
+                    imap.starttls(ssl_context=contexto)
             if config.get("autenticacion") == "oauth2":
                 token = obtener_token_oauth(config, self.transporte_http)
                 cadena = f"user={config['usuario']}\x01auth=Bearer {token}\x01\x01".encode("utf-8")
@@ -283,9 +360,11 @@ class BuzonIMAP:
         except ErrorCorreo:
             self._cerrar_silencioso(imap)
             raise
-        except (imaplib.IMAP4.error, OSError) as error:
+        except (imaplib.IMAP4.error, OSError, ssl.SSLError) as error:
             self._cerrar_silencioso(imap)
-            raise ErrorCorreo(f"Fallo al autenticar o abrir el buzón: {error}") from error
+            raise ErrorCorreo(
+                "No se pudo conectar o autenticar con el buzón. Revisa el servidor, el puerto, la seguridad y las credenciales."
+            ) from error
 
     @staticmethod
     def _cerrar_silencioso(imap) -> None:
@@ -317,6 +396,23 @@ class BuzonIMAP:
                 salida.extend(parte.decode("ascii", "replace").split())
         return salida
 
+    def tamano(self, uid: str) -> int | None:
+        """Consulta RFC822.SIZE antes de descargar el mensaje completo."""
+        typ, datos = self._imap.uid("fetch", str(uid), "(RFC822.SIZE)")
+        if typ != "OK":
+            return None
+        for elemento in datos or []:
+            trozos: list[bytes] = []
+            if isinstance(elemento, tuple):
+                trozos.extend(x for x in elemento if isinstance(x, (bytes, bytearray)))
+            elif isinstance(elemento, (bytes, bytearray)):
+                trozos.append(elemento)
+            for trozo in trozos:
+                encontrado = re.search(rb"RFC822\.SIZE\s+(\d+)", bytes(trozo), re.IGNORECASE)
+                if encontrado:
+                    return int(encontrado.group(1))
+        return None
+
     def leer(self, uid: str) -> bytes:
         typ, datos = self._imap.uid("fetch", str(uid), "(BODY.PEEK[])")
         if typ != "OK":
@@ -340,12 +436,12 @@ def abrir_buzon_imap(config: dict) -> BuzonIMAP:
 
 
 # --- MIME y seguridad de adjuntos -----------------------------------------
-def extraer_adjuntos(crudo: bytes) -> tuple[str, str, list[tuple[str, bytes]]]:
-    """Devuelve (remitente, asunto, [(nombre, bytes)]) sin guardar el cuerpo."""
+def _extraer_adjuntos(crudo: bytes, *, max_adjuntos: int | None = None) -> tuple[str, str, list[tuple[str, bytes]], bool]:
     mensaje = email.message_from_bytes(crudo, policy=email.policy.default)
     remitente = parseaddr(str(mensaje.get("From", "") or ""))[1].strip().lower()
     asunto = " ".join(str(mensaje.get("Subject", "") or "").split())[:200]
     adjuntos: list[tuple[str, bytes]] = []
+    excedido = False
     for parte in mensaje.walk():
         if parte.is_multipart():
             continue
@@ -355,11 +451,38 @@ def extraer_adjuntos(crudo: bytes) -> tuple[str, str, list[tuple[str, bytes]]]:
         nombre_limpio = os.path.basename(str(nombre).replace("\\", "/")).strip()[:180]
         if not nombre_limpio:
             continue
+        if max_adjuntos is not None and len(adjuntos) >= max_adjuntos:
+            excedido = True
+            break
         datos = parte.get_payload(decode=True)
         if datos is None:
             continue
         adjuntos.append((nombre_limpio, bytes(datos)))
+    return remitente, asunto, adjuntos, excedido
+
+
+def extraer_adjuntos(crudo: bytes, *, max_adjuntos: int | None = None) -> tuple[str, str, list[tuple[str, bytes]]]:
+    """Devuelve (remitente, asunto, [(nombre, bytes)]) sin guardar el cuerpo.
+
+    Si se indica ``max_adjuntos`` se corta en ese número; el llamador que
+    necesite saber si se excedió el tope usa ``_extraer_adjuntos``.
+    """
+    remitente, asunto, adjuntos, _excedido = _extraer_adjuntos(crudo, max_adjuntos=max_adjuntos)
     return remitente, asunto, adjuntos
+
+
+def autenticacion_fallida(crudo: bytes) -> str | None:
+    """Devuelve el motivo si Authentication-Results reporta SPF/DKIM/DMARC fallido."""
+    mensaje = email.message_from_bytes(crudo, policy=email.policy.default)
+    cabeceras = [str(valor) for valor in (mensaje.get_all("Authentication-Results") or [])]
+    if not cabeceras:
+        return None
+    texto = " ".join(cabeceras).lower()
+    for indicador in ("spf", "dkim", "dmarc"):
+        encontrado = re.search(rf"\b{indicador}\s*=\s*(fail|softfail|hardfail|permerror)\b", texto)
+        if encontrado:
+            return f"{indicador}={encontrado.group(1)}"
+    return None
 
 
 def motivo_peligro(nombre: str, datos: bytes) -> str | None:
@@ -412,6 +535,10 @@ def revisar_buzon(
     buzón lanzan ErrorCorreo y el trabajo queda fallido sin marcar mensajes.
     """
     datos_config = validar_config_imap(config)
+    # El commit por mensaje termina la transacción y, con él, un set_config
+    # local. Fijamos la empresa a nivel de sesión en esta conexión del worker
+    # para que la cuarentena y la bitácora sigan pasando FORCE RLS.
+    con.execute("SELECT set_config('app.tenant_id', %s, false)", (str(tenant_id),))
     mapeo = datos_config.get("mapeo")
     if mapeo:
         plantilla = con.execute(
@@ -429,25 +556,68 @@ def revisar_buzon(
         "duplicados": 0,
         "cuarentena": 0,
     }
+    max_adjuntos = _max_adjuntos_correo()
+    max_bytes = _max_bytes_mensaje()
     fabricar = abrir_buzon or abrir_buzon_imap
+
+    def confirmar_y_marcar(buzon, uid: str) -> None:
+        # Primero se confirma el mensaje en la base y solo después se marca
+        # \Seen. Si el commit falla, el mensaje sigue UNSEEN y se reintenta.
+        con.commit()
+        buzon.marcar_leido(uid)
+
     with fabricar(datos_config) as buzon:
         uids = buzon.buscar_no_leidos()[: datos_config["max_mensajes"]]
         for uid in uids:
+            tamano = buzon.tamano(uid) if hasattr(buzon, "tamano") else None
+            if tamano is not None and int(tamano) > max_bytes:
+                _cuarentena(
+                    con,
+                    tenant_id,
+                    "mensaje_grande",
+                    f"mensaje {uid}",
+                    None,
+                    int(tamano),
+                    bitacora,
+                    {"uid": str(uid), "correo_config_id": str(config_id), "bytes": int(tamano)},
+                )
+                confirmar_y_marcar(buzon, uid)
+                resumen["cuarentena"] += 1
+                continue
             crudo = buzon.leer(uid)
-            remitente, asunto, adjuntos = extraer_adjuntos(crudo)
+            remitente, asunto, adjuntos, excedido = _extraer_adjuntos(crudo, max_adjuntos=max_adjuntos)
             etiqueta = f"{remitente or 'remitente desconocido'} | {asunto or '(sin asunto)'}"[:200]
             sha_mensaje = hashlib.sha256(crudo).hexdigest()
             extra_mensaje = {"remitente": remitente, "asunto": asunto, "uid": str(uid), "correo_config_id": str(config_id)}
 
+            motivo_auth = autenticacion_fallida(crudo)
+            if motivo_auth:
+                _cuarentena(
+                    con, tenant_id, "remitente_no_autenticado", etiqueta, sha_mensaje, len(crudo), bitacora,
+                    {**extra_mensaje, "detalle": motivo_auth},
+                )
+                confirmar_y_marcar(buzon, uid)
+                resumen["cuarentena"] += 1
+                continue
+
             if not remitente_permitido(remitente, datos_config["remitentes_permitidos"]):
                 _cuarentena(con, tenant_id, "remitente_desconocido", etiqueta, sha_mensaje, len(crudo), bitacora, extra_mensaje)
-                buzon.marcar_leido(uid)
+                confirmar_y_marcar(buzon, uid)
+                resumen["cuarentena"] += 1
+                continue
+
+            if excedido:
+                _cuarentena(
+                    con, tenant_id, "demasiados_adjuntos", etiqueta, sha_mensaje, len(crudo), bitacora,
+                    {**extra_mensaje, "detalle": f"más de {max_adjuntos} adjuntos"},
+                )
+                confirmar_y_marcar(buzon, uid)
                 resumen["cuarentena"] += 1
                 continue
 
             if not adjuntos:
                 _cuarentena(con, tenant_id, "correo_sin_adjuntos", etiqueta, sha_mensaje, len(crudo), bitacora, extra_mensaje)
-                buzon.marcar_leido(uid)
+                confirmar_y_marcar(buzon, uid)
                 resumen["cuarentena"] += 1
                 continue
 
@@ -495,7 +665,7 @@ def revisar_buzon(
                 else:
                     resumen["encolados"] += 1
 
-            buzon.marcar_leido(uid)
+            confirmar_y_marcar(buzon, uid)
             resumen["mensajes"] += 1
 
     return resumen

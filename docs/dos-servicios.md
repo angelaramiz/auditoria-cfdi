@@ -172,8 +172,8 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 
 | Producto | Instalador | Portable | URL por omisión (empaquetado) | Servidor local en desarrollo |
 |---|---|---|---|---|
-| Auditoría | `release/auditoria/Auditoria-CFDI-Setup-0.5.5.exe` | `Auditoria-CFDI-Portable-0.5.5.exe` | `https://auditoria-cfdi.onrender.com` | `http://127.0.0.1:8000` |
-| Contabilidad | `release/contabilidad/Contabilidad-CFDI-Setup-0.5.5.exe` | `Contabilidad-CFDI-Portable-0.5.5.exe` | `https://contabilidad-cfdi.onrender.com` | `http://127.0.0.1:8081` |
+| Auditoría | `release/auditoria/Auditoria-CFDI-Setup-0.5.6.exe` | `Auditoria-CFDI-Portable-0.5.6.exe` | `https://auditoria-cfdi.onrender.com` | `http://127.0.0.1:8000` |
+| Contabilidad | `release/contabilidad/Contabilidad-CFDI-Setup-0.5.6.exe` | `Contabilidad-CFDI-Portable-0.5.6.exe` | `https://contabilidad-cfdi.onrender.com` | `http://127.0.0.1:8081` |
 
 - Cada escritorio tiene su propio `name` de paquete, por lo que guarda su
   configuración y sus tarjetas de empresa en carpetas distintas.
@@ -224,9 +224,24 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 
 | Servicio | URL | Versión / servicio en `/salud` | Base |
 |---|---|---|---|
-| Auditoría | https://auditoria-cfdi.onrender.com | `0.24.0` · `auditoria` | `auditoria_hutk` + `identidad` en la instancia gestionada `auditoria-db` |
-| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.24.0` · `contabilidad` | `contabilidad` + `identidad` (bases lógicas separadas en la misma instancia `auditoria-db`; `identidad` es compartida) |
+| Auditoría | https://auditoria-cfdi.onrender.com | `0.25.0` · `auditoria` | `auditoria_hutk` + `identidad` en la instancia gestionada `auditoria-db` |
+| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.25.0` · `contabilidad` | `contabilidad` + `identidad` (bases lógicas separadas en la misma instancia `auditoria-db`; `identidad` es compartida) |
 
+- **21 dic 2026, versión 0.25.0:** Bloque 2 y correo endurecido. Técnicos de
+  soporte con MFA TOTP obligatorio; login heredado con TOTP cuando el MFA está
+  activo; sesión de alta restringida en cuentas base hasta activar MFA o
+  passkey; validador anti-SSRF compartido (IPs públicas, HTTPS y sin
+  redirecciones en el puente, bloqueo de loopback salvo sandbox explícito).
+  IMAP con commit por mensaje antes de `\Seen`, `RFC822.SIZE`, tope de adjuntos,
+  SPF/DKIM/DMARC fallidos a cuarentena, STARTTLS y prueba de buzón. Avisos al
+  proveedor retenidos en `por_aprobar` hasta aprobación, correo de prueba solo
+  a la cuenta propia con límite de frecuencia, fallos permanentes sin reintento,
+  `Retry-After`, idempotencia por `Message-ID`/`Idempotency-Key`, `Reply-To` y
+  respaldo global solo con `AUDITORIA_CORREO_PERMITIR_GLOBAL=1`. Migraciones
+  `032_flujo_aprobacion_idempotencia.sql` y `003_sesion_segundo_factor.sql`.
+  Escritorio `0.5.6` con botón **Aprobar** para el proveedor y avisos de
+  contraseña/puerto en el modal de correo. Verificado con
+  `scripts/verificar.py` y desplegado en Render; pendiente U1 (pantalla IMAP).
 - **21 dic 2026, versión 0.24.0:** avisos por correo en paquetes por responsable.
   El despachador agrupa los pendientes por empresa y responsable y los envía en
   paquetes de `avisos_por_paquete` avisos (25 por omisión, configurable entre 1 y

@@ -209,11 +209,35 @@ def probar_unidad() -> None:
         revisar(False, "un paquete de Auditoría no se importa como si fuera de Contabilidad")
     except puente.ErrorPuente:
         revisar(True, "un paquete de Auditoría no se importa como si fuera de Contabilidad")
+    previo_local = os.environ.get("AUDITORIA_PERMITIR_RED_LOCAL")
     try:
-        puente.traer_paquete("http://127.0.0.1:9", "x" * 32, "auditoria", 2026, 11, timeout=0.5)
-        revisar(False, "un servidor remoto apagado debe dar error claro")
-    except puente.ErrorPuente as error:
-        revisar("No se pudo conectar" in str(error), "un servidor remoto apagado da error claro de conexión")
+        try:
+            puente.traer_paquete("http://127.0.0.1:9", "x" * 32, "auditoria", 2026, 11, timeout=0.5)
+            revisar(False, "http:// sin sandbox local debe rechazarse")
+        except puente.ErrorPuente as error:
+            revisar("https://" in str(error), "sin sandbox local el puente exige https://")
+        os.environ["AUDITORIA_PERMITIR_RED_LOCAL"] = "1"
+        try:
+            puente.traer_paquete("https://127.0.0.1:9", "x" * 32, "auditoria", 2026, 11, timeout=0.5)
+            revisar(False, "un servidor remoto apagado debe dar error claro")
+        except puente.ErrorPuente as error:
+            revisar("No se pudo conectar" in str(error), "un servidor remoto apagado da error claro de conexión")
+        try:
+            puente.traer_paquete("http://169.254.169.254:9", "x" * 32, "auditoria", 2026, 11, timeout=0.5)
+            revisar(False, "una IP de metadatos debe rechazarse")
+        except puente.ErrorPuente as error:
+            revisar("red no permitida" in str(error).lower() or "https://" in str(error), "el puente bloquea la IP de metadatos")
+        os.environ["AUDITORIA_PERMITIR_RED_LOCAL"] = "0"
+        try:
+            puente.traer_paquete("http://127.0.0.1:9", "x" * 32, "auditoria", 2026, 11, timeout=0.5)
+            revisar(False, "con el sandbox apagado debe rechazar http local")
+        except puente.ErrorPuente as error:
+            revisar("https://" in str(error), "apagar el sandbox vuelve a exigir https://")
+    finally:
+        if previo_local is None:
+            os.environ.pop("AUDITORIA_PERMITIR_RED_LOCAL", None)
+        else:
+            os.environ["AUDITORIA_PERMITIR_RED_LOCAL"] = previo_local
 
 
 def probar_integracion() -> None:
@@ -258,6 +282,7 @@ def probar_integracion() -> None:
         "AUDITORIA_WEBAUTHN_RP_ID": "localhost",
         "AUDITORIA_WEBAUTHN_ORIGENES": "http://localhost:5173",
         "AUDITORIA_ORIGENES": "null,http://localhost:5173",
+        "AUDITORIA_PERMITIR_RED_LOCAL": "1",
         "PYTHONUTF8": "1",
     }
 

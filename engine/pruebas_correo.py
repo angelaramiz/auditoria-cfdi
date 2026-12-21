@@ -100,6 +100,14 @@ def mensaje_mime(remitente: str, asunto: str, adjuntos: list[tuple[str, bytes, s
 def probar_unidad() -> None:
     import correo
 
+    resolver_real = correo.red_segura.resolver_direcciones
+
+    def resolver_prueba(host, puerto, *, permitir_local=None):
+        if host in ("imap.ejemplo.mx", "imap.gmail.com"):
+            return ["93.184.216.34"]
+        return resolver_real(host, puerto, permitir_local=permitir_local)
+
+    correo.red_segura.resolver_direcciones = resolver_prueba
     print("Configuración del buzón")
     base = {
         "host": "imap.ejemplo.mx",
@@ -122,6 +130,11 @@ def probar_unidad() -> None:
     invalidos = [
         ({**base, "host": "imap malo\r\nX"}, "host con saltos de línea"),
         ({**base, "puerto": 70000}, "puerto fuera de rango"),
+        ({**base, "puerto": 465}, "SSL en un puerto que no es 993"),
+        ({**base, "seguridad": "starttls", "puerto": 993}, "STARTTLS en un puerto que no es 143"),
+        ({**base, "seguridad": "ninguna"}, "sin cifrado en un buzón remoto"),
+        ({**base, "host": "10.0.0.10"}, "IP privada literal como servidor IMAP"),
+        ({**base, "host": "169.254.169.254"}, "IP de metadatos como servidor IMAP"),
         ({**base, "usuario": ""}, "usuario vacío"),
         ({**base, "password": ""}, "contraseña vacía en modo password"),
         ({**base, "autenticacion": "oauth2", "oauth2": {"proveedor": "gmail"}}, "OAuth2 sin tokens"),
@@ -164,6 +177,20 @@ def probar_unidad() -> None:
     revisar(adjuntos[0][1] == xml1, "el adjunto conserva los bytes exactos")
     sin_adjuntos = mensaje_mime("jefe@empresa.mx", "Sin archivos", [])
     revisar(correo.extraer_adjuntos(sin_adjuntos)[2] == [], "un correo sin adjuntos devuelve lista vacía")
+    _rem, _asunto, cortados, excedido = correo._extraer_adjuntos(crudo, max_adjuntos=1)
+    revisar(len(cortados) == 1 and excedido is True, "corta los adjuntos al máximo por correo y avisa que se excedió")
+    con_auth = mensaje_mime("facturas@proveedor.mx", "Auth test", []).replace(
+        b"Subject: Auth test",
+        b"Authentication-Results: mx.google.com; spf=fail smtp.mailfrom=proveedor.mx; dkim=fail\nSubject: Auth test",
+        1,
+    )
+    revisar(correo.autenticacion_fallida(con_auth) is not None and "spf=fail" in (correo.autenticacion_fallida(con_auth) or ""), "detecta SPF/DKIM fallidos en Authentication-Results")
+    con_auth_ok = mensaje_mime("facturas@proveedor.mx", "Auth test", []).replace(
+        b"Subject: Auth test",
+        b"Authentication-Results: mx.google.com; spf=pass smtp.mailfrom=proveedor.mx; dkim=pass\nSubject: Auth test",
+        1,
+    )
+    revisar(correo.autenticacion_fallida(con_auth_ok) is None, "no bloquea un correo con SPF y DKIM aprobados")
 
     print("Adjuntos peligrosos")
     zip_macro = io.BytesIO()
@@ -223,6 +250,9 @@ def probar_unidad() -> None:
             llamadas_imap.append(("login", usuario, password))
             return "OK", [b"ok"]
 
+        def starttls(self, ssl_context=None):
+            llamadas_imap.append(("starttls", ssl_context is not None))
+
         def authenticate(self, mecanismo, authobject):
             respuesta = authobject(b"")
             llamadas_imap.append(("authenticate", mecanismo, respuesta))
@@ -237,6 +267,8 @@ def probar_unidad() -> None:
             if comando == "search":
                 return "OK", [b"7 9"]
             if comando == "fetch":
+                if len(args) >= 2 and str(args[1]).startswith("(RFC822.SIZE"):
+                    return "OK", [f"1 (UID {args[0]} RFC822.SIZE {len(raw_ejemplo)})".encode()]
                 return "OK", [(f"1 (UID {args[0]} BODY[] {{len(raw_ejemplo)}}".encode(), raw_ejemplo), b")"]
             if comando == "store":
                 return "OK", [b"7 (FLAGS (\\Seen))"]
@@ -251,9 +283,12 @@ def probar_unidad() -> None:
         config_imap = correo.validar_config_imap(base)
         with correo.BuzonIMAP(config_imap) as buzon:
             uids = buzon.buscar_no_leidos()
+            tamano = buzon.tamano("7")
             leido = buzon.leer("7")
             buzon.marcar_leido("7")
         revisar(uids == ["7", "9"], "busca los UID no leídos")
+        revisar(tamano == len(raw_ejemplo), "consulta RFC822.SIZE antes de descargar el mensaje")
+        revisar(("uid", "fetch", "7", "(RFC822.SIZE)") in llamadas_imap, "la consulta de tamaño no usa BODY.PEEK")
         revisar(leido == raw_ejemplo, "lee el mensaje completo")
         revisar(("conectar", "imap.ejemplo.mx", 993) in llamadas_imap, "conecta por IMAP sobre TLS al puerto configurado")
         revisar(("login", "facturas@empresa.mx", "Clave-App-IMAP") in llamadas_imap, "inicia sesión con usuario y contraseña de aplicación")
@@ -275,8 +310,41 @@ def probar_unidad() -> None:
         revisar(bool(auth) and auth[0][1] == "XOAUTH2", "OAuth2 usa SASL XOAUTH2")
         revisar(auth[0][2] == b"user=facturas@empresa.mx\x01auth=Bearer tok-directo\x01\x01", "arma el saludo XOAUTH2 que espera el proveedor")
         revisar(not any(c[0] == "login" for c in llamadas_imap), "con OAuth2 no manda contraseña")
+
+        llamadas_imap.clear()
+        original_plano = correo.imaplib.IMAP4
+        correo.imaplib.IMAP4 = FakeIMAP
+        try:
+            config_st = correo.validar_config_imap({
+                "host": "imap.ejemplo.mx", "usuario": "facturas@empresa.mx", "password": "Clave-App-IMAP",
+                "seguridad": "starttls", "remitentes_permitidos": ["proveedor.mx"],
+            })
+            with correo.BuzonIMAP(config_st) as buzon:
+                buzon.buscar_no_leidos()
+        finally:
+            correo.imaplib.IMAP4 = original_plano
+        revisar(
+            config_st["puerto"] == 143
+            and ("conectar", "imap.ejemplo.mx", 143) in llamadas_imap
+            and ("starttls", True) in llamadas_imap,
+            "STARTTLS usa el puerto 143 y negocia TLS antes de autenticar",
+        )
+        entorno_previo = os.environ.get("AUDITORIA_PERMITIR_RED_LOCAL")
+        try:
+            os.environ["AUDITORIA_PERMITIR_RED_LOCAL"] = "1"
+            local_ok = correo.validar_config_imap({
+                "host": "127.0.0.1", "puerto": 1143, "seguridad": "ninguna",
+                "usuario": "facturas@empresa.mx", "password": "Clave", "remitentes_permitidos": ["proveedor.mx"],
+            })
+            revisar(local_ok["seguridad"] == "ninguna" and local_ok["puerto"] == 1143, "acepta IMAP local sin TLS solo con sandbox explícito")
+        finally:
+            if entorno_previo is None:
+                os.environ.pop("AUDITORIA_PERMITIR_RED_LOCAL", None)
+            else:
+                os.environ["AUDITORIA_PERMITIR_RED_LOCAL"] = entorno_previo
     finally:
         correo.imaplib.IMAP4_SSL = original
+        correo.red_segura.resolver_direcciones = resolver_real
 
 
 # --- nivel 2: con PostgreSQL ---------------------------------------------
@@ -291,6 +359,7 @@ def probar_con_base() -> None:
     os.environ["AUDITORIA_ARCHIVOS"] = str(tmp / "archivos")
 
     import psycopg
+    from psycopg.rows import dict_row
     from fastapi.testclient import TestClient
 
     import api_cli
@@ -534,6 +603,109 @@ def probar_con_base() -> None:
         with psycopg.connect(dsn) as con:
             despues = con.execute("SELECT count(*) FROM cuarentena_canal WHERE tenant_id = %s", (str(tenant_a),)).fetchone()[0]
         revisar(despues == antes, "el error de configuración no toca la cuarentena ni marca mensajes")
+
+        print("Endurecimiento del buzón: contraseña, prueba, tamaño, adjuntos, autenticación y rollback")
+        config_conservar = {**config_imap, "mapeo": None}
+        config_conservar.pop("password", None)
+        r_cp = cliente.put(
+            "/api/v1/canales/configuracion",
+            json={"tipo": "imap", "nombre": NOMBRE_BUZON, "config": config_conservar, "conservar_password": True},
+            headers=cab(tok_admin),
+        )
+        revisar(r_cp.status_code == 200, "el PUT puede conservar la contraseña guardada si el destino no cambia")
+        with psycopg.connect(dsn) as con:
+            cifrada_cp = con.execute("SELECT config_cifrada FROM canales_config WHERE id = %s", (cfg_id,)).fetchone()[0]
+        from boveda import descifrar_secreto as _descifrar
+        revisar(json.loads(_descifrar(cifrada_cp)).get("password") == "Secreto-IMAP-2026", "la contraseña conservada sigue siendo la misma y cifrada")
+        r_cp_mal = cliente.put(
+            "/api/v1/canales/configuracion",
+            json={"tipo": "imap", "nombre": NOMBRE_BUZON, "config": {**config_conservar, "host": "imap.otro.mx"}, "conservar_password": True},
+            headers=cab(tok_admin),
+        )
+        revisar(r_cp_mal.status_code == 400 and "contraseña" in r_cp_mal.text.lower(), "no se reutiliza la contraseña del buzón si cambia el servidor")
+        r_prueba = cliente.post(f"/api/v1/canales/correo/{cfg_id}/probar", headers=cab(tok_admin))
+        revisar(r_prueba.status_code == 200 and r_prueba.json().get("ok") is True and "mensajes_no_leidos" in r_prueba.json(), "el endpoint de prueba del buzón conecta, autentica e informa no leídos sin leerlos")
+        revisar(cliente.post(f"/api/v1/canales/correo/{cfg_id}/probar", headers=cab(tok_captura)).status_code == 403, "un capturista no puede probar el buzón")
+
+        config_directa = {**config_imap, "mapeo": None}
+
+        def revisar_directo(buzon_obj):
+            with psycopg.connect(dsn, row_factory=dict_row) as con:
+                con.execute("SET ROLE rol_app")
+                con.execute("SELECT set_config('app.tenant_id', %s, true)", (str(tenant_a),))
+                return correo.revisar_buzon(con, tenant_a, cfg_id, config_directa, abrir_buzon=lambda _c: buzon_obj)
+
+        print("I1: commit por mensaje antes de marcar leído")
+        class BuzonRollback(BuzonFalso):
+            def leer(self, uid: str) -> bytes:
+                if uid == "202":
+                    raise correo.ErrorCorreo("fallo de red simulado en el segundo mensaje")
+                return super().leer(uid)
+
+        buzon_rollback = BuzonRollback({"201": mensaje_mime("facturas@proveedor.mx", "Factura exenta", [("03_exento.xml", xml3, "application", "xml")]), "202": mensaje_mime("facturas@proveedor.mx", "No se alcanza a leer", [("01_pue_correcta.xml", xml1, "application", "xml")])})
+        with psycopg.connect(dsn) as con:
+            jobs_antes_rb = con.execute("SELECT count(*) FROM trabajos WHERE tenant_id = %s AND tipo = 'importacion' AND origen = 'correo'", (str(tenant_a),)).fetchone()[0]
+        fallo_rb = False
+        try:
+            revisar_directo(buzon_rollback)
+        except correo.ErrorCorreo:
+            fallo_rb = True
+        with psycopg.connect(dsn) as con:
+            jobs_despues_rb = con.execute("SELECT count(*) FROM trabajos WHERE tenant_id = %s AND tipo = 'importacion' AND origen = 'correo'", (str(tenant_a),)).fetchone()[0]
+        revisar(fallo_rb, "el fallo del segundo mensaje se propaga")
+        revisar(jobs_despues_rb == jobs_antes_rb + 1 and buzon_rollback.leidos == ["201"], "el primer mensaje quedó confirmado y marcado leído aunque el segundo fallara")
+        revisar(buzon_rollback.mensajes["202"][1] is False, "el mensaje que falló sigue sin leer para el reintento")
+
+        print("I2: tamaño antes de descargar")
+        class BuzonGrande(BuzonFalso):
+            def __init__(self, mensajes):
+                super().__init__(mensajes)
+                self.leido_llamado = []
+
+            def tamano(self, uid: str):
+                return correo._max_bytes_mensaje() + 1
+
+            def leer(self, uid: str) -> bytes:
+                self.leido_llamado.append(uid)
+                return super().leer(uid)
+
+        buzon_grande = BuzonGrande({"301": mensaje_mime("facturas@proveedor.mx", "Adjunto enorme", [("03_exento.xml", xml3, "application", "xml")])})
+        with psycopg.connect(dsn) as con:
+            cq_antes = con.execute("SELECT count(*) FROM cuarentena_canal WHERE tenant_id = %s AND motivo = 'mensaje_grande'", (str(tenant_a),)).fetchone()[0]
+        res_grande = revisar_directo(buzon_grande)
+        with psycopg.connect(dsn) as con:
+            cq_despues = con.execute("SELECT count(*) FROM cuarentena_canal WHERE tenant_id = %s AND motivo = 'mensaje_grande'", (str(tenant_a),)).fetchone()[0]
+        revisar(buzon_grande.leido_llamado == [] and res_grande["cuarentena"] == 1, "si RFC822.SIZE excede el tope se manda a cuarentena sin descargar el cuerpo")
+        revisar(cq_despues == cq_antes + 1 and buzon_grande.leidos == ["301"], "el mensaje grande queda en cuarentena visible y marcado leído")
+
+        print("I3: tope de adjuntos por correo")
+        os.environ["AUDITORIA_CORREO_MAX_ADJUNTOS"] = "1"
+        try:
+            buzon_adjuntos = BuzonFalso({"401": mensaje_mime("facturas@proveedor.mx", "Dos XML", [("03_exento.xml", xml3, "application", "xml"), ("02_iva_tasa_invalida.xml", xml2, "application", "xml")])})
+            with psycopg.connect(dsn) as con:
+                jobs_a = con.execute("SELECT count(*) FROM trabajos WHERE tenant_id = %s AND tipo = 'importacion'", (str(tenant_a),)).fetchone()[0]
+                cq_a = con.execute("SELECT count(*) FROM cuarentena_canal WHERE tenant_id = %s AND motivo = 'demasiados_adjuntos'", (str(tenant_a),)).fetchone()[0]
+            res_adj = revisar_directo(buzon_adjuntos)
+            with psycopg.connect(dsn) as con:
+                jobs_b = con.execute("SELECT count(*) FROM trabajos WHERE tenant_id = %s AND tipo = 'importacion'", (str(tenant_a),)).fetchone()[0]
+                cq_b = con.execute("SELECT count(*) FROM cuarentena_canal WHERE tenant_id = %s AND motivo = 'demasiados_adjuntos'", (str(tenant_a),)).fetchone()[0]
+            revisar(res_adj["cuarentena"] == 1 and cq_b == cq_a + 1 and jobs_b == jobs_a and buzon_adjuntos.leidos == ["401"], "un correo con más adjuntos que el tope se rechaza completo y queda en cuarentena")
+        finally:
+            os.environ.pop("AUDITORIA_CORREO_MAX_ADJUNTOS", None)
+
+        print("I5: remitente con SPF/DKIM fallido")
+        crudo_spoof = mensaje_mime("facturas@proveedor.mx", "Auth", [("03_exento.xml", xml3, "application", "xml")]).replace(
+            b"Subject: Auth",
+            b"Authentication-Results: mx.google.com; spf=fail smtp.mailfrom=proveedor.mx; dkim=fail\nSubject: Auth",
+            1,
+        )
+        buzon_spoof = BuzonFalso({"402": crudo_spoof})
+        with psycopg.connect(dsn) as con:
+            cq_sa = con.execute("SELECT count(*) FROM cuarentena_canal WHERE tenant_id = %s AND motivo = 'remitente_no_autenticado'", (str(tenant_a),)).fetchone()[0]
+        res_spoof = revisar_directo(buzon_spoof)
+        with psycopg.connect(dsn) as con:
+            cq_sb = con.execute("SELECT count(*) FROM cuarentena_canal WHERE tenant_id = %s AND motivo = 'remitente_no_autenticado'", (str(tenant_a),)).fetchone()[0]
+        revisar(res_spoof["cuarentena"] == 1 and cq_sb == cq_sa + 1 and buzon_spoof.leidos == ["402"], "un From permitido con SPF/DKIM fallido no entra a la cola: va a cuarentena")
     finally:
         correo.abrir_buzon_imap = original_fabrica
         limpiar()

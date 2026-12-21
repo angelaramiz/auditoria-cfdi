@@ -30,7 +30,7 @@ Documentación interactiva en `http://127.0.0.1:8000/docs`.
 | Método y ruta | Quién | Qué hace |
 |---|---|---|
 | `GET /salud` | Público | Estado y versión |
-| `POST /api/v1/sesiones` | Público | Login con RFC de empresa, correo y contraseña; devuelve token opaco |
+| `POST /api/v1/sesiones` | Público | Login con RFC de empresa, correo, contraseña y `codigo` TOTP (obligatorio si el usuario tiene MFA activo); devuelve token opaco |
 | `DELETE /api/v1/sesiones/actual` | Sesión | Revoca la sesión actual |
 | `GET /api/v1/yo` | Sesión | Perfil, rol, MFA activo y empresa |
 | `POST /api/v1/yo/mfa/iniciar` | Sesión | Genera secreto TOTP cifrado en sobre híbrido, enlace `otpauth://` y QR en SVG `qr_svg` (una vez) |
@@ -69,6 +69,15 @@ Documentación interactiva en `http://127.0.0.1:8000/docs`.
 
 ## Seguridad de esta rebanada
 
+- El login heredado `POST /api/v1/sesiones` pide `codigo` TOTP cuando el usuario
+  tiene MFA activo; sin código o con código incorrecto cuenta como intento
+  fallido y no emite sesión. Los usuarios sin MFA aún pueden entrar para darse
+  de alta el segundo factor; las operaciones sensibles ya lo exigían.
+- En la cuenta base, una sesión creada solo con contraseña (registro o login
+  sin TOTP/passkey) es una **sesión de alta**: solo puede consultar `/cuenta/yo`
+  y configurar MFA o passkeys. Activar MFA o confirmar una passkey promueve esa
+  misma sesión a completa; hasta entonces `/cuenta/accesos`, `/cuenta/acceso`,
+  dispositivos y equipos recordados responden 403.
 - Contraseñas con scrypt, sal aleatoria por usuario y comparación en tiempo
   constante. Tras 5 intentos fallidos la cuenta se bloquea 15 minutos (429).
 - Tokens de sesión y de autorización opacos (256 bits aleatorios); en la base

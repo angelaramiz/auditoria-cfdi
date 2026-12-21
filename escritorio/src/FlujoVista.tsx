@@ -46,7 +46,7 @@ type Aviso = {
   destinatario: string;
   remitente: string | null;
   asunto: string;
-  estado: "pendiente" | "enviando" | "enviado" | "fallido" | "omitido";
+  estado: "pendiente" | "enviando" | "por_aprobar" | "enviado" | "fallido" | "omitido";
   intentos: number;
   ultimo_error: string | null;
   hallazgos: HallazgoAviso[];
@@ -66,7 +66,7 @@ type Responsable = {
   activo: boolean;
   es_ejemplo: boolean;
   cuenta_guardada?: boolean;
-  conteos: { enviados: number; pendientes: number; fallidos: number; omitidos: number; total: number };
+  conteos: { enviados: number; pendientes: number; por_aprobar: number; fallidos: number; omitidos: number; total: number };
   ultimo_aviso_en: string | null;
 };
 
@@ -113,6 +113,7 @@ type Snapshot = {
     omitidas: number;
     avisos_enviados: number;
     avisos_pendientes: number;
+    avisos_por_aprobar: number;
     avisos_fallidos: number;
     avisos_omitidos: number;
   };
@@ -210,6 +211,9 @@ function estadoAviso(aviso: Aviso): { etiqueta: string; tono: Tono; detalle: str
   if (aviso.estado === "enviando") {
     return { etiqueta: "Enviando", tono: "teal", detalle: "Conectando con el servidor de correo…" };
   }
+  if (aviso.estado === "por_aprobar") {
+    return { etiqueta: "Por aprobar", tono: "alerta", detalle: "Espera la aprobación de Administración o Fiscalía antes de enviarse al proveedor." };
+  }
   if (aviso.estado === "fallido") {
     return { etiqueta: "Falló", tono: "peligro", detalle: aviso.ultimo_error || "No se pudo enviar tras varios intentos." };
   }
@@ -267,6 +271,7 @@ export default function FlujoVista({
   const [formActivo, setFormActivo] = useState(true);
   const [guardandoRol, setGuardandoRol] = useState<string | null>(null);
   const [reintentandoRol, setReintentandoRol] = useState<string | null>(null);
+  const [aprobandoRol, setAprobandoRol] = useState<string | null>(null);
   const [modalCorreo, setModalCorreo] = useState(false);
   const [formCorreo, setFormCorreo] = useState<FormCorreo>(CORREO_VACIO);
   const [guardandoCorreo, setGuardandoCorreo] = useState(false);
@@ -439,6 +444,25 @@ export default function FlujoVista({
     }
   }
 
+  async function aprobarAvisos(resp: Responsable) {
+    setAvisoLocal(null);
+    setAprobandoRol(resp.rol);
+    try {
+      const datos = await pedir<{ aprobados: number }>(servidor, token, `/api/v1/flujo/responsables/${resp.rol}/aprobar`, {
+        method: "POST",
+      });
+      setAvisoLocal({
+        tipo: "ok",
+        texto: datos.aprobados > 0 ? `${datos.aprobados} aviso(s) al proveedor aprobados y enviados a la cola.` : "No había avisos pendientes de aprobación.",
+      });
+      setRefresco((r) => r + 1);
+    } catch (e) {
+      setAvisoLocal({ tipo: "error", texto: mensajeDe(e) });
+    } finally {
+      setAprobandoRol(null);
+    }
+  }
+
   function abrirConfigCorreo() {
     const correo = snapshot?.correo;
     setMensajeCorreo(null);
@@ -554,6 +578,19 @@ export default function FlujoVista({
   const esCorreoHttps = formCorreo.proveedor !== "smtp";
   const claveGuardada =
     Boolean(correo.password_configurada) && (correo.proveedor || "smtp") === formCorreo.proveedor;
+  const destinoSmtpIgual =
+    formCorreo.proveedor === "smtp" &&
+    correo.proveedor === "smtp" &&
+    formCorreo.host.trim().toLowerCase() === correo.host.trim().toLowerCase() &&
+    Number(formCorreo.puerto) === correo.puerto &&
+    formCorreo.seguridad === correo.seguridad &&
+    formCorreo.usuario.trim() === (correo.usuario || "").trim();
+  const puertoNumero = Number(formCorreo.puerto);
+  const puertoIncompatible =
+    formCorreo.proveedor === "smtp" &&
+    ((formCorreo.seguridad === "ssl" && puertoNumero !== 465) ||
+      (formCorreo.seguridad === "starttls" && puertoNumero !== 587) ||
+      (formCorreo.seguridad === "ninguna" && puertoNumero !== 2525));
   const enMarcha = snapshot.trabajos_activos.length > 0 || tokens.some((tk) => !tk.terminal) || resumen.en_proceso > 0;
   const responsablesPorRol = new Map(snapshot.responsables.map((resp) => [resp.rol, resp]));
   const avisosFiltrados = rolFiltro ? snapshot.avisos.filter((aviso) => aviso.rol === rolFiltro) : snapshot.avisos;
@@ -561,9 +598,10 @@ export default function FlujoVista({
   const buses = snapshot.responsables.reduce(
     (acumulado, resp) => ({
       porEnviar: acumulado.porEnviar + resp.conteos.pendientes,
+      porAprobar: acumulado.porAprobar + resp.conteos.por_aprobar,
       conError: acumulado.conError + resp.conteos.fallidos + resp.conteos.omitidos,
     }),
-    { porEnviar: 0, conError: 0 },
+    { porEnviar: 0, porAprobar: 0, conError: 0 },
   );
   const tarjetas = [
     {
@@ -678,6 +716,7 @@ export default function FlujoVista({
             </span>
           </div>
           <div className="flujo-correo-acciones">
+            {buses.porAprobar > 0 && <span className="flujo-badge-espera">{buses.porAprobar} por aprobar</span>}
             {buses.porEnviar > 0 && <span className="flujo-badge-espera">{buses.porEnviar} por enviar</span>}
             {buses.conError > 0 && <span className="flujo-badge-error">{buses.conError} con error</span>}
             {puedeConfigurar && (
@@ -766,11 +805,25 @@ export default function FlujoVista({
                         <span>Con error</span>
                       </div>
                     </div>
+                    {resp.conteos.por_aprobar > 0 && (
+                      <p className="flujo-resp-aviso">Tiene {resp.conteos.por_aprobar} aviso(s) retenidos: requieren tu aprobación antes de salir al proveedor.</p>
+                    )}
                     <div className="flujo-resp-acciones">
                       <button type="button" className="flujo-enlace" onClick={() => setRolFiltro(rolFiltro === resp.rol ? "" : resp.rol)}>
                         {rolFiltro === resp.rol ? "Ver todos los avisos" : "Ver sus avisos"}
                       </button>
                       <div className="flujo-resp-botones">
+                        {puedeConfigurar && resp.rol === "proveedor" && resp.conteos.por_aprobar > 0 && (
+                          <button
+                            type="button"
+                            className="boton boton-primario flujo-boton-chico"
+                            disabled={aprobandoRol === resp.rol || !resp.activo}
+                            title="Autorizar el envío de los avisos retenidos al proveedor."
+                            onClick={() => void aprobarAvisos(resp)}
+                          >
+                            {aprobandoRol === resp.rol ? "Aprobando…" : `Aprobar (${resp.conteos.por_aprobar})`}
+                          </button>
+                        )}
                         {puedeConfigurar && errores > 0 && (
                           <button
                             type="button"
@@ -992,6 +1045,11 @@ export default function FlujoVista({
                         <option value="starttls">STARTTLS (normalmente puerto 587)</option>
                         <option value="ninguna">Sin cifrado (solo local)</option>
                       </select>
+                      {puertoIncompatible && (
+                        <span className="flujo-resp-aviso" role="status">
+                          El puerto {formCorreo.puerto || "?"} no es el habitual para {seguridadLegible(formCorreo.seguridad)}. Verifica que coincida con tu proveedor.
+                        </span>
+                      )}
                     </label>
                     <label>
                       Usuario
@@ -1009,7 +1067,7 @@ export default function FlujoVista({
                         type="password"
                         value={formCorreo.password}
                         onChange={(evento) => setFormCorreo({ ...formCorreo, password: evento.target.value })}
-                        placeholder={correo.password_configurada ? "Guardada · deja vacío para conservar" : "Contraseña o contraseña de aplicación"}
+                        placeholder={correo.password_configurada && destinoSmtpIgual ? "Guardada · deja vacío para conservar" : "Contraseña o contraseña de aplicación"}
                         maxLength={500}
                         autoComplete="new-password"
                       />
@@ -1068,7 +1126,11 @@ export default function FlujoVista({
                   <>
                     La contraseña se guarda cifrada en el servidor y nunca se muestra. Con Gmail usa una contraseña de aplicación, no tu contraseña normal.
                     {" "}Si el servidor es local (127.0.0.1 o localhost), puedes usar las direcciones de ejemplo del sandbox sin salir a internet.
-                    {correo.password_configurada ? " Ya hay una contraseña guardada: si dejas el campo vacío, se conserva." : ""}
+                    {correo.password_configurada
+                      ? destinoSmtpIgual
+                        ? " Ya hay una contraseña guardada: si dejas el campo vacío, se conserva."
+                        : " Si cambias servidor, puerto, seguridad o usuario, vuelve a escribir la contraseña."
+                      : ""}
                   </>
                 )}
               </p>
