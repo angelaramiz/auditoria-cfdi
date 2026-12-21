@@ -57,7 +57,7 @@ Detalles de correo:
 | Salida | Uso |
 |---|---|
 | API de consulta | El sistema contable o el ERP pregunta estado, hallazgos y detalle de cada factura |
-| Webhooks de salida | Avisar al ERP cuando una factura queda lista, bloqueada o cambia de estado |
+| Webhooks de salida | Avisar al ERP cuando una factura queda lista, bloqueada o cambia de estado (`factura.auditada`, implementado en `0.29.0`) |
 | Excel, CSV y PDF | Reportes descargables con detalle; formatos de layout para el despacho |
 | Correo | Notificaciones internas y, con aprobación previa, avisos a proveedores |
 | Exportación contable | Pólizas y balanza al sistema que use el contador, antes de sustituirlo |
@@ -271,6 +271,86 @@ en el cuerpo (se auditan en la bandeja), remitente con SPF/DKIM fallido que va a
 cuarentena aunque el cuerpo traiga XML, tabla con encabezados personalizados
 usando la plantilla del buzón y tope compartido de archivos.
 
+### Webhooks de salida (implementados en `0.29.0`)
+
+Auditoría avisa al ERP de la empresa cuando una factura queda auditada, con un
+POST HTTPS firmado. La configuración es por empresa y se administra por API
+(solo administrador o fiscalista).
+
+**Configuración** (`/api/v1/webhooks`, solo servicio de Auditoría):
+
+| Método y ruta | Qué hace |
+|---|---|
+| `GET /api/v1/webhooks` | Lista los webhooks de la empresa con su estado, último envío, último código HTTP, último error y conteo de entregas (pendientes, enviadas, fallidas). Nunca devuelve el secreto. |
+| `POST /api/v1/webhooks` `{url, descripcion?}` | Registra un webhook (máximo 10 por empresa). La URL debe ser `https://` pública; `http://` en loopback solo con `AUDITORIA_PERMITIR_RED_LOCAL=1`. Devuelve `secreto` (`whsec_…`) una sola vez. |
+| `PATCH /api/v1/webhooks/{id}` `{url?, descripcion?, activo?}` | Edita el webhook. Si cambia la URL se genera y devuelve un secreto nuevo (una sola vez) y las entregas pendientes pasan a `omitido`. |
+| `DELETE /api/v1/webhooks/{id}` | Borra el webhook y sus entregas en cascada. |
+| `POST /api/v1/webhooks/{id}/probar` | Envía un `webhook.prueba` firmado y devuelve `{ok, codigo_http, error}`. Limitado a `AUDITORIA_WEBHOOK_PRUEBAS_MAX` (10) por hora y webhook. |
+| `GET /api/v1/webhooks/{id}/entregas?limite=50` | Últimas entregas con estado, intentos, próximo intento, código HTTP, error y payload. |
+| `POST /api/v1/webhooks/entregas/{entrega_id}/reintentar` | Devuelve a `pendiente` una entrega `fallido` u `omitido` (intentos a cero). Una entrega ya enviada responde 409. |
+
+El secreto se cifra con el sobre híbrido de la bóveda (`secreto_cifrado`); la
+bitácora registra `webhook_creado`, `webhook_actualizado`,
+`webhook_secreto_rotado`, `webhook_eliminado`, `webhook_prueba` y
+`webhook_entrega_reintentada` sin guardar el secreto ni la query de la URL.
+
+**Evento `factura.auditada`**: se encola al guardar la auditoría de una factura
+de ingreso o egreso (por escritorio, API, correo o SAT). Si la misma factura se
+reimporta con el mismo resultado (`LISTO` / `EXCEPCION`) no se repite el aviso;
+si el resultado cambia, se encola uno nuevo. El payload JSON es:
+
+```json
+{
+  "entrega_id": "uuid",
+  "evento": "factura.auditada",
+  "ocurrido_en": "2026-12-21T08:00:00+00:00",
+  "empresa": {"rfc": "GHA180912Q34", "nombre": "Mi Empresa"},
+  "datos": {
+    "uuid_cfdi": "11111111-1111-1111-1111-111111111111",
+    "estado_auditoria": "LISTO",
+    "cuenta": "6120",
+    "tipo": "I", "rfc_emisor": "NDI150203K21", "nombre_emisor": "NUBE DIGITAL SA DE CV",
+    "fecha": "2026-11-20", "total": "1160.00", "moneda": "MXN", "metodo_pago": "PUE",
+    "bloqueos": 0, "alertas": 0,
+    "hallazgos": [{"gate": "g3", "codigo": "…", "gravedad": "ALERTA", "mensaje": "…", "causante": "emisor", "accion": "…"}]
+  }
+}
+```
+
+**Firma y cabeceras**: cada POST lleva `Content-Type: application/json;
+charset=utf-8`, `User-Agent: Auditoria-CFDI-Webhooks/1.0`,
+`X-Auditoria-Evento`, `X-Auditoria-Entrega`, `X-Auditoria-Timestamp` (segundos
+Unix) y `X-Auditoria-Firma: sha256=<hex>`, donde el HMAC-SHA256 se calcula con
+el secreto del webhook sobre la cadena `"<timestamp>.<cuerpo crudo>"`. El
+receptor debe verificar la firma en tiempo constante y rechazar timestamps
+viejos (por ejemplo más de 5 minutos). El cuerpo firmado es el JSON crudo que
+llega en la petición (claves ordenadas, sin espacios).
+
+**Entrega y reintentos**: el worker despacha en un hilo aparte
+(`despachar_webhooks` en `engine/webhooks.py`) con conexión fijada a la IP
+validada por `red_segura`, sin redirecciones, HTTP(S) solo a redes públicas y
+timeout de 10 s. Estados de una entrega: `pendiente`, `enviando`, `enviado`,
+`fallido`, `omitido`. Respuesta 2xx pasa a `enviado`. Un 4xx (salvo 408, 425 y
+429) o una redirección 3xx es fallo permanente y pasa a `fallido` sin
+reintentar. Un 5xx, 408, 425, 429, error de red o de TLS es transitorio:
+respeta `Retry-After` (hasta 24 h) o espera `AUDITORIA_WEBHOOK_REINTENTO_SEG`
+(60 s por omisión) duplicando por intento hasta un máximo de 6 h, con tope
+`AUDITORIA_WEBHOOK_MAX_INTENTOS` (8 por omisión). Una entrega que quede en
+`enviando` más de 10 minutos (caída del worker) se recupera sola. Si el webhook
+se desactiva o borra antes del envío, la entrega pasa a `omitido`.
+
+**Migración**: `db/migraciones/034_webhooks_salida.sql` crea `webhooks_salida` y
+`webhook_entregas` con RLS por empresa (`ENABLE` sin `FORCE` en las tablas que
+recorre el despachador, igual que `flujo_avisos`).
+
+**Pruebas**: `engine/pruebas_webhooks.py` cubre la firma HMAC-SHA256, la
+validación anti-SSRF de URLs, el alta/edición/borrado por API con secreto
+cifrado y mostrado una sola vez, la entrega firmada al auditar una factura con
+un servidor HTTP local, la deduplicación, los fallos transitorios con
+`Retry-After`, el fallo permanente 400, el máximo de intentos, el webhook
+inactivo, la prueba manual, el reintento manual, la recuperación de una entrega
+atascada y el aislamiento entre dos empresas.
+
 ### Pendiente de M4
 
 - Falta una prueba de entrega real del correo saliente por Resend o Brevo con
@@ -278,7 +358,9 @@ usando la plantilla del buzón y tope compartido de archivos.
   reales de Gmail, Microsoft 365 y un IMAP con contraseña de aplicación; aquí
   se validó la secuencia IMAP con un servidor simulado y la renovación OAuth2
   con transporte simulado.
-- Carpetas compartidas, Drive, WhatsApp y webhooks de salida.
+- Pantalla de escritorio para administrar los webhooks de salida (hoy se
+  configuran por API) y más eventos además de `factura.auditada`.
+- Carpetas compartidas, Drive y WhatsApp.
 
-Pruebas: `engine/pruebas_canales.py`, `engine/pruebas_mapeo.py` y
-`engine/pruebas_correo.py`.
+Pruebas: `engine/pruebas_canales.py`, `engine/pruebas_mapeo.py`,
+`engine/pruebas_correo.py` y `engine/pruebas_webhooks.py`.

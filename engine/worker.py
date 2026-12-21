@@ -37,6 +37,7 @@ from repositorio import Repositorio
 import sat
 from servicio import NOMBRES, es_contabilidad, servicio_actual
 import verdad
+import webhooks
 
 DSN_POR_OMISION = "postgresql://auditoria:auditoria@127.0.0.1:5433/auditoria"
 
@@ -45,6 +46,8 @@ DSN_POR_OMISION = "postgresql://auditoria:auditoria@127.0.0.1:5433/auditoria"
 _ESTADO_LOCK = threading.Lock()
 _AVISOS_LOCK = threading.Lock()
 _AVISOS_HILO: threading.Thread | None = None
+_WEBHOOKS_LOCK = threading.Lock()
+_WEBHOOKS_HILO: threading.Thread | None = None
 _ESTADO: dict[str, Any] = {
     "iniciado_en": None,
     "ultimo_latido": None,
@@ -560,6 +563,7 @@ def procesar_trabajo(trabajo: dict, dsn: str | None = None) -> dict:
             "auditorias_guardadas": resumen["auditorias_guardadas"],
             "hallazgos_guardados": resumen["hallazgos_guardados"],
             "avisos_creados": resumen.get("avisos_creados", 0),
+            "webhooks_encolados": resumen.get("webhooks_encolados", 0),
             "omitidos": lote.omitidos[:100],
             "sha256": parametros.get("sha256"),
         }
@@ -648,6 +652,33 @@ def _despachar_avisos_en_hilo(dsn: str | None = None, limite: int = 200) -> bool
     return True
 
 
+def _despachar_webhooks_en_hilo(dsn: str | None = None, limite: int = 50) -> bool:
+    """Envía webhooks de salida en un hilo aparte para no frenar la cola."""
+    global _WEBHOOKS_HILO
+    if es_contabilidad():
+        return False
+    with _WEBHOOKS_LOCK:
+        if _WEBHOOKS_HILO is not None and _WEBHOOKS_HILO.is_alive():
+            return False
+
+        def correr() -> None:
+            try:
+                enviados = webhooks.despachar_webhooks(dsn=dsn, limite=limite)
+                if enviados["revisadas"]:
+                    print(
+                        f"webhooks: {enviados['enviados']} entregado(s), {enviados['reintentados']} para reintento, "
+                        f"{enviados['fallidos']} fallido(s), {enviados['omitidos']} omitido(s)",
+                        flush=True,
+                    )
+            except Exception as error:  # noqa: BLE001
+                print(f"Worker: no se pudieron despachar webhooks: {error}", file=sys.stderr, flush=True)
+
+        hilo = threading.Thread(target=correr, name="worker-webhooks", daemon=True)
+        _WEBHOOKS_HILO = hilo
+        hilo.start()
+    return True
+
+
 def bucle(intervalo: float = 2.0, dsn: str | None = None) -> None:
     print(f"Worker de {NOMBRES[servicio_actual()]} escuchando trabajos...", flush=True)
     try:
@@ -706,6 +737,10 @@ def bucle(intervalo: float = 2.0, dsn: str | None = None) -> None:
                 _despachar_avisos_en_hilo(dsn=dsn, limite=200)
             except Exception as error:  # noqa: BLE001
                 print(f"Worker: no se pudieron despachar avisos: {error}", file=sys.stderr, flush=True)
+            try:
+                _despachar_webhooks_en_hilo(dsn=dsn, limite=50)
+            except Exception as error:  # noqa: BLE001
+                print(f"Worker: no se pudieron despachar webhooks: {error}", file=sys.stderr, flush=True)
         except KeyboardInterrupt:
             print("Worker detenido.", flush=True)
             return

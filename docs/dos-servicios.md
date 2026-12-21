@@ -228,9 +228,36 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 
 | Servicio | URL | Versión / servicio en `/salud` | Base |
 |---|---|---|---|
-| Auditoría | https://auditoria-cfdi.onrender.com | `0.28.0` · `auditoria` | `auditoria_hutk` + `identidad` en la instancia gestionada `auditoria-db` |
-| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.28.0` · `contabilidad` | `contabilidad` + `identidad` (bases lógicas separadas en la misma instancia `auditoria-db`; `identidad` es compartida) |
+| Auditoría | https://auditoria-cfdi.onrender.com | `0.29.0` · `auditoria` | `auditoria_hutk` + `identidad` en la instancia gestionada `auditoria-db` |
+| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.29.0` · `contabilidad` | `contabilidad` + `identidad` (bases lógicas separadas en la misma instancia `auditoria-db`; `identidad` es compartida) |
 
+- **21 dic 2026, versión 0.29.0:** webhooks de salida (M4). La migración
+  `034_webhooks_salida.sql` crea `webhooks_salida` (URL, secreto de firma
+  cifrado con la bóveda, activo, último envío/código/error) y
+  `webhook_entregas` (payload jsonb, estado `pendiente`/`enviando`/`enviado`/
+  `fallido`/`omitido`, intentos, próximo intento, código HTTP y error), con RLS
+  por empresa y `ENABLE` sin `FORCE` para el despachador. `engine/webhooks.py`
+  encola `factura.auditada` dentro de la transacción que guarda la auditoría
+  (solo si el resultado cambia; reimportar con el mismo estado no duplica),
+  despacha con `red_segura.pedir_http_publica` (HTTPS público, sin
+  redirecciones, timeout 10 s, loopback solo con sandbox), firma
+  HMAC-SHA256 sobre `<timestamp>.<cuerpo>` en `X-Auditoria-Firma: sha256=…`,
+  pasa a `fallido` sin reintentar los 3xx y 4xx salvo 408/425/429, respeta
+  `Retry-After` (hasta 24 h) o espera exponencial desde 60 s con tope
+  `AUDITORIA_WEBHOOK_MAX_INTENTOS` (8), recupera entregas atascadas en
+  `enviando` tras 10 minutos y omite las de webhooks inactivos. API
+  `/api/v1/webhooks` (solo Auditoría, administrador o fiscalista): listar,
+  crear (secreto `whsec_…` mostrado una sola vez), editar (rota el secreto al
+  cambiar la URL), borrar, probar con límite `AUDITORIA_WEBHOOK_PRUEBAS_MAX`
+  (10 por hora y webhook), ver entregas y reintentar una fallida u omitida; la
+  bitácora registra los eventos sin secreto ni query. El worker despacha en el
+  hilo `worker-webhooks`. Pruebas nuevas `engine/pruebas_webhooks.py` (unidad e
+  integración con un servidor HTTP local: firma, deduplicación, 500, 429 con
+  `Retry-After`, 400 permanente, máximo de intentos, inactivo, prueba y
+  reintento manual, entrega atascada y aislamiento entre empresas). Escritorio
+  sin cambios (`0.5.8`), backend `0.29.0`. Verificado con
+  `scripts/verificar.py` (39 pasos). Desplegado en Render; `/salud` en
+  `0.29.0` con worker vivo.
 - **21 dic 2026, versión 0.28.0:** verificación criptográfica de sellos para
   CFDI 3.3 además de 4.0. Se agregó la hoja oficial del SAT
   `cadenaoriginal_3_3.xslt` (descargada el 21 dic 2026 de

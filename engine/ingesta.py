@@ -18,6 +18,7 @@ except ImportError as error:  # pragma: no cover
     raise SystemExit('Falta el conector. Instala con: pip install "psycopg[binary]"') from error
 
 import flujo
+import webhooks
 from cargador import Lote
 from configuracion import Setup
 from dominio import Factura
@@ -301,6 +302,7 @@ def guardar_lote(
     auditorias = 0
     hallazgos = 0
     avisos = 0
+    webhooks_encolados = 0
 
     with repo.sesion(tenant_id) as conexion:
         with conexion.cursor() as cursor:
@@ -400,6 +402,14 @@ def guardar_lote(
                                 revision,
                                 empresa_nombre,
                             )
+                            webhooks_encolados += webhooks.encolar_factura(
+                                cursor,
+                                str(tenant_id),
+                                str(auditoria_id),
+                                resultado.factura,
+                                revision,
+                                empresa_nombre,
+                            )
                             if observador is not None:
                                 _eventos_de_revision(observador, uuid_cfdi, revision, resultado)
                         complementos += _guardar_complementos(cursor, tenant_id, resultado)
@@ -438,4 +448,5 @@ def guardar_lote(
         "auditorias_guardadas": auditorias,
         "hallazgos_guardados": hallazgos,
         "avisos_creados": avisos,
+        "webhooks_encolados": webhooks_encolados,
     }

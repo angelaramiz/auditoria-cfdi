@@ -354,7 +354,10 @@ Solo se montan en el servicio Auditoría:
   IMAP. En `0.27.0` el correo entrante también interpreta facturas en el
   cuerpo cuando no hay adjuntos: XML CFDI incrustado (también escapado en HTML)
   o tablas de datos en HTML, CSV/TSV o bloques `Campo: valor`, con la plantilla
-  de mapeo del buzón si los encabezados son personalizados. Siguen fuera:
+  de mapeo del buzón si los encabezados son personalizados. En `0.29.0` se
+  agregaron los webhooks de salida (`factura.auditada`, firmados con
+  HMAC-SHA256, con reintentos y API `/api/v1/webhooks`; falta su pantalla de
+  escritorio). Siguen fuera:
   firma de código OTA (N4), decisión de plan pagado de
   Render con disco persistente (M9) y la lista de verificación de SPF/DKIM
   cuando el servidor IMAP no agrega `Authentication-Results`.
