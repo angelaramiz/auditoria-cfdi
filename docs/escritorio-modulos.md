@@ -192,9 +192,26 @@ Pantalla `Banco` (`escritorio/src/BancoVista.tsx`):
   (`POST /api/v1/banco/conciliacion/automatica`), movimientos sin conciliar con
   sus sugerencias y botón **Conciliar** por sugerencia
   (`POST /api/v1/banco/movimientos/{id}/conciliar`), formulario **Conciliar
-  manual** por movimiento (tipo factura PUE o REP y UUID), tabla de conciliados
-  con **Quitar enlace** (`DELETE`) y documentos sin respaldo bancario con sus
-  movimientos parecidos. Solo administrador y fiscalista pueden escribir.
+  manual** por movimiento (tipo factura PUE o REP y UUID) y **Quitar enlace**
+  (`DELETE`).
+- **Resultado de la comparación:** cada movimiento conciliado se muestra como
+  una tarjeta con el movimiento bancario a la izquierda y el documento
+  conciliado a la derecha (tipo, contraparte y RFC, fecha, método o forma de
+  pago, estado, UUID completo y, en REP, las facturas y parcialidades que
+  aplica). Debajo lista el veredicto con viñetas: importe del documento contra
+  importe del movimiento y diferencia (o suma de documentos en un reparto),
+  moneda, dirección (abono = cobro, cargo = pago) y fecha contra la ventana
+  automática (factura PUE: hasta 15 días después o 3 antes; REP: hasta 10
+  después o 2 antes). El chip superior dice **Coincide al centavo** o
+  **Diferencia X**, y se muestra el origen (**Automática** o **Manual**), la
+  fecha de conciliación y el botón **Quitar enlace**. Las sugerencias de los
+  movimientos sin conciliar también comparan importe y fecha, indican si el
+  importe coincide o su diferencia y traducen el motivo (`importe_y_fecha` o
+  `referencia`). La nota de la sección aclara que este cruce no genera pólizas
+  contables: las pólizas y el estado de resultados viven en la app Contabilidad
+  CFDI. Solo administrador y fiscalista pueden escribir.
+- **Documentos sin respaldo bancario:** se muestran con sus movimientos
+  parecidos para revisar.
 - **Reparto 1:N:** cuando la suma de varios documentos del mismo tercero cuadra
   al centavo con un movimiento, la tarjeta del movimiento sin conciliar muestra
   una fila **Reparto exacto** con sus documentos, importes y botón **Repartir**
@@ -208,7 +225,29 @@ Pantalla `Banco` (`escritorio/src/BancoVista.tsx`):
 ## Contabilidad y resultados
 
 Pantalla `Contabilidad` (`escritorio/src/ContabilidadVista.tsx` y
-`escritorio/src/ContabilidadConfig.tsx`) con dos pestañas:
+`escritorio/src/ContabilidadConfig.tsx`) con tres pestañas: **Estado de
+resultados, cola y alertas**, **Pólizas del mes** y **Catálogo, reglas y
+parámetros**.
+
+### Pólizas del mes
+
+- Pestaña **Pólizas del mes**: consulta
+  `GET /api/v1/contabilidad/exportacion?anio=&mes=&tipo=polizas&formato=json`
+  y muestra la póliza de resultados dentro de la app, sin necesidad de
+  descargar el CSV.
+- Chips con número de renglones, totales de **Debe** y **Haber** del periodo y
+  chip **Sin pendientes** o **Pendientes X (N)**. Botón **Descargar pólizas
+  CSV** con el mismo endpoint en `formato=csv`.
+- Filtros por origen (**Todos**, **Por regla**, **Manual**, **Sin clasificar**)
+  y búsqueda por cuenta, contraparte, UUID, concepto, regla o justificación.
+- Tabla `tabla-polizas` con fecha, cuenta (código y nombre), tipo de CFDI,
+  ámbito (emitida o recibida), contraparte y RFC, UUID corto y descripción del
+  concepto, columnas Debe y Haber, chip de origen y la regla o justificación
+  que respalda la clasificación. Totales del periodo al pie.
+- Nota visible: es una póliza de resultados de un renglón por concepto
+  clasificado (no una póliza de doble entrada con cuentas de balance como
+  bancos, clientes, proveedores o impuestos); el cruce bancario se consulta en
+  la app Auditoría CFDI.
 
 ### Estado de resultados, cola y alertas
 

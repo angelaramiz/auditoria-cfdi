@@ -453,15 +453,18 @@ curl "http://127.0.0.1:8080/api/v1/contabilidad/alertas?anio=2026&mes=11" -H "Au
 ## Limitaciones de esta rebanada
 
 - La app de escritorio incluye pantallas de contabilidad: resultados, cola de
-  dudas, alertas, exportación CSV de pólizas y balanza, y pestaña de
-  configuración con catálogo de cuentas, reglas, parámetros de alertas y
-  vigilancia. Las cuentas y las reglas se crean, editan en sitio, activan o
-  desactivan y (las reglas) eliminan; las cuentas no se borran desde la
-  pantalla. No hay edición masiva.
+  dudas, alertas, pestaña **Pólizas del mes** con la póliza de resultados
+  visible en la app (Debe, Haber, cuenta, contraparte, concepto, regla o
+  justificación y totales, con filtros por origen y búsqueda), exportación CSV
+  de pólizas y balanza, y pestaña de configuración con catálogo de cuentas,
+  reglas, parámetros de alertas y vigilancia. Las cuentas y las reglas se
+  crean, editan en sitio, activan o desactivan y (las reglas) eliminan; las
+  cuentas no se borran desde la pantalla. No hay edición masiva.
 - El estado de resultados es de cuentas de resultados (ingresos, costos y
   gastos). No arma balance general ni pólizas de doble entrada con cuentas de
   balance (clientes, proveedores, bancos, impuestos); la póliza exportada es de
-  un solo lado por renglón y la balanza es de esas cuentas.
+  un solo lado por renglón y la balanza es de esas cuentas. La conciliación
+  bancaria vive en la app Auditoría CFDI y tampoco genera pólizas contables.
 - La exportación es CSV/JSON genérica y documentada; no genera todavía archivos
   propietarios de un despacho o ERP concretos (por ejemplo, pólizas XML de un
   sistema comercial).
@@ -491,8 +494,9 @@ curl "http://127.0.0.1:8080/api/v1/contabilidad/alertas?anio=2026&mes=11" -H "Au
 ## App de escritorio
 
 La app Electron incluye la pantalla `Contabilidad` con estado de resultados,
-cuentas con movimiento, preparación del periodo, cola de preguntas para
-responder (clasificación y contexto de vehículo) y alertas con evidencia. Ver
+cuentas con movimiento, pólizas del mes visibles en la app, preparación del
+periodo, cola de preguntas para responder (clasificación y contexto de
+vehículo) y alertas con evidencia. Ver
 [escritorio-modulos.md](escritorio-modulos.md).
 
 ## Pruebas y migración

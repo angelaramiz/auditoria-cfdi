@@ -22,7 +22,7 @@ type DatosPrueba = {
   password: string;
   usuarios: Record<string, string>;
   mfa: Record<string, string>;
-  fixture: { ruta: string; nombre: string; uuid: string; anio: number; mes: number };
+  fixture: { ruta: string; nombre: string; uuid: string; anio: number; mes: number; dia: number };
 };
 
 function codigoTotp(secretoBase32: string): string {
@@ -495,6 +495,62 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
     await expect(tarjetaResumen(page, "Descartados (falsos positivos)")).toHaveText("0", { timeout: 20_000 });
     await expect(page.locator(".expediente-item")).toContainText("Parcial");
     await expect(tarjetaIva).toHaveClass(/hecho-confirmado/);
+  });
+
+  await test.step("banco: crea cuenta, importa un estado y muestra la comparación del movimiento conciliado", async () => {
+    await irASeccion(page, "Banco", "Conciliación bancaria");
+
+    const formCuenta = page.locator("form").filter({ hasText: "Nueva cuenta bancaria" });
+    await formCuenta.getByLabel("Banco").fill("BBVA");
+    await formCuenta.getByLabel("Nombre").fill("Cuenta operativa E2E");
+    await formCuenta.getByLabel("Cuenta", { exact: true }).fill("0123456789");
+    await formCuenta.getByRole("button", { name: "Crear cuenta" }).click();
+    await expect(page.locator(".aviso-info").filter({ hasText: "Cuenta creada: BBVA" })).toBeVisible({ timeout: 15_000 });
+
+    const dia = String(datos.fixture.dia).padStart(2, "0");
+    const mes = String(datos.fixture.mes).padStart(2, "0");
+    const fecha = `${dia}/${mes}/${datos.fixture.anio}`;
+    const extracto = [
+      "Fecha,Descripcion,Referencia,Cargo,Abono,Saldo",
+      ',SALDO ANTERIOR,,,,"$10,000.00"',
+      `${fecha},PAGO NUBE DIGITAL,SPEI 001,"$1,160.00",,"$8,840.00"`,
+      `${fecha},RETIRO CAJERO,ATM-1,"$500.00",,"$8,340.00"`,
+    ].join("\n");
+    const importar = page.locator("form").filter({ hasText: "Importar estado de cuenta" });
+    const selectorCuenta = importar.getByLabel("Cuenta");
+    await expect(selectorCuenta.locator("option", { hasText: "BBVA · Cuenta operativa E2E" })).toHaveCount(1, { timeout: 15_000 });
+    await selectorCuenta.selectOption({ label: "BBVA · Cuenta operativa E2E" });
+    await importar.locator('input[type="file"]').setInputFiles({
+      name: "extracto-e2e.csv",
+      mimeType: "text/csv",
+      buffer: Buffer.from(extracto, "utf8"),
+    });
+    await importar.getByRole("button", { name: "Importar estado" }).click();
+    await expect(page.locator(".aviso-info").filter({ hasText: "Extracto importado" })).toContainText("1 conciliado(s) automáticamente", { timeout: 20_000 });
+
+    const filtro = page.locator(".filtro-periodo").first();
+    await filtro.getByLabel("Mes").selectOption(String(datos.fixture.mes));
+    await filtro.getByLabel("Año").fill(String(datos.fixture.anio));
+    await expect(page.locator(".nota").filter({ hasText: `Periodo ${mes}/${datos.fixture.anio} (` }).first()).toBeVisible({ timeout: 20_000 });
+    await expect(page.locator(".filtros .chip").filter({ hasText: "1 conciliado(s)" }).first()).toBeVisible();
+    await expect(page.locator(".filtros .chip").filter({ hasText: "1 sin conciliar" }).first()).toBeVisible();
+
+    const conciliado = page.locator("article.conciliado-card");
+    await expect(conciliado).toHaveCount(1);
+    await expect(conciliado).toContainText("Coincide al centavo");
+    await expect(conciliado).toContainText("1160.00 MXN");
+    await expect(conciliado).toContainText("PAGO NUBE DIGITAL");
+    await expect(conciliado).toContainText("Factura PUE");
+    await expect(conciliado).toContainText("NUBE DIGITAL SA DE CV");
+    await expect(conciliado).toContainText(datos.fixture.uuid);
+    await expect(conciliado).toContainText("Origen: Automática");
+    await expect(conciliado).toContainText("coincide al centavo");
+    await expect(conciliado).toContainText("dentro de la ventana automática");
+    await expect(conciliado).toContainText("mismo día del documento");
+
+    const sinConciliar = page.locator("article.trabajo-card").filter({ hasText: "RETIRO CAJERO" });
+    await expect(sinConciliar).toContainText("Sin sugerencias exactas");
+    await expect(sinConciliar).toContainText("sin conciliar");
   });
 
   await test.step("cerrar sesión regresa al login de la cuenta base (sin RFC) y permite entrar de nuevo", async () => {

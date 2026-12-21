@@ -38,7 +38,7 @@ type DatosPrueba = {
   password: string;
   usuarios: Record<string, string>;
   mfa: Record<string, string>;
-  fixture: { ruta: string; nombre: string; uuid: string; anio: number; mes: number };
+  fixture: { ruta: string; nombre: string; uuid: string; anio: number; mes: number; dia: number };
 };
 
 function codigoTotp(secretoBase32: string): string {
@@ -343,6 +343,27 @@ test("contabilidad: login, carga con e.firma/XML, cola de dudas, clasificación,
     await expect(cuentasMovimiento.locator("tr").filter({ hasText: "601-001" })).toContainText("1000.00");
     await expect(page.locator("section.panel").filter({ hasText: "Cola de dudas para el fiscalista" })).toContainText("No hay preguntas abiertas en este periodo.");
     await expect(page.locator(".chip").filter({ hasText: "0 pregunta(s) abierta(s)" })).toHaveCount(0);
+  });
+
+  await test.step("pólizas del mes muestra la póliza de resultados con su evidencia y totales", async () => {
+    await page.getByRole("button", { name: "Pólizas del mes" }).click();
+    const panel = page.locator("section.panel").filter({ hasText: "Póliza de resultados del mes" });
+    await expect(panel).toContainText("No es una póliza de doble entrada", { timeout: 15_000 });
+    const tabla = panel.locator("table.tabla-polizas");
+    const fila = tabla.locator("tbody tr").filter({ hasText: "601-001" });
+    await expect(fila).toHaveCount(1, { timeout: 20_000 });
+    await expect(fila).toContainText("Desarrollo de software");
+    await expect(fila).toContainText("Licencia anual de software de nomina");
+    await expect(fila).toContainText("NUBE DIGITAL SA DE CV");
+    await expect(fila.locator("td").nth(6)).toHaveText("1000.00");
+    await expect(fila.locator("td").nth(7)).toHaveText("0.00");
+    await expect(fila).toContainText("Manual");
+    await expect(fila).toContainText("Prueba E2E: licencia de software de nómina del periodo");
+    await expect(tabla.locator("tfoot")).toContainText("Totales del periodo (1 renglón(es))");
+    await expect(tabla.locator("tfoot td").nth(1)).toHaveText("1000.00");
+    await expect(tabla.locator("tfoot td").nth(2)).toHaveText("0.00");
+    await expect(panel.locator(".chip").filter({ hasText: "1 renglón(es)" })).toBeVisible();
+    await expect(panel.locator(".chip").filter({ hasText: "Sin pendientes" })).toBeVisible();
   });
 
   await test.step("el puente de Contabilidad muestra su par Auditoría y genera tokens", async () => {

@@ -344,7 +344,10 @@ Las acciones de escritura quedan en la bitácora firmada:
 - La interfaz de escritorio incluye pantalla de banco con cuentas, importación
   Excel/CSV/PDF con texto, mapeo de columnas por cuenta, reporte, conciliación
   automática, sugerencias, conciliación manual y reparto 1:N (sugerido o
-  escrito a mano); el PDF escaneado sin capa de texto sigue sin soportarse.
+  escrito a mano); los movimientos conciliados muestran la comparación lado a
+  lado con su veredicto de importe, moneda, dirección, fecha, diferencia y
+  origen. El cruce bancario no genera pólizas: eso vive en la app Contabilidad
+  CFDI. El PDF escaneado sin capa de texto sigue sin soportarse.
 - Un extracto importado no se borra ni se recalcula su cuadre desde la API.
 
 ## Pruebas y migración

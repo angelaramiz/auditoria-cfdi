@@ -177,7 +177,7 @@ def preparar(args: argparse.Namespace) -> dict:
 
     xml = FIXTURE_BASE.read_text(encoding="utf-8").replace(RFC_FIXTURE, rfc)
     uuid = re.search(r'UUID="([0-9a-f-]{36})"', xml)
-    fecha = re.search(r'Fecha="(\d{4})-(\d{2})-\d{2}', xml)
+    fecha = re.search(r'Fecha="(\d{4})-(\d{2})-(\d{2})', xml)
     if not uuid or not fecha:
         raise SystemExit("El CFDI de ejemplo no tiene UUID o Fecha legibles.")
     destino = pathlib.Path(args.fixture).resolve()
@@ -196,6 +196,7 @@ def preparar(args: argparse.Namespace) -> dict:
             "uuid": uuid.group(1),
             "anio": int(fecha.group(1)),
             "mes": int(fecha.group(2)),
+            "dia": int(fecha.group(3)),
         },
     }
 

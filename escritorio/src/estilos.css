@@ -2866,6 +2866,117 @@ select:focus {
   display: grid;
 }
 
+/* Comparación bancaria: movimiento contra documento conciliado */
+.conciliado-card .trabajo-fila,
+.sugerencia-comparacion .trabajo-fila {
+  margin-bottom: 0;
+}
+
+.comparacion-banco {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  gap: 10px;
+  align-items: stretch;
+}
+
+.comparacion-lado {
+  display: grid;
+  gap: 3px;
+  align-content: start;
+  padding: 10px 12px;
+  border: 1px solid var(--linea);
+  border-radius: 9px;
+  background: #fbf9f5;
+  overflow-wrap: anywhere;
+}
+
+.comparacion-titulo {
+  margin-bottom: 2px;
+  color: #736d76;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.comparacion-vs {
+  align-self: center;
+  padding: 4px 8px;
+  border-radius: 999px;
+  background: var(--morado-suave);
+  color: var(--morado);
+  font-size: 11px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.comparacion-doc {
+  display: grid;
+  gap: 2px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--linea);
+}
+
+.comparacion-doc:first-of-type {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.comparacion-hechos {
+  display: grid;
+  gap: 4px;
+  color: var(--tinta);
+  font-size: 12.5px;
+}
+
+.comparacion-hechos > span {
+  position: relative;
+  padding-left: 16px;
+  overflow-wrap: anywhere;
+}
+
+.comparacion-hechos > span::before {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 0.42em;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #b9b2a8;
+}
+
+.comparacion-hechos > .hecho-ok::before {
+  background: #2f8f6b;
+}
+
+.comparacion-hechos > .hecho-alerta::before {
+  background: var(--ambar);
+}
+
+.sugerencia-comparacion {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--linea);
+  border-radius: 9px;
+  background: #fbf9f5;
+}
+
+.tabla-polizas td {
+  vertical-align: top;
+}
+
+@media (max-width: 900px) {
+  .comparacion-banco {
+    grid-template-columns: 1fr;
+  }
+
+  .comparacion-vs {
+    justify-self: start;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .cuenta-modal {
     animation: none;

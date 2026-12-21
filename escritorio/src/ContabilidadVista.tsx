@@ -54,6 +54,51 @@ type EstadoResultados = {
   };
 };
 
+type PolizaFila = {
+  cuenta_codigo: string;
+  cuenta_nombre: string;
+  tipo_cuenta: string;
+  fecha: string;
+  tipo_cfdi: string;
+  ambito: string;
+  factura_uuid: string;
+  contraparte_rfc: string;
+  contraparte_nombre: string;
+  item_clave: string;
+  clave_prod_serv: string;
+  descripcion: string;
+  debe: string;
+  haber: string;
+  origen_clasificacion: string;
+  regla: string;
+  justificacion: string;
+};
+
+type PolizasRespuesta = {
+  tipo: string;
+  periodo: { anio: number; mes: number; desde: string; hasta: string; empresa_rfc?: string; empresa_nombre?: string };
+  completo: boolean;
+  cola_en_cero: boolean;
+  cuadre: EstadoResultados["cuadre"];
+  columnas: string[];
+  filas: PolizaFila[];
+  totales: { filas: number; debe: string; haber: string };
+  pendientes: { importe: string; filas: number };
+};
+
+function etiquetaOrigenPoliza(origen: string): string {
+  if (origen === "regla") return "Regla";
+  if (origen === "manual") return "Manual";
+  if (origen === "sin_clasificar") return "Sin clasificar";
+  return origen || "-";
+}
+
+function claseOrigenPoliza(origen: string): string {
+  if (origen === "regla") return "chip chip-ok";
+  if (origen === "sin_clasificar") return "chip chip-warn";
+  return "chip chip-muted";
+}
+
 type CuentaContable = {
   id: string;
   codigo: string;
@@ -151,8 +196,12 @@ export default function ContabilidadVista({
   const [clasif, setClasif] = useState<Record<string, RespuestaClasif>>({});
   const [contexto, setContexto] = useState<Record<string, RespuestaContexto>>({});
   const [guardandoId, setGuardandoId] = useState("");
-  const [pestana, setPestana] = useState<"resultados" | "configuracion">("resultados");
+  const [pestana, setPestana] = useState<"resultados" | "polizas" | "configuracion">("resultados");
   const [exportando, setExportando] = useState("");
+  const [polizas, setPolizas] = useState<PolizasRespuesta | null>(null);
+  const [cargandoPolizas, setCargandoPolizas] = useState(false);
+  const [filtroPoliza, setFiltroPoliza] = useState("");
+  const [origenPoliza, setOrigenPoliza] = useState("todos");
 
   async function exportarCsv(tipo: "polizas" | "balanza") {
     setExportando(tipo);
@@ -197,6 +246,23 @@ export default function ContabilidadVista({
     };
     // `pestana` refresca cuentas, preguntas y alertas al volver de la configuración
     // (por ejemplo, después de cargar el catálogo sugerido o editar reglas).
+  }, [servidor, token, anio, mes, recarga, version, pestana]);
+
+  useEffect(() => {
+    if (pestana !== "polizas") return;
+    let activo = true;
+    setCargandoPolizas(true);
+    pedir<PolizasRespuesta>(
+      servidor, token, `/api/v1/contabilidad/exportacion?anio=${anio}&mes=${mes}&tipo=polizas&formato=json`,
+    )
+      .then((r) => {
+        if (activo) setPolizas(r);
+      })
+      .catch((e) => activo && informar(mensajeDe(e), "error"))
+      .finally(() => activo && setCargandoPolizas(false));
+    return () => {
+      activo = false;
+    };
   }, [servidor, token, anio, mes, recarga, version, pestana]);
 
   async function prepararPeriodo() {
@@ -274,11 +340,24 @@ export default function ContabilidadVista({
       .join(" · ");
   }
 
+  const filasPoliza = (polizas?.filas || []).filter((f) => {
+    if (origenPoliza !== "todos" && f.origen_clasificacion !== origenPoliza) return false;
+    const q = filtroPoliza.trim().toLowerCase();
+    if (!q) return true;
+    return [
+      f.cuenta_codigo, f.cuenta_nombre, f.contraparte_nombre, f.contraparte_rfc,
+      f.factura_uuid, f.descripcion, f.regla, f.justificacion,
+    ].some((valor) => (valor || "").toLowerCase().includes(q));
+  });
+
   return (
     <>
       <div className="grupo-chips espacio-abajo">
         <button className={pestana === "resultados" ? "chip-filtro activo" : "chip-filtro"} onClick={() => setPestana("resultados")}>
           Estado de resultados, cola y alertas
+        </button>
+        <button className={pestana === "polizas" ? "chip-filtro activo" : "chip-filtro"} onClick={() => setPestana("polizas")}>
+          Pólizas del mes
         </button>
         <button className={pestana === "configuracion" ? "chip-filtro activo" : "chip-filtro"} onClick={() => setPestana("configuracion")}>
           Catálogo, reglas y parámetros
@@ -286,9 +365,125 @@ export default function ContabilidadVista({
       </div>
       {pestana === "configuracion" ? (
         <ContabilidadConfig servidor={servidor} token={token} rol={rol} recarga={recarga} />
+      ) : pestana === "polizas" ? (
+        <section className="panel">
+          <div className="filtros">
+            <div className="fila-tres filtro-periodo">
+              <label>
+                Mes
+                <select value={mes} onChange={(e) => setMes(Number(e.target.value))}>
+                  {MESES.map((nombre, i) => (
+                    <option key={nombre} value={i + 1}>{nombre}</option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Año
+                <input type="number" min={2000} max={2100} value={anio} onChange={(e) => setAnio(Number(e.target.value))} />
+              </label>
+              <label>
+                Origen
+                <select value={origenPoliza} onChange={(e) => setOrigenPoliza(e.target.value)}>
+                  <option value="todos">Todos</option>
+                  <option value="regla">Por regla</option>
+                  <option value="manual">Manual</option>
+                  <option value="sin_clasificar">Sin clasificar</option>
+                </select>
+              </label>
+              <label>
+                Buscar
+                <input value={filtroPoliza} onChange={(e) => setFiltroPoliza(e.target.value)} placeholder="Cuenta, proveedor, UUID o concepto" />
+              </label>
+            </div>
+            <div className="acciones-fila">
+              {polizas && (
+                <>
+                  <span className="chip chip-muted">{polizas.totales.filas} renglón(es)</span>
+                  <span className="chip chip-muted">Debe {polizas.totales.debe}</span>
+                  <span className="chip chip-muted">Haber {polizas.totales.haber}</span>
+                  <span className={polizas.pendientes.filas === 0 ? "chip chip-ok" : "chip chip-warn"}>
+                    {polizas.pendientes.filas === 0 ? "Sin pendientes" : `Pendientes ${polizas.pendientes.importe} (${polizas.pendientes.filas})`}
+                  </span>
+                </>
+              )}
+              <button className="boton boton-secundario" onClick={() => void exportarCsv("polizas")} disabled={exportando !== ""}>
+                {exportando === "polizas" ? "Descargando." : "Descargar pólizas CSV"}
+              </button>
+            </div>
+          </div>
+          {mensaje && <div className={mensajeTipo === "error" ? "aviso aviso-error" : "aviso aviso-info"}>{mensaje}</div>}
+          <p className="nota">
+            Póliza de resultados del mes: un renglón por cada concepto clasificado, con debe o haber según la naturaleza de la cuenta (gastos y costos al debe; ingresos al haber) y evidencia de la regla o de la respuesta manual. No es una póliza de doble entrada con cuentas de balance (bancos, clientes, proveedores o impuestos); el cruce bancario se consulta en la app Auditoría CFDI.
+          </p>
+          {cargandoPolizas && !polizas && <div className="vacio"><strong>Cargando pólizas del mes.</strong></div>}
+          {polizas && (
+            <>
+              <div className="tabla-envoltura espacio-arriba">
+                <table className="tabla tabla-compacta tabla-polizas">
+                  <thead>
+                    <tr>
+                      <th>Fecha</th><th>Cuenta</th><th>Tipo</th><th>Ámbito</th><th>Contraparte</th>
+                      <th>Factura y concepto</th><th className="der">Debe</th><th className="der">Haber</th>
+                      <th>Origen</th><th>Regla o justificación</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filasPoliza.map((f, i) => (
+                      <tr key={`${f.factura_uuid}-${f.item_clave}-${i}`}>
+                        <td>{f.fecha}</td>
+                        <td><strong className="mono">{f.cuenta_codigo}</strong><div className="subtexto">{f.cuenta_nombre}</div></td>
+                        <td>{f.tipo_cfdi || "-"}</td>
+                        <td>{f.ambito}</td>
+                        <td>{f.contraparte_nombre || "-"}<div className="subtexto mono">{f.contraparte_rfc || "-"}</div></td>
+                        <td>
+                          <span className="mono" title={f.factura_uuid}>{f.factura_uuid ? `${f.factura_uuid.slice(0, 8)}.` : "-"}</span>
+                          <div className="subtexto">{f.descripcion || "-"}</div>
+                        </td>
+                        <td className="der">{f.debe}</td>
+                        <td className="der">{f.haber}</td>
+                        <td><span className={claseOrigenPoliza(f.origen_clasificacion)}>{etiquetaOrigenPoliza(f.origen_clasificacion)}</span></td>
+                        <td>
+                          {f.regla && <div className="subtexto">{f.regla}</div>}
+                          {f.justificacion && <div>{f.justificacion}</div>}
+                          {!f.regla && !f.justificacion && <span className="subtexto">-</span>}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                  {filasPoliza.length > 0 && (
+                    <tfoot>
+                      <tr>
+                        <td colSpan={6}><strong>Totales del periodo ({polizas.totales.filas} renglón(es))</strong></td>
+                        <td className="der"><strong>{polizas.totales.debe}</strong></td>
+                        <td className="der"><strong>{polizas.totales.haber}</strong></td>
+                        <td colSpan={2}></td>
+                      </tr>
+                    </tfoot>
+                  )}
+                </table>
+                {polizas.filas.length === 0 && (
+                  <div className="vacio">
+                    <strong>No hay pólizas en este periodo.</strong>
+                    <span>Descarga o carga facturas del periodo, carga el catálogo de cuentas y prepara el periodo para clasificarlas.</span>
+                  </div>
+                )}
+                {polizas.filas.length > 0 && filasPoliza.length === 0 && (
+                  <div className="vacio">
+                    <strong>Ningún renglón coincide con el filtro.</strong>
+                    <span>Cambia el origen o limpia la búsqueda.</span>
+                  </div>
+                )}
+              </div>
+              <p className="nota espacio-arriba">
+                Periodo {dosDigitos(polizas.periodo.mes)}/{polizas.periodo.anio} ({polizas.periodo.desde} a {polizas.periodo.hasta}) · {polizas.completo ? "estado completo" : "borrador con pendientes"} · {polizas.cuadre.cuadra ? "cuadre al centavo" : "cuadre con diferencia"}.
+              </p>
+            </>
+          )}
+        </section>
       ) : (
         <>
       <section className="panel">
+        <h3 className="subtitulo">Estado de resultados del mes</h3>
         <div className="filtros">
           <div className="fila-tres filtro-periodo">
             <label>

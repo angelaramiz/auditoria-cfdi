@@ -57,6 +57,7 @@ type Objetivo = null | {
   metodo_pago?: string;
   forma_pago?: string;
   estado?: string;
+  facturas?: Array<{ factura_uuid: string; num_parcialidad: number | string; imp_pagado: string }>;
 };
 
 type EnlaceBanco = {
@@ -152,6 +153,82 @@ const MESES = [
   "enero", "febrero", "marzo", "abril", "mayo", "junio",
   "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre",
 ];
+
+// Misma ventana que aplica el servidor en banco.py (_en_ventana): el movimiento
+// bancario puede ser hasta N días posterior al documento o hasta M días anterior.
+const VENTANA_BANCO: Record<string, { bancoDespues: number; bancoAntes: number }> = {
+  factura: { bancoDespues: 15, bancoAntes: 3 },
+  rep: { bancoDespues: 10, bancoAntes: 2 },
+};
+
+function aCentavos(valor: string | null | undefined): number {
+  const texto = String(valor ?? "").trim().replace(/,/g, "");
+  if (!texto) return 0;
+  const negativo = texto.startsWith("-");
+  const limpio = texto.replace(/^[+-]/, "");
+  const [entero = "0", fraccion = ""] = limpio.split(".");
+  const centavos = Number(entero || "0") * 100 + Number((fraccion + "00").slice(0, 2));
+  return negativo ? -centavos : centavos;
+}
+
+function fmtCentavos(centavos: number): string {
+  const signo = centavos < 0 ? "-" : "";
+  const abs = Math.abs(centavos);
+  return `${signo}${Math.floor(abs / 100)}.${String(abs % 100).padStart(2, "0")}`;
+}
+
+function fmtDiferencia(centavos: number): string {
+  return centavos > 0 ? `+${fmtCentavos(centavos)}` : fmtCentavos(centavos);
+}
+
+function diasEntre(desde: string, hasta: string): number {
+  const [a1, m1, d1] = desde.slice(0, 10).split("-").map(Number);
+  const [a2, m2, d2] = hasta.slice(0, 10).split("-").map(Number);
+  return Math.round((Date.UTC(a2, m2 - 1, d2) - Date.UTC(a1, m1 - 1, d1)) / 86_400_000);
+}
+
+function textoFechaBanco(fechaMovimiento: string, fechaDocumento?: string): string {
+  if (!fechaDocumento) return "la fecha del documento no está disponible";
+  const dias = diasEntre(fechaDocumento, fechaMovimiento);
+  if (dias === 0) return "el movimiento es el mismo día del documento";
+  if (dias > 0) return `el movimiento es ${dias} día${dias === 1 ? "" : "s"} después del documento`;
+  const antes = Math.abs(dias);
+  return `el movimiento es ${antes} día${antes === 1 ? "" : "s"} antes del documento`;
+}
+
+function enVentanaAutomatica(tipo: string | undefined, fechaMovimiento: string, fechaDocumento?: string): boolean | null {
+  if (!fechaDocumento) return null;
+  const regla = VENTANA_BANCO[tipo || "factura"] || VENTANA_BANCO.factura;
+  const dias = diasEntre(fechaDocumento, fechaMovimiento);
+  return dias >= -regla.bancoAntes && dias <= regla.bancoDespues;
+}
+
+function textoVentana(tipo: string | undefined): string {
+  const regla = VENTANA_BANCO[tipo || "factura"] || VENTANA_BANCO.factura;
+  return `ventana automática: hasta ${regla.bancoDespues} días después del documento o ${regla.bancoAntes} días antes`;
+}
+
+function etiquetaDocumento(tipo?: string): string {
+  return tipo === "rep" ? "Complemento de pago (REP)" : "Factura PUE";
+}
+
+function etiquetaOrigen(origen: string | undefined): string {
+  if (origen === "automatica") return "Automática";
+  if (origen === "manual") return "Manual";
+  return origen || "Manual";
+}
+
+function textoMotivo(motivo: string): string {
+  if (motivo === "importe_y_fecha") return "mismo importe y fecha dentro de la ventana";
+  if (motivo === "referencia") return "la referencia o el UUID aparece en la descripción del movimiento";
+  return motivo;
+}
+
+function textoVentanaResultado(ventana: boolean | null): string {
+  if (ventana === true) return "dentro de la ventana automática";
+  if (ventana === false) return "fuera de la ventana automática";
+  return "sin fecha del documento";
+}
 
 export default function BancoVista({
   servidor,
@@ -683,6 +760,9 @@ export default function BancoVista({
       {reporte && (
         <section className="panel separado">
           <h3 className="subtitulo">Conciliación del mes</h3>
+          <p className="nota">
+            Cómo se compara: solo se concilia automáticamente cuando hay un único documento candidato con la misma dirección, moneda e importe al centavo y la fecha dentro de la ventana. Con dos o más candidatos, o con un solo indicio, queda como sugerencia para que una persona decida. Esta conciliación enlaza el movimiento bancario con la factura PUE o el REP y muestra la diferencia; no genera pólizas contables. Las pólizas del mes y el estado de resultados se consultan en la app Contabilidad CFDI.
+          </p>
           {reporte.conciliados.length === 0 && reporte.sin_conciliar.length === 0 && (
             <div className="vacio"><strong>No hay movimientos bancarios en este periodo.</strong><span>Importa un estado de cuenta o cambia el mes.</span></div>
           )}
@@ -706,22 +786,42 @@ export default function BancoVista({
                         <div className="nota">Sin sugerencias exactas; revisa importe, fecha o referencia, o concilia a mano con el UUID.</div>
                       ) : (
                         <div className="lista-sugerencias">
-                          {item.sugerencias.map((s) => (
-                            <div key={`${s.tipo_objetivo}-${s.objetivo_uuid}`} className="acciones-fila">
-                              <span className="subtexto">
-                                {s.tipo_objetivo} · <span className="mono">{s.objetivo_uuid.slice(0, 8)}.</span> · {s.contraparte_rfc || "-"} · {s.fecha} · {s.importe} {s.moneda} · {s.motivos.join(", ")}
-                              </span>
-                              {puedeEditar && (
-                                <button
-                                  className="boton boton-secundario"
-                                  disabled={accionando !== ""}
-                                  onClick={() => void conciliarManual(m.id, s)}
-                                >
-                                  {accionando === `${m.id}-${s.objetivo_uuid}` ? "Conciliando." : "Conciliar"}
-                                </button>
-                              )}
-                            </div>
-                          ))}
+                          {item.sugerencias.map((s) => {
+                            const diferencia = aCentavos(s.importe) - aCentavos(m.importe);
+                            const ventana = enVentanaAutomatica(s.tipo_objetivo, m.fecha, s.fecha);
+                            return (
+                              <div key={`${s.tipo_objetivo}-${s.objetivo_uuid}`} className="sugerencia-comparacion">
+                                <div className="trabajo-fila">
+                                  <div>
+                                    <strong>{etiquetaDocumento(s.tipo_objetivo)} · {s.importe} {s.moneda}</strong>
+                                    <div className="subtexto">
+                                      {s.contraparte_nombre || s.contraparte_rfc || "contraparte no disponible"}
+                                      {s.contraparte_nombre && s.contraparte_rfc ? ` · ${s.contraparte_rfc}` : ""} · fecha {fechaCorta(s.fecha)}
+                                    </div>
+                                    <div className="subtexto mono">{s.objetivo_uuid}</div>
+                                  </div>
+                                  {puedeEditar && (
+                                    <button
+                                      className="boton boton-secundario"
+                                      disabled={accionando !== ""}
+                                      onClick={() => void conciliarManual(m.id, s)}
+                                    >
+                                      {accionando === `${m.id}-${s.objetivo_uuid}` ? "Conciliando." : "Conciliar"}
+                                    </button>
+                                  )}
+                                </div>
+                                <div className="comparacion-hechos">
+                                  <span className={s.coincide_importe ? "hecho-ok" : "hecho-alerta"}>
+                                    Importe: movimiento {m.importe} vs documento {s.importe} → {s.coincide_importe ? "coincide" : `no coincide (diferencia ${fmtDiferencia(diferencia)})`}
+                                  </span>
+                                  <span className={ventana === false ? "hecho-alerta" : "hecho-ok"}>
+                                    Fecha: {textoFechaBanco(m.fecha, s.fecha)} ({textoVentanaResultado(ventana)})
+                                  </span>
+                                  <span>Motivo de la sugerencia: {s.motivos.map(textoMotivo).join("; ")}</span>
+                                </div>
+                              </div>
+                            );
+                          })}
                         </div>
                       )}
                       {(item.repartos_sugeridos ?? []).length > 0 && (
@@ -811,51 +911,105 @@ export default function BancoVista({
           {reporte.conciliados.length > 0 && (
             <>
               <h4 className="subtitulo espacio-arriba">Movimientos conciliados ({reporte.conciliados.length})</h4>
-              <div className="tabla-envoltura">
-                <table className="tabla tabla-compacta">
-                  <thead>
-                    <tr>
-                      <th>Fecha</th><th>Cuenta</th><th>Movimiento</th><th className="der">Importe</th>
-                      <th>Objetivo</th><th className="der">Diferencia</th><th>Origen</th><th></th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {reporte.conciliados.map((item) => {
-                      const m = item.movimiento;
-                      const enlaces = item.conciliaciones?.length ? item.conciliaciones : item.conciliacion ? [item.conciliacion] : [];
-                      const origen = item.conciliacion ? item.conciliacion.origen : enlaces[0]?.origen || "manual";
-                      return (
-                        <tr key={m.id}>
-                          <td>{fechaCorta(m.fecha)}</td>
-                          <td>{m.banco}<div className="subtexto">{m.cuenta_nombre}</div></td>
-                          <td>{m.tipo} · {m.descripcion}</td>
-                          <td className="der">{m.importe} {m.moneda}</td>
-                          <td>
-                            {item.reparto && <span className="chip chip-ok">reparto</span>}{" "}
-                            {enlaces.length === 0 && <span className="subtexto">sin objetivo visible</span>}
-                            {enlaces.map((e) => (
-                              <div key={e.id}>
-                                <span className="chip chip-muted">{e.tipo_objetivo}</span>{" "}
-                                <span className="mono">{e.objetivo?.uuid ? `${e.objetivo.uuid.slice(0, 8)}.` : "-"}</span>{" "}
-                                <span className="subtexto">{e.importe_objetivo} {e.objetivo?.moneda || ""}</span>
-                                <div className="subtexto">{e.objetivo?.contraparte_nombre || e.objetivo?.contraparte_rfc || e.objetivo?.direccion || ""}</div>
-                              </div>
-                            ))}
-                          </td>
-                          <td className="der">{item.conciliacion ? item.conciliacion.diferencia : "0.00"}</td>
-                          <td>{origen}</td>
-                          <td>
-                            {puedeEditar && (
-                              <button className="boton boton-fantasma" disabled={accionando !== ""} onClick={() => void quitarEnlace(m.id)}>
-                                {accionando === m.id ? "Quitando." : "Quitar enlace"}
-                              </button>
-                            )}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
+              <div className="lista-tarjetas">
+                {reporte.conciliados.map((item) => {
+                  const m = item.movimiento;
+                  const enlaces = item.conciliaciones?.length ? item.conciliaciones : item.conciliacion ? [item.conciliacion] : [];
+                  const importeMovC = aCentavos(m.importe);
+                  const importeDocsC = enlaces.reduce((suma, e) => suma + aCentavos(e.importe_objetivo), 0);
+                  const diferenciaC = importeDocsC - importeMovC;
+                  const alCentavo = enlaces.length > 0 && diferenciaC === 0;
+                  const origen = enlaces[0]?.origen || item.conciliacion?.origen || "manual";
+                  const direccionEsperada = m.tipo === "abono" ? "cobro" : "pago";
+                  const direccionOk = enlaces.length > 0 && enlaces.every((e) => !e.objetivo?.direccion || e.objetivo.direccion === direccionEsperada);
+                  const monedas = Array.from(new Set(enlaces.map((e) => e.objetivo?.moneda || "?")));
+                  const monedaOk = monedas.length > 0 && monedas.every((moneda) => moneda === m.moneda);
+                  const conciliadoEn = enlaces.find((e) => e.conciliado_en)?.conciliado_en;
+                  return (
+                    <article key={m.id} className="trabajo-card conciliado-card">
+                      <div className="trabajo-fila">
+                        <div>
+                          <strong>{fechaCorta(m.fecha)} · {m.tipo === "abono" ? "abono (cobro)" : "cargo (pago)"} · {m.importe} {m.moneda}</strong>
+                          <div className="subtexto">{m.banco} · {m.cuenta_nombre || m.cuenta} · {m.cuenta}</div>
+                        </div>
+                        <div className="acciones-fila">
+                          {item.reparto && <span className="chip chip-ok">Reparto 1:{enlaces.length}</span>}
+                          <span className={alCentavo ? "chip chip-ok" : "chip chip-warn"}>
+                            {alCentavo ? "Coincide al centavo" : `Diferencia ${fmtDiferencia(diferenciaC)}`}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="subtexto">{m.descripcion}{m.referencia ? ` · ref. ${m.referencia}` : ""}</div>
+
+                      <div className="comparacion-banco">
+                        <div className="comparacion-lado">
+                          <span className="comparacion-titulo">Movimiento bancario</span>
+                          <strong>{m.importe} {m.moneda}</strong>
+                          <span className="subtexto">{fechaCorta(m.fecha)} · {m.banco} · {m.cuenta_nombre || m.cuenta}</span>
+                          <span className="subtexto">{m.tipo === "abono" ? "Abono: entra dinero (cobro)" : "Cargo: sale dinero (pago)"}</span>
+                        </div>
+                        <div className="comparacion-vs" aria-hidden="true">se cruza con</div>
+                        <div className="comparacion-lado">
+                          <span className="comparacion-titulo">{enlaces.length > 1 ? `Documentos conciliados (${enlaces.length})` : "Documento conciliado"}</span>
+                          {enlaces.length === 0 && <span className="subtexto">El enlace no tiene objetivo visible.</span>}
+                          {enlaces.map((e) => (
+                            <div key={e.id} className="comparacion-doc">
+                              <strong>{etiquetaDocumento(e.tipo_objetivo)} · {e.importe_objetivo} {e.objetivo?.moneda || ""}</strong>
+                              <span className="subtexto">
+                                {e.objetivo?.contraparte_nombre || e.objetivo?.contraparte_rfc || "contraparte no disponible"}
+                                {e.objetivo?.contraparte_nombre && e.objetivo?.contraparte_rfc ? ` · ${e.objetivo.contraparte_rfc}` : ""}
+                              </span>
+                              <span className="subtexto">
+                                Fecha documento {e.objetivo?.fecha ? fechaCorta(e.objetivo.fecha) : "-"}
+                                {e.objetivo?.metodo_pago ? ` · método ${e.objetivo.metodo_pago}` : ""}
+                                {e.objetivo?.forma_pago ? ` · forma de pago ${e.objetivo.forma_pago}` : ""}
+                                {e.objetivo?.estado ? ` · estado ${e.objetivo.estado}` : ""}
+                              </span>
+                              <span className="subtexto mono">{e.objetivo?.uuid || "UUID no disponible"}</span>
+                              {(e.objetivo?.facturas?.length ?? 0) > 0 && (
+                                <span className="subtexto">
+                                  Aplica a: {(e.objetivo?.facturas || []).map((f) => `parcialidad ${f.num_parcialidad} por ${f.imp_pagado} a factura ${f.factura_uuid.slice(0, 8)}.`).join("; ")}
+                                </span>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="comparacion-hechos">
+                        <span className={alCentavo ? "hecho-ok" : "hecho-alerta"}>
+                          Importe: {enlaces.length > 1 ? `suma de documentos ${fmtCentavos(importeDocsC)} vs ` : `documento ${fmtCentavos(importeDocsC)} vs `}
+                          movimiento {m.importe} {m.moneda} → {alCentavo ? "coincide al centavo" : `diferencia ${fmtDiferencia(diferenciaC)} ${m.moneda}`}
+                        </span>
+                        <span className={monedaOk ? "hecho-ok" : "hecho-alerta"}>
+                          Moneda: movimiento {m.moneda} vs documento {monedas.join(", ") || "?"} → {monedaOk ? "coincide" : "revisar"}
+                        </span>
+                        <span className={direccionOk ? "hecho-ok" : "hecho-alerta"}>
+                          Dirección: {m.tipo === "abono" ? "abono" : "cargo"} = {direccionEsperada} vs documento {enlaces.map((e) => e.objetivo?.direccion || "?").join(", ") || "?"} → {direccionOk ? "coincide" : "revisar"}
+                        </span>
+                        {enlaces.map((e) => {
+                          const ventana = enVentanaAutomatica(e.tipo_objetivo, m.fecha, e.objetivo?.fecha);
+                          return (
+                            <span key={`fecha-${e.id}`} className={ventana === false ? "hecho-alerta" : "hecho-ok"}>
+                              Fecha: {textoFechaBanco(m.fecha, e.objetivo?.fecha)} ({textoVentanaResultado(ventana)}; {textoVentana(e.tipo_objetivo)})
+                            </span>
+                          );
+                        })}
+                      </div>
+
+                      <div className="acciones-fila">
+                        <span className="chip chip-muted">Origen: {etiquetaOrigen(origen)}</span>
+                        {origen === "automatica" && <span className="subtexto">Único candidato con la misma dirección, moneda e importe al centavo dentro de la ventana.</span>}
+                        {conciliadoEn && <span className="subtexto">Conciliado {fechaHora(conciliadoEn)}</span>}
+                        {puedeEditar && (
+                          <button className="boton boton-fantasma" disabled={accionando !== ""} onClick={() => void quitarEnlace(m.id)}>
+                            {accionando === m.id ? "Quitando." : "Quitar enlace"}
+                          </button>
+                        )}
+                      </div>
+                    </article>
+                  );
+                })}
               </div>
             </>
           )}

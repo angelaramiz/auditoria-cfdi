@@ -241,6 +241,15 @@ npm run empaquetar         # release/auditoria y release/contabilidad
   empresa, usuario, servidor, Actualización OTA y Cerrar sesión en una tarjeta
   **Cuenta y sesión** que abre una ventana al pulsarla; publicado por OTA como
   `escritorio-v0.6.2`.
+- **21 dic 2026, escritorio 0.6.3 (backend 0.31.0):** la pantalla **Banco**
+  de Auditoría muestra la comparación lado a lado del movimiento bancario
+  contra la factura PUE o el REP, con veredicto de importe, moneda, dirección,
+  fecha, diferencia y origen, y sugerencias explicadas; la app Contabilidad
+  agrega la pestaña **Pólizas del mes** con la póliza de resultados visible
+  dentro de la app (Debe, Haber, cuenta, contraparte, concepto, origen, regla
+  o justificación, filtros y totales). Sin cambios de backend ni migraciones.
+  E2E de Auditoría 4/4 y Contabilidad 2/2 en verde; publicado por OTA como
+  `escritorio-v0.6.3`.
 - **21 dic 2026, versión 0.31.0 (escritorio 0.6.1):** dos eventos de negocio
   más para webhooks y revocación OCSP opcional. La migración
   `036_webhooks_eventos_negocio.sql` amplía los eventos válidos a
