@@ -39,6 +39,8 @@ from servicio import es_contabilidad
 
 DSN_POR_OMISION = "postgresql://auditoria:auditoria@127.0.0.1:5433/auditoria"
 EVENTO_FACTURA = "factura.auditada"
+EVENTO_ESTATUS = "factura.estatus_cambio"
+EVENTOS_VALIDOS = (EVENTO_FACTURA, EVENTO_ESTATUS)
 EVENTO_PRUEBA = "webhook.prueba"
 MAX_WEBHOOKS_POR_EMPRESA = 10
 TIMEOUT_ENVIO = 10.0
@@ -99,6 +101,29 @@ def validar_url(url: str) -> str:
     return datos["url"]
 
 
+def _normalizar_eventos(valor: object, *, por_omision: list[str] | None = None) -> list[str]:
+    """Valida la lista de eventos de un webhook (al menos uno, sin repetidos)."""
+    if valor is None:
+        if por_omision is None:
+            raise ErrorWebhooks("Indica al menos un evento para el webhook.", 400)
+        return list(por_omision)
+    if not isinstance(valor, (list, tuple)):
+        raise ErrorWebhooks("Los eventos del webhook deben ser una lista.", 400)
+    limpios: list[str] = []
+    for elemento in valor:
+        evento = str(elemento or "").strip()
+        if evento not in EVENTOS_VALIDOS:
+            raise ErrorWebhooks(
+                f"Evento de webhook desconocido: {evento!r}. Válidos: {', '.join(EVENTOS_VALIDOS)}.",
+                400,
+            )
+        if evento not in limpios:
+            limpios.append(evento)
+    if not limpios:
+        raise ErrorWebhooks("Indica al menos un evento para el webhook.", 400)
+    return limpios
+
+
 # --- configuración por empresa --------------------------------------------
 def _publico(fila: dict) -> dict:
     return {
@@ -106,6 +131,7 @@ def _publico(fila: dict) -> dict:
         "url": fila["url"],
         "descripcion": fila.get("descripcion") or "",
         "activo": bool(fila["activo"]),
+        "eventos": list(fila.get("eventos") or []),
         "creado_en": _iso(fila.get("creado_en")),
         "actualizado_en": _iso(fila.get("actualizado_en")),
         "ultimo_envio_en": _iso(fila.get("ultimo_envio_en")),
@@ -120,9 +146,18 @@ def _publico(fila: dict) -> dict:
 
 
 def crear_webhook(
-    con, tenant_id: str, *, url: str, descripcion: str = "", usuario_id: str | None = None
+    con,
+    tenant_id: str,
+    *,
+    url: str,
+    descripcion: str = "",
+    usuario_id: str | None = None,
+    eventos: object = None,
 ) -> dict:
     url_limpia = validar_url(url)
+    # Los webhooks nuevos nacen suscritos a ambos eventos; los existentes
+    # conservan solo factura.auditada por la migración 035.
+    eventos_limpios = _normalizar_eventos(eventos, por_omision=list(EVENTOS_VALIDOS))
     total = con.execute("SELECT count(*) AS n FROM webhooks_salida").fetchone()
     cantidad = int(total["n"] if isinstance(total, dict) else total[0])
     if cantidad >= MAX_WEBHOOKS_POR_EMPRESA:
@@ -134,12 +169,12 @@ def crear_webhook(
         raise ErrorWebhooks("No se pudo cifrar el secreto del webhook.", 500) from error
     fila = con.execute(
         """
-        INSERT INTO webhooks_salida (tenant_id, url, descripcion, secreto_cifrado, creado_por)
-        VALUES (%s, %s, %s, %s, %s)
-        RETURNING id, url, descripcion, activo, creado_en, actualizado_en,
+        INSERT INTO webhooks_salida (tenant_id, url, descripcion, secreto_cifrado, creado_por, eventos)
+        VALUES (%s, %s, %s, %s, %s, %s)
+        RETURNING id, url, descripcion, activo, eventos, creado_en, actualizado_en,
                   ultimo_envio_en, ultimo_codigo_http, ultimo_error
         """,
-        (str(tenant_id), url_limpia, (descripcion or "").strip()[:120], cifrado, usuario_id),
+        (str(tenant_id), url_limpia, (descripcion or "").strip()[:120], cifrado, usuario_id, eventos_limpios),
     ).fetchone()
     return {"webhook": _publico(dict(fila)), "secreto": secreto}
 
@@ -147,7 +182,7 @@ def crear_webhook(
 def listar_webhooks(con, tenant_id: str) -> list[dict]:
     filas = con.execute(
         """
-        SELECT w.id, w.url, w.descripcion, w.activo, w.creado_en, w.actualizado_en,
+        SELECT w.id, w.url, w.descripcion, w.activo, w.eventos, w.creado_en, w.actualizado_en,
                w.ultimo_envio_en, w.ultimo_codigo_http, w.ultimo_error,
                (SELECT count(*) FROM webhook_entregas e WHERE e.webhook_id = w.id AND e.estado = 'pendiente') AS pendientes,
                (SELECT count(*) FROM webhook_entregas e WHERE e.webhook_id = w.id AND e.estado = 'enviado') AS enviadas,
@@ -173,6 +208,7 @@ def actualizar_webhook(con, tenant_id: str, webhook_id: str, cambios: dict) -> d
     url = actual["url"]
     descripcion = actual["descripcion"] or ""
     activo = bool(actual["activo"])
+    eventos = list(actual.get("eventos") or [EVENTO_FACTURA])
     secreto_nuevo: str | None = None
     url_cambio = False
     if "url" in cambios and cambios["url"] is not None:
@@ -185,6 +221,8 @@ def actualizar_webhook(con, tenant_id: str, webhook_id: str, cambios: dict) -> d
         descripcion = str(cambios["descripcion"]).strip()[:120]
     if "activo" in cambios and cambios["activo"] is not None:
         activo = bool(cambios["activo"])
+    if "eventos" in cambios and cambios["eventos"] is not None:
+        eventos = _normalizar_eventos(cambios["eventos"])
     if url_cambio:
         try:
             cifrado = cifrar_secreto(secreto_nuevo or "")
@@ -193,10 +231,10 @@ def actualizar_webhook(con, tenant_id: str, webhook_id: str, cambios: dict) -> d
         con.execute(
             """
             UPDATE webhooks_salida
-               SET url = %s, descripcion = %s, activo = %s, secreto_cifrado = %s, actualizado_en = now()
+               SET url = %s, descripcion = %s, activo = %s, eventos = %s, secreto_cifrado = %s, actualizado_en = now()
              WHERE id = %s AND tenant_id = %s
             """,
-            (url, descripcion, activo, cifrado, str(webhook_id), str(tenant_id)),
+            (url, descripcion, activo, eventos, cifrado, str(webhook_id), str(tenant_id)),
         )
         # Las entregas pendientes se firmaron para la configuración anterior:
         # no se envían a la URL nueva con un secreto que el destino no conoce.
@@ -214,14 +252,14 @@ def actualizar_webhook(con, tenant_id: str, webhook_id: str, cambios: dict) -> d
         con.execute(
             """
             UPDATE webhooks_salida
-               SET descripcion = %s, activo = %s, actualizado_en = now()
+               SET descripcion = %s, activo = %s, eventos = %s, actualizado_en = now()
              WHERE id = %s AND tenant_id = %s
             """,
-            (descripcion, activo, str(webhook_id), str(tenant_id)),
+            (descripcion, activo, eventos, str(webhook_id), str(tenant_id)),
         )
     fila = con.execute(
         """
-        SELECT id, url, descripcion, activo, creado_en, actualizado_en,
+        SELECT id, url, descripcion, activo, eventos, creado_en, actualizado_en,
                ultimo_envio_en, ultimo_codigo_http, ultimo_error
           FROM webhooks_salida WHERE id = %s
         """,
@@ -295,6 +333,67 @@ def payload_factura(
     }
 
 
+def _empresa_de(cursor, tenant_id: str, empresa_nombre: str | None) -> dict:
+    cursor.execute("SELECT rfc, nombre FROM tenants WHERE id = %s", (str(tenant_id),))
+    fila = cursor.fetchone()
+    if fila:
+        if isinstance(fila, dict):
+            return {"rfc": fila.get("rfc"), "nombre": fila.get("nombre")}
+        return {"rfc": fila[0], "nombre": fila[1]}
+    return {"rfc": None, "nombre": empresa_nombre}
+
+
+def _webhooks_suscritos(cursor, tenant_id: str, evento: str) -> list[dict]:
+    cursor.execute(
+        """
+        SELECT id, url, secreto_cifrado
+          FROM webhooks_salida
+         WHERE tenant_id = %s AND activo AND %s = ANY(eventos)
+         ORDER BY creado_en
+        """,
+        (str(tenant_id), evento),
+    )
+    return _filas_dict(cursor)
+
+
+def _ultimo_valor(cursor, webhook_id: str, evento: str, recurso_id: str, campo: str) -> str | None:
+    cursor.execute(
+        """
+        SELECT payload->'datos'->>%s AS valor
+          FROM webhook_entregas
+         WHERE webhook_id = %s AND evento = %s AND recurso_id = %s
+         ORDER BY creado_en DESC
+         LIMIT 1
+        """,
+        (campo, str(webhook_id), evento, recurso_id),
+    )
+    fila = cursor.fetchone()
+    if not fila:
+        return None
+    return fila.get("valor") if isinstance(fila, dict) else fila[0]
+
+
+def _insertar_entrega(cursor, tenant_id: str, webhook_id: str, evento: str, recurso_id: str, dedupe: str, payload: dict) -> bool:
+    cursor.execute(
+        """
+        INSERT INTO webhook_entregas (
+            id, tenant_id, webhook_id, evento, recurso_id, dedupe_clave, payload
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb)
+        ON CONFLICT (webhook_id, dedupe_clave) DO NOTHING
+        """,
+        (
+            payload["entrega_id"],
+            str(tenant_id),
+            str(webhook_id),
+            evento,
+            recurso_id,
+            dedupe,
+            json.dumps(payload, ensure_ascii=False, default=str),
+        ),
+    )
+    return bool(cursor.rowcount)
+
+
 def encolar_factura(
     cursor,
     tenant_id: str,
@@ -314,63 +413,120 @@ def encolar_factura(
     estado = str(getattr(revision, "estado", "") or "")
     if not uuid_cfdi or not estado:
         return 0
-    cursor.execute(
-        "SELECT id, url, secreto_cifrado FROM webhooks_salida WHERE tenant_id = %s AND activo ORDER BY creado_en",
-        (str(tenant_id),),
-    )
-    webhooks = _filas_dict(cursor)
+    webhooks = _webhooks_suscritos(cursor, tenant_id, EVENTO_FACTURA)
     if not webhooks:
         return 0
-    cursor.execute("SELECT rfc, nombre FROM tenants WHERE id = %s", (str(tenant_id),))
-    fila_empresa = cursor.fetchone()
-    if fila_empresa:
-        empresa = (
-            {"rfc": fila_empresa.get("rfc"), "nombre": fila_empresa.get("nombre")}
-            if isinstance(fila_empresa, dict)
-            else {"rfc": fila_empresa[0], "nombre": fila_empresa[1]}
-        )
-    else:
-        empresa = {"rfc": None, "nombre": empresa_nombre}
+    empresa = _empresa_de(cursor, tenant_id, empresa_nombre)
     creadas = 0
     ocurrido = datetime.now(timezone.utc).isoformat()
     for webhook in webhooks:
-        cursor.execute(
-            """
-            SELECT payload->'datos'->>'estado_auditoria' AS estado
-              FROM webhook_entregas
-             WHERE webhook_id = %s AND evento = %s AND recurso_id = %s
-             ORDER BY creado_en DESC
-             LIMIT 1
-            """,
-            (str(webhook["id"]), EVENTO_FACTURA, uuid_cfdi),
-        )
-        ultimo = cursor.fetchone()
-        estado_previo = ultimo.get("estado") if isinstance(ultimo, dict) else (ultimo[0] if ultimo else None)
-        if estado_previo == estado:
+        if _ultimo_valor(cursor, webhook["id"], EVENTO_FACTURA, uuid_cfdi, "estado_auditoria") == estado:
             continue
         entrega_id = str(uuid.uuid4())
         dedupe = hashlib.sha256(
             f"{EVENTO_FACTURA}|{uuid_cfdi}|{auditoria_id}|{estado}".encode("utf-8")
         ).hexdigest()
         payload = payload_factura(entrega_id, factura=factura, revision=revision, empresa=empresa, ocurrido_en=ocurrido)
-        cursor.execute(
-            """
-            INSERT INTO webhook_entregas (
-                id, tenant_id, webhook_id, evento, recurso_id, dedupe_clave, payload
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb)
-            ON CONFLICT (webhook_id, dedupe_clave) DO NOTHING
-            """,
-            (
-                entrega_id,
-                str(tenant_id),
-                str(webhook["id"]),
-                EVENTO_FACTURA,
-                uuid_cfdi,
-                dedupe,
-                json.dumps(payload, ensure_ascii=False, default=str),
-            ),
+        if _insertar_entrega(cursor, tenant_id, webhook["id"], EVENTO_FACTURA, uuid_cfdi, dedupe, payload):
+            creadas += 1
+    return creadas
+
+
+def _campo(factura, nombre: str):
+    if isinstance(factura, dict):
+        return factura.get(nombre)
+    return getattr(factura, nombre, None)
+
+
+def payload_estatus(
+    entrega_id: str,
+    *,
+    factura,
+    estatus_anterior: str,
+    estatus_nuevo: str,
+    estado_sat: str | None,
+    codigo: str | None,
+    mensaje: str | None,
+    consulta_id: str | None,
+    empresa: dict,
+    ocurrido_en: str,
+) -> dict:
+    fecha = _campo(factura, "fecha")
+    fecha_texto = fecha.isoformat() if hasattr(fecha, "isoformat") else (str(fecha) if fecha else None)
+    total = _campo(factura, "total")
+    return {
+        "entrega_id": str(entrega_id),
+        "evento": EVENTO_ESTATUS,
+        "ocurrido_en": ocurrido_en,
+        "empresa": {"rfc": empresa.get("rfc"), "nombre": empresa.get("nombre")},
+        "datos": {
+            "uuid_cfdi": str(_campo(factura, "uuid") or _campo(factura, "uuid_cfdi") or ""),
+            "estatus_anterior": estatus_anterior,
+            "estatus_nuevo": estatus_nuevo,
+            "estado_sat": estado_sat,
+            "codigo": codigo,
+            "mensaje": mensaje,
+            "consulta_id": str(consulta_id) if consulta_id else None,
+            "rfc_emisor": _campo(factura, "rfc_emisor"),
+            "rfc_receptor": _campo(factura, "rfc_receptor"),
+            "fecha": fecha_texto,
+            "total": str(total) if total is not None else None,
+        },
+    }
+
+
+def encolar_estatus(
+    cursor,
+    tenant_id: str,
+    factura,
+    estatus_anterior: str,
+    estatus_nuevo: str,
+    *,
+    consulta_id: str | None = None,
+    estado_sat: str | None = None,
+    codigo: str | None = None,
+    mensaje: str | None = None,
+    empresa_nombre: str | None = None,
+) -> int:
+    """Encola ``factura.estatus_cambio`` si el estatus de la factura cambió.
+
+    Se llama dentro de la misma transacción que actualiza ``facturas.estatus_sat``
+    y el historial de consultas. No repite el aviso si el último estatus
+    notificado a ese webhook ya era el nuevo.
+    """
+    if es_contabilidad():
+        return 0
+    uuid_cfdi = str(_campo(factura, "uuid") or _campo(factura, "uuid_cfdi") or "")
+    estatus_anterior = str(estatus_anterior or "")
+    estatus_nuevo = str(estatus_nuevo or "")
+    if not uuid_cfdi or not estatus_nuevo or estatus_anterior == estatus_nuevo:
+        return 0
+    webhooks = _webhooks_suscritos(cursor, tenant_id, EVENTO_ESTATUS)
+    if not webhooks:
+        return 0
+    empresa = _empresa_de(cursor, tenant_id, empresa_nombre)
+    creadas = 0
+    ocurrido = datetime.now(timezone.utc).isoformat()
+    for webhook in webhooks:
+        if _ultimo_valor(cursor, webhook["id"], EVENTO_ESTATUS, uuid_cfdi, "estatus_nuevo") == estatus_nuevo:
+            continue
+        entrega_id = str(uuid.uuid4())
+        dedupe = hashlib.sha256(
+            f"{EVENTO_ESTATUS}|{uuid_cfdi}|{estatus_anterior}|{estatus_nuevo}|{consulta_id or ''}".encode("utf-8")
+        ).hexdigest()
+        payload = payload_estatus(
+            entrega_id,
+            factura=factura,
+            estatus_anterior=estatus_anterior,
+            estatus_nuevo=estatus_nuevo,
+            estado_sat=estado_sat,
+            codigo=codigo,
+            mensaje=mensaje,
+            consulta_id=consulta_id,
+            empresa=empresa,
+            ocurrido_en=ocurrido,
         )
-        if cursor.rowcount:
+        if _insertar_entrega(cursor, tenant_id, webhook["id"], EVENTO_ESTATUS, uuid_cfdi, dedupe, payload):
             creadas += 1
     return creadas
 

@@ -16,12 +16,14 @@ import webhooks
 class WebhookEntrada(BaseModel):
     url: str = Field(min_length=8, max_length=500)
     descripcion: str = Field(default="", max_length=120)
+    eventos: list[str] | None = Field(default=None, max_length=2)
 
 
 class WebhookCambio(BaseModel):
     url: str | None = Field(default=None, min_length=8, max_length=500)
     descripcion: str | None = Field(default=None, max_length=120)
     activo: bool | None = None
+    eventos: list[str] | None = Field(default=None, max_length=2)
 
 
 def _http(error: webhooks.ErrorWebhooks) -> HTTPException:
@@ -52,6 +54,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                     url=entrada.url,
                     descripcion=entrada.descripcion,
                     usuario_id=str(sesion["usuario_id"]),
+                    eventos=entrada.eventos,
                 )
                 bitacora(
                     con,
@@ -85,6 +88,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                     {
                         "webhook_id": webhook_id,
                         "activo": resultado["webhook"]["activo"],
+                        "eventos": resultado["webhook"].get("eventos"),
                         "url": webhooks.url_para_bitacora(resultado["webhook"]["url"]),
                     },
                 )

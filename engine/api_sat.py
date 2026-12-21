@@ -9,6 +9,7 @@ real queda pendiente.
 
 from __future__ import annotations
 
+import sys
 import uuid as _uuid
 
 import psycopg
@@ -18,6 +19,7 @@ from pydantic import BaseModel
 import pac
 import sat
 import verdad
+import webhooks
 
 
 class SolicitudDescargaEntrada(BaseModel):
@@ -273,7 +275,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
         with conexion(sesion["tenant_id"]) as con:
             factura = con.execute(
                 """
-                SELECT id, uuid_cfdi, rfc_emisor, rfc_receptor, total, estatus_sat
+                SELECT id, uuid_cfdi, rfc_emisor, rfc_receptor, fecha, total, estatus_sat
                   FROM facturas WHERE uuid_cfdi = %s
                 """,
                 (uuid_norm,),
@@ -340,6 +342,29 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             # El SAT acaba de hablar: se refresca el hecho de estatus en el
             # expediente de verdad para que no quede como no verificado.
             verdad.refrescar_objetivo(con, sesion["tenant_id"], "estatus", factura["uuid_cfdi"])
+            if estatus_nuevo != estado_anterior:
+                # Webhooks de salida: un fallo al encolar no tumba la consulta
+                # de estatus ya guardada (el bloque anidado es un savepoint).
+                try:
+                    with con.transaction():
+                        with con.cursor() as cursor:
+                            webhooks.encolar_estatus(
+                                cursor,
+                                str(sesion["tenant_id"]),
+                                factura,
+                                estado_anterior,
+                                estatus_nuevo,
+                                consulta_id=str(historial["id"]),
+                                estado_sat=estado,
+                                codigo=codigo,
+                                mensaje=mensaje,
+                            )
+                except Exception as error:  # noqa: BLE001
+                    print(
+                        f"webhooks: no se pudo encolar el cambio de estatus de {factura['uuid_cfdi']}: {error}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
         return {
             "uuid_cfdi": factura["uuid_cfdi"],
             "estado": estado,

@@ -23,6 +23,7 @@ type Webhook = {
   url: string;
   descripcion: string;
   activo: boolean;
+  eventos: string[];
   creado_en: string | null;
   actualizado_en: string | null;
   ultimo_envio_en: string | null;
@@ -59,12 +60,20 @@ function estadoLegible(estado: string): string {
   return estado;
 }
 
-function datosFactura(entrega: Entrega): { uuid: string; estado: string } {
+function etiquetaEvento(evento: string): string {
+  if (evento === "factura.auditada") return "Factura auditada";
+  if (evento === "factura.estatus_cambio") return "Cambio de estatus SAT";
+  return evento;
+}
+
+function datosFactura(entrega: Entrega): { uuid: string; detalle: string } {
   const payload = entrega.payload && typeof entrega.payload === "object" ? entrega.payload : null;
   const datos = payload && payload.datos && typeof payload.datos === "object" ? (payload.datos as Record<string, unknown>) : null;
+  const anterior = datos && datos.estatus_anterior ? String(datos.estatus_anterior) : "";
+  const nuevo = datos && datos.estatus_nuevo ? String(datos.estatus_nuevo) : "";
   return {
     uuid: String((datos && datos.uuid_cfdi) || entrega.recurso_id || "—"),
-    estado: String((datos && datos.estado_auditoria) || ""),
+    detalle: nuevo ? `${anterior || "—"} → ${nuevo}` : String((datos && datos.estado_auditoria) || ""),
   };
 }
 
@@ -79,7 +88,7 @@ export default function WebhooksVista({ servidor, token, rol, recarga }: Props) 
   const [secretoNuevo, setSecretoNuevo] = useState<SecretoNuevo | null>(null);
   const [modal, setModal] = useState(false);
   const [editando, setEditando] = useState<Webhook | null>(null);
-  const [form, setForm] = useState({ url: "", descripcion: "", activo: true });
+  const [form, setForm] = useState({ url: "", descripcion: "", activo: true, eventoAuditoria: true, eventoEstatus: true });
   const [guardando, setGuardando] = useState(false);
   const [errorForm, setErrorForm] = useState("");
   const [entregasModal, setEntregasModal] = useState<ModalEntregas | null>(null);
@@ -108,14 +117,21 @@ export default function WebhooksVista({ servidor, token, rol, recarga }: Props) 
 
   function abrirNuevo() {
     setEditando(null);
-    setForm({ url: "", descripcion: "", activo: true });
+    setForm({ url: "", descripcion: "", activo: true, eventoAuditoria: true, eventoEstatus: true });
     setErrorForm("");
     setModal(true);
   }
 
   function abrirEditar(webhook: Webhook) {
+    const eventos = webhook.eventos || [];
     setEditando(webhook);
-    setForm({ url: webhook.url, descripcion: webhook.descripcion || "", activo: webhook.activo });
+    setForm({
+      url: webhook.url,
+      descripcion: webhook.descripcion || "",
+      activo: webhook.activo,
+      eventoAuditoria: eventos.includes("factura.auditada"),
+      eventoEstatus: eventos.includes("factura.estatus_cambio"),
+    });
     setErrorForm("");
     setModal(true);
   }
@@ -138,11 +154,23 @@ export default function WebhooksVista({ servidor, token, rol, recarga }: Props) 
       setErrorForm("La URL debe empezar con https:// (o http:// solo para un servidor local de pruebas).");
       return;
     }
+    const eventos = [
+      ...(form.eventoAuditoria ? ["factura.auditada"] : []),
+      ...(form.eventoEstatus ? ["factura.estatus_cambio"] : []),
+    ];
+    if (eventos.length === 0) {
+      setErrorForm("Selecciona al menos un evento para el webhook.");
+      return;
+    }
     setGuardando(true);
     setErrorForm("");
     try {
       if (editando) {
-        const cuerpo: Record<string, unknown> = { descripcion: form.descripcion.trim(), activo: form.activo };
+        const cuerpo: Record<string, unknown> = {
+          descripcion: form.descripcion.trim(),
+          activo: form.activo,
+          eventos,
+        };
         if (url !== editando.url) cuerpo.url = url;
         const r = await pedir<{ webhook: Webhook; secreto?: string; aviso?: string }>(
           servidor,
@@ -165,7 +193,7 @@ export default function WebhooksVista({ servidor, token, rol, recarga }: Props) 
       } else {
         const r = await pedir<{ webhook: Webhook; secreto: string; aviso?: string }>(servidor, token, "/api/v1/webhooks", {
           method: "POST",
-          body: JSON.stringify({ url, descripcion: form.descripcion.trim() }),
+          body: JSON.stringify({ url, descripcion: form.descripcion.trim(), eventos }),
         });
         setModal(false);
         setSecretoNuevo({
@@ -289,7 +317,9 @@ export default function WebhooksVista({ servidor, token, rol, recarga }: Props) 
         <p className="nota sin-margen">
           Los <strong>webhooks de salida</strong> avisan a tu ERP cuando una factura queda auditada
           (<span className="mono">factura.auditada</span>, con resultado <strong>LISTO</strong> o <strong>EXCEPCION</strong>, UUID,
-          emisor, total y hallazgos). Cada aviso es un <strong>POST HTTPS</strong> firmado con HMAC-SHA256 en la cabecera{" "}
+          emisor, total y hallazgos) y cuando cambia el estatus de la factura en el SAT (
+          <span className="mono">factura.estatus_cambio</span>, por ejemplo a <strong>cancelada</strong>). Cada webhook elige a
+          qué eventos suscribirse. Cada aviso es un <strong>POST HTTPS</strong> firmado con HMAC-SHA256 en la cabecera{" "}
           <span className="mono">X-Auditoria-Firma</span> sobre <span className="mono">timestamp.cuerpo</span>; usa el secreto
           del webhook para verificarlo.
         </p>
@@ -364,7 +394,11 @@ export default function WebhooksVista({ servidor, token, rol, recarga }: Props) 
                 </span>
               </div>
               <div className="correo-datos">
-                <span><strong>Evento:</strong> factura.auditada</span>
+                <span>
+                  <strong>Eventos:</strong> {(webhook.eventos && webhook.eventos.length > 0 ? webhook.eventos : ["factura.auditada"])
+                    .map(etiquetaEvento)
+                    .join(" · ")}
+                </span>
                 <span>
                   <strong>Último envío:</strong>{" "}
                   {webhook.ultimo_envio_en ? fechaHoraCorta(webhook.ultimo_envio_en) : "Todavía no se envía"}
@@ -504,6 +538,27 @@ export default function WebhooksVista({ servidor, token, rol, recarga }: Props) 
                   />
                 </label>
               </div>
+              <div className="webhook-eventos">
+                <span className="webhook-eventos-titulo">Eventos que envía</span>
+                <label className="flujo-check">
+                  <input
+                    type="checkbox"
+                    checked={form.eventoAuditoria}
+                    onChange={(evento) => setForm({ ...form, eventoAuditoria: evento.target.checked })}
+                    disabled={guardando}
+                  />
+                  Factura auditada (factura.auditada): al quedar lista o con excepciones
+                </label>
+                <label className="flujo-check">
+                  <input
+                    type="checkbox"
+                    checked={form.eventoEstatus}
+                    onChange={(evento) => setForm({ ...form, eventoEstatus: evento.target.checked })}
+                    disabled={guardando}
+                  />
+                  Cambio de estatus en el SAT (factura.estatus_cambio): vigente, cancelada o no encontrada
+                </label>
+              </div>
               <label className="flujo-check">
                 <input
                   type="checkbox"
@@ -585,7 +640,7 @@ export default function WebhooksVista({ servidor, token, rol, recarga }: Props) 
                   </thead>
                   <tbody>
                     {entregasModal.entregas.map((entrega) => {
-                      const { uuid, estado } = datosFactura(entrega);
+                      const { uuid, detalle } = datosFactura(entrega);
                       const reintentando = ocupado === `reintentar-${entrega.id}`;
                       return (
                         <tr key={entrega.id}>
@@ -593,7 +648,7 @@ export default function WebhooksVista({ servidor, token, rol, recarga }: Props) 
                           <td>
                             <strong>{entrega.evento}</strong>
                             <div className="mono webhook-url">{uuid.length > 18 ? `${uuid.slice(0, 8)}…${uuid.slice(-4)}` : uuid}</div>
-                            {estado && <div className="nota sin-margen">{estado}</div>}
+                            {detalle && <div className="nota sin-margen">{detalle}</div>}
                           </td>
                           <td><span className={claseEntrega(entrega.estado)}>{estadoLegible(entrega.estado)}</span></td>
                           <td>{entrega.intentos}</td>

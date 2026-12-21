@@ -172,8 +172,8 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 
 | Producto | Instalador | Portable | URL por omisión (empaquetado) | Servidor local en desarrollo |
 |---|---|---|---|---|
-| Auditoría | `release/auditoria/Auditoria-CFDI-Setup-0.5.9.exe` | `Auditoria-CFDI-Portable-0.5.9.exe` | `https://auditoria-cfdi.onrender.com` | `http://127.0.0.1:8000` |
-| Contabilidad | `release/contabilidad/Contabilidad-CFDI-Setup-0.5.9.exe` | `Contabilidad-CFDI-Portable-0.5.9.exe` | `https://contabilidad-cfdi.onrender.com` | `http://127.0.0.1:8081` |
+| Auditoría | `release/auditoria/Auditoria-CFDI-Setup-0.6.0.exe` | `Auditoria-CFDI-Portable-0.6.0.exe` | `https://auditoria-cfdi.onrender.com` | `http://127.0.0.1:8000` |
+| Contabilidad | `release/contabilidad/Contabilidad-CFDI-Setup-0.6.0.exe` | `Contabilidad-CFDI-Portable-0.6.0.exe` | `https://contabilidad-cfdi.onrender.com` | `http://127.0.0.1:8081` |
 
 - Cada escritorio tiene su propio `name` de paquete, por lo que guarda su
   configuración y sus tarjetas de empresa en carpetas distintas.
@@ -228,9 +228,30 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 
 | Servicio | URL | Versión / servicio en `/salud` | Base |
 |---|---|---|---|
-| Auditoría | https://auditoria-cfdi.onrender.com | `0.29.0` · `auditoria` | `auditoria_hutk` + `identidad` en la instancia gestionada `auditoria-db` |
-| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.29.0` · `contabilidad` | `contabilidad` + `identidad` (bases lógicas separadas en la misma instancia `auditoria-db`; `identidad` es compartida) |
+| Auditoría | https://auditoria-cfdi.onrender.com | `0.30.0` · `auditoria` | `auditoria_hutk` + `identidad` en la instancia gestionada `auditoria-db` |
+| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.30.0` · `contabilidad` | `contabilidad` + `identidad` (bases lógicas separadas en la misma instancia `auditoria-db`; `identidad` es compartida) |
 
+- **21 dic 2026, versión 0.30.0 (escritorio 0.6.0):** eventos de webhook por
+  suscripción. La migración `035_webhooks_eventos.sql` agrega
+  `webhooks_salida.eventos text[] NOT NULL DEFAULT ARRAY['factura.auditada']`
+  con restricción de lista no vacía y solo eventos válidos
+  (`factura.auditada`, `factura.estatus_cambio`); los webhooks existentes
+  conservan solo `factura.auditada`. `POST /api/v1/webhooks` acepta `eventos`
+  (por omisión ambos para webhooks nuevos), `PATCH` permite editarlos y `GET` los
+  devuelve. `webhooks.encolar_estatus` encola `factura.estatus_cambio` cuando
+  `POST /api/v1/sat/estatus/{uuid}` cambia `facturas.estatus_sat`, solo a los
+  webhooks suscritos, con payload que incluye `estatus_anterior`,
+  `estatus_nuevo`, `estado_sat`, `codigo`, `mensaje` y `consulta_id`; no repite
+  el aviso si el último estatus notificado ya era el nuevo y sí avisa un cambio
+  posterior. El encolado va en un savepoint para no tumbar la consulta de
+  estatus. La pantalla **Webhooks** del escritorio `0.6.0` permite elegir los
+  eventos al crear o editar (al menos una casilla), muestra los eventos
+  suscritos en la tarjeta y en las entregas de estatus muestra
+  `anterior → nuevo`. Pruebas nuevas en `engine/pruebas_webhooks.py`
+  (validación de eventos, API, evento de estatus con PAC simulado, filtrado por
+  suscripción, sin duplicados y segundo cambio) y E2E de Auditoría (4 pruebas).
+  Verificado con `scripts/verificar.py` (39 pasos). Desplegado en Render y
+  publicado por OTA como `escritorio-v0.6.0`.
 - **21 dic 2026, escritorio 0.5.9 (backend 0.29.0):** sección **Webhooks** en el
   escritorio de Auditoría (menú Conexiones, solo administrador y fiscalista):
   lista los webhooks de la empresa con estado, último envío, último código

@@ -271,7 +271,7 @@ en el cuerpo (se auditan en la bandeja), remitente con SPF/DKIM fallido que va a
 cuarentena aunque el cuerpo traiga XML, tabla con encabezados personalizados
 usando la plantilla del buzón y tope compartido de archivos.
 
-### Webhooks de salida (implementados en `0.29.0`)
+### Webhooks de salida (implementados en `0.29.0`; eventos por webhook en `0.30.0`)
 
 Auditoría avisa al ERP de la empresa cuando una factura queda auditada, con un
 POST HTTPS firmado. La configuración es por empresa y se administra por API
@@ -282,8 +282,8 @@ POST HTTPS firmado. La configuración es por empresa y se administra por API
 | Método y ruta | Qué hace |
 |---|---|
 | `GET /api/v1/webhooks` | Lista los webhooks de la empresa con su estado, último envío, último código HTTP, último error y conteo de entregas (pendientes, enviadas, fallidas). Nunca devuelve el secreto. |
-| `POST /api/v1/webhooks` `{url, descripcion?}` | Registra un webhook (máximo 10 por empresa). La URL debe ser `https://` pública; `http://` en loopback solo con `AUDITORIA_PERMITIR_RED_LOCAL=1`. Devuelve `secreto` (`whsec_…`) una sola vez. |
-| `PATCH /api/v1/webhooks/{id}` `{url?, descripcion?, activo?}` | Edita el webhook. Si cambia la URL se genera y devuelve un secreto nuevo (una sola vez) y las entregas pendientes pasan a `omitido`. |
+| `POST /api/v1/webhooks` `{url, descripcion?, eventos?}` | Registra un webhook (máximo 10 por empresa). La URL debe ser `https://` pública; `http://` en loopback solo con `AUDITORIA_PERMITIR_RED_LOCAL=1`. `eventos` es una lista no vacía con `factura.auditada` y/o `factura.estatus_cambio`; si se omite, el webhook nuevo se suscribe a ambos. Devuelve `secreto` (`whsec_…`) una sola vez. |
+| `PATCH /api/v1/webhooks/{id}` `{url?, descripcion?, activo?, eventos?}` | Edita el webhook, incluida su lista de eventos (al menos uno). Si cambia la URL se genera y devuelve un secreto nuevo (una sola vez) y las entregas pendientes pasan a `omitido`. |
 | `DELETE /api/v1/webhooks/{id}` | Borra el webhook y sus entregas en cascada. |
 | `POST /api/v1/webhooks/{id}/probar` | Envía un `webhook.prueba` firmado y devuelve `{ok, codigo_http, error}`. Limitado a `AUDITORIA_WEBHOOK_PRUEBAS_MAX` (10) por hora y webhook. |
 | `GET /api/v1/webhooks/{id}/entregas?limite=50` | Últimas entregas con estado, intentos, próximo intento, código HTTP, error y payload. |
@@ -317,6 +317,39 @@ si el resultado cambia, se encola uno nuevo. El payload JSON es:
 }
 ```
 
+**Evento `factura.estatus_cambio`**: se encola cuando `POST
+/api/v1/sat/estatus/{uuid}` cambia `facturas.estatus_sat` de la factura
+(`vigente`, `cancelada` o `no_encontrada`) y solo para los webhooks suscritos a
+ese evento. Consultar de nuevo el mismo estatus no repite el aviso; un cambio
+posterior (por ejemplo de `cancelada` de vuelta a `vigente`) sí lo vuelve a
+encolar. El payload es:
+
+```json
+{
+  "entrega_id": "uuid",
+  "evento": "factura.estatus_cambio",
+  "ocurrido_en": "2026-12-21T09:00:00+00:00",
+  "empresa": {"rfc": "GHA180912Q34", "nombre": "Mi Empresa"},
+  "datos": {
+    "uuid_cfdi": "11111111-1111-1111-1111-111111111111",
+    "estatus_anterior": "vigente",
+    "estatus_nuevo": "cancelada",
+    "estado_sat": "cancelado",
+    "codigo": "SAT-CANCELADO",
+    "mensaje": "El CFDI está cancelado.",
+    "consulta_id": "uuid-de-la-consulta",
+    "rfc_emisor": "NDI150203K21", "rfc_receptor": "GHA180912Q34",
+    "fecha": "2026-11-20", "total": "1160.000000"
+  }
+}
+```
+
+Cada webhook elige sus eventos (`webhooks_salida.eventos`, lista no vacía). Los
+webhooks que ya existían antes de la migración `035` conservan solo
+`factura.auditada`; los nuevos nacen con ambos eventos salvo que se indique la
+lista. El evento `webhook.prueba` de `/probar` se envía siempre y no queda en la
+tabla de entregas.
+
 **Firma y cabeceras**: cada POST lleva `Content-Type: application/json;
 charset=utf-8`, `User-Agent: Auditoria-CFDI-Webhooks/1.0`,
 `X-Auditoria-Evento`, `X-Auditoria-Entrega`, `X-Auditoria-Timestamp` (segundos
@@ -339,42 +372,55 @@ respeta `Retry-After` (hasta 24 h) o espera `AUDITORIA_WEBHOOK_REINTENTO_SEG`
 `enviando` más de 10 minutos (caída del worker) se recupera sola. Si el webhook
 se desactiva o borra antes del envío, la entrega pasa a `omitido`.
 
-**Migración**: `db/migraciones/034_webhooks_salida.sql` crea `webhooks_salida` y
-`webhook_entregas` con RLS por empresa (`ENABLE` sin `FORCE` en las tablas que
+**Migraciones**: `db/migraciones/034_webhooks_salida.sql` crea `webhooks_salida`
+y `webhook_entregas` con RLS por empresa (`ENABLE` sin `FORCE` en las tablas que
 recorre el despachador, igual que `flujo_avisos`).
+`db/migraciones/035_webhooks_eventos.sql` agrega `webhooks_salida.eventos`
+(`text[] NOT NULL DEFAULT ARRAY['factura.auditada']`) con una restricción que
+exige al menos un evento y solo permite `factura.auditada` y
+`factura.estatus_cambio`.
 
-**Pantalla Webhooks (escritorio `0.5.9`)**: sección **Webhooks** en el menú
-Conexiones del escritorio de Auditoría, solo para administrador y fiscalista:
+**Pantalla Webhooks (escritorio `0.5.9`; eventos por webhook desde `0.6.0`)**:
+sección **Webhooks** en el menú Conexiones del escritorio de Auditoría, solo
+para administrador y fiscalista:
 
 - Lista los webhooks de la empresa con descripción, URL, estado
-  Activo/Inactivo, último envío, último código HTTP, último error y conteo de
-  entregas (enviadas, pendientes, fallidas).
-- **Nuevo webhook** pide URL y descripción; al guardar muestra el secreto
-  `whsec_…` en un panel destacado una sola vez, con botón **Copiar secreto** y
-  **Ya lo guardé**. El secreto no aparece en la tarjeta del webhook.
-- **Editar** permite cambiar descripción, URL y estado; si la URL cambia, el
-  panel muestra el secreto nuevo y avisa que las entregas pendientes se
-  omitieron.
+  Activo/Inactivo, eventos suscritos, último envío, último código HTTP, último
+  error y conteo de entregas (enviadas, pendientes, fallidas).
+- **Nuevo webhook** pide URL, descripción y los eventos a los que se suscribe
+  (casillas **Factura auditada (factura.auditada)** y **Cambio de estatus en el
+  SAT (factura.estatus_cambio)**, ambas marcadas por omisión; se exige al menos
+  una). Al guardar muestra el secreto `whsec_…` en un panel destacado una sola
+  vez, con botón **Copiar secreto** y **Ya lo guardé**. El secreto no aparece en
+  la tarjeta del webhook.
+- **Editar** permite cambiar descripción, URL, eventos y estado; si la URL
+  cambia, el panel muestra el secreto nuevo y avisa que las entregas pendientes
+  se omitieron.
 - **Probar** envía un `webhook.prueba` y reporta el código HTTP del destino o el
   motivo del fallo.
 - **Ver entregas** abre una tabla con fecha, evento y UUID de la factura (con su
-  resultado), estado, intentos, código HTTP y error; las entregas en `fallido`
-  u `omitido` tienen botón **Reintentar**.
+  resultado de auditoría o `estatus anterior → nuevo`), estado, intentos, código
+  HTTP y error; las entregas en `fallido` u `omitido` tienen botón
+  **Reintentar**.
 - **Activar/Desactivar** y **Eliminar** con confirmación en línea.
 
 La prueba E2E `administrador: webhooks de salida se crean, muestran el secreto
-una vez y se eliminan` (en `escritorio/e2e/escritorio.spec.ts`) recorre alta,
-secreto visible una sola vez, edición de descripción, activar/desactivar,
-consulta de entregas vacías, eliminación con confirmación y que el capturista no
-ve la sección.
+una vez y se eliminan` (en `escritorio/e2e/escritorio.spec.ts`) recorre alta
+(con la casilla de estatus desmarcada para verificar la suscripción), secreto
+visible una sola vez, edición de descripción y eventos (incluido el rechazo sin
+ningún evento), activar/desactivar, consulta de entregas vacías, eliminación con
+confirmación y que el capturista no ve la sección.
 
 **Pruebas**: `engine/pruebas_webhooks.py` cubre la firma HMAC-SHA256, la
-validación anti-SSRF de URLs, el alta/edición/borrado por API con secreto
-cifrado y mostrado una sola vez, la entrega firmada al auditar una factura con
-un servidor HTTP local, la deduplicación, los fallos transitorios con
-`Retry-After`, el fallo permanente 400, el máximo de intentos, el webhook
-inactivo, la prueba manual, el reintento manual, la recuperación de una entrega
-atascada y el aislamiento entre dos empresas.
+validación anti-SSRF de URLs, la validación y edición de eventos por webhook, el
+alta/edición/borrado por API con secreto cifrado y mostrado una sola vez, la
+entrega firmada al auditar una factura con un servidor HTTP local, la
+deduplicación, los fallos transitorios con `Retry-After`, el fallo permanente
+400, el máximo de intentos, el webhook inactivo, la prueba manual, el reintento
+manual, la recuperación de una entrega atascada, el evento
+`factura.estatus_cambio` con el PAC simulado (encolado solo en webhooks
+suscritos, payload, firma, sin repetir el mismo estatus y sí avisar un cambio
+posterior) y el aislamiento entre dos empresas.
 
 ### Pendiente de M4
 
@@ -383,8 +429,8 @@ atascada y el aislamiento entre dos empresas.
   reales de Gmail, Microsoft 365 y un IMAP con contraseña de aplicación; aquí
   se validó la secuencia IMAP con un servidor simulado y la renovación OAuth2
   con transporte simulado.
-- Más eventos además de `factura.auditada` (por ejemplo cambios de estatus SAT
-  o conciliación bancaria).
+- Más eventos además de `factura.auditada` y `factura.estatus_cambio` (por
+  ejemplo conciliación bancaria o complementos de pago).
 - Carpetas compartidas, Drive y WhatsApp.
 
 Pruebas: `engine/pruebas_canales.py`, `engine/pruebas_mapeo.py`,

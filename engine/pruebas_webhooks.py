@@ -107,6 +107,22 @@ def probar_unidad() -> None:
     revisar(webhooks._retry_after_segundos({"retry-after": "99999999"}) == webhooks.RETRY_AFTER_MAX_SEG, "Retry-After se limita a 24 horas")
     revisar(webhooks._espera_reintento(1, None) == 60 and webhooks._espera_reintento(2, None) == 120, "la espera exponencial arranca en 60 s y duplica")
 
+    print("Eventos por webhook")
+    revisar(
+        webhooks._normalizar_eventos(None, por_omision=list(webhooks.EVENTOS_VALIDOS)) == ["factura.auditada", "factura.estatus_cambio"],
+        "sin eventos explícitos el webhook nuevo se suscribe a ambos",
+    )
+    revisar(
+        webhooks._normalizar_eventos(["factura.estatus_cambio", "factura.auditada", "factura.auditada"]) == ["factura.estatus_cambio", "factura.auditada"],
+        "normaliza eventos sin repetidos",
+    )
+    for malo, motivo in (([], "lista vacía"), (["otro.evento"], "evento desconocido"), ("factura.auditada", "no es lista")):
+        try:
+            webhooks._normalizar_eventos(malo)
+            revisar(False, f"rechaza eventos de webhook con {motivo}")
+        except webhooks.ErrorWebhooks as error:
+            revisar(error.status == 400, f"rechaza eventos de webhook con {motivo}")
+
 
 def probar_con_base() -> None:
     dsn = _dsn()
@@ -233,6 +249,9 @@ def probar_con_base() -> None:
         revisar(cliente.post("/api/v1/webhooks", json={"url": "https://10.0.0.5/hook"}, headers=cab(tok_admin)).status_code == 400, "rechaza una URL que apunta a una IP privada")
         r_crear = cliente.post("/api/v1/webhooks", json={"url": servidor.url, "descripcion": "ERP de pruebas"}, headers=cab(tok_admin))
         revisar(r_crear.status_code == 201 and r_crear.json()["webhook"]["id"] and r_crear.json()["webhook"]["activo"] is True, "el administrador registra un webhook")
+        revisar(r_crear.json()["webhook"]["eventos"] == ["factura.auditada", "factura.estatus_cambio"], "un webhook nuevo nace suscrito a factura.auditada y factura.estatus_cambio")
+        revisar(cliente.post("/api/v1/webhooks", json={"url": servidor.url + "?x=1", "eventos": []}, headers=cab(tok_admin)).status_code == 400, "rechaza un webhook sin eventos")
+        revisar(cliente.post("/api/v1/webhooks", json={"url": servidor.url + "?x=2", "eventos": ["otro.evento"]}, headers=cab(tok_admin)).status_code == 400, "rechaza un webhook con evento desconocido")
         webhook_id = r_crear.json()["webhook"]["id"]
         secreto_1 = r_crear.json()["secreto"]
         revisar(secreto_1.startswith("whsec_") and len(secreto_1) > 40 and "una sola vez" in r_crear.json()["aviso"], "el secreto se devuelve una sola vez con el aviso")
@@ -244,7 +263,13 @@ def probar_con_base() -> None:
         r_patch = cliente.patch(f"/api/v1/webhooks/{webhook_id}", json={"descripcion": "ERP producción", "activo": False}, headers=cab(tok_fiscal))
         revisar(r_patch.status_code == 200 and r_patch.json()["webhook"]["activo"] is False and r_patch.json()["webhook"]["descripcion"] == "ERP producción" and "secreto" not in r_patch.json(), "se edita descripción y estado sin rotar el secreto")
         r_on = cliente.patch(f"/api/v1/webhooks/{webhook_id}", json={"activo": True}, headers=cab(tok_fiscal))
-        revisar(r_on.status_code == 200 and r_on.json()["webhook"]["activo"] is True, "se reactiva el webhook")
+        revisar(r_on.status_code == 200 and r_on.json()["webhook"]["activo"] is True and r_on.json()["webhook"]["eventos"] == ["factura.auditada", "factura.estatus_cambio"], "se reactiva el webhook sin perder sus eventos")
+        r_solo_aud = cliente.patch(f"/api/v1/webhooks/{webhook_id}", json={"eventos": ["factura.auditada"]}, headers=cab(tok_admin))
+        revisar(r_solo_aud.status_code == 200 and r_solo_aud.json()["webhook"]["eventos"] == ["factura.auditada"], "se editan los eventos de un webhook")
+        revisar(cliente.patch(f"/api/v1/webhooks/{webhook_id}", json={"eventos": []}, headers=cab(tok_admin)).status_code == 400, "un PATCH con lista de eventos vacía se rechaza")
+        revisar(cliente.patch(f"/api/v1/webhooks/{webhook_id}", json={"eventos": ["otro.evento"]}, headers=cab(tok_admin)).status_code == 400, "un PATCH con evento desconocido se rechaza")
+        r_ambos = cliente.patch(f"/api/v1/webhooks/{webhook_id}", json={"eventos": ["factura.auditada", "factura.estatus_cambio"]}, headers=cab(tok_admin))
+        revisar(r_ambos.status_code == 200 and r_ambos.json()["webhook"]["eventos"] == ["factura.auditada", "factura.estatus_cambio"], "el webhook vuelve a quedar suscrito a ambos eventos")
         r_patch_vacio = cliente.patch(f"/api/v1/webhooks/{webhook_id}", json={}, headers=cab(tok_admin))
         revisar(r_patch_vacio.status_code == 400, "un PATCH sin cambios se rechaza")
         r_url = cliente.patch(f"/api/v1/webhooks/{webhook_id}", json={"url": servidor.url + "?version=2"}, headers=cab(tok_admin))
@@ -404,6 +429,66 @@ def probar_con_base() -> None:
         r_rec = webhooks.despachar_webhooks(dsn=dsn, limite=50)
         fila = next(e for e in entregas_db(webhook_id) if e["id"] == sexta["id"])
         revisar(r_rec["enviados"] == 1 and fila["estado"] == "enviado" and fila["intentos"] == 2, "una entrega atascada en enviando se recupera y se entrega")
+
+        print("Evento factura.estatus_cambio")
+        r_solo = cliente.post(
+            "/api/v1/webhooks",
+            json={"url": servidor.url + "?solo=1", "descripcion": "Solo auditorías", "eventos": ["factura.auditada"]},
+            headers=cab(tok_admin),
+        )
+        revisar(r_solo.status_code == 201 and r_solo.json()["webhook"]["eventos"] == ["factura.auditada"], "se crea un webhook suscrito solo a factura.auditada")
+        webhook_solo = r_solo.json()["webhook"]["id"]
+        pac_dir = pathlib.Path(tmp) / "pac"
+        pac_dir.mkdir(parents=True, exist_ok=True)
+        previos_pac = {k: os.environ.get(k) for k in ("AUDITORIA_PAC_MODO", "AUDITORIA_PAC_SIMULADO_DIR")}
+        os.environ["AUDITORIA_PAC_MODO"] = "simulado"
+        os.environ["AUDITORIA_PAC_SIMULADO_DIR"] = str(pac_dir)
+        try:
+            (pac_dir / "estatus.json").write_text(json.dumps({UUID1: "cancelado"}), encoding="utf-8")
+            r_sat = cliente.post(f"/api/v1/sat/estatus/{UUID1}", headers=cab(tok_admin))
+            revisar(
+                r_sat.status_code == 200 and r_sat.json()["estado"] == "cancelado"
+                and r_sat.json()["estatus_factura"] == "cancelada" and r_sat.json()["estado_anterior"] == "vigente",
+                "la consulta de estatus con el PAC simulado marca la factura como cancelada",
+            )
+            estatus_entregas = [e for e in entregas_db(webhook_id) if e["evento"] == "factura.estatus_cambio"]
+            revisar(len(estatus_entregas) == 1 and estatus_entregas[0]["estado"] == "pendiente", "el cambio de estatus encola una entrega factura.estatus_cambio en el webhook suscrito")
+            datos_estatus = estatus_entregas[0]["payload"]["datos"]
+            revisar(
+                estatus_entregas[0]["payload"]["evento"] == "factura.estatus_cambio"
+                and datos_estatus["uuid_cfdi"] == UUID1 and datos_estatus["estatus_anterior"] == "vigente"
+                and datos_estatus["estatus_nuevo"] == "cancelada" and datos_estatus["estado_sat"] == "cancelado"
+                and datos_estatus["codigo"] == "SAT-CANCELADO" and datos_estatus["consulta_id"],
+                "el payload del estatus trae UUID, estatus anterior y nuevo, estado SAT, código y consulta",
+            )
+            revisar(entregas_db(webhook_solo) == [], "el webhook suscrito solo a auditorías no recibe el cambio de estatus")
+            servidor.responder(200)
+            r_env = webhooks.despachar_webhooks(dsn=dsn, limite=50)
+            peticion = servidor.recibidas[-1]
+            ts_e = peticion["cabeceras"].get("x-auditoria-timestamp", "")
+            firma_e = "sha256=" + hmac.new(secreto.encode("utf-8"), ts_e.encode("ascii") + b"." + peticion["cuerpo"], hashlib.sha256).hexdigest()
+            recibido_e = json.loads(peticion["cuerpo"].decode("utf-8"))
+            revisar(
+                r_env["enviados"] == 1 and peticion["cabeceras"].get("x-auditoria-evento") == "factura.estatus_cambio"
+                and peticion["cabeceras"].get("x-auditoria-firma") == firma_e and recibido_e["datos"]["estatus_nuevo"] == "cancelada",
+                "la entrega del cambio de estatus llega firmada con HMAC-SHA256",
+            )
+            r_sat2 = cliente.post(f"/api/v1/sat/estatus/{UUID1}", headers=cab(tok_admin))
+            revisar(r_sat2.status_code == 200 and len([e for e in entregas_db(webhook_id) if e["evento"] == "factura.estatus_cambio"]) == 1, "consultar otra vez el mismo estatus no encola otro aviso")
+            (pac_dir / "estatus.json").write_text(json.dumps({UUID1: "vigente"}), encoding="utf-8")
+            r_sat3 = cliente.post(f"/api/v1/sat/estatus/{UUID1}", headers=cab(tok_admin))
+            estatus_entregas = [e for e in entregas_db(webhook_id) if e["evento"] == "factura.estatus_cambio"]
+            revisar(r_sat3.status_code == 200 and r_sat3.json()["estatus_factura"] == "vigente" and len(estatus_entregas) == 2, "un cambio posterior de estatus vuelve a encolar el aviso")
+            servidor.responder(200)
+            r_env2 = webhooks.despachar_webhooks(dsn=dsn, limite=50)
+            revisar(r_env2["enviados"] == 1 and json.loads(servidor.recibidas[-1]["cuerpo"])["datos"]["estatus_nuevo"] == "vigente", "la segunda entrega de estatus también se envía firmada")
+        finally:
+            for clave, valor in previos_pac.items():
+                if valor is None:
+                    os.environ.pop(clave, None)
+                else:
+                    os.environ[clave] = valor
+        revisar(cliente.delete(f"/api/v1/webhooks/{webhook_solo}", headers=cab(tok_admin)).status_code == 200, "se elimina el webhook auxiliar")
 
         print("Aislamiento entre empresas")
         r_b = cliente.post("/api/v1/webhooks", json={"url": servidor_b.url, "descripcion": "ERP Beta"}, headers=cab(tok_b))
