@@ -174,10 +174,11 @@ Detalles de correo:
   - `Authentication-Results` con SPF, DKIM o DMARC fallido/softfail:
     cuarentena `remitente_no_autenticado` (si el buzón no agrega esa cabecera,
     no se puede evaluar y se permite);
-  - más adjuntos que `AUDITORIA_CORREO_MAX_ADJUNTOS` (20 por omisión):
-    cuarentena `demasiados_adjuntos` para el mensaje completo;
-  - sin adjuntos: cuarentena `correo_sin_adjuntos` (el cuerpo con datos aún no
-    se interpreta);
+  - más de `AUDITORIA_CORREO_MAX_ADJUNTOS` (20 por omisión) archivos entre
+    adjuntos y facturas halladas en el cuerpo: cuarentena
+    `demasiados_adjuntos` para el mensaje completo;
+  - sin adjuntos: busca facturas en el cuerpo del correo (ver abajo). Si no
+    encuentra ninguna legible: cuarentena `correo_sin_adjuntos`;
   - adjunto con extensión peligrosa, ejecutable o macros (`vbaProject.bin`):
     cuarentena `adjunto_peligroso`;
   - adjunto de extensión no soportada o demasiado grande: cuarentena
@@ -231,6 +232,45 @@ buzón desde el modal, comprueba que la contraseña y el usuario no se muestran
 en la tarjeta, edita conservando la contraseña, elimina con confirmación y
 verifica que el capturista no ve la sección.
 
+### Facturas en el cuerpo del correo (implementada en `0.27.0`)
+
+`engine/correo.py` (`facturas_en_cuerpo`) reconoce facturas cuando el correo no
+trae adjuntos (o además de ellos) y las entrega al mismo contrato de ingesta
+con nombres `cuerpo_correo_1.xml`, `cuerpo_correo_2.xml`, … y
+`cuerpo_correo.csv`:
+
+- **XML CFDI incrustado** en `text/plain` o en `text/html` (también escapado
+  como `&lt;cfdi:Comprobante …&gt;` dentro de un `<pre>`). Se conserva el
+  prólogo `<?xml …?>` si venía justo antes y el fragmento se entrega byte a
+  byte como apareció en el cuerpo.
+- **Tablas de factura** en una tabla HTML, en texto CSV/TSV/`;`/`|` o en
+  bloques seguidos de `Campo: valor` (`Folio Fiscal: …`, `RFC Emisor: …`,
+  `Total: …`). Se aceptan las columnas reconocidas por alias (UUID o Folio
+  Fiscal, RFC emisor, fecha, subtotal, IVA, total, …) o las que indique la
+  plantilla de mapeo del buzón (se busca la fila de encabezados sin exigir hoja
+  ni fila fija). Solo pasan filas con forma de factura: UUID válido, o RFC de
+  emisor válido junto con total o subtotal numérico. Las tablas de maquetación,
+  la prosa y las filas de totales se descartan.
+- Las filas aceptadas se convierten en un CSV limpio con encabezados canónicos
+  (`uuid,rfc_emisor,fecha,subtotal,iva,total,…`) y se encolan con `mapeo: null`
+  (el worker lo reconoce por alias, sin arrastrar la plantilla del Excel). El
+  resumen de la revisión agrega el contador `cuerpo`.
+- Límites y reglas: el tope `AUDITORIA_CORREO_MAX_ADJUNTOS` cuenta adjuntos y
+  candidatos del cuerpo juntos; el mensaje se somete primero a las mismas
+  verificaciones de tamaño (`RFC822.SIZE`), remitente permitido y
+  `Authentication-Results` (SPF/DKIM/DMARC); cada candidato pasa por
+  `motivo_peligro`, extensión permitida, tamaño máximo y `recibir_archivo`
+  (SHA-256, deduplicación, cola y bitácora). Un cuerpo sin facturas legibles
+  sigue yendo a cuarentena `correo_sin_adjuntos`.
+
+Pruebas en `engine/pruebas_correo.py`: unidad de `facturas_en_cuerpo` con XML
+en texto, XML escapado en HTML, XML duplicado, tabla HTML con fila de totales,
+CSV entre prosa, bloques `Campo: valor`, tabla de maquetación, plantilla de
+mapeo y tope de varios XML; integración con base y worker para XML y tabla HTML
+en el cuerpo (se auditan en la bandeja), remitente con SPF/DKIM fallido que va a
+cuarentena aunque el cuerpo traiga XML, tabla con encabezados personalizados
+usando la plantilla del buzón y tope compartido de archivos.
+
 ### Pendiente de M4
 
 - Falta una prueba de entrega real del correo saliente por Resend o Brevo con
@@ -238,8 +278,6 @@ verifica que el capturista no ve la sección.
   reales de Gmail, Microsoft 365 y un IMAP con contraseña de aplicación; aquí
   se validó la secuencia IMAP con un servidor simulado y la renovación OAuth2
   con transporte simulado.
-- Interpretar facturas cuyos datos vienen en el cuerpo del correo (hoy solo
-  adjuntos).
 - Carpetas compartidas, Drive, WhatsApp y webhooks de salida.
 
 Pruebas: `engine/pruebas_canales.py`, `engine/pruebas_mapeo.py` y

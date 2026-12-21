@@ -2,7 +2,8 @@
 
 Reglas de la casa que este módulo hace cumplir:
 
-- Solo se leen cabeceras y adjuntos; el buzón no se copia a la base.
+- Se leen cabeceras, adjuntos y el texto del cuerpo en busca de XML o tablas
+  de facturas; el buzón no se copia a la base.
 - El remitente propone, el XML decide: los remitentes permitidos se configuran
   por empresa (correo exacto o dominio). Un remitente desconocido va a
   cuarentena visible y su mensaje no entra a la cola.
@@ -20,9 +21,11 @@ vive cifrada en ``canales_config`` y se descifra solo en el worker.
 from __future__ import annotations
 
 import base64
+import csv
 import email
 import email.policy
 import hashlib
+import html
 import imaplib
 import io
 import json
@@ -35,10 +38,14 @@ import urllib.parse
 import urllib.request
 import zipfile
 from email.utils import parseaddr
+from html.parser import HTMLParser
 
 import red_segura
 import almacen
+import tabular
+from boveda import descifrar_secreto
 from contrato_ingesta import recibir_archivo
+from parser_cfdi import RE_RFC, RE_UUID
 
 EXT_PERMITIDAS = {".xml", ".pdf", ".zip", ".xlsx", ".csv", ".tsv"}
 EXT_PELIGROSAS = {
@@ -471,6 +478,328 @@ def extraer_adjuntos(crudo: bytes, *, max_adjuntos: int | None = None) -> tuple[
     return remitente, asunto, adjuntos
 
 
+# --- facturas en el cuerpo del correo ------------------------------------
+# Un correo sin adjuntos también puede traer la factura en el texto: un XML
+# CFDI incrustado (en texto plano o escapado dentro de HTML) o una tabla con
+# los datos (tabla HTML, CSV/TSV en texto o bloques "Campo: valor"). Solo se
+# aceptan filas con forma de factura (UUID válido o RFC más importe) y el
+# resultado pasa por el mismo contrato de ingesta que los adjuntos.
+CAMPOS_CSV = (
+    "uuid", "rfc_emisor", "nombre_emisor", "rfc_receptor", "fecha", "subtotal",
+    "descuento", "iva", "ieps", "iva_retenido", "isr_retenido", "total", "moneda",
+    "tipo_cambio", "metodo_pago", "forma_pago", "tipo", "folio", "estatus",
+    "orden_compra", "descripcion",
+)
+_RE_APERTURA_COMPROBANTE = re.compile(r"<(?P<prefijo>[A-Za-z_][\w.-]*:)?Comprobante\b[^>]*>")
+_RE_BLOQUE_CLAVE = re.compile(r"^\s*([^:\n]{2,60}?)\s*:\s*(.+?)\s*$")
+
+
+def _partes_texto(crudo: bytes) -> list[tuple[str, str]]:
+    """Partes text/plain y text/html del mensaje que no son adjuntos."""
+    mensaje = email.message_from_bytes(crudo, policy=email.policy.default)
+    partes: list[tuple[str, str]] = []
+    for parte in mensaje.walk():
+        if parte.is_multipart() or parte.get_filename():
+            continue
+        tipo = (parte.get_content_type() or "").lower()
+        if tipo not in ("text/plain", "text/html"):
+            continue
+        try:
+            datos = parte.get_payload(decode=True)
+        except Exception:  # noqa: BLE001
+            datos = None
+        if not datos:
+            continue
+        juego = parte.get_content_charset() or "utf-8"
+        try:
+            texto = datos.decode(juego, errors="replace")
+        except LookupError:
+            texto = datos.decode("utf-8", errors="replace")
+        partes.append((tipo, texto))
+    return partes
+
+
+def _xml_en_texto(texto: str, limite: int) -> list[bytes]:
+    """Fragmentos XML de CFDI (con su prefijo tal cual) dentro de un texto."""
+    salida: list[bytes] = []
+    posicion = 0
+    while len(salida) < limite:
+        apertura = _RE_APERTURA_COMPROBANTE.search(texto, posicion)
+        if not apertura:
+            break
+        prefijo = apertura.group("prefijo") or ""
+        cierre = re.compile(rf"</{re.escape(prefijo)}Comprobante\s*>").search(texto, apertura.end())
+        if not cierre:
+            posicion = apertura.end()
+            continue
+        posicion = cierre.end()
+        inicio = apertura.start()
+        # Si el XML trae prólogo inmediatamente antes, se conserva para entregar
+        # el documento tal como venía en el correo.
+        prologo = texto.rfind("<?xml", 0, inicio)
+        if prologo != -1:
+            fin_prologo = texto.find("?>", prologo, inicio)
+            if fin_prologo != -1 and not texto[fin_prologo + 2:inicio].strip():
+                inicio = prologo
+        fragmento = texto[inicio:cierre.end()]
+        if not any(marca in fragmento for marca in ("TimbreFiscalDigital", "http://www.sat.gob.mx", "cfdi:")):
+            continue
+        datos = fragmento.encode("utf-8")
+        if 0 < len(datos) <= almacen.maximo_bytes():
+            salida.append(datos)
+    return salida
+
+
+class _LectorTablasHTML(HTMLParser):
+    """Saca las tablas de un HTML como listas de filas de celdas de texto."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.tablas: list[list[list[str]]] = []
+        self._pila: list[list[list[str]]] = []
+        self._fila: list[str] | None = None
+        self._celda: list[str] | None = None
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        if tag == "table":
+            self._pila.append([])
+        elif tag == "tr" and self._pila:
+            self._fila = []
+            self._pila[-1].append(self._fila)
+        elif tag in ("td", "th") and self._fila is not None:
+            self._celda = []
+        elif tag == "br" and self._celda is not None:
+            self._celda.append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in ("td", "th"):
+            if self._celda is not None and self._fila is not None:
+                self._fila.append(" ".join("".join(self._celda).split()))
+            self._celda = None
+        elif tag == "tr":
+            self._fila = None
+            self._celda = None
+        elif tag == "table" and self._pila:
+            tabla = self._pila.pop()
+            filas = [fila for fila in tabla if any(celda for celda in fila)]
+            if filas:
+                self.tablas.append(filas)
+
+    def handle_data(self, data: str) -> None:
+        if self._celda is not None:
+            self._celda.append(data)
+
+
+class _TextoHTML(HTMLParser):
+    """Texto visible de un HTML, separando bloques para leer 'Campo: valor'."""
+
+    _BLOQUES = {"br", "p", "div", "tr", "li", "h1", "h2", "h3", "h4", "table", "section", "article"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.partes: list[str] = []
+        self._ignorar = 0
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        if tag in ("script", "style"):
+            self._ignorar += 1
+        elif tag in self._BLOQUES:
+            self.partes.append("\n")
+        elif tag in ("td", "th"):
+            self.partes.append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in ("script", "style") and self._ignorar:
+            self._ignorar -= 1
+        elif tag in self._BLOQUES:
+            self.partes.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if not self._ignorar:
+            self.partes.append(data)
+
+
+def _texto_de_html(texto: str) -> str:
+    lector = _TextoHTML()
+    try:
+        lector.feed(texto)
+        lector.close()
+    except Exception:  # noqa: BLE001
+        return ""
+    return "".join(lector.partes)
+
+
+def _csv_de_filas(filas: list[list[str]]) -> bytes:
+    salida = io.StringIO()
+    escritor = csv.writer(salida, lineterminator="\n")
+    for fila in filas:
+        escritor.writerow(fila)
+    return salida.getvalue().encode("utf-8")
+
+
+def _hoja_de_texto(texto: str, separador: str) -> tabular.Hoja:
+    filas: list[dict[int, str]] = []
+    numeros: list[int] = []
+    for numero, celdas in enumerate(csv.reader(io.StringIO(texto), delimiter=separador), start=1):
+        fila = {i: (celda or "").strip() for i, celda in enumerate(celdas, start=1) if (celda or "").strip()}
+        if fila:
+            filas.append(fila)
+            numeros.append(numero)
+        if numero > tabular.MAXIMO_FILAS:
+            break
+    return tabular.Hoja(nombre="cuerpo", filas=filas, numeros=numeros)
+
+
+def _mapeo_cuerpo(mapeo: dict | None) -> dict | None:
+    """Plantilla del buzón sin hoja ni fila fija: aplica a cualquier tabla del cuerpo."""
+    if not mapeo:
+        return None
+    return {"hoja": None, "fila_cabecera": None, "columnas": dict(mapeo.get("columnas") or {})}
+
+
+def _filas_factura_hoja(hoja: tabular.Hoja, mapeo: dict | None) -> list[dict[str, str]]:
+    """Filas con forma de factura de una tabla ya en formato Hoja, en campos canónicos."""
+    try:
+        tabla = tabular.detectar_tabla([hoja], mapeo=mapeo)
+    except (tabular.ErrorMapeo, ValueError):
+        return []
+    if tabla is None:
+        return []
+    salida: list[dict[str, str]] = []
+    for fila in tabla.filas:
+        uuid = (fila.get("uuid") or "").strip()
+        rfc = (fila.get("rfc_emisor") or "").strip().upper()
+        total = tabular.numero(fila.get("total", ""))
+        subtotal = tabular.numero(fila.get("subtotal", ""))
+        if (uuid and RE_UUID.match(uuid)) or (rfc and RE_RFC.match(rfc) and (total is not None or subtotal is not None)):
+            salida.append({campo: valor for campo, valor in fila.items() if str(valor).strip()})
+    return salida
+
+
+def _filas_factura_filas(filas: list[list[str]], mapeo: dict | None) -> list[dict[str, str]]:
+    if not filas:
+        return []
+    try:
+        hoja = tabular.leer_csv(_csv_de_filas(filas))
+    except ValueError:
+        return []
+    return _filas_factura_hoja(hoja, mapeo)
+
+
+def _bloques_clave_valor(texto: str) -> list[list[list[str]]]:
+    """Convierte bloques seguidos de 'Campo: valor' en tablas de una fila."""
+    bloques: list[list[tuple[str, str]]] = []
+    actual: list[tuple[str, str]] = []
+    for linea in texto.splitlines():
+        coincidencia = _RE_BLOQUE_CLAVE.match(linea) if linea.strip() else None
+        if coincidencia:
+            actual.append((coincidencia.group(1).strip(), coincidencia.group(2).strip()))
+            continue
+        if len(actual) >= 3:
+            bloques.append(actual)
+        actual = []
+    if len(actual) >= 3:
+        bloques.append(actual)
+    tablas: list[list[list[str]]] = []
+    for bloque in bloques:
+        claves = [clave for clave, _ in bloque]
+        if len({tabular.normalizar(clave) for clave in claves}) != len(claves):
+            continue
+        tablas.append([claves, [valor for _, valor in bloque]])
+    return tablas
+
+
+def _csv_canonico(filas: list[dict[str, str]]) -> bytes:
+    """CSV limpio con encabezados canónicos reconocibles por el cargador."""
+    orden = [campo for campo in CAMPOS_CSV if any(str(fila.get(campo, "")).strip() for fila in filas)]
+    for relleno in ("rfc_emisor", "fecha", "subtotal", "total", "iva", "moneda"):
+        if len(orden) >= 3:
+            break
+        if relleno not in orden:
+            orden.append(relleno)
+    orden = [campo for campo in CAMPOS_CSV if campo in orden]
+    salida = io.StringIO()
+    escritor = csv.writer(salida, lineterminator="\n")
+    escritor.writerow(orden)
+    for fila in filas:
+        escritor.writerow([str(fila.get(campo, "") or "") for campo in orden])
+    return salida.getvalue().encode("utf-8")
+
+
+def _candidatos_cuerpo(
+    crudo: bytes, *, mapeo: dict | None = None, maximo: int = 20
+) -> tuple[list[tuple[str, bytes]], bool]:
+    """Candidatos (nombre, bytes) sacados del cuerpo y si exceden el tope."""
+    restantes = max(0, int(maximo))
+    mapeo_body = _mapeo_cuerpo(mapeo)
+    xmls: list[bytes] = []
+    filas: list[dict[str, str]] = []
+    vistas: set[tuple[tuple[str, str], ...]] = set()
+
+    def agregar(nuevas: list[dict[str, str]]) -> None:
+        for fila in nuevas:
+            llave = tuple(sorted((campo, str(valor)) for campo, valor in fila.items() if str(valor).strip()))
+            if llave and llave not in vistas:
+                vistas.add(llave)
+                filas.append(fila)
+
+    for tipo, texto in _partes_texto(crudo):
+        texto_xml = html.unescape(texto) if tipo == "text/html" else texto
+        xmls.extend(_xml_en_texto(texto_xml, max(1, restantes + 2)))
+        if tipo == "text/html":
+            lector = _LectorTablasHTML()
+            try:
+                lector.feed(texto)
+                lector.close()
+            except Exception:  # noqa: BLE001
+                pass
+            for tabla in lector.tablas:
+                agregar(_filas_factura_filas(tabla, mapeo_body))
+            for bloque in _bloques_clave_valor(_texto_de_html(texto)):
+                agregar(_filas_factura_filas(bloque, mapeo_body))
+        else:
+            for separador in ("\t", ";", "|", ","):
+                agregar(_filas_factura_hoja(_hoja_de_texto(texto, separador), mapeo_body))
+            for bloque in _bloques_clave_valor(texto):
+                agregar(_filas_factura_filas(bloque, mapeo_body))
+
+    candidatos: list[tuple[str, bytes]] = []
+    vistos: set[str] = set()
+    excedido = False
+    for indice, datos in enumerate(xmls, start=1):
+        sha = hashlib.sha256(datos).hexdigest()
+        if sha in vistos:
+            continue
+        vistos.add(sha)
+        if len(candidatos) >= restantes:
+            excedido = True
+            break
+        candidatos.append((f"cuerpo_correo_{indice}.xml", datos))
+    if filas and not excedido:
+        datos_csv = _csv_canonico(filas)
+        sha_csv = hashlib.sha256(datos_csv).hexdigest()
+        if sha_csv not in vistos:
+            if len(candidatos) >= restantes:
+                excedido = True
+            else:
+                candidatos.append(("cuerpo_correo.csv", datos_csv))
+    return candidatos, excedido
+
+
+def facturas_en_cuerpo(
+    crudo: bytes, *, mapeo: dict | None = None, max_candidatos: int | None = None
+) -> list[tuple[str, bytes]]:
+    """Facturas legibles en el cuerpo del correo como candidatos tipo adjunto.
+
+    Devuelve ``[(nombre, bytes)]`` con XML de CFDI incrustado o un CSV con las
+    filas de factura encontradas en tablas del cuerpo. Un cuerpo sin facturas
+    legibles devuelve lista vacía.
+    """
+    limite = _max_adjuntos_correo() if max_candidatos is None else int(max_candidatos)
+    candidatos, _excedido = _candidatos_cuerpo(crudo, mapeo=mapeo, maximo=max(1, limite))
+    return candidatos
+
+
 def autenticacion_fallida(crudo: bytes) -> str | None:
     """Devuelve el motivo si Authentication-Results reporta SPF/DKIM/DMARC fallido."""
     mensaje = email.message_from_bytes(crudo, policy=email.policy.default)
@@ -540,18 +869,24 @@ def revisar_buzon(
     # para que la cuarentena y la bitácora sigan pasando FORCE RLS.
     con.execute("SELECT set_config('app.tenant_id', %s, false)", (str(tenant_id),))
     mapeo = datos_config.get("mapeo")
+    plantilla_mapeo = None
     if mapeo:
         plantilla = con.execute(
-            "SELECT 1 FROM canales_config WHERE tipo = 'excel_mapeo' AND nombre = %s AND activo",
+            "SELECT config_cifrada FROM canales_config WHERE tipo = 'excel_mapeo' AND nombre = %s AND activo",
             (mapeo,),
         ).fetchone()
         if not plantilla:
             raise ErrorCorreo(f"La plantilla de mapeo {mapeo!r} no existe o está inactiva.")
+        try:
+            plantilla_mapeo = tabular.normalizar_mapeo(json.loads(descifrar_secreto(plantilla["config_cifrada"])))
+        except Exception as error:  # noqa: BLE001
+            raise ErrorCorreo(f"La plantilla de mapeo {mapeo!r} no se pudo leer.") from error
 
     resumen = {
         "correo_config_id": str(config_id),
         "mensajes": 0,
         "adjuntos": 0,
+        "cuerpo": 0,
         "encolados": 0,
         "duplicados": 0,
         "cuarentena": 0,
@@ -606,23 +941,34 @@ def revisar_buzon(
                 resumen["cuarentena"] += 1
                 continue
 
-            if excedido:
+            cuerpo, excedido_cuerpo = ([], False)
+            if not excedido:
+                cuerpo, excedido_cuerpo = _candidatos_cuerpo(
+                    crudo, mapeo=plantilla_mapeo, maximo=max(0, max_adjuntos - len(adjuntos))
+                )
+            if excedido or excedido_cuerpo:
                 _cuarentena(
                     con, tenant_id, "demasiados_adjuntos", etiqueta, sha_mensaje, len(crudo), bitacora,
-                    {**extra_mensaje, "detalle": f"más de {max_adjuntos} adjuntos"},
+                    {**extra_mensaje, "detalle": f"más de {max_adjuntos} archivos entre adjuntos y cuerpo"},
                 )
                 confirmar_y_marcar(buzon, uid)
                 resumen["cuarentena"] += 1
                 continue
 
-            if not adjuntos:
+            if not adjuntos and not cuerpo:
                 _cuarentena(con, tenant_id, "correo_sin_adjuntos", etiqueta, sha_mensaje, len(crudo), bitacora, extra_mensaje)
                 confirmar_y_marcar(buzon, uid)
                 resumen["cuarentena"] += 1
                 continue
 
-            for nombre, datos in adjuntos:
-                resumen["adjuntos"] += 1
+            candidatos = [(False, nombre, datos) for nombre, datos in adjuntos] + [
+                (True, nombre, datos) for nombre, datos in cuerpo
+            ]
+            for desde_cuerpo, nombre, datos in candidatos:
+                if desde_cuerpo:
+                    resumen["cuerpo"] += 1
+                else:
+                    resumen["adjuntos"] += 1
                 peligro = motivo_peligro(nombre, datos)
                 sha_adjunto = hashlib.sha256(datos).hexdigest()
                 etiqueta_adjunto = f"{remitente}: {nombre}"[:200]
@@ -649,7 +995,7 @@ def revisar_buzon(
                         usar_ia=False,
                         extra_parametros={
                             "correo_config_id": str(config_id),
-                            "mapeo": mapeo,
+                            "mapeo": None if desde_cuerpo else mapeo,
                             "remitente": remitente,
                             "mensaje_uid": str(uid),
                         },

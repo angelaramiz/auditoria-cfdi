@@ -96,6 +96,19 @@ def mensaje_mime(remitente: str, asunto: str, adjuntos: list[tuple[str, bytes, s
     return msg.as_bytes()
 
 
+def mensaje_html(remitente: str, asunto: str, html_texto: str, texto_plano: str | None = None) -> bytes:
+    msg = EmailMessage()
+    msg["From"] = remitente
+    msg["To"] = "facturas@empresa.mx"
+    msg["Subject"] = asunto
+    if texto_plano is not None:
+        msg.set_content(texto_plano)
+        msg.add_alternative(html_texto, subtype="html")
+    else:
+        msg.set_content(html_texto, subtype="html")
+    return msg.as_bytes()
+
+
 # --- nivel 1: sin base ---------------------------------------------------
 def probar_unidad() -> None:
     import correo
@@ -179,6 +192,97 @@ def probar_unidad() -> None:
     revisar(correo.extraer_adjuntos(sin_adjuntos)[2] == [], "un correo sin adjuntos devuelve lista vacía")
     _rem, _asunto, cortados, excedido = correo._extraer_adjuntos(crudo, max_adjuntos=1)
     revisar(len(cortados) == 1 and excedido is True, "corta los adjuntos al máximo por correo y avisa que se excedió")
+
+    print("Facturas en el cuerpo del correo")
+    import html as _html
+    import tabular as _tabular
+
+    xml_texto = xml1.decode("utf-8")
+    cuerpo_xml = correo.facturas_en_cuerpo(mensaje_mime("facturas@proveedor.mx", "XML en el cuerpo", [], cuerpo=xml_texto))
+    revisar(
+        len(cuerpo_xml) == 1 and cuerpo_xml[0][0] == "cuerpo_correo_1.xml"
+        and cuerpo_xml[0][1].strip() == xml1.strip() and b"<?xml" in cuerpo_xml[0][1],
+        "reconoce un XML de CFDI incrustado en el texto del correo sin adjuntos y conserva su prólogo",
+    )
+    html_escapado = mensaje_html(
+        "facturas@proveedor.mx", "XML escapado",
+        f"<html><body><p>Su factura:</p><pre>{_html.escape(xml_texto)}</pre></body></html>",
+    )
+    cuerpo_escapado = correo.facturas_en_cuerpo(html_escapado)
+    revisar(
+        len(cuerpo_escapado) == 1 and cuerpo_escapado[0][1].strip() == xml1.strip() and b"<?xml" in cuerpo_escapado[0][1],
+        "reconoce el XML escapado dentro de un cuerpo HTML",
+    )
+    revisar(
+        len(correo.facturas_en_cuerpo(mensaje_mime("facturas@proveedor.mx", "Doble", [], cuerpo=xml_texto + "\n" + xml_texto))) == 1,
+        "no duplica el mismo XML si aparece dos veces en el cuerpo",
+    )
+    uuid_html = "77777777-7777-7777-7777-777777777777"
+    tabla_html = (
+        "<html><body><p>Estimado cliente:</p><table>"
+        "<tr><th>Folio Fiscal</th><th>RFC emisor</th><th>Fecha de emisión</th><th>Subtotal</th><th>IVA</th><th>Total</th></tr>"
+        f"<tr><td>{uuid_html}</td><td>{EMISOR}</td><td>2026-11-20</td><td>$1,000.00</td><td>160.00</td><td>1,160.00</td></tr>"
+        "<tr><td>Totales</td><td></td><td></td><td></td><td></td><td>1,160.00</td></tr>"
+        "</table><p>Gracias por su preferencia.</p></body></html>"
+    )
+    cuerpo_tabla = correo.facturas_en_cuerpo(mensaje_html("facturas@proveedor.mx", "Tabla", tabla_html))
+    csv_tabla = cuerpo_tabla[0][1].decode("utf-8") if cuerpo_tabla else ""
+    revisar(len(cuerpo_tabla) == 1 and cuerpo_tabla[0][0] == "cuerpo_correo.csv", "reconoce una tabla HTML de factura en el cuerpo")
+    revisar(
+        uuid_html in csv_tabla and "rfc_emisor" in csv_tabla and "total" in csv_tabla
+        and "Totales" not in csv_tabla and "<table" not in csv_tabla,
+        "la tabla HTML se convierte en CSV limpio con encabezados canónicos y sin filas de totales",
+    )
+    texto_csv = (
+        "Hola, te comparto el control del mes:\n\n"
+        "Folio Fiscal;RFC emisor;Fecha de emisión;Subtotal;IVA;Total\n"
+        f"{uuid_html};{EMISOR};2026-11-20;1000.00;160.00;1160.00\n\n"
+        "Cualquier duda me avisas, saludos.\n"
+    )
+    cuerpo_csv = correo.facturas_en_cuerpo(mensaje_mime("facturas@proveedor.mx", "CSV", [], cuerpo=texto_csv))
+    csv_texto = cuerpo_csv[0][1].decode("utf-8") if cuerpo_csv else ""
+    revisar(
+        len(cuerpo_csv) == 1 and uuid_html in csv_texto and "Cualquier duda" not in csv_texto and "Hola" not in csv_texto,
+        "lee un CSV/TSV en el texto y descarta la prosa que lo rodea",
+    )
+    bloque = (
+        "Datos de la factura:\n"
+        f"Folio Fiscal: {uuid_html}\n"
+        f"RFC Emisor: {EMISOR}\n"
+        "Total: 1160.00\n"
+        "Subtotal: 1000.00\n"
+    )
+    cuerpo_bloque = correo.facturas_en_cuerpo(mensaje_mime("facturas@proveedor.mx", "Bloque", [], cuerpo=bloque))
+    csv_bloque = cuerpo_bloque[0][1].decode("utf-8") if cuerpo_bloque else ""
+    revisar(len(cuerpo_bloque) == 1 and uuid_html in csv_bloque and "1160.00" in csv_bloque, "lee bloques 'Campo: valor' con los datos de la factura")
+    revisar(
+        correo.facturas_en_cuerpo(mensaje_mime("facturas@proveedor.mx", "Saludo", [], cuerpo="Hola, van las facturas del mes. Cualquier duda me avisas.")) == [],
+        "un cuerpo sin XML ni tabla de factura no inventa candidatos",
+    )
+    revisar(correo.facturas_en_cuerpo(sin_adjuntos) == [], "el correo de solo saludo sigue sin candidatos de cuerpo")
+    layout = (
+        "<html><body><table><tr><td>Inicio</td><td>Productos</td><td>Contacto</td></tr>"
+        "<tr><td>Bienvenido</td><td>Ofertas</td><td>Ayuda</td></tr></table></body></html>"
+    )
+    revisar(correo.facturas_en_cuerpo(mensaje_html("facturas@proveedor.mx", "Boletín", layout)) == [], "una tabla de maquetación sin datos de factura se ignora")
+    mapeo_norm = _tabular.normalizar_mapeo(MAPEO)
+    tabla_mapeada = (
+        "<table><tr><th>UUID Factura</th><th>RFC del Proveedor</th><th>Nombre del Proveedor</th>"
+        "<th>Fecha Emitida</th><th>Monto Base</th><th>IVA Causado</th><th>Gran Importe</th></tr>"
+        f"<tr><td>{uuid_html}</td><td>{EMISOR}</td><td>{EMISOR_NOMBRE}</td><td>20/11/2026</td><td>1000.00</td><td>160.00</td><td>1160.00</td></tr></table>"
+    )
+    cuerpo_mapeado = correo.facturas_en_cuerpo(
+        mensaje_html("facturas@proveedor.mx", "Mapeada", tabla_mapeada), mapeo=mapeo_norm
+    )
+    csv_mapeado = cuerpo_mapeado[0][1].decode("utf-8") if cuerpo_mapeado else ""
+    revisar(
+        len(cuerpo_mapeado) == 1 and uuid_html in csv_mapeado and "rfc_emisor" in csv_mapeado,
+        "la tabla del cuerpo usa la plantilla de mapeo del buzón cuando los encabezados son personalizados",
+    )
+    otro_xml = xml_texto.replace(UUID1, "88888888-8888-8888-8888-888888888888")
+    doble = mensaje_mime("facturas@proveedor.mx", "Dos XML", [], cuerpo=xml_texto + "\n\n" + otro_xml)
+    limitados, excedido_cuerpo = correo._candidatos_cuerpo(doble, maximo=1)
+    revisar(len(correo.facturas_en_cuerpo(doble)) == 2 and len(limitados) == 1 and excedido_cuerpo is True, "varios XML en el cuerpo respetan el tope y avisan que se excedió")
     con_auth = mensaje_mime("facturas@proveedor.mx", "Auth test", []).replace(
         b"Subject: Auth test",
         b"Authentication-Results: mx.google.com; spf=fail smtp.mailfrom=proveedor.mx; dkim=fail\nSubject: Auth test",
@@ -690,6 +794,15 @@ def probar_con_base() -> None:
                 jobs_b = con.execute("SELECT count(*) FROM trabajos WHERE tenant_id = %s AND tipo = 'importacion'", (str(tenant_a),)).fetchone()[0]
                 cq_b = con.execute("SELECT count(*) FROM cuarentena_canal WHERE tenant_id = %s AND motivo = 'demasiados_adjuntos'", (str(tenant_a),)).fetchone()[0]
             revisar(res_adj["cuarentena"] == 1 and cq_b == cq_a + 1 and jobs_b == jobs_a and buzon_adjuntos.leidos == ["401"], "un correo con más adjuntos que el tope se rechaza completo y queda en cuarentena")
+            buzon_cuerpo_doble = BuzonFalso({"403": mensaje_mime("facturas@proveedor.mx", "Dos XML en el cuerpo", [], cuerpo=xml1.decode("utf-8") + "\n\n" + xml2.decode("utf-8"))})
+            with psycopg.connect(dsn) as con:
+                jobs_c = con.execute("SELECT count(*) FROM trabajos WHERE tenant_id = %s AND tipo = 'importacion'", (str(tenant_a),)).fetchone()[0]
+                cq_c = con.execute("SELECT count(*) FROM cuarentena_canal WHERE tenant_id = %s AND motivo = 'demasiados_adjuntos'", (str(tenant_a),)).fetchone()[0]
+            res_cd = revisar_directo(buzon_cuerpo_doble)
+            with psycopg.connect(dsn) as con:
+                jobs_d = con.execute("SELECT count(*) FROM trabajos WHERE tenant_id = %s AND tipo = 'importacion'", (str(tenant_a),)).fetchone()[0]
+                cq_d = con.execute("SELECT count(*) FROM cuarentena_canal WHERE tenant_id = %s AND motivo = 'demasiados_adjuntos'", (str(tenant_a),)).fetchone()[0]
+            revisar(res_cd["cuarentena"] == 1 and cq_d == cq_c + 1 and jobs_d == jobs_c and buzon_cuerpo_doble.leidos == ["403"], "el tope de archivos también aplica a varios XML en el cuerpo")
         finally:
             os.environ.pop("AUDITORIA_CORREO_MAX_ADJUNTOS", None)
 
@@ -706,6 +819,81 @@ def probar_con_base() -> None:
         with psycopg.connect(dsn) as con:
             cq_sb = con.execute("SELECT count(*) FROM cuarentena_canal WHERE tenant_id = %s AND motivo = 'remitente_no_autenticado'", (str(tenant_a),)).fetchone()[0]
         revisar(res_spoof["cuarentena"] == 1 and cq_sb == cq_sa + 1 and buzon_spoof.leidos == ["402"], "un From permitido con SPF/DKIM fallido no entra a la cola: va a cuarentena")
+
+        print("Facturas en el cuerpo del correo")
+        previos = worker.procesar_todos(tenant_id=str(tenant_a))
+        revisar(all(p["estado"] == "terminado" for p in previos), "se vacía la cola previa antes de probar el cuerpo del correo")
+        uuid_cuerpo_xml = "55555555-5555-5555-5555-555555555555"
+        xml_cuerpo = xml1.replace(UUID1.encode(), uuid_cuerpo_xml.encode())
+        uuid_cuerpo_tabla = "66666666-6666-6666-6666-666666666666"
+        tabla_cuerpo = (
+            "<html><body><p>Estimado cliente, su factura del mes:</p><table>"
+            "<tr><th>Folio Fiscal</th><th>RFC emisor</th><th>Nombre emisor</th><th>Fecha de emisión</th><th>Subtotal</th><th>IVA</th><th>Total</th></tr>"
+            f"<tr><td>{uuid_cuerpo_tabla}</td><td>{EMISOR}</td><td>{EMISOR_NOMBRE}</td><td>2026-11-20</td><td>1000.00</td><td>160.00</td><td>1160.00</td></tr>"
+            "</table><p>Gracias.</p></body></html>"
+        )
+        spoof_cuerpo = mensaje_mime("facturas@proveedor.mx", "XML en cuerpo sin autenticar", [], cuerpo=xml_cuerpo.decode("utf-8")).replace(
+            b"Subject: XML en cuerpo sin autenticar",
+            b"Authentication-Results: mx.google.com; spf=fail smtp.mailfrom=proveedor.mx\nSubject: XML en cuerpo sin autenticar",
+            1,
+        )
+        buzon_cuerpo = BuzonFalso({
+            "501": mensaje_mime("facturas@proveedor.mx", "XML en el cuerpo", [], cuerpo=xml_cuerpo.decode("utf-8")),
+            "502": mensaje_html("facturas@proveedor.mx", "Tabla en el cuerpo", tabla_cuerpo),
+            "503": spoof_cuerpo,
+        })
+        with psycopg.connect(dsn) as con:
+            jobs_cb_antes = con.execute("SELECT count(*) FROM trabajos WHERE tenant_id = %s AND tipo = 'importacion' AND origen = 'correo'", (str(tenant_a),)).fetchone()[0]
+            cq_cb_antes = con.execute("SELECT count(*) FROM cuarentena_canal WHERE tenant_id = %s AND motivo = 'remitente_no_autenticado'", (str(tenant_a),)).fetchone()[0]
+        res_cuerpo = revisar_directo(buzon_cuerpo)
+        with psycopg.connect(dsn) as con:
+            jobs_cb_despues = con.execute("SELECT count(*) FROM trabajos WHERE tenant_id = %s AND tipo = 'importacion' AND origen = 'correo'", (str(tenant_a),)).fetchone()[0]
+            cq_cb_despues = con.execute("SELECT count(*) FROM cuarentena_canal WHERE tenant_id = %s AND motivo = 'remitente_no_autenticado'", (str(tenant_a),)).fetchone()[0]
+            params_cuerpo = [fila[0] for fila in con.execute("SELECT parametros FROM trabajos WHERE tenant_id = %s AND tipo = 'importacion' AND origen = 'correo' ORDER BY creado_en DESC LIMIT 2", (str(tenant_a),)).fetchall()]
+        revisar(
+            res_cuerpo["mensajes"] == 2 and res_cuerpo["cuerpo"] == 2 and res_cuerpo["encolados"] == 2
+            and res_cuerpo["adjuntos"] == 0 and res_cuerpo["cuarentena"] == 1,
+            "el XML y la tabla HTML en el cuerpo se interpretan y encolan; el remitente no autenticado va a cuarentena",
+        )
+        revisar(
+            jobs_cb_despues == jobs_cb_antes + 2 and cq_cb_despues == cq_cb_antes + 1 and sorted(buzon_cuerpo.leidos) == ["501", "502", "503"],
+            "los dos correos con factura en el cuerpo generan trabajo y el no autenticado se marca leído sin entrar",
+        )
+        revisar(
+            sorted((p.get("nombre_original") or "") for p in params_cuerpo) == ["cuerpo_correo.csv", "cuerpo_correo_1.xml"]
+            and all(p.get("mapeo") is None for p in params_cuerpo),
+            "los trabajos del cuerpo recuerdan su nombre y no arrastran la plantilla del buzón",
+        )
+        procesos_cuerpo = worker.procesar_todos(tenant_id=str(tenant_a))
+        revisar(len(procesos_cuerpo) == 2 and all(p["estado"] == "terminado" for p in procesos_cuerpo), "el worker procesa las dos facturas del cuerpo")
+        bandeja = cliente.get("/api/v1/facturas", headers=cab(tok_admin)).json()
+        uuids_cuerpo = {f["uuid_cfdi"] for f in bandeja["facturas"]}
+        revisar(
+            {uuid_cuerpo_xml, uuid_cuerpo_tabla} <= uuids_cuerpo and bandeja["total"] == 6,
+            "la factura del XML en el cuerpo y la de la tabla quedan auditadas en la bandeja",
+        )
+        uuid_cuerpo_mapeado = "77777777-7777-7777-7777-777777777777"
+        tabla_mapeada_cuerpo = (
+            "<table><tr><th>UUID Factura</th><th>RFC del Proveedor</th><th>Nombre del Proveedor</th>"
+            "<th>Fecha Emitida</th><th>Monto Base</th><th>IVA Causado</th><th>Gran Importe</th></tr>"
+            f"<tr><td>{uuid_cuerpo_mapeado}</td><td>{EMISOR}</td><td>{EMISOR_NOMBRE}</td><td>20/11/2026</td><td>1000.00</td><td>160.00</td><td>1160.00</td></tr></table>"
+        )
+        config_con_mapeo = {**config_directa, "mapeo": NOMBRE_MAPEO}
+        with psycopg.connect(dsn, row_factory=dict_row) as con:
+            con.execute("SET ROLE rol_app")
+            con.execute("SELECT set_config('app.tenant_id', %s, true)", (str(tenant_a),))
+            res_mapeado = correo.revisar_buzon(
+                con, tenant_a, cfg_id, config_con_mapeo,
+                abrir_buzon=lambda _c: BuzonFalso({"504": mensaje_html("facturas@proveedor.mx", "Tabla con plantilla", tabla_mapeada_cuerpo)}),
+            )
+        revisar(
+            res_mapeado["cuerpo"] == 1 and res_mapeado["encolados"] == 1 and res_mapeado["cuarentena"] == 0,
+            "una tabla del cuerpo con encabezados personalizados se interpreta con la plantilla de mapeo del buzón",
+        )
+        procesos_mapeado = worker.procesar_todos(tenant_id=str(tenant_a))
+        revisar(len(procesos_mapeado) == 1 and procesos_mapeado[0]["estado"] == "terminado", "el worker procesa la factura de la tabla mapeada")
+        bandeja = cliente.get("/api/v1/facturas", headers=cab(tok_admin)).json()
+        revisar(uuid_cuerpo_mapeado in {f["uuid_cfdi"] for f in bandeja["facturas"]} and bandeja["total"] == 7, "la tabla mapeada del cuerpo queda auditada como una factura más")
     finally:
         correo.abrir_buzon_imap = original_fabrica
         limpiar()

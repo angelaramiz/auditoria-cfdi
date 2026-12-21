@@ -320,7 +320,9 @@ export default function CorreoEntranteVista({ servidor, token, rol, recarga }: P
         <p className="nota sin-margen">
           Los buzones <strong>IMAP</strong> son las cuentas de correo donde la empresa recibe XML y adjuntos de CFDI.
           El worker revisa cada buzón, carga los archivos a la ingesta y manda a cuarentena lo que no cumple las reglas
-          (remitente no permitido, SPF/DKIM/DMARC fallidos, mensaje demasiado grande o con demasiados adjuntos).
+          (remitente no permitido, SPF/DKIM/DMARC fallidos, mensaje demasiado grande o con demasiados adjuntos). Si un
+          correo no trae adjuntos, busca en el cuerpo un XML incrustado o una tabla con los datos de la factura (UUID y
+          RFC emisor con importe); la prosa y las tablas de maquetación se ignoran.
         </p>
         <p className="nota">
           La contraseña o los tokens se guardan cifrados en el servidor y nunca se muestran de vuelta. Gmail y Microsoft 365

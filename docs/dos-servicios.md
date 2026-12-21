@@ -172,8 +172,8 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 
 | Producto | Instalador | Portable | URL por omisión (empaquetado) | Servidor local en desarrollo |
 |---|---|---|---|---|
-| Auditoría | `release/auditoria/Auditoria-CFDI-Setup-0.5.7.exe` | `Auditoria-CFDI-Portable-0.5.7.exe` | `https://auditoria-cfdi.onrender.com` | `http://127.0.0.1:8000` |
-| Contabilidad | `release/contabilidad/Contabilidad-CFDI-Setup-0.5.7.exe` | `Contabilidad-CFDI-Portable-0.5.7.exe` | `https://contabilidad-cfdi.onrender.com` | `http://127.0.0.1:8081` |
+| Auditoría | `release/auditoria/Auditoria-CFDI-Setup-0.5.8.exe` | `Auditoria-CFDI-Portable-0.5.8.exe` | `https://auditoria-cfdi.onrender.com` | `http://127.0.0.1:8000` |
+| Contabilidad | `release/contabilidad/Contabilidad-CFDI-Setup-0.5.8.exe` | `Contabilidad-CFDI-Portable-0.5.8.exe` | `https://contabilidad-cfdi.onrender.com` | `http://127.0.0.1:8081` |
 
 - Cada escritorio tiene su propio `name` de paquete, por lo que guarda su
   configuración y sus tarjetas de empresa en carpetas distintas.
@@ -228,10 +228,30 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 
 | Servicio | URL | Versión / servicio en `/salud` | Base |
 |---|---|---|---|
-| Auditoría | https://auditoria-cfdi.onrender.com | `0.25.0` · `auditoria` | `auditoria_hutk` + `identidad` en la instancia gestionada `auditoria-db` |
-| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.25.0` · `contabilidad` | `contabilidad` + `identidad` (bases lógicas separadas en la misma instancia `auditoria-db`; `identidad` es compartida) |
+| Auditoría | https://auditoria-cfdi.onrender.com | `0.27.0` · `auditoria` | `auditoria_hutk` + `identidad` en la instancia gestionada `auditoria-db` |
+| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.27.0` · `contabilidad` | `contabilidad` + `identidad` (bases lógicas separadas en la misma instancia `auditoria-db`; `identidad` es compartida) |
 
-- **21 dic 2026, versión 0.26.0:** cierre de los hallazgos de código de la
+- **21 dic 2026, versión 0.27.0:** el correo entrante interpreta facturas en el
+  cuerpo del mensaje cuando no hay adjuntos (o además de ellos). Reconoce XML
+  CFDI incrustado en `text/plain` o `text/html` (también escapado como
+  `&lt;cfdi:Comprobante&gt;`, conservando el prólogo `<?xml …?>`), y tablas de
+  factura en una tabla HTML, en texto CSV/TSV/`;`/`|` o en bloques seguidos de
+  `Campo: valor`. Solo acepta filas con forma de factura (UUID válido, o RFC de
+  emisor válido con total o subtotal numérico) y columnas reconocidas por alias
+  o por la plantilla de mapeo del buzón; descarta prosa, tablas de maquetación
+  y filas de totales. Los candidatos se llaman `cuerpo_correo_1.xml`,
+  `cuerpo_correo_2.xml`, … y `cuerpo_correo.csv` (encabezados canónicos), pasan
+  por las mismas verificaciones de remitente, autenticación, tamaño, extensión
+  y `recibir_archivo` que los adjuntos, y el tope
+  `AUDITORIA_CORREO_MAX_ADJUNTOS` cuenta adjuntos y cuerpo juntos. El resumen
+  de la revisión agrega `cuerpo`; un cuerpo sin facturas legibles sigue en
+  cuarentena `correo_sin_adjuntos`. Escritorio `0.5.8` actualiza el texto de la
+  sección **Correo entrante** para mencionar el cuerpo. Pruebas nuevas en
+  `engine/pruebas_correo.py` (unidad e integración con base y worker, incluida
+  tabla con encabezados personalizados usando la plantilla del buzón). Sin
+  migraciones. Desplegado en Render y publicado por OTA como
+  `escritorio-v0.5.8`.
+- **21 dic 2026, versión 0.26.0:** cierre de M4, M6, N8 y U1 de la reauditoría.
   reauditoría. El escritorio Electron se sirve desde el origen propio
   `app://auditoria` o `app://contabilidad` en lugar de `file://`, y CORS deja
   de aceptar `null` (M6): `AUDITORIA_ORIGENES` por omisión incluye los dos

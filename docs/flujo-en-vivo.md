@@ -296,7 +296,10 @@ Solo se montan en el servicio Auditoría:
   STARTTLS y sandbox local), `RFC822.SIZE` antes de descargar, tope de adjuntos,
   SPF/DKIM/DMARC fallidos en `Authentication-Results`, commit por mensaje antes
   de `\Seen` con fallo simulado en el segundo mensaje, cuarentena visible,
-  conservación de contraseña en el `PUT` y endpoint de prueba del buzón.
+  conservación de contraseña en el `PUT`, endpoint de prueba del buzón y
+  facturas en el cuerpo del correo (XML incrustado o escapado en HTML, tabla
+  HTML, CSV/TSV entre prosa, bloques `Campo: valor`, plantilla de mapeo y tope
+  compartido con los adjuntos).
 - `python engine/pruebas_red_segura.py`: validador anti-SSRF compartido (IPv4,
   IPv6, IPv4 mapeada, rangos privados/link-local/metadatos/CGNAT, DNS mixto,
   loopback solo en sandbox explícito, URL sin credenciales y sin seguir
@@ -348,6 +351,10 @@ Solo se montan en el servicio Auditoría:
   `abrir-navegador` usan lista blanca de orígenes propios (N8); y el
   escritorio de Auditoría agrega la sección **Correo entrante** (U1) para
   listar, crear, editar, probar conexión, revisar ahora y eliminar buzones
-  IMAP. Siguen fuera: firma de código OTA (N4), decisión de plan pagado de
+  IMAP. En `0.27.0` el correo entrante también interpreta facturas en el
+  cuerpo cuando no hay adjuntos: XML CFDI incrustado (también escapado en HTML)
+  o tablas de datos en HTML, CSV/TSV o bloques `Campo: valor`, con la plantilla
+  de mapeo del buzón si los encabezados son personalizados. Siguen fuera:
+  firma de código OTA (N4), decisión de plan pagado de
   Render con disco persistente (M9) y la lista de verificación de SPF/DKIM
   cuando el servidor IMAP no agrega `Authentication-Results`.
