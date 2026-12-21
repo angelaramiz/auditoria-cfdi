@@ -84,7 +84,9 @@ La migración `db/migraciones/031_flujo_avisos_por_paquete.sql` agrega `avisos_p
 (entero entre 1 y 100, 25 por omisión) a `flujo_correo_config`.
 La migración `032_flujo_aprobacion_idempotencia.sql` amplía los estados de
 `flujo_avisos` con `por_aprobar` y agrega `mensaje_id` y `proveedor_id` para la
-idempotencia del envío.
+idempotencia del envío. La migración `033_retencion_proveedor_existente.sql`
+pasa a `por_aprobar` los avisos al proveedor que ya estaban `pendiente` o
+`enviando` antes del despliegue, para que tampoco salgan sin aprobación.
 
 La migración `db/migraciones/028_flujo_avisos_dedupe.sql` agrega el índice único
 parcial `flujo_avisos_factura_rol_vigente_idx` sobre `(tenant_id, uuid_cfdi,

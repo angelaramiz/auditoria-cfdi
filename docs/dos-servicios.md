@@ -238,7 +238,7 @@ npm run empaquetar         # release/auditoria y release/contabilidad
   a la cuenta propia con límite de frecuencia, fallos permanentes sin reintento,
   `Retry-After`, idempotencia por `Message-ID`/`Idempotency-Key`, `Reply-To` y
   respaldo global solo con `AUDITORIA_CORREO_PERMITIR_GLOBAL=1`. Migraciones
-  `032_flujo_aprobacion_idempotencia.sql` y `003_sesion_segundo_factor.sql`.
+  `032_flujo_aprobacion_idempotencia.sql`, `033_retencion_proveedor_existente.sql` y `003_sesion_segundo_factor.sql`.
   Escritorio `0.5.6` con botón **Aprobar** para el proveedor y avisos de
   contraseña/puerto en el modal de correo. Verificado con
   `scripts/verificar.py` y desplegado en Render; pendiente U1 (pantalla IMAP).
