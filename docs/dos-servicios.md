@@ -233,7 +233,9 @@ npm run empaquetar         # release/auditoria y release/contabilidad
   100 en el modal de correo). Cada paquete es un solo correo con una tabla en
   texto y HTML y el detalle por factura; la migración
   `031_flujo_avisos_por_paquete.sql` agrega la columna a `flujo_correo_config`.
-  El escritorio `0.5.5` agrega el campo de tamaño de paquete.
+  El escritorio `0.5.5` agrega el campo de tamaño de paquete. Desplegado en
+  Render (`/salud` 200 `ok` en `0.24.0` con worker vivo) y publicado por OTA
+  como `escritorio-v0.5.5`.
 - **21 dic 2026, versión 0.23.4:** endurecimiento del bloque 1 de la auditoría:
   reimportar un XML preserva el `estatus_sat` consultado (A2); `FORCE ROW LEVEL
   SECURITY` vuelve a `secretos_boveda` y `bitacora` con `sat.encolar_programadas`
