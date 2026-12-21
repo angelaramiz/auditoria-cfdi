@@ -1369,6 +1369,7 @@ select:focus {
   word-break: break-all;
 }
 .recordado-acciones { display: grid; gap: 9px; }
+.recordado-solicitud .aviso-reintento { color: #8a5a00; font-weight: 600; }
 
 /* ---------- responsive ---------- */
 @media (max-width: 1040px) {
@@ -1512,6 +1513,30 @@ summary {
   inset: 0 0 auto 0;
   height: 3px;
   background: linear-gradient(90deg, var(--morado-oscuro), var(--oro), var(--morado-oscuro));
+}
+
+/* El login (con sus tres campos, casilla de sesión recordada y los dos botones
+   de entrada) cabe en la ventana por omisión sin barra de desplazamiento. */
+.login-fondo {
+  padding: 24px;
+}
+
+.login-panel {
+  padding: 28px 40px 24px;
+}
+
+.login-panel .formulario {
+  margin-top: 18px;
+  gap: 11px;
+}
+
+.login-panel .nota-pie {
+  margin-top: 12px;
+}
+
+.login-panel .soporte-tecnico {
+  margin-top: 12px;
+  padding-top: 10px;
 }
 
 .login-panel .logo {

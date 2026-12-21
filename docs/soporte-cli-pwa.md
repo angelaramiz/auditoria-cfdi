@@ -299,6 +299,22 @@ autenticadora** muestra el QR y la clave, pide el código de 6 dígitos y activa
 MFA en el mismo paso. Si la cuenta no tiene un dispositivo de confianza con
 passkey en ese servicio, la opción del móvil lo explica y se usa MFA.
 
+Desde el escritorio `0.6.5` (backend `0.33.0`) el formulario de login ofrece
+**Entrar con la passkey de mi móvil** directamente: basta escribir el correo y
+la app pide al servidor (`POST /api/v1/cuenta/escritorio/solicitud-movil`) el
+QR y el enlace a la PWA de aprobaciones; no hace falta contraseña, código ni
+una sesión previa. Solo funciona si la cuenta tiene una passkey de un móvil de
+confianza para ese servicio; si no, lo explica y se sigue con contraseña y MFA.
+El servidor responde lo mismo cuando el correo no tiene cuenta, para no revelar
+cuáles existen, y limita a 10 solicitudes por cuenta y servicio cada 10 minutos.
+Al aprobar en el teléfono, el escritorio guarda la sesión recordada y en las
+próximas aperturas pide esa passkey antes que la contraseña. Si la red tropieza
+antes de llegar al servidor, la app reintenta sola hasta tres veces; si falla
+una consulta mientras espera la aprobación, muestra «Se perdió la conexión.
+Reintentando…» y sigue consultando en lugar de cancelar la solicitud. Si la
+cuenta ya tiene MFA activo al pulsar **Activar MFA con app autenticadora**, la
+app indica volver al inicio de sesión para entrar con contraseña y código.
+
 ## 7. CLI de agentes: `cli/agente.py`
 
 Solo usa la biblioteca estándar de Python. La URL y la clave se toman de

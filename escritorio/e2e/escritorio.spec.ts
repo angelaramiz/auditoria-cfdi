@@ -106,7 +106,7 @@ async function abrirApp(nombrePerfil: string): Promise<{ app: ElectronApplicatio
 }
 
 async function llenarLogin(page: Page, email: string, password: string): Promise<void> {
-  await expect(page.getByRole("button", { name: "Entrar" })).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByRole("button", { name: "Entrar", exact: true })).toBeVisible({ timeout: 20_000 });
   const campoServidor = page.getByLabel("Servidor");
   if (!(await campoServidor.isVisible())) {
     await page.locator("summary", { hasText: "Soporte técnico" }).click();
@@ -119,7 +119,7 @@ async function llenarLogin(page: Page, email: string, password: string): Promise
 
 async function entrar(page: Page, email: string, password: string): Promise<void> {
   await llenarLogin(page, email, password);
-  await page.getByRole("button", { name: "Entrar" }).click();
+  await page.getByRole("button", { name: "Entrar", exact: true }).click();
   await expect(page.locator("h1")).toHaveText("Bandeja de facturas", { timeout: 20_000 });
 }
 
@@ -228,12 +228,12 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
 
   await test.step("login rechaza contrasena incorrecta y entra con la correcta", async () => {
     await llenarLogin(page, datos.usuarios.administrador, "contrasena-equivocada");
-    await page.getByRole("button", { name: "Entrar" }).click();
+    await page.getByRole("button", { name: "Entrar", exact: true }).click();
     await expect(page.locator(".aviso-error")).toContainText(/incorrect/i);
 
     await page.getByLabel("Contraseña").fill(datos.password);
     await page.getByLabel("Código MFA").fill(codigoTotp(secretoMfa(datos.usuarios.administrador)));
-    await page.getByRole("button", { name: "Entrar" }).click();
+    await page.getByRole("button", { name: "Entrar", exact: true }).click();
     await expect(page.locator(".principal header h1")).toHaveText("Bandeja de facturas", { timeout: 20_000 });
     await expect(page.locator(".lateral-pie .cuenta-tarjeta")).toContainText("administrador");
     const dialogoCuenta = await abrirCuenta(page);
@@ -555,13 +555,13 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
 
   await test.step("cerrar sesión regresa al login de la cuenta base (sin RFC) y permite entrar de nuevo", async () => {
     await cerrarSesionDesdeCuenta(page);
-    await expect(page.getByRole("button", { name: "Entrar" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Entrar", exact: true })).toBeVisible();
     await expect(page.locator(".tarjeta-empresa")).toHaveCount(0);
     await expect(page.getByLabel("RFC de la empresa")).toHaveCount(0);
     await expect(page.getByLabel("Correo de tu cuenta base")).toHaveValue(datos.usuarios.administrador);
     await page.getByLabel("Contraseña").fill(datos.password);
     await page.getByLabel("Código MFA").fill(codigoTotp(secretoMfa(datos.usuarios.administrador)));
-    await page.getByRole("button", { name: "Entrar" }).click();
+    await page.getByRole("button", { name: "Entrar", exact: true }).click();
     await expect(page.locator(".principal header h1")).toHaveText("Bandeja de facturas", { timeout: 20_000 });
     await cerrarSesionDesdeCuenta(page);
     await expect(page.getByLabel("Correo de tu cuenta base")).toBeVisible();
@@ -730,7 +730,7 @@ test("cuenta sin MFA: el login pide activar el segundo factor, activa MFA con QR
   paginaActual = page;
   page.on("pageerror", (error) => erroresPagina.push(String(error)));
   try {
-    await expect(page.getByRole("button", { name: "Entrar" })).toBeVisible({ timeout: 20_000 });
+    await expect(page.getByRole("button", { name: "Entrar", exact: true })).toBeVisible({ timeout: 20_000 });
     const campoServidor = page.getByLabel("Servidor");
     if (!(await campoServidor.isVisible())) {
       await page.locator("summary", { hasText: "Soporte técnico" }).click();
@@ -740,7 +740,7 @@ test("cuenta sin MFA: el login pide activar el segundo factor, activa MFA con QR
     await page.getByLabel("Contraseña").fill(datos.password);
     // Aunque escriba un código, la cuenta no tiene MFA activo: debe ofrecer activarlo.
     await page.getByLabel("Código MFA").fill("123456");
-    await page.getByRole("button", { name: "Entrar" }).click();
+    await page.getByRole("button", { name: "Entrar", exact: true }).click();
     await expect(page.getByText("Protege tu cuenta para continuar")).toBeVisible({ timeout: 20_000 });
     await expect(page.locator(".aviso-error")).toHaveCount(0);
 
@@ -755,6 +755,72 @@ test("cuenta sin MFA: el login pide activar el segundo factor, activa MFA con QR
     await page.getByRole("button", { name: "Activar MFA y entrar" }).click();
     await expect(page.locator(".principal header h1")).toHaveText("Bandeja de facturas", { timeout: 20_000 });
     await expect(page.locator(".lateral-pie .cuenta-tarjeta")).toContainText("capturista");
+    expect(erroresPagina, "sin errores no capturados en la interfaz").toEqual([]);
+  } finally {
+    await app.close().catch(() => undefined);
+    paginaActual = null;
+  }
+});
+
+test("login con passkey del móvil: muestra el QR con un móvil de confianza y explica si la cuenta no tiene", async () => {
+  const erroresPagina: string[] = [];
+  const { app, page } = await abrirApp("login-movil-passkey");
+  paginaActual = page;
+  page.on("pageerror", (error) => erroresPagina.push(String(error)));
+  try {
+    await expect(page.getByRole("button", { name: "Entrar", exact: true })).toBeVisible({ timeout: 20_000 });
+    const campoServidor = page.getByLabel("Servidor");
+    if (!(await campoServidor.isVisible())) {
+      await page.locator("summary", { hasText: "Soporte técnico" }).click();
+    }
+    await campoServidor.fill(SERVIDOR);
+    const botonMovil = page.getByRole("button", { name: "Entrar con la passkey de mi móvil" });
+
+    // Sin correo, lo pide antes de llamar al servidor.
+    await botonMovil.click();
+    await expect(page.locator(".aviso-error")).toContainText("Escribe el correo de tu cuenta base");
+
+    // Cuenta sin móvil de confianza: explicación clara y se puede seguir con contraseña.
+    await page.getByLabel("Correo de tu cuenta base").fill(datos.usuarios.sinmfa);
+    await botonMovil.click();
+    await expect(page.locator(".aviso-error")).toContainText("móvil de confianza", { timeout: 15_000 });
+    await expect(page.getByRole("button", { name: "Entrar", exact: true })).toBeVisible();
+
+    // Cuenta con móvil de confianza: si la red tropieza una vez, la app reintenta
+    // sola y muestra el QR, el enlace a la PWA y la espera de la aprobación.
+    let cortesSolicitud = 0;
+    await page.route("**/api/v1/cuenta/escritorio/solicitud-movil", async (route) => {
+      if (cortesSolicitud === 0) {
+        cortesSolicitud += 1;
+        await route.abort("connectionreset");
+        return;
+      }
+      await route.continue();
+    });
+    let cortesResultado = 0;
+    await page.route("**/api/v1/cuenta/escritorio/solicitudes/*/resultado", async (route) => {
+      if (cortesResultado === 0) {
+        cortesResultado += 1;
+        await route.abort("connectionreset");
+        return;
+      }
+      await route.continue();
+    });
+    await page.getByLabel("Correo de tu cuenta base").fill(datos.usuarios.capturista);
+    await botonMovil.click();
+    await expect(page.locator(".recordado-qr")).toBeVisible({ timeout: 20_000 });
+    expect(cortesSolicitud, "la app reintentó la solicitud tras el corte de red").toBe(1);
+    await expect(page.locator(".recordado-url")).toContainText("/aprobaciones/?escritorio=");
+    await expect(page.locator(".aviso-error")).toHaveCount(0);
+    await expect(page.locator(".aviso-reintento")).toContainText("Reintentando", { timeout: 15_000 });
+    await expect(page.getByText("Esperando tu autorización…")).toBeVisible({ timeout: 15_000 });
+    expect(cortesResultado, "la app siguió consultando tras el corte de red").toBe(1);
+
+    // Cancelar vuelve al formulario sin error y sin entrar.
+    await page.getByRole("button", { name: "Cancelar solicitud" }).click();
+    await expect(page.getByRole("button", { name: "Entrar", exact: true })).toBeVisible();
+    await expect(page.locator(".aviso-error")).toHaveCount(0);
+    await expect(page.locator(".principal header h1")).toHaveCount(0);
     expect(erroresPagina, "sin errores no capturados en la interfaz").toEqual([]);
   } finally {
     await app.close().catch(() => undefined);

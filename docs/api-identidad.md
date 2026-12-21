@@ -48,6 +48,7 @@ Documentación interactiva en `http://127.0.0.1:8000/docs`.
 | `POST /api/v1/autorizaciones/{id}/token` | Solicitante | Emite el token temporal de un solo uso |
 | `GET /api/v1/cuenta/escritorio/*` | Público según ruta | Solicitudes de la PWA y de la ventana de passkey: info, desafío, confirmación y resultado |
 | `POST /api/v1/cuenta/sesiones` | Público | Login de cuenta base; la respuesta trae `requiere_configurar_segundo_factor` cuando la sesión solo sirve para activar MFA o registrar/confirmar una passkey |
+| `POST /api/v1/cuenta/escritorio/solicitud-movil` | Público | Pide la passkey de un móvil de confianza desde el login con solo el correo (sin contraseña); responde igual si la cuenta no existe o no tiene móvil de confianza, no revela el nombre y limita a 10 solicitudes por cuenta y servicio cada 10 minutos |
 | `POST /api/v1/cuenta/escritorio/autorizar-movil` | Sesión de cuenta (también la de alta) | Crea la sesión recordada del equipo y una solicitud de acceso con la passkey de un móvil/dispositivo de confianza; devuelve enlace `/aprobaciones/?escritorio=...`, QR y token recordado |
 | `GET /api/v1/acciones-sensibles` | Sesión | Catálogo de acciones, vigencia y si exigen aprobador |
 | `GET /api/v1/usuarios` | Administrador | Lista usuarios de su empresa |

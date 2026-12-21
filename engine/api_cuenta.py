@@ -152,6 +152,13 @@ class RecordadoRegistroEntrada(BaseModel):
     base_url: str | None = Field(default=None, max_length=500)
 
 
+class SolicitudMovilEntrada(BaseModel):
+    email: str = Field(max_length=320)
+    nombre_equipo: str = Field(default="Este equipo", max_length=120)
+    plataforma: str | None = Field(default=None, max_length=120)
+    base_url: str | None = Field(default=None, max_length=500)
+
+
 class AutorizarMovilEntrada(BaseModel):
     nombre_equipo: str = Field(default="Este equipo", max_length=120)
     plataforma: str | None = Field(default=None, max_length=120)
@@ -584,6 +591,22 @@ def crear_router() -> APIRouter:
             with identidad.conexion() as con:
                 return identidad.crear_solicitud_recordado(
                     con, entrada.token, entrada.metodo, servicio(), base_url=entrada.base_url
+                )
+        except identidad.ErrorIdentidad as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+
+    @router.post("/escritorio/solicitud-movil", status_code=201)
+    def solicitar_login_movil(entrada: SolicitudMovilEntrada) -> dict:
+        """Pide la passkey de un móvil de confianza desde el login, sin contraseña."""
+        try:
+            with identidad.conexion() as con:
+                return identidad.crear_solicitud_movil_publica(
+                    con,
+                    entrada.email,
+                    nombre_equipo=entrada.nombre_equipo,
+                    plataforma=entrada.plataforma,
+                    servicio=servicio(),
+                    base_url=entrada.base_url,
                 )
         except identidad.ErrorIdentidad as error:
             raise HTTPException(status_code=error.status, detail=error.mensaje) from error

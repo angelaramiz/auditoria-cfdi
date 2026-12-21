@@ -157,6 +157,21 @@ def preparar(args: argparse.Namespace) -> dict:
                 inicio_mfa = identidad.iniciar_mfa(ic, cid)
                 identidad.activar_mfa(ic, cid, seguridad.codigo_totp(inicio_mfa["secreto"]))
                 mfa[rol] = inicio_mfa["secreto"]
+            if rol == "capturista":
+                # Móvil de confianza simulado para la E2E del login con passkey:
+                # el escritorio muestra el QR real; la aprobación WebAuthn se
+                # prueba en las pruebas de backend con un autenticador falso.
+                disp = ic.execute(
+                    "INSERT INTO cuentas_dispositivos (cuenta_id, nombre, plataforma, estado, confiable, vinculado_en) "
+                    "VALUES (%s, 'Teléfono E2E', 'Android', 'vinculado', true, now()) RETURNING id",
+                    (cid,),
+                ).fetchone()
+                ic.execute(
+                    "INSERT INTO cuentas_credenciales "
+                    "(cuenta_id, dispositivo_id, servicio, nombre, credential_id, public_key, sign_count) "
+                    "VALUES (%s, %s, %s, 'Passkey móvil E2E', %s, %s, 0)",
+                    (cid, str(disp["id"]), srv, f"e2e-movil-{cid}", "cHVibGljYS1lMmU="),
+                )
             identidad.instalar_servicio(ic, cid, srv, TECNICO_E2E, None)
         with _conectar() as con:
             con.execute("SET ROLE rol_app")

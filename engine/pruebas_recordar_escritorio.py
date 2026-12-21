@@ -443,6 +443,90 @@ def main() -> int:
         else:
             os.environ["AUDITORIA_URL_AUDITORIA"] = url_previa
 
+    print("5c. Pedir la passkey del móvil desde el login, sin sesión previa")
+
+    def solicitud_publica(email: str, **extra) -> object:
+        cuerpo = {
+            "email": email, "nombre_equipo": "PC login sin sesión", "plataforma": "Windows", "base_url": BASE,
+        }
+        cuerpo.update(extra)
+        return cliente.post("/api/v1/cuenta/escritorio/solicitud-movil", json=cuerpo)
+
+    r = solicitud_publica("no.existe@prueba.mx")
+    revisar(
+        r.status_code == 400 and "móvil de confianza" in r.json().get("detail", ""),
+        "un correo sin cuenta recibe la misma indicación genérica que una cuenta sin móvil",
+    )
+    r = solicitud_publica(EMAIL_OTRA)
+    revisar(
+        r.status_code == 400 and "móvil de confianza" in r.json().get("detail", ""),
+        "una cuenta sin móvil de confianza no puede pedir la passkey al móvil",
+    )
+    revisar(solicitud_publica("").status_code == 400, "sin correo no se pide la passkey al móvil")
+    r = solicitud_publica(EMAIL, base_url="https://atacante.example")
+    revisar(r.status_code == 400, "la solicitud pública no arma enlaces hacia un dominio ajeno")
+    r = solicitud_publica(EMAIL.upper())
+    revisar(
+        r.status_code == 201 and r.json()["metodo"] == "movil"
+        and r.json()["url_movil"].startswith(BASE + "/aprobaciones/?escritorio=")
+        and str(r.json()["qr_svg"]).startswith("<svg")
+        and bool(r.json().get("recordado", {}).get("token"))
+        and r.json()["cuenta"]["nombre"] == "" and r.json()["cuenta"]["email"] == EMAIL,
+        "el login sin sesión obtiene enlace, QR y sesión recordada escribiendo solo el correo",
+    )
+    sol_publica = r.json()
+    info = cliente.get(f"/api/v1/cuenta/escritorio/solicitudes/{sol_publica['codigo']}")
+    revisar(
+        info.status_code == 200 and info.json()["metodo"] == "movil" and info.json()["tipo"] == "acceso"
+        and info.json()["nombre_equipo"] == "PC login sin sesión",
+        "la PWA muestra el equipo que pide acceso desde el login",
+    )
+    des_pub = cliente.post(f"/api/v1/cuenta/escritorio/solicitudes/{sol_publica['codigo']}/passkey/desafio")
+    revisar(
+        des_pub.status_code == 200 and len(des_pub.json()["publicKey"]["allowCredentials"]) == 1,
+        "el desafío usa la passkey del móvil de confianza",
+    )
+    r = cliente.post(
+        f"/api/v1/cuenta/escritorio/solicitudes/{sol_publica['codigo']}/passkey",
+        json={"credential": auth_pc.afirmacion(des_pub.json()["desafio"])},
+    )
+    revisar(r.status_code == 400, "una passkey de la PC no autoriza el login pedido al móvil")
+    r = cliente.post(
+        f"/api/v1/cuenta/escritorio/solicitudes/{sol_publica['codigo']}/passkey",
+        json={"credential": auth_movil.afirmacion(des_pub.json()["desafio"])},
+    )
+    revisar(r.status_code == 200, "el móvil de confianza aprueba el login pedido solo con el correo")
+    revisar(
+        cliente.post(
+            f"/api/v1/cuenta/escritorio/solicitudes/{sol_publica['codigo']}/resultado", json={"secreto": "otro"}
+        ).status_code == 404,
+        "el resultado sigue exigiendo el secreto del escritorio",
+    )
+    r = cliente.post(
+        f"/api/v1/cuenta/escritorio/solicitudes/{sol_publica['codigo']}/resultado",
+        json={"secreto": sol_publica["secreto"]},
+    )
+    revisar(
+        r.status_code == 200 and r.json()["estado"] == "aprobado" and r.json()["token"],
+        "el escritorio recibe la sesión completa tras aprobar desde el móvil",
+    )
+    token_publico = r.json()["token"]
+    revisar(
+        cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_publico)).status_code == 200
+        and cliente.get("/api/v1/cuenta/accesos", headers=cabecera(token_publico)).status_code == 200,
+        "la sesión aprobada desde el login es completa",
+    )
+    estado = cliente.post("/api/v1/cuenta/escritorio/recordar/estado", json={"token": sol_publica["recordado"]["token"]})
+    revisar(
+        estado.status_code == 200 and estado.json()["tiene_movil"] is True,
+        "el equipo queda recordado para las próximas aperturas",
+    )
+    intentos = [solicitud_publica(EMAIL, nombre_equipo=f"PC límite {i}") for i in range(10)]
+    revisar(
+        any(x.status_code == 429 for x in intentos) and intentos[0].status_code == 201,
+        "demasiadas solicitudes seguidas para la misma cuenta se frenan con 429",
+    )
+
     print("6. Revocar al olvidar el equipo y al cambiar la contraseña")
     rec2 = crear_recordado(token_cuenta, "PC secundaria")
     r = cliente.post("/api/v1/cuenta/escritorio/recordar/revocar", json={"token": rec2["token"]})

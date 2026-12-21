@@ -225,6 +225,29 @@ function nombreDeEsteEquipo(): string {
   return "Este equipo";
 }
 
+// Para pasos que el usuario no puede reintentar a mano con comodidad: si la
+// red falla antes de llegar al servidor, se intenta de nuevo con una pausa corta.
+async function pedirConReintento<T>(
+  servidor: string,
+  token: string | null,
+  ruta: string,
+  opciones: RequestInit = {},
+  intentos = 3,
+): Promise<T> {
+  let ultimoError: unknown;
+  for (let intento = 0; intento < intentos; intento += 1) {
+    try {
+      return await pedir<T>(servidor, token, ruta, opciones);
+    } catch (e) {
+      ultimoError = e;
+      const sinRed = e instanceof ErrorApi && e.status === 0;
+      if (!sinRed || intento === intentos - 1) throw e;
+      await new Promise((resolver) => window.setTimeout(resolver, 1200 * (intento + 1)));
+    }
+  }
+  throw ultimoError;
+}
+
 function Login({
   config,
   alEntrar,
@@ -251,8 +274,15 @@ function Login({
   const [pasoRegistro, setPasoRegistro] = useState<PasoRegistro | null>(null);
   const [segundoFactor, setSegundoFactor] = useState<SegundoFactorPendiente | null>(null);
   const [movilSolicitud, setMovilSolicitud] = useState<SolicitudMovilLogin | null>(null);
+  const [movilContexto, setMovilContexto] = useState<{
+    limpio: string;
+    nombre: string;
+    email: string;
+    origen: "login" | "alta";
+  } | null>(null);
   const [movilEsperando, setMovilEsperando] = useState(false);
   const [movilRecordado, setMovilRecordado] = useState<Recordado | null>(null);
+  const [movilAviso, setMovilAviso] = useState("");
   const [error, setError] = useState("");
   const [cargando, setCargando] = useState(false);
   const [recEstado, setRecEstado] = useState<EstadoRecordado | null>(null);
@@ -400,16 +430,23 @@ function Login({
   }, [pasoRegistro?.codigo, pasoRegistro?.secreto, pasoRegistro?.passkeyLista]);
 
   useEffect(() => {
-    if (!movilSolicitud || !segundoFactor) return;
+    if (!movilSolicitud || !movilContexto) return;
     let activo = true;
     let timer = 0;
-    const p = segundoFactor;
+    const ctx = movilContexto;
     const sol = movilSolicitud;
     const rec = movilRecordado;
+    function limpiarMovil() {
+      setMovilSolicitud(null);
+      setMovilContexto(null);
+      setMovilEsperando(false);
+      setMovilRecordado(null);
+      setMovilAviso("");
+    }
     async function consultar() {
       try {
         const r = await pedir<{ estado: string; token?: string; cuenta?: { nombre: string; email: string } }>(
-          p.limpio,
+          ctx.limpio,
           null,
           `/api/v1/cuenta/escritorio/solicitudes/${encodeURIComponent(sol.codigo)}/resultado`,
           { method: "POST", body: JSON.stringify({ secreto: sol.secreto }) },
@@ -418,11 +455,9 @@ function Login({
         if (r.estado === "aprobado" && r.token) {
           setCargando(true);
           try {
-            const acc = await pedir<{ accesos: AccesoEmpresa[] }>(p.limpio, r.token, "/api/v1/cuenta/accesos");
+            const acc = await pedir<{ accesos: AccesoEmpresa[] }>(ctx.limpio, r.token, "/api/v1/cuenta/accesos");
             if (!activo) return;
-            setMovilSolicitud(null);
-            setMovilEsperando(false);
-            setMovilRecordado(null);
+            limpiarMovil();
             setSegundoFactor(null);
             if (!acc.accesos.length) {
               setError(
@@ -432,12 +467,10 @@ function Login({
             }
             // Autorizar con el móvil siempre deja recordada la sesión: es lo que
             // permite volver a pedir la passkey del dispositivo en la próxima apertura.
-            await continuarConAccesos(p.limpio, r.token, r.cuenta?.nombre || p.nombre, acc.accesos, rec);
+            await continuarConAccesos(ctx.limpio, r.token, r.cuenta?.nombre || ctx.nombre, acc.accesos, rec);
           } catch (e) {
             if (activo) {
-              setMovilSolicitud(null);
-              setMovilEsperando(false);
-              setMovilRecordado(null);
+              limpiarMovil();
               setError(mensajeDe(e));
             }
           } finally {
@@ -446,18 +479,22 @@ function Login({
           return;
         }
         if (r.estado === "expirado") {
-          setMovilSolicitud(null);
-          setMovilEsperando(false);
-          setMovilRecordado(null);
+          limpiarMovil();
           setError("La solicitud venció. Genera una nueva.");
           return;
         }
+        setMovilAviso("");
         timer = window.setTimeout(consultar, 1500);
       } catch (e) {
         if (!activo) return;
-        setMovilSolicitud(null);
-        setMovilEsperando(false);
-        setMovilRecordado(null);
+        // Un tropiezo momentáneo de red no cancela la solicitud: se sigue
+        // consultando hasta que el móvil apruebe o venza el tiempo.
+        if (e instanceof ErrorApi && e.status === 0) {
+          setMovilAviso("Se perdió la conexión. Reintentando…");
+          timer = window.setTimeout(consultar, 2500);
+          return;
+        }
+        limpiarMovil();
         setError(mensajeDe(e));
       }
     }
@@ -466,7 +503,7 @@ function Login({
       activo = false;
       window.clearTimeout(timer);
     };
-  }, [movilSolicitud?.codigo, movilSolicitud?.secreto, segundoFactor?.token, segundoFactor?.limpio, movilRecordado]);
+  }, [movilSolicitud?.codigo, movilSolicitud?.secreto, movilContexto?.limpio, movilRecordado]);
 
   async function abrirVentanaPasskey(url: string) {
     if (window.escritorio?.abrirPasskey) {
@@ -534,8 +571,10 @@ function Login({
       if (e instanceof ErrorApi && e.status === 403 && /segundo factor|Activa MFA/i.test(e.message)) {
         setSegundoFactor({ limpio, token, nombre, email: email.trim().toLowerCase() });
         setMovilSolicitud(null);
+        setMovilContexto(null);
         setMovilEsperando(false);
         setMovilRecordado(null);
+        setMovilAviso("");
         setPassword("");
         setCodigo("");
         setError("");
@@ -594,18 +633,73 @@ function Login({
     if (!p) return;
     setError("");
     setMovilSolicitud(null);
+    setMovilContexto(null);
     setMovilEsperando(false);
     setMovilRecordado(null);
+    setMovilAviso("");
     setCargando(true);
     try {
-      const mfa = await pedir<MfaAlta>(p.limpio, p.token, "/api/v1/cuenta/mfa/iniciar", { method: "POST" });
+      const mfa = await pedirConReintento<MfaAlta>(p.limpio, p.token, "/api/v1/cuenta/mfa/iniciar", { method: "POST" });
       setSegundoFactor({ ...p, mfa });
       setCodigo("");
     } catch (e) {
-      setError(mensajeDe(e));
+      if (e instanceof ErrorApi && e.status === 409) {
+        setError(
+          "Tu cuenta ya tiene MFA activo. Pulsa «Volver al inicio de sesión» y entra con tu contraseña y el código de 6 dígitos de tu app autenticadora, o pide la passkey a tu móvil de confianza.",
+        );
+      } else {
+        setError(mensajeDe(e));
+      }
     } finally {
       setCargando(false);
     }
+  }
+
+  type RespuestaSolicitudMovil = {
+    codigo: string;
+    secreto: string;
+    url_movil: string;
+    qr_svg: string | null;
+    expira_en: string;
+    cuenta?: { nombre: string; email: string } | null;
+    recordado?: { id: string; token: string; nombre_equipo: string; servicio: string; expira_en: string } | null;
+  };
+
+  function armarRecordadoMovil(
+    r: RespuestaSolicitudMovil,
+    limpio: string,
+    correo: string,
+    nombre: string,
+  ): Recordado | null {
+    if (!r.recordado) return null;
+    return {
+      id: r.recordado.id,
+      token: r.recordado.token,
+      nombre_equipo: r.recordado.nombre_equipo,
+      servicio: r.recordado.servicio,
+      email: r.cuenta?.email || correo,
+      nombre: r.cuenta?.nombre || nombre,
+      servidor: limpio,
+      expira_en: r.recordado.expira_en,
+    };
+  }
+
+  function mostrarSolicitudMovil(
+    r: RespuestaSolicitudMovil,
+    ctx: { limpio: string; nombre: string; email: string; origen: "login" | "alta" },
+    rec: Recordado | null,
+  ) {
+    setMovilRecordado(rec);
+    setMovilContexto(ctx);
+    setMovilAviso("");
+    setMovilSolicitud({
+      codigo: r.codigo,
+      secreto: r.secreto,
+      url_movil: r.url_movil,
+      qr_svg: r.qr_svg,
+      expira_en: r.expira_en,
+    });
+    setMovilEsperando(true);
   }
 
   async function iniciarAutorizacionMovil() {
@@ -614,43 +708,59 @@ function Login({
     setError("");
     setCargando(true);
     try {
-      const r = await pedir<{
-        codigo: string;
-        secreto: string;
-        url_movil: string;
-        qr_svg: string | null;
-        expira_en: string;
-        recordado?: { id: string; token: string; nombre_equipo: string; servicio: string; expira_en: string } | null;
-      }>(p.limpio, p.token, "/api/v1/cuenta/escritorio/autorizar-movil", {
-        method: "POST",
-        body: JSON.stringify({
-          nombre_equipo: nombreDeEsteEquipo(),
-          plataforma: navigator.platform || null,
-          base_url: p.limpio,
-        }),
-      });
-      const rec: Recordado | null = r.recordado
-        ? {
-            id: r.recordado.id,
-            token: r.recordado.token,
-            nombre_equipo: r.recordado.nombre_equipo,
-            servicio: r.recordado.servicio,
-            email: p.email,
-            nombre: p.nombre,
-            servidor: p.limpio,
-            expira_en: r.recordado.expira_en,
-          }
-        : null;
-      setMovilRecordado(rec);
+      const r = await pedirConReintento<RespuestaSolicitudMovil>(
+        p.limpio,
+        p.token,
+        "/api/v1/cuenta/escritorio/autorizar-movil",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            nombre_equipo: nombreDeEsteEquipo(),
+            plataforma: navigator.platform || null,
+            base_url: p.limpio,
+          }),
+        },
+      );
+      const rec = armarRecordadoMovil(r, p.limpio, p.email, p.nombre);
       setSegundoFactor({ ...p, mfa: undefined });
-      setMovilSolicitud({
-        codigo: r.codigo,
-        secreto: r.secreto,
-        url_movil: r.url_movil,
-        qr_svg: r.qr_svg,
-        expira_en: r.expira_en,
-      });
-      setMovilEsperando(true);
+      mostrarSolicitudMovil(r, { limpio: p.limpio, nombre: p.nombre, email: p.email, origen: "alta" }, rec);
+    } catch (e) {
+      setError(mensajeDe(e));
+    } finally {
+      setCargando(false);
+    }
+  }
+
+  async function iniciarLoginMovil() {
+    const correo = email.trim().toLowerCase();
+    if (!correo) {
+      setError("Escribe el correo de tu cuenta base para pedir la passkey a tu móvil.");
+      return;
+    }
+    const limpio = servidor.trim().replace(/\/+$/, "");
+    if (!limpio) {
+      setError("Falta la dirección del servidor. Revísala en Soporte técnico.");
+      return;
+    }
+    setError("");
+    setCargando(true);
+    try {
+      const r = await pedirConReintento<RespuestaSolicitudMovil>(
+        limpio,
+        null,
+        "/api/v1/cuenta/escritorio/solicitud-movil",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            email: correo,
+            nombre_equipo: nombreDeEsteEquipo(),
+            plataforma: navigator.platform || null,
+            base_url: limpio,
+          }),
+        },
+      );
+      const rec = armarRecordadoMovil(r, limpio, correo, correo);
+      mostrarSolicitudMovil(r, { limpio, nombre: correo, email: correo, origen: "login" }, rec);
     } catch (e) {
       setError(mensajeDe(e));
     } finally {
@@ -659,9 +769,17 @@ function Login({
   }
 
   function cancelarAutorizacionMovil() {
+    if (movilContexto?.origen === "login" && movilRecordado) {
+      void pedir(movilContexto.limpio, null, "/api/v1/cuenta/escritorio/recordar/revocar", {
+        method: "POST",
+        body: JSON.stringify({ token: movilRecordado.token }),
+      }).catch(() => undefined);
+    }
     setMovilSolicitud(null);
+    setMovilContexto(null);
     setMovilEsperando(false);
     setMovilRecordado(null);
+    setMovilAviso("");
     setError("");
   }
 
@@ -682,8 +800,10 @@ function Login({
       });
       setSegundoFactor(null);
       setMovilSolicitud(null);
+      setMovilContexto(null);
       setMovilEsperando(false);
       setMovilRecordado(null);
+      setMovilAviso("");
       setCodigo("");
       setPassword("");
       await completarInicioCuenta(p.limpio, p.token, p.nombre, recordar);
@@ -698,8 +818,10 @@ function Login({
     const p = segundoFactor;
     setSegundoFactor(null);
     setMovilSolicitud(null);
+    setMovilContexto(null);
     setMovilEsperando(false);
     setMovilRecordado(null);
+    setMovilAviso("");
     setError("");
     setCodigo("");
     setPassword("");
@@ -743,8 +865,10 @@ function Login({
           email: r.cuenta.email || email.trim().toLowerCase(),
         });
         setMovilSolicitud(null);
+        setMovilContexto(null);
         setMovilEsperando(false);
         setMovilRecordado(null);
+        setMovilAviso("");
         setPassword("");
         setCodigo("");
         return;
@@ -893,6 +1017,37 @@ function Login({
     </div>
   );
 
+  function bloqueQrMovil() {
+    if (!movilSolicitud) return null;
+    return (
+      <div className="recordado-solicitud">
+        <div className="etiqueta-seccion">Autoriza el acceso desde tu móvil de confianza</div>
+        {movilSolicitud.qr_svg && (
+          <img
+            className="recordado-qr"
+            alt="Código QR para autorizar el acceso desde tu móvil de confianza"
+            src={"data:image/svg+xml;charset=utf-8," + encodeURIComponent(movilSolicitud.qr_svg)}
+          />
+        )}
+        <p className="login-registro-nota">
+          Escanea el QR con tu teléfono o abre este enlace en el dispositivo donde tienes tu passkey:
+        </p>
+        <code className="recordado-url">{movilSolicitud.url_movil}</code>
+        <p className="login-registro-nota">
+          En el teléfono verás «Aprobar acceso en el escritorio»; confirma con tu biometría o passkey. El escritorio entra solo al aprobar.
+        </p>
+        {movilEsperando && (
+          <p className={movilAviso ? "login-registro-nota aviso-reintento" : "login-registro-nota"} role="status">
+            {movilAviso || "Esperando tu autorización…"}
+          </p>
+        )}
+        <button type="button" className="boton boton-borde boton-ancho" onClick={cancelarAutorizacionMovil}>
+          Cancelar solicitud
+        </button>
+      </div>
+    );
+  }
+
   if (config.recordado && recEstado && accesos.length === 0) {
     const qrSrc = recSolicitud?.qr_svg
       ? "data:image/svg+xml;charset=utf-8," + encodeURIComponent(recSolicitud.qr_svg)
@@ -1017,27 +1172,7 @@ function Login({
               Hola, {p.nombre}. Tu contraseña es correcta, pero esta cuenta aún no tiene activo un segundo factor para entrar desde este equipo. Autoriza el acceso con la passkey de tu móvil de confianza o activa la app autenticadora.
             </p>
             {movilSolicitud ? (
-              <div className="recordado-solicitud">
-                <div className="etiqueta-seccion">Autoriza el acceso desde tu móvil de confianza</div>
-                {movilSolicitud.qr_svg && (
-                  <img
-                    className="recordado-qr"
-                    alt="Código QR para autorizar el acceso desde tu móvil de confianza"
-                    src={"data:image/svg+xml;charset=utf-8," + encodeURIComponent(movilSolicitud.qr_svg)}
-                  />
-                )}
-                <p className="login-registro-nota">
-                  Escanea el QR con tu teléfono o abre este enlace en el dispositivo donde tienes tu passkey:
-                </p>
-                <code className="recordado-url">{movilSolicitud.url_movil}</code>
-                <p className="login-registro-nota">
-                  En el teléfono verás «Aprobar acceso en el escritorio»; confirma con tu biometría o passkey. El escritorio entra solo al aprobar.
-                </p>
-                {movilEsperando && <p className="login-registro-nota">Esperando tu autorización…</p>}
-                <button type="button" className="boton boton-borde boton-ancho" onClick={cancelarAutorizacionMovil}>
-                  Cancelar solicitud
-                </button>
-              </div>
+              bloqueQrMovil()
             ) : p.mfa ? (
               <form className="mfa-alta" onSubmit={activarMfaPendiente}>
                 <p className="login-registro-nota">
@@ -1205,6 +1340,15 @@ function Login({
               Volver al inicio de sesión
             </button>
           </div>
+        ) : movilSolicitud && movilContexto?.origen === "login" ? (
+          <div className="formulario segundo-factor">
+            <div className="etiqueta-seccion">Entrar con passkey desde tu móvil</div>
+            <p className="login-registro-nota">
+              Pide a tu móvil de confianza que autorice la entrada a este equipo. No hace falta escribir contraseña ni código.
+            </p>
+            {bloqueQrMovil()}
+            {error && <div className="aviso aviso-error">{error}</div>}
+          </div>
         ) : (
           <form onSubmit={enviar} className="formulario">
             <label>
@@ -1256,6 +1400,9 @@ function Login({
             {error && <div className="aviso aviso-error">{error}</div>}
             <button className="boton boton-primario boton-ancho" type="submit" disabled={cargando}>
               {cargando ? "Entrando…" : "Entrar"}
+            </button>
+            <button type="button" className="boton boton-petroleo boton-ancho" onClick={iniciarLoginMovil} disabled={cargando}>
+              Entrar con la passkey de mi móvil
             </button>
           </form>
         )}

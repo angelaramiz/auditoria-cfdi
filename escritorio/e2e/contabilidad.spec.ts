@@ -125,7 +125,7 @@ async function abrirApp(nombrePerfil: string): Promise<{ app: ElectronApplicatio
 }
 
 async function llenarLogin(page: Page, email: string, password: string): Promise<void> {
-  await expect(page.getByRole("button", { name: "Entrar" })).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByRole("button", { name: "Entrar", exact: true })).toBeVisible({ timeout: 20_000 });
   const campoServidor = page.getByLabel("Servidor");
   if (!(await campoServidor.isVisible())) {
     await page.locator("summary", { hasText: "Soporte técnico" }).click();
@@ -138,7 +138,7 @@ async function llenarLogin(page: Page, email: string, password: string): Promise
 
 async function entrar(page: Page, email: string, password: string): Promise<void> {
   await llenarLogin(page, email, password);
-  await page.getByRole("button", { name: "Entrar" }).click();
+  await page.getByRole("button", { name: "Entrar", exact: true }).click();
   await expect(page.locator(".principal header h1")).toHaveText("Contabilidad y resultados", { timeout: 20_000 });
 }
 
@@ -240,12 +240,12 @@ test("contabilidad: login, carga con e.firma/XML, cola de dudas, clasificación,
   await test.step("login rechaza contraseña incorrecta y entra al menú contable", async () => {
     await expect(page.locator(".login-marca h1")).toHaveText("Contabilidad CFDI");
     await llenarLogin(page, datos.usuarios.administrador, "contrasena-equivocada");
-    await page.getByRole("button", { name: "Entrar" }).click();
+    await page.getByRole("button", { name: "Entrar", exact: true }).click();
     await expect(page.locator(".aviso-error")).toContainText(/incorrect/i);
 
     await page.getByLabel("Contraseña").fill(datos.password);
     await page.getByLabel("Código MFA").fill(codigoTotp(secretoMfa(datos.usuarios.administrador)));
-    await page.getByRole("button", { name: "Entrar" }).click();
+    await page.getByRole("button", { name: "Entrar", exact: true }).click();
     await expect(page.locator(".principal header h1")).toHaveText("Contabilidad y resultados", { timeout: 20_000 });
     await expect(page.locator(".marca-texto strong")).toHaveText("Contabilidad CFDI");
     await expect(page.locator(".lateral-pie .cuenta-tarjeta")).toContainText("administrador");
@@ -384,13 +384,13 @@ test("contabilidad: login, carga con e.firma/XML, cola de dudas, clasificación,
 
   await test.step("cerrar sesión regresa al login de la cuenta base (sin RFC) y permite entrar de nuevo", async () => {
     await cerrarSesionDesdeCuenta(page);
-    await expect(page.getByRole("button", { name: "Entrar" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Entrar", exact: true })).toBeVisible();
     await expect(page.locator(".tarjeta-empresa")).toHaveCount(0);
     await expect(page.getByLabel("RFC de la empresa")).toHaveCount(0);
     await expect(page.getByLabel("Correo de tu cuenta base")).toHaveValue(datos.usuarios.administrador);
     await page.getByLabel("Contraseña").fill(datos.password);
     await page.getByLabel("Código MFA").fill(codigoTotp(secretoMfa(datos.usuarios.administrador)));
-    await page.getByRole("button", { name: "Entrar" }).click();
+    await page.getByRole("button", { name: "Entrar", exact: true }).click();
     await expect(page.locator(".principal header h1")).toHaveText("Contabilidad y resultados", { timeout: 20_000 });
     await cerrarSesionDesdeCuenta(page);
     await expect(page.getByLabel("Correo de tu cuenta base")).toBeVisible();

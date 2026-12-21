@@ -1297,6 +1297,61 @@ def crear_solicitud_movil_login(
     }
 
 
+SOLICITUDES_MOVIL_LOGIN_MAX = 10
+SOLICITUDES_MOVIL_LOGIN_VENTANA_MIN = 10
+
+
+def crear_solicitud_movil_publica(
+    con,
+    email: str,
+    *,
+    nombre_equipo: str,
+    plataforma: str | None,
+    servicio: str,
+    base_url: str | None = None,
+) -> dict:
+    """Pide la passkey de un móvil de confianza desde el login, sin sesión previa.
+
+    Solo crea la solicitud si la cuenta existe, está activa y tiene una passkey
+    de un dispositivo de confianza para este servicio; el mensaje de error es el
+    mismo en cualquier otro caso para no revelar qué correos tienen cuenta. La
+    autorización real la hace el móvil con WebAuthn: este paso no entrega
+    ninguna sesión, solo el enlace/QR y el secreto para recoger el resultado.
+    """
+    correo = (email or "").strip().lower()
+    if not correo:
+        raise ErrorIdentidad("Escribe el correo de tu cuenta base.", 400)
+    sin_movil = (
+        "No hay un móvil de confianza con passkey para esta cuenta en este servicio. "
+        "Entra con tu contraseña y código MFA o vincula tu teléfono desde Mi cuenta CFDI."
+    )
+    fila = con.execute("SELECT * FROM cuentas WHERE email = %s", (correo,)).fetchone()
+    if not fila or not fila["activo"]:
+        raise ErrorIdentidad(sin_movil, 400)
+    cuenta_id = str(fila["id"])
+    if not _passkeys_movil_confiable(con, cuenta_id, servicio):
+        raise ErrorIdentidad(sin_movil, 400)
+    recientes = con.execute(
+        """
+        SELECT count(*) AS total FROM cuentas_recordar_solicitudes
+        WHERE cuenta_id = %s AND servicio = %s AND metodo = 'movil'
+          AND creado_en > now() - make_interval(mins => %s)
+        """,
+        (cuenta_id, servicio, SOLICITUDES_MOVIL_LOGIN_VENTANA_MIN),
+    ).fetchone()["total"]
+    if recientes >= SOLICITUDES_MOVIL_LOGIN_MAX:
+        raise ErrorIdentidad(
+            "Demasiadas solicitudes de acceso para esta cuenta. Espera unos minutos e intenta de nuevo.",
+            429,
+        )
+    resultado = crear_solicitud_movil_login(
+        con, cuenta_id, nombre_equipo=nombre_equipo, plataforma=plataforma, servicio=servicio, base_url=base_url,
+    )
+    # El nombre de la persona no se revela a quien solo escribe el correo.
+    resultado["cuenta"] = {"nombre": "", "email": correo}
+    return resultado
+
+
 def crear_ticket_registro(con, cuenta_id: str, recordado_id: str, servicio: str, base_url: str | None = None) -> dict:
     fila = con.execute(
         """
