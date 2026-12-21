@@ -172,8 +172,8 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 
 | Producto | Instalador | Portable | URL por omisión (empaquetado) | Servidor local en desarrollo |
 |---|---|---|---|---|
-| Auditoría | `release/auditoria/Auditoria-CFDI-Setup-0.5.2.exe` | `Auditoria-CFDI-Portable-0.5.2.exe` | `https://auditoria-cfdi.onrender.com` | `http://127.0.0.1:8000` |
-| Contabilidad | `release/contabilidad/Contabilidad-CFDI-Setup-0.5.2.exe` | `Contabilidad-CFDI-Portable-0.5.2.exe` | `https://contabilidad-cfdi.onrender.com` | `http://127.0.0.1:8081` |
+| Auditoría | `release/auditoria/Auditoria-CFDI-Setup-0.5.3.exe` | `Auditoria-CFDI-Portable-0.5.3.exe` | `https://auditoria-cfdi.onrender.com` | `http://127.0.0.1:8000` |
+| Contabilidad | `release/contabilidad/Contabilidad-CFDI-Setup-0.5.3.exe` | `Contabilidad-CFDI-Portable-0.5.3.exe` | `https://contabilidad-cfdi.onrender.com` | `http://127.0.0.1:8081` |
 
 - Cada escritorio tiene su propio `name` de paquete, por lo que guarda su
   configuración y sus tarjetas de empresa en carpetas distintas.
@@ -223,7 +223,7 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 - **20 dic 2026, versión 0.23.2:** canal OTA público en
   `GET /api/v1/escritorio/actualizacion` (producto, versión y plataforma), que
   lee con caché el manifiesto `ota-escritorio.json` de GitHub Releases y valida
-  URLs HTTPS, tamaños y SHA-256. En el escritorio `0.5.2`, botón
+  URLs HTTPS, tamaños y SHA-256. En el escritorio `0.5.3`, botón
   **Actualización OTA** en login y barra lateral, detección automática al abrir,
   enfocar y cada 60 segundos, descarga con progreso, verificación SHA-256 e
   instalación silenciosa con relanzamiento (o reemplazo del portable). La

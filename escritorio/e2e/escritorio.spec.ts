@@ -213,6 +213,66 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
     await expect(page.locator(".nav-item-texto").first()).toBeVisible();
   });
 
+  await test.step("la barra lateral llena el alto de la ventana y no deja franjas vacias abajo", async () => {
+    const tamanoOriginal = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getContentSize());
+    try {
+      for (const [ancho, alto] of [[1280, 820], [1120, 720], [1040, 640]] as const) {
+        await app.evaluate(
+          ({ BrowserWindow }, tamano) => {
+            BrowserWindow.getAllWindows()[0].setContentSize(tamano[0], tamano[1]);
+          },
+          [ancho, alto] as [number, number],
+        );
+        await expect
+          .poll(async () => page.evaluate((objetivo) => Math.abs(window.innerHeight - objetivo) <= 2, alto), { timeout: 5_000 })
+          .toBe(true);
+        const medidas = await page.evaluate(() => {
+          const lateral = document.querySelector(".lateral")!.getBoundingClientRect();
+          const barra = document.querySelector(".app")!.getBoundingClientRect();
+          return {
+            altoVista: window.innerHeight,
+            altoDocumento: document.documentElement.scrollHeight,
+            desplazamiento: window.scrollY,
+            lateralArriba: Math.round(lateral.top),
+            lateralAbajo: Math.round(lateral.bottom),
+            barraAlto: Math.round(barra.height),
+          };
+        });
+        expect(medidas.altoDocumento, `la ventana no debe desbordarse a ${ancho}x${alto}`).toBe(medidas.altoVista);
+        expect(medidas.lateralArriba).toBe(0);
+        expect(medidas.lateralAbajo).toBe(medidas.altoVista);
+        expect(medidas.barraAlto).toBe(medidas.altoVista);
+        expect(medidas.desplazamiento).toBe(0);
+
+        const pie = await page.evaluate(() => {
+          const lateral = document.querySelector(".lateral") as HTMLElement;
+          lateral.scrollTop = lateral.scrollHeight;
+          const salir = document.querySelector(".boton-salir")!.getBoundingClientRect();
+          const fondo = lateral.getBoundingClientRect();
+          return {
+            salirAbajo: Math.round(salir.bottom),
+            fondoAbajo: Math.round(fondo.bottom),
+            altoVista: window.innerHeight,
+            altoDocumento: document.documentElement.scrollHeight,
+          };
+        });
+        expect(pie.salirAbajo, `el pie de la barra debe quedar accesible a ${ancho}x${alto}`).toBeLessThanOrEqual(pie.altoVista);
+        expect(pie.fondoAbajo).toBe(pie.altoVista);
+        expect(pie.altoDocumento).toBe(pie.altoVista);
+        await page.evaluate(() => {
+          (document.querySelector(".lateral") as HTMLElement).scrollTop = 0;
+        });
+      }
+    } finally {
+      await app.evaluate(
+        ({ BrowserWindow }, tamano) => {
+          BrowserWindow.getAllWindows()[0].setContentSize(tamano[0], tamano[1]);
+        },
+        tamanoOriginal as [number, number],
+      );
+    }
+  });
+
   await test.step("las ocho secciones de Auditoría abren con su título", async () => {
     await irASeccion(page, "Excepciones", "Excepciones");
     await irASeccion(page, "SAT / PAC", "Módulo SAT / PAC");

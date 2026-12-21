@@ -2436,3 +2436,79 @@ select:focus {
     display: inline;
   }
 }
+
+/* ---------- Barra lateral a la altura completa de la ventana ---------- */
+/* La barra y el contenido viven dentro de la misma altura: si la ventana es
+   baja, solo se desplaza la barra por dentro y nunca queda una franja vacia
+   debajo de ella ni se recorta la parte superior de la pantalla. */
+.app {
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.lateral {
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(217, 192, 141, 0.42) transparent;
+}
+
+.lateral::-webkit-scrollbar {
+  width: 6px;
+}
+
+.lateral::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.lateral::-webkit-scrollbar-thumb {
+  background: rgba(217, 192, 141, 0.42);
+  border-radius: 999px;
+}
+
+@media (max-height: 900px) {
+  .lateral {
+    padding-top: 14px;
+    padding-bottom: 12px;
+    gap: 10px;
+  }
+
+  .lateral-pie {
+    gap: 6px;
+  }
+
+  .nav-grupo {
+    padding-top: 7px;
+  }
+
+  .nav-item {
+    padding-top: 8px;
+    padding-bottom: 8px;
+  }
+
+  .empresa-chip {
+    padding: 8px 11px;
+  }
+
+  .lateral .boton-fantasma {
+    padding-top: 6px;
+    padding-bottom: 6px;
+  }
+}
+
+@media (max-width: 760px) {
+  .app,
+  .app.menu-colapsado {
+    height: auto;
+    min-height: 100%;
+    overflow: visible;
+  }
+
+  .lateral,
+  .principal {
+    overflow: visible;
+  }
+}

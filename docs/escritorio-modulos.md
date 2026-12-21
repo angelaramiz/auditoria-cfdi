@@ -3,7 +3,7 @@
 La app Electron + React de `escritorio/` amplía su mesa de trabajo con cinco
 secciones nuevas además de **Facturas**, **Excepciones** y **Cargar archivos**:
 **SAT / PAC**, **Libro de IVA**, **Banco**, **Contabilidad** y **Fuente de
-verdad**. Auditoría agrega **Flujo en vivo** y **Actualización OTA** (versión `0.5.2`): mapa de nueve
+verdad**. Auditoría agrega **Flujo en vivo** y **Actualización OTA** (versión `0.5.3`): mapa de nueve
 nodos con el avance real de cada factura, siete responsables y avisos por
 correo con envío SMTP desde el worker; el detalle está en
 [flujo-en-vivo.md](flujo-en-vivo.md). El botón OTA del login y de la barra
@@ -69,12 +69,12 @@ npm run empaquetar  # instalador NSIS y portable para Windows x64 en release/
 `npm run empaquetar` usa `electron-builder` y deja en `escritorio/release/` dos
 ejecutables x64:
 
-- `Auditoria-CFDI-Setup-0.5.2.exe`: instalador NSIS asistido, con selección de
+- `Auditoria-CFDI-Setup-0.5.3.exe`: instalador NSIS asistido, con selección de
   carpeta, acceso directo en escritorio y menú Inicio, y desinstalador.
-- `Auditoria-CFDI-Portable-0.5.2.exe`: se abre sin instalar; se descomprime en
+- `Auditoria-CFDI-Portable-0.5.3.exe`: se abre sin instalar; se descomprime en
   una carpeta temporal mientras corre.
-- Equivalentes `Contabilidad-CFDI-Setup-0.5.2.exe` y
-  `Contabilidad-CFDI-Portable-0.5.2.exe` en `release/contabilidad/`.
+- Equivalentes `Contabilidad-CFDI-Setup-0.5.3.exe` y
+  `Contabilidad-CFDI-Portable-0.5.3.exe` en `release/contabilidad/`.
 
 Reglas del ejecutable:
 

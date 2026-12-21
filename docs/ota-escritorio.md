@@ -1,7 +1,7 @@
 # Actualización OTA del escritorio
 
 Botón **Actualización OTA** de las apps de escritorio **Auditoría CFDI** y
-**Contabilidad CFDI** (versión `0.5.2`, backend `0.23.2`). La app consulta el
+**Contabilidad CFDI** (versión `0.5.3`, backend `0.23.2`). La app consulta el
 canal del servidor, descarga el instalador o portable publicado en GitHub
 Releases, verifica su SHA-256 y aplica la actualización sin reinstalar a mano.
 
@@ -18,8 +18,8 @@ flowchart LR
 ## Qué ve el usuario
 
 - **Botón OTA en el login y en la barra lateral** (también visible con el menú
-  contraído). Muestra el estado: `Buscando actualización…`, `Al día · v0.5.2`,
-  `Nueva versión 0.5.2 disponible`, `Descargando…`, `Aplicando…` o
+  contraído). Muestra el estado: `Buscando actualización…`, `Al día · v0.5.3`,
+  `Nueva versión 0.5.3 disponible`, `Descargando…`, `Aplicando…` o
   `No se pudo revisar`.
 - **Detección automática:** al abrir la app, al recuperar foco o volver a la
   pestaña, y cada 60 segundos. Cuando hay una release nueva, el botón se marca
@@ -64,7 +64,7 @@ flowchart LR
 
 ## Canal de actualización
 
-`GET /api/v1/escritorio/actualizacion?producto=auditoria|contabilidad&version=0.5.2&plataforma=win32`
+`GET /api/v1/escritorio/actualizacion?producto=auditoria|contabilidad&version=0.5.3&plataforma=win32`
 
 Es público, de solo lectura y no requiere sesión. Ejemplo de respuesta cuando
 hay versión nueva:
@@ -72,8 +72,8 @@ hay versión nueva:
 ```json
 {
   "producto": "auditoria",
-  "version_actual": "0.5.2",
-  "version_disponible": "0.5.3",
+  "version_actual": "0.5.3",
+  "version_disponible": "0.5.4",
   "hay_actualizacion": true,
   "notas": "Corrige ...",
   "publicado_en": "2026-12-21T12:00:00Z",
