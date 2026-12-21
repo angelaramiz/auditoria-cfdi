@@ -1115,6 +1115,7 @@ export default function App() {
   const [notas, setNotas] = useState<Record<number, string>>({});
   const [guardandoExc, setGuardandoExc] = useState<number | null>(null);
   const [menuColapsado, setMenuColapsado] = useState(false);
+  const [cuentaAbierta, setCuentaAbierta] = useState(false);
 
   useEffect(() => {
     try {
@@ -1123,6 +1124,16 @@ export default function App() {
       /* almacenamiento local no disponible */
     }
   }, []);
+
+  useEffect(() => {
+    if (!cuentaAbierta) return;
+    const alTeclear = (evento: KeyboardEvent) => {
+      // Si la ventana de actualización OTA está encima, Escape cierra solo esa.
+      if (evento.key === "Escape" && !document.querySelector(".ota-modal")) setCuentaAbierta(false);
+    };
+    window.addEventListener("keydown", alTeclear);
+    return () => window.removeEventListener("keydown", alTeclear);
+  }, [cuentaAbierta]);
 
   function alternarMenu() {
     setMenuColapsado((actual) => {
@@ -1426,29 +1437,79 @@ export default function App() {
           ))}
         </nav>
         <div className="lateral-pie">
-          <div className="empresa-chip" title={`${sesion.empresa.nombre} · ${sesion.empresa.rfc}`}>
-            <strong>{sesion.empresa.nombre}</strong>
-            <span className="mono">{sesion.empresa.rfc}</span>
-          </div>
-          <div className="usuario-chip" title={`${sesion.usuario.nombre} · ${sesion.usuario.rol}`}>
-            <div className="usuario-avatar" aria-hidden="true">{iniciales(sesion.usuario.nombre)}</div>
-            <div className="usuario-texto">
+          <button
+            type="button"
+            className="cuenta-tarjeta"
+            onClick={() => setCuentaAbierta(true)}
+            aria-haspopup="dialog"
+            aria-expanded={cuentaAbierta}
+            aria-label={`Cuenta y sesión de ${sesion.usuario.nombre}`}
+            title="Ver cuenta y sesión"
+          >
+            <span className="usuario-avatar" aria-hidden="true">{iniciales(sesion.usuario.nombre)}</span>
+            <span className="cuenta-tarjeta-texto">
               <strong>{sesion.usuario.nombre}</strong>
-              <span>{sesion.usuario.email} · {sesion.usuario.rol}</span>
-            </div>
-          </div>
-          <div className="servidor-chip" title={config.servidor}>{config.servidor.replace(/^https?:\/\//, "")}</div>
-          <OtaActualizacion servidor={config.servidor} variante="lateral" />
-          <button className="boton boton-fantasma boton-ancho boton-salir" onClick={salir} aria-label="Cerrar sesión" title="Cerrar sesión">
-            <svg className="boton-icono" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M10 5H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h4" />
-              <path d="M15 8l4 4-4 4" />
-              <path d="M19 12H9" />
+              <span>{sesion.usuario.rol} · Cuenta y sesión</span>
+            </span>
+            <svg className="cuenta-tarjeta-flecha" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M9 6l6 6-6 6" />
             </svg>
-            <span className="boton-texto">Cerrar sesión</span>
           </button>
         </div>
       </aside>
+
+      {cuentaAbierta && (
+        <div className="cuenta-modal-fondo" role="presentation" onClick={() => setCuentaAbierta(false)}>
+          <section
+            className="cuenta-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="cuenta-modal-titulo"
+            onClick={(evento) => evento.stopPropagation()}
+          >
+            <header className="cuenta-modal-cab">
+              <div>
+                <h2 id="cuenta-modal-titulo">Cuenta y sesión</h2>
+                <p>Empresa, usuario, servidor y actualización de la app.</p>
+              </div>
+              <button type="button" className="cuenta-modal-cerrar" onClick={() => setCuentaAbierta(false)} aria-label="Cerrar cuenta y sesión">
+                ×
+              </button>
+            </header>
+            <div className="cuenta-panel">
+              <div className="empresa-chip" title={`${sesion.empresa.nombre} · ${sesion.empresa.rfc}`}>
+                <strong>{sesion.empresa.nombre}</strong>
+                <span className="mono">{sesion.empresa.rfc}</span>
+              </div>
+              <div className="usuario-chip" title={`${sesion.usuario.nombre} · ${sesion.usuario.rol}`}>
+                <div className="usuario-avatar" aria-hidden="true">{iniciales(sesion.usuario.nombre)}</div>
+                <div className="usuario-texto">
+                  <strong>{sesion.usuario.nombre}</strong>
+                  <span>{sesion.usuario.email} · {sesion.usuario.rol}</span>
+                </div>
+              </div>
+              <div className="servidor-chip" title={config.servidor}>{config.servidor.replace(/^https?:\/\//, "")}</div>
+              <OtaActualizacion servidor={config.servidor} variante="login" />
+              <button
+                className="boton boton-fantasma boton-ancho boton-salir"
+                onClick={() => {
+                  setCuentaAbierta(false);
+                  void salir();
+                }}
+                aria-label="Cerrar sesión"
+                title="Cerrar sesión"
+              >
+                <svg className="boton-icono" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M10 5H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h4" />
+                  <path d="M15 8l4 4-4 4" />
+                  <path d="M19 12H9" />
+                </svg>
+                <span className="boton-texto">Cerrar sesión</span>
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
 
       <main className="principal">
         <header className="cabecera">

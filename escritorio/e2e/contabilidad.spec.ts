@@ -142,6 +142,18 @@ async function entrar(page: Page, email: string, password: string): Promise<void
   await expect(page.locator(".principal header h1")).toHaveText("Contabilidad y resultados", { timeout: 20_000 });
 }
 
+async function abrirCuenta(page: Page) {
+  await page.locator(".lateral-pie .cuenta-tarjeta").click();
+  const dialogo = page.getByRole("dialog", { name: "Cuenta y sesión" });
+  await expect(dialogo).toBeVisible();
+  return dialogo;
+}
+
+async function cerrarSesionDesdeCuenta(page: Page): Promise<void> {
+  const dialogo = await abrirCuenta(page);
+  await dialogo.getByRole("button", { name: "Cerrar sesión" }).click();
+}
+
 async function irASeccion(page: Page, etiquetaNav: string, titulo: string): Promise<void> {
   await page.locator("nav.nav button.nav-item", { hasText: etiquetaNav }).click();
   await expect(page.locator(".principal header h1")).toHaveText(titulo, { timeout: 15_000 });
@@ -236,8 +248,14 @@ test("contabilidad: login, carga con e.firma/XML, cola de dudas, clasificación,
     await page.getByRole("button", { name: "Entrar" }).click();
     await expect(page.locator(".principal header h1")).toHaveText("Contabilidad y resultados", { timeout: 20_000 });
     await expect(page.locator(".marca-texto strong")).toHaveText("Contabilidad CFDI");
-    await expect(page.locator(".empresa-chip")).toContainText(datos.rfc);
-    await expect(page.locator(".usuario-chip")).toContainText("administrador");
+    await expect(page.locator(".lateral-pie .cuenta-tarjeta")).toContainText("administrador");
+    const dialogoCuenta = await abrirCuenta(page);
+    await expect(dialogoCuenta.locator(".empresa-chip")).toContainText(datos.rfc);
+    await expect(dialogoCuenta.locator(".usuario-chip")).toContainText("administrador");
+    await expect(dialogoCuenta.locator(".servidor-chip")).toContainText(SERVIDOR.replace(/^https?:\/\//, ""));
+    await expect(dialogoCuenta.locator(".ota-boton")).toBeVisible();
+    await dialogoCuenta.getByRole("button", { name: "Cerrar cuenta y sesión" }).click();
+    await expect(page.getByRole("dialog", { name: "Cuenta y sesión" })).toHaveCount(0);
     await expect(page.locator(".migas")).toContainText("Contabilidad CFDI / Resultados y clasificación");
   });
 
@@ -344,7 +362,7 @@ test("contabilidad: login, carga con e.firma/XML, cola de dudas, clasificación,
   });
 
   await test.step("cerrar sesión regresa al login de la cuenta base (sin RFC) y permite entrar de nuevo", async () => {
-    await page.getByRole("button", { name: "Cerrar sesión" }).click();
+    await cerrarSesionDesdeCuenta(page);
     await expect(page.getByRole("button", { name: "Entrar" })).toBeVisible();
     await expect(page.locator(".tarjeta-empresa")).toHaveCount(0);
     await expect(page.getByLabel("RFC de la empresa")).toHaveCount(0);
@@ -353,7 +371,7 @@ test("contabilidad: login, carga con e.firma/XML, cola de dudas, clasificación,
     await page.getByLabel("Código MFA").fill(codigoTotp(secretoMfa(datos.usuarios.administrador)));
     await page.getByRole("button", { name: "Entrar" }).click();
     await expect(page.locator(".principal header h1")).toHaveText("Contabilidad y resultados", { timeout: 20_000 });
-    await page.getByRole("button", { name: "Cerrar sesión" }).click();
+    await cerrarSesionDesdeCuenta(page);
     await expect(page.getByLabel("Correo de tu cuenta base")).toBeVisible();
     await expect(page.getByLabel("Correo de tu cuenta base")).toHaveValue(datos.usuarios.administrador);
     await expect(page.locator(".tarjeta-empresa")).toHaveCount(0);
@@ -372,7 +390,7 @@ test("capturista: consulta Contabilidad en solo lectura", async () => {
   page.on("pageerror", (error) => erroresPagina.push(String(error)));
   try {
     await entrar(page, datos.usuarios.capturista, datos.password);
-    await expect(page.locator(".usuario-chip")).toContainText("capturista");
+    await expect(page.locator(".lateral-pie .cuenta-tarjeta")).toContainText("capturista");
     await fijarPeriodo(page, datos.fixture.anio, datos.fixture.mes);
     await expect(tarjetaResumen(page, "Base clasificada")).toHaveText("1000.00", { timeout: 20_000 });
     await expect(page.getByRole("button", { name: "Preparar periodo" })).toHaveCount(0);

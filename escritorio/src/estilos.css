@@ -2581,3 +2581,293 @@ select:focus {
   font-weight: 700;
   color: #5c5660;
 }
+
+/* ---------- Tarjeta de cuenta y sesión (pie de la barra lateral) ---------- */
+.cuenta-tarjeta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  padding: 9px 10px;
+  border: 1px solid rgba(217, 192, 141, 0.3);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.055);
+  color: #f8f3ec;
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+  transition: background var(--transicion), border-color var(--transicion);
+}
+
+.cuenta-tarjeta:hover {
+  background: rgba(255, 255, 255, 0.09);
+  border-color: rgba(217, 192, 141, 0.62);
+}
+
+.cuenta-tarjeta:focus-visible {
+  outline: 2px solid #d9c08d;
+  outline-offset: 2px;
+}
+
+.cuenta-tarjeta .usuario-avatar {
+  width: 32px;
+  height: 32px;
+}
+
+.cuenta-tarjeta-texto {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+
+.cuenta-tarjeta-texto strong {
+  color: #fbf7f0;
+  font-size: 12.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cuenta-tarjeta-texto span {
+  color: rgba(248, 243, 236, 0.62);
+  font-size: 10.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cuenta-tarjeta-flecha {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  color: rgba(248, 243, 236, 0.5);
+}
+
+.menu-colapsado .cuenta-tarjeta {
+  justify-content: center;
+  padding: 10px 0;
+}
+
+.menu-colapsado .cuenta-tarjeta-texto,
+.menu-colapsado .cuenta-tarjeta-flecha {
+  display: none;
+}
+
+.cuenta-modal-fondo {
+  position: fixed;
+  inset: 0;
+  z-index: 110;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgba(22, 31, 34, 0.52);
+  backdrop-filter: blur(3px);
+}
+
+.cuenta-modal {
+  width: min(430px, 96vw);
+  max-height: 92vh;
+  overflow: auto;
+  padding: 22px 24px 24px;
+  border-radius: 18px;
+  background: var(--papel);
+  box-shadow: 0 30px 80px rgba(20, 16, 24, 0.34);
+  animation: cuenta-entrar 160ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+@keyframes cuenta-entrar {
+  from { opacity: 0; transform: translateY(8px) scale(0.985); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.cuenta-modal-cab {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 16px;
+  margin-bottom: 16px;
+}
+
+.cuenta-modal-cab h2 {
+  margin: 0;
+  font-size: 19px;
+  letter-spacing: -0.015em;
+}
+
+.cuenta-modal-cab p {
+  margin: 3px 0 0;
+  font-size: 12.5px;
+  color: var(--tinta-suave);
+}
+
+.cuenta-modal-cerrar {
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--linea);
+  border-radius: 9px;
+  background: #fff;
+  color: var(--tinta-suave);
+  font-size: 20px;
+  line-height: 1;
+}
+
+.cuenta-modal-cerrar:hover {
+  border-color: var(--acento);
+  color: var(--acento);
+}
+
+.cuenta-panel {
+  display: grid;
+  gap: 14px;
+}
+
+.cuenta-panel .empresa-chip {
+  display: block;
+  padding: 13px 15px;
+  border: 1px solid rgba(194, 163, 107, 0.34);
+  border-radius: 12px;
+  background: linear-gradient(150deg, #3b2939 0%, #2c1d2a 100%);
+}
+
+.cuenta-panel .empresa-chip strong {
+  display: block;
+  color: #fbf7f0;
+  font-size: 14px;
+  line-height: 1.35;
+  letter-spacing: 0.01em;
+}
+
+.cuenta-panel .empresa-chip span {
+  display: block;
+  margin-top: 2px;
+  color: rgba(248, 243, 236, 0.66);
+  font-size: 12.5px;
+}
+
+.cuenta-panel .usuario-chip {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 2px;
+}
+
+.cuenta-panel .usuario-avatar {
+  width: 42px;
+  height: 42px;
+  background: #3b2a37;
+  border: 1px solid rgba(194, 163, 107, 0.5);
+  color: #f6e9cf;
+  font-size: 14px;
+}
+
+.cuenta-panel .usuario-texto {
+  min-width: 0;
+}
+
+.cuenta-panel .usuario-chip strong {
+  display: block;
+  color: var(--tinta);
+  font-size: 14.5px;
+}
+
+.cuenta-panel .usuario-chip span {
+  display: block;
+  color: var(--tinta-suave);
+  font-size: 12px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.cuenta-panel .servidor-chip {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 2px;
+  color: var(--tinta-suave);
+  font-size: 12.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cuenta-panel .ota-boton-login {
+  margin-top: 0;
+  width: 100%;
+}
+
+.cuenta-panel .ota-boton-login > em {
+  display: none;
+}
+
+.cuenta-panel .boton-salir {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid #d8cfc4;
+  border-radius: 10px;
+  background: #fff;
+  color: var(--tinta);
+  font-weight: 650;
+}
+
+.cuenta-panel .boton-salir:hover {
+  border-color: var(--acento);
+  color: var(--acento);
+  background: var(--acento-suave);
+}
+
+/* La ventana de cuenta conserva su contenido aunque la barra esté colapsada. */
+.app.menu-colapsado .cuenta-modal .empresa-chip {
+  display: block;
+}
+
+.app.menu-colapsado .cuenta-modal .usuario-chip {
+  justify-content: flex-start;
+  padding: 2px;
+}
+
+.app.menu-colapsado .cuenta-modal .usuario-texto {
+  display: block;
+}
+
+.app.menu-colapsado .cuenta-modal .servidor-chip {
+  justify-content: flex-start;
+  gap: 7px;
+  padding: 2px;
+  font-size: 12.5px;
+}
+
+.app.menu-colapsado .cuenta-modal .servidor-chip::before {
+  margin: 0;
+}
+
+.app.menu-colapsado .cuenta-modal .boton-salir {
+  padding: 10px 12px;
+}
+
+.app.menu-colapsado .cuenta-modal .boton-salir .boton-texto {
+  display: inline;
+}
+
+.app.menu-colapsado .cuenta-modal .ota-boton {
+  justify-content: flex-start;
+  padding: 10px 12px;
+}
+
+.app.menu-colapsado .cuenta-modal .ota-boton-texto {
+  display: grid;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cuenta-modal {
+    animation: none;
+  }
+}
