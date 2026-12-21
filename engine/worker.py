@@ -615,8 +615,13 @@ def procesar_todos(dsn: str | None = None, tenant_id: str | None = None, limite:
     return resultados
 
 
-def _despachar_avisos_en_hilo(dsn: str | None = None, limite: int = 10) -> bool:
-    """Despacha avisos en un hilo aparte para que un SMTP lento no frene la cola."""
+def _despachar_avisos_en_hilo(dsn: str | None = None, limite: int = 200) -> bool:
+    """Despacha avisos en un hilo aparte para que un SMTP lento no frene la cola.
+
+    Cada despacho reclama hasta 200 avisos y los agrupa por empresa y
+    responsable en paquetes de `avisos_por_paquete` (25 por omisión), un correo
+    con tabla por paquete.
+    """
     global _AVISOS_HILO
     if es_contabilidad():
         return False
@@ -629,8 +634,9 @@ def _despachar_avisos_en_hilo(dsn: str | None = None, limite: int = 10) -> bool:
                 enviados = flujo.despachar_avisos(dsn=dsn, limite=limite)
                 if enviados["enviados"] or enviados["fallidos"] or enviados["omitidos"]:
                     print(
-                        f"flujo: {enviados['enviados']} aviso(s) enviado(s), "
-                        f"{enviados['omitidos']} omitido(s), {enviados['fallidos']} fallido(s)",
+                        f"flujo: {enviados['enviados']} aviso(s) enviado(s) en "
+                        f"{enviados.get('correos', 0)} paquete(s), {enviados['omitidos']} omitido(s), "
+                        f"{enviados['fallidos']} fallido(s)",
                         flush=True,
                     )
             except Exception as error:  # noqa: BLE001
@@ -697,7 +703,7 @@ def bucle(intervalo: float = 2.0, dsn: str | None = None) -> None:
                     flush=True,
                 )
             try:
-                _despachar_avisos_en_hilo(dsn=dsn, limite=10)
+                _despachar_avisos_en_hilo(dsn=dsn, limite=200)
             except Exception as error:  # noqa: BLE001
                 print(f"Worker: no se pudieron despachar avisos: {error}", file=sys.stderr, flush=True)
         except KeyboardInterrupt:

@@ -172,8 +172,8 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 
 | Producto | Instalador | Portable | URL por omisión (empaquetado) | Servidor local en desarrollo |
 |---|---|---|---|---|
-| Auditoría | `release/auditoria/Auditoria-CFDI-Setup-0.5.4.exe` | `Auditoria-CFDI-Portable-0.5.4.exe` | `https://auditoria-cfdi.onrender.com` | `http://127.0.0.1:8000` |
-| Contabilidad | `release/contabilidad/Contabilidad-CFDI-Setup-0.5.4.exe` | `Contabilidad-CFDI-Portable-0.5.4.exe` | `https://contabilidad-cfdi.onrender.com` | `http://127.0.0.1:8081` |
+| Auditoría | `release/auditoria/Auditoria-CFDI-Setup-0.5.5.exe` | `Auditoria-CFDI-Portable-0.5.5.exe` | `https://auditoria-cfdi.onrender.com` | `http://127.0.0.1:8000` |
+| Contabilidad | `release/contabilidad/Contabilidad-CFDI-Setup-0.5.5.exe` | `Contabilidad-CFDI-Portable-0.5.5.exe` | `https://contabilidad-cfdi.onrender.com` | `http://127.0.0.1:8081` |
 
 - Cada escritorio tiene su propio `name` de paquete, por lo que guarda su
   configuración y sus tarjetas de empresa en carpetas distintas.
@@ -224,9 +224,16 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 
 | Servicio | URL | Versión / servicio en `/salud` | Base |
 |---|---|---|---|
-| Auditoría | https://auditoria-cfdi.onrender.com | `0.23.4` · `auditoria` | `auditoria_hutk` + `identidad` en la instancia gestionada `auditoria-db` |
-| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.23.4` · `contabilidad` | `contabilidad` + `identidad` (bases lógicas separadas en la misma instancia `auditoria-db`; `identidad` es compartida) |
+| Auditoría | https://auditoria-cfdi.onrender.com | `0.24.0` · `auditoria` | `auditoria_hutk` + `identidad` en la instancia gestionada `auditoria-db` |
+| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.24.0` · `contabilidad` | `contabilidad` + `identidad` (bases lógicas separadas en la misma instancia `auditoria-db`; `identidad` es compartida) |
 
+- **21 dic 2026, versión 0.24.0:** avisos por correo en paquetes por responsable.
+  El despachador agrupa los pendientes por empresa y responsable y los envía en
+  paquetes de `avisos_por_paquete` avisos (25 por omisión, configurable entre 1 y
+  100 en el modal de correo). Cada paquete es un solo correo con una tabla en
+  texto y HTML y el detalle por factura; la migración
+  `031_flujo_avisos_por_paquete.sql` agrega la columna a `flujo_correo_config`.
+  El escritorio `0.5.5` agrega el campo de tamaño de paquete.
 - **21 dic 2026, versión 0.23.4:** endurecimiento del bloque 1 de la auditoría:
   reimportar un XML preserva el `estatus_sat` consultado (A2); `FORCE ROW LEVEL
   SECURITY` vuelve a `secretos_boveda` y `bitacora` con `sat.encolar_programadas`
@@ -236,8 +243,8 @@ npm run empaquetar         # release/auditoria y release/contabilidad
   `scripts/verificar.py` para correr la suite completa en local (N5); RFC real
   sustituido por uno ficticio en docs (M7). Verificado en local con 33 pruebas
   de backend, `typecheck`, `test:ota` y `build` del escritorio, incluida una
-  prueba con dueño no superusuario para `FORCE RLS`; pendiente desplegar en
-  Render.
+  prueba con dueño no superusuario para `FORCE RLS`; desplegado en Render con
+  `/salud` 200 `ok` en ambos servicios y worker vivo.
 - **20 dic 2026, versión 0.23.3:** correo saliente por API HTTPS (Resend y
   Brevo) además de SMTP, para salir desde Render plan gratuito sin depender de
   los puertos SMTP bloqueados. La migración `029_flujo_correo_https.sql` agrega

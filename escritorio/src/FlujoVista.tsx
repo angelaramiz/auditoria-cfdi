@@ -85,6 +85,7 @@ type CorreoConfig = {
   seguridad: "ssl" | "starttls" | "ninguna";
   activo: boolean;
   sandbox_local: boolean;
+  avisos_por_paquete: number;
   actualizado_en: string | null;
 };
 
@@ -134,6 +135,7 @@ type FormCorreo = {
   remitente_nombre: string;
   remitente_email: string;
   activo: boolean;
+  avisos_por_paquete: string;
 };
 
 const CORREO_VACIO: FormCorreo = {
@@ -146,6 +148,7 @@ const CORREO_VACIO: FormCorreo = {
   remitente_nombre: "Auditoría CFDI",
   remitente_email: "",
   activo: true,
+  avisos_por_paquete: "25",
 };
 
 function horaLocal(valor?: string | null): string {
@@ -449,6 +452,7 @@ export default function FlujoVista({
       remitente_nombre: correo?.remitente_nombre || "Auditoría CFDI",
       remitente_email: correo?.remitente_email || "",
       activo: correo?.origen ? correo.activo : true,
+      avisos_por_paquete: String(correo?.avisos_por_paquete || 25),
     });
     setModalCorreo(true);
   }
@@ -458,6 +462,7 @@ export default function FlujoVista({
     setGuardandoCorreo(true);
     setMensajeCorreo(null);
     try {
+      const paquete = Math.max(1, Math.min(100, Number(formCorreo.avisos_por_paquete) || 25));
       const cuerpoCorreo =
         formCorreo.proveedor === "smtp"
           ? {
@@ -470,6 +475,7 @@ export default function FlujoVista({
               remitente_nombre: formCorreo.remitente_nombre.trim() || "Auditoría CFDI",
               remitente_email: formCorreo.remitente_email.trim(),
               activo: formCorreo.activo,
+              avisos_por_paquete: paquete,
             }
           : {
               proveedor: formCorreo.proveedor,
@@ -477,6 +483,7 @@ export default function FlujoVista({
               remitente_nombre: formCorreo.remitente_nombre.trim() || "Auditoría CFDI",
               remitente_email: formCorreo.remitente_email.trim(),
               activo: formCorreo.activo,
+              avisos_por_paquete: paquete,
             };
       const datos = await pedir<{ ok: boolean; correo: CorreoConfig }>(servidor, token, "/api/v1/flujo/correo", {
         method: "PUT",
@@ -1029,12 +1036,25 @@ export default function FlujoVista({
                     required
                   />
                 </label>
+                <label>
+                  Avisos por correo (paquete)
+                  <input
+                    type="number"
+                    min={1}
+                    max={100}
+                    value={formCorreo.avisos_por_paquete}
+                    onChange={(evento) => setFormCorreo({ ...formCorreo, avisos_por_paquete: evento.target.value })}
+                    required
+                  />
+                </label>
               </div>
               <label className="flujo-check">
                 <input type="checkbox" checked={formCorreo.activo} onChange={(evento) => setFormCorreo({ ...formCorreo, activo: evento.target.checked })} />
                 Activo: enviar avisos con esta cuenta
               </label>
               <p className="flujo-modal-nota">
+                Los avisos de cada responsable se agrupan en paquetes de hasta {formCorreo.avisos_por_paquete || "25"} y se envían en un solo correo con una tabla por paquete.
+                {" "}
                 {esCorreoHttps ? (
                   <>
                     La clave API se guarda cifrada en el servidor y nunca se muestra. El envío sale por HTTPS al puerto 443,

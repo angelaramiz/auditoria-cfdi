@@ -334,6 +334,7 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
     await page.getByRole("button", { name: "Configurar correo" }).click();
     await expect(page.getByRole("heading", { name: "Correo saliente" })).toBeVisible();
     await expect(page.getByLabel("Proveedor de envío")).toHaveValue("smtp");
+    await expect(page.getByLabel("Avisos por correo (paquete)")).toHaveValue("25");
     await page.getByLabel("Proveedor de envío").selectOption("resend");
     await expect(page.getByLabel("Clave API de Resend")).toBeVisible();
     await expect(page.getByLabel("Servidor SMTP")).toHaveCount(0);

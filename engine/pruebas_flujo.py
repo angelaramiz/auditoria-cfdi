@@ -102,12 +102,21 @@ class FakeSMTP:
         FakeSMTP.inicios[-1]["login"] = (usuario, password)
 
     def send_message(self, mensaje):
+        html = None
+        if mensaje.is_multipart():
+            parte_texto = mensaje.get_body(preferencelist=("plain",))
+            parte_html = mensaje.get_body(preferencelist=("html",))
+            cuerpo = parte_texto.get_content() if parte_texto else ""
+            html = parte_html.get_content() if parte_html else None
+        else:
+            cuerpo = mensaje.get_content()
         FakeSMTP.enviados.append(
             {
                 "de": str(mensaje["From"]),
                 "para": str(mensaje["To"]),
                 "asunto": str(mensaje["Subject"]),
-                "cuerpo": mensaje.get_content(),
+                "cuerpo": cuerpo,
+                "html": html,
                 "crudo": mensaje.as_string(),
                 "message_id": str(mensaje["Message-ID"]),
             }
@@ -384,12 +393,17 @@ def main() -> int:
         )
         despacho = flujo.despachar_avisos(DSN, limite=100)
         revisar(
-            despacho["enviados"] == avisos_sandbox and despacho["omitidos"] == 0,
-            f"el sandbox local envía sus {avisos_sandbox} aviso(s) de ejemplo sin omitirlos",
+            despacho["enviados"] == avisos_sandbox and despacho["omitidos"] == 0 and despacho["correos"] == 1,
+            f"el sandbox local envía sus {avisos_sandbox} aviso(s) de ejemplo en 1 paquete sin omitirlos",
+        )
+        correos_sandbox = len(FakeSMTP.enviados)
+        revisar(
+            correos_sandbox == 1 and FakeSMTP.enviados[0]["para"] == EMAILS_EJEMPLO[rol_sandbox],
+            "el correo de ejemplo se entrega al sandbox local y no se bloquea como dirección externa",
         )
         revisar(
-            len(FakeSMTP.enviados) == avisos_sandbox and FakeSMTP.enviados[0]["para"] == EMAILS_EJEMPLO[rol_sandbox],
-            "el correo de ejemplo se entrega al sandbox local y no se bloquea como dirección externa",
+            "<table" in (FakeSMTP.enviados[0]["html"] or "") and "| # | Factura (UUID) |" in FakeSMTP.enviados[0]["cuerpo"],
+            "el paquete se envía con la tabla de avisos en texto y en HTML",
         )
         inicio_sandbox = FakeSMTP.inicios[-1]
         revisar(
@@ -430,8 +444,27 @@ def main() -> int:
             despacho["enviados"] == esperados_directos and despacho["fallidos"] == 0,
             f"el despachador envía los {esperados_directos} avisos reintentados al SMTP real",
         )
-        revisar(len(FakeSMTP.enviados) == total_reintentados, "el servidor SMTP recibe exactamente un correo por aviso")
-        normales = FakeSMTP.enviados[avisos_sandbox:]
+        revisar(
+            despacho["correos"] == len(roles_con_avisos) - 1,
+            f"el despachador manda 1 correo por responsable con avisos ({despacho['correos']} correo(s))",
+        )
+        revisar(
+            len(FakeSMTP.enviados) == correos_sandbox + despacho["correos"],
+            "el servidor SMTP recibe un correo por paquete y no uno por aviso",
+        )
+        normales = FakeSMTP.enviados[correos_sandbox:]
+        filas_por_correo = [
+            sum(1 for linea in item["cuerpo"].splitlines() if linea.startswith("| ") and linea[2:3].isdigit())
+            for item in normales
+        ]
+        revisar(
+            sum(filas_por_correo) == esperados_directos and max(filas_por_correo or [0]) >= 2,
+            "los avisos del mismo responsable comparten paquete y tabla",
+        )
+        revisar(
+            all("<table" in (item["html"] or "") and "<th>Factura (UUID)</th>" in (item["html"] or "") for item in normales),
+            "cada correo normal incluye la tabla HTML con encabezados de factura",
+        )
         revisar(all(item["para"].endswith("@empresa-prueba.mx") and ".example" not in item["para"] for item in normales), "ningún aviso se envía a direcciones de ejemplo fuera del sandbox local")
         revisar(all("auditoria@empresa-prueba.mx" in item["de"] for item in normales), "los avisos salen de la cuenta configurada de Auditoría")
         revisar(all(item["asunto"].startswith("[Auditoría CFDI]") for item in FakeSMTP.enviados), "el asunto identifica a Auditoría CFDI")
@@ -446,9 +479,65 @@ def main() -> int:
         revisar(sum(item["conteos"]["enviados"] for item in estado["responsables"]) == total_avisos, "las tarjetas de responsables suman los avisos enviados")
         revisar(all(int(item["conteos"]["fallidos"]) == 0 and int(item["conteos"]["omitidos"]) == 0 for item in estado["responsables"]), "ya no quedan avisos con error en los responsables")
 
+        print("Paquetes del tamaño configurado por empresa")
+        r_mal = cliente.put(
+            "/api/v1/flujo/correo",
+            headers=cabecera(token_admin),
+            json={**correo, "password": None, "avisos_por_paquete": 0},
+        )
+        revisar(r_mal.status_code == 422, "el tamaño de paquete fuera de 1..100 se rechaza")
+        with psycopg.connect(DSN, autocommit=True) as con:
+            rol_doble = con.execute(
+                "SELECT rol FROM flujo_avisos WHERE tenant_id = %s GROUP BY rol HAVING count(*) >= 2 ORDER BY rol LIMIT 1",
+                (empresa_a,),
+            ).fetchone()
+        revisar(rol_doble is not None, "hay un responsable con al menos dos avisos para probar el tamaño de paquete")
+        if rol_doble is not None:
+            rol_paquete = rol_doble[0]
+            with psycopg.connect(DSN, autocommit=True) as con:
+                con.execute(
+                    """
+                    UPDATE flujo_avisos
+                       SET estado = 'pendiente', intentos = 0, ultimo_error = NULL,
+                           proximo_intento_en = now(), reclamado_en = NULL, enviado_en = NULL
+                     WHERE id IN (
+                         SELECT id FROM flujo_avisos
+                          WHERE tenant_id = %s AND rol = %s ORDER BY id LIMIT 2
+                     )
+                    """,
+                    (empresa_a, rol_paquete),
+                )
+            r = cliente.put(
+                "/api/v1/flujo/correo",
+                headers=cabecera(token_admin),
+                json={**correo, "password": None, "avisos_por_paquete": 1},
+            )
+            revisar(
+                r.status_code == 200 and r.json()["correo"]["avisos_por_paquete"] == 1,
+                "el administrador configura paquetes de 1 aviso",
+            )
+            antes = len(FakeSMTP.enviados)
+            despacho = flujo.despachar_avisos(DSN, limite=100)
+            revisar(
+                despacho["enviados"] == 2
+                and despacho["correos"] == 2
+                and len(FakeSMTP.enviados) == antes + 2,
+                "con paquetes de 1 aviso cada aviso sale en su propio correo",
+            )
+            r = cliente.put(
+                "/api/v1/flujo/correo",
+                headers=cabecera(token_admin),
+                json={**correo, "password": None, "avisos_por_paquete": 25},
+            )
+            revisar(
+                r.status_code == 200 and r.json()["correo"]["avisos_por_paquete"] == 25,
+                "se restaura el tamaño de paquete a 25",
+            )
+
         print("Correo de prueba y permisos")
+        correos_antes_prueba = len(FakeSMTP.enviados)
         r = cliente.post("/api/v1/flujo/correo/probar", headers=cabecera(token_admin), json={})
-        revisar(r.status_code == 200 and len(FakeSMTP.enviados) == total_reintentados + 1, "el administrador envía un correo de prueba a su propia cuenta")
+        revisar(r.status_code == 200 and len(FakeSMTP.enviados) == correos_antes_prueba + 1, "el administrador envía un correo de prueba a su propia cuenta")
         ultimo = FakeSMTP.enviados[-1]
         revisar(ultimo["para"] == "admin.flujo@prueba.mx" and "Correo de prueba" in ultimo["asunto"] and "configuración del correo saliente funciona" in ultimo["cuerpo"], "el correo de prueba llega al usuario con un asunto claro")
         revisar(PWD_SMTP not in ultimo["crudo"], "el correo de prueba tampoco contiene la contraseña")
@@ -576,8 +665,10 @@ def main() -> int:
             peticion["cuerpo"]["sender"] == {"name": "Auditoría CFDI", "email": "auditoria@empresa-prueba.mx"}
             and [item["email"] for item in peticion["cuerpo"]["to"]] == [aviso_https[2]]
             and peticion["cuerpo"]["subject"].startswith("[Auditoría CFDI]")
-            and "Hola, equipo de" in peticion["cuerpo"]["textContent"],
-            "el cuerpo de Brevo lleva remitente, destinatario real, asunto firmado y texto del aviso",
+            and "Hola, equipo de" in peticion["cuerpo"]["textContent"]
+            and "<table" in peticion["cuerpo"].get("htmlContent", "")
+            and "<th>Factura (UUID)</th>" in peticion["cuerpo"].get("htmlContent", ""),
+            "el cuerpo de Brevo lleva remitente, destinatario real, asunto firmado, texto y tabla HTML del aviso",
         )
         with psycopg.connect(DSN, autocommit=True) as con:
             estado_aviso = con.execute(

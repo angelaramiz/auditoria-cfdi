@@ -24,6 +24,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from email.utils import formataddr, make_msgid
+from html import escape as _html_escape
 from typing import Any
 
 import psycopg
@@ -49,6 +50,8 @@ PROVEEDORES_HTTPS: dict[str, dict[str, object]] = {
         "variable_clave": "AUDITORIA_BREVO_API_KEY",
     },
 }
+AVISOS_POR_PAQUETE_DEFECTO = 25
+AVISOS_POR_PAQUETE_MAX = 100
 ETAPAS = ("recepcion", "lectura", "g1", "g2", "g3", "g4", "g5", "g6", "dictamen")
 NOMBRES_GATE = {
     "g1": "G1 · Integridad",
@@ -537,8 +540,30 @@ def _proveedor_correo(valor: str | None) -> str:
     return proveedor
 
 
+def _tamano_paquete(valor: Any = None) -> int:
+    """Avisos por correo de un mismo responsable (entre 1 y 100)."""
+    if valor is None or valor == "":
+        return _env_int(
+            "AUDITORIA_FLUJO_AVISOS_POR_CORREO",
+            AVISOS_POR_PAQUETE_DEFECTO,
+            1,
+            AVISOS_POR_PAQUETE_MAX,
+        )
+    try:
+        numero = int(valor)
+    except (TypeError, ValueError):
+        numero = AVISOS_POR_PAQUETE_DEFECTO
+    return max(1, min(numero, AVISOS_POR_PAQUETE_MAX))
+
+
 def _publico_correo(fila: dict | None, origen: str | None) -> dict:
     if not fila:
+        tamano = _env_int(
+            "AUDITORIA_FLUJO_AVISOS_POR_CORREO",
+            AVISOS_POR_PAQUETE_DEFECTO,
+            1,
+            AVISOS_POR_PAQUETE_MAX,
+        )
         return {
             "configurado": False,
             "origen": None,
@@ -552,6 +577,7 @@ def _publico_correo(fila: dict | None, origen: str | None) -> dict:
             "seguridad": "ssl",
             "activo": False,
             "sandbox_local": False,
+            "avisos_por_paquete": tamano,
             "actualizado_en": None,
         }
     proveedor = (fila.get("proveedor") or "smtp").strip().lower()
@@ -588,6 +614,7 @@ def _publico_correo(fila: dict | None, origen: str | None) -> dict:
         "seguridad": fila.get("seguridad") or "ssl",
         "activo": activo,
         "sandbox_local": sandbox_local,
+        "avisos_por_paquete": _tamano_paquete(fila.get("avisos_por_paquete") if fila.get("avisos_por_paquete") is not None else None),
         "actualizado_en": actualizado.isoformat() if hasattr(actualizado, "isoformat") else actualizado,
     }
 
@@ -622,6 +649,7 @@ def _config_entorno() -> dict | None:
             "remitente_email": remitente_email,
             "seguridad": "ssl",
             "activo": True,
+            "avisos_por_paquete": _tamano_paquete(None),
             "actualizado_en": None,
             "origen": "entorno",
         }
@@ -648,6 +676,7 @@ def _config_entorno() -> dict | None:
         ).strip(),
         "seguridad": (os.environ.get("AUDITORIA_SMTP_SEGURIDAD") or "ssl").strip().lower(),
         "activo": True,
+        "avisos_por_paquete": _tamano_paquete(None),
         "actualizado_en": None,
         "origen": "entorno",
     }
@@ -659,7 +688,7 @@ def leer_config_correo(con, tenant_id: str, *, con_password: bool = False) -> di
         cursor.execute(
             """
             SELECT proveedor, host, puerto, usuario, password_cifrado, remitente_nombre, remitente_email,
-                   seguridad, activo, actualizado_en
+                   seguridad, activo, avisos_por_paquete, actualizado_en
               FROM flujo_correo_config WHERE tenant_id = %s
             """,
             (str(tenant_id),),
@@ -710,8 +739,14 @@ def guardar_config_correo(
     seguridad: str = "ssl",
     activo: bool,
     usuario_id: str | None,
+    avisos_por_paquete: int | None = None,
 ) -> dict:
     proveedor = _proveedor_correo(proveedor)
+    if avisos_por_paquete is not None:
+        if isinstance(avisos_por_paquete, bool) or not isinstance(avisos_por_paquete, int) or not (
+            1 <= avisos_por_paquete <= AVISOS_POR_PAQUETE_MAX
+        ):
+            raise ErrorFlujo("Los avisos por paquete deben ser un número entero entre 1 y 100.")
     if proveedor in PROVEEDORES_HTTPS:
         datos = PROVEEDORES_HTTPS[proveedor]
         host = str(datos["host"])
@@ -742,13 +777,17 @@ def guardar_config_correo(
     with con.cursor() as cursor:
         cursor.execute(
             """
-            SELECT proveedor, host, puerto, usuario, seguridad, password_cifrado
+            SELECT proveedor, host, puerto, usuario, seguridad, password_cifrado, avisos_por_paquete
               FROM flujo_correo_config WHERE tenant_id = %s
             """,
             (str(tenant_id),),
         )
         fila = _fila_dict(cursor)
         cifrado = fila.get("password_cifrado") if fila else None
+        if avisos_por_paquete is None:
+            avisos_por_paquete = _tamano_paquete(fila.get("avisos_por_paquete") if fila else None)
+        else:
+            avisos_por_paquete = _tamano_paquete(avisos_por_paquete)
         proveedor_guardado = (fila.get("proveedor") or "smtp") if fila else None
         if password:
             cifrado = cifrar_secreto(password)
@@ -780,8 +819,8 @@ def guardar_config_correo(
             """
             INSERT INTO flujo_correo_config (
                 tenant_id, proveedor, host, puerto, usuario, password_cifrado, remitente_nombre,
-                remitente_email, seguridad, activo, actualizado_por, actualizado_en
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
+                remitente_email, seguridad, activo, avisos_por_paquete, actualizado_por, actualizado_en
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
             ON CONFLICT (tenant_id) DO UPDATE SET
                 proveedor = EXCLUDED.proveedor,
                 host = EXCLUDED.host,
@@ -792,6 +831,7 @@ def guardar_config_correo(
                 remitente_email = EXCLUDED.remitente_email,
                 seguridad = EXCLUDED.seguridad,
                 activo = EXCLUDED.activo,
+                avisos_por_paquete = EXCLUDED.avisos_por_paquete,
                 actualizado_por = EXCLUDED.actualizado_por,
                 actualizado_en = now()
             """,
@@ -806,6 +846,7 @@ def guardar_config_correo(
                 remitente_email,
                 seguridad,
                 bool(activo),
+                int(avisos_por_paquete),
                 str(usuario_id) if usuario_id else None,
             ),
         )
@@ -837,8 +878,10 @@ def mensaje_error_smtp(error: Exception) -> str:
     return f"No se pudo enviar el correo: {texto[:360]}"
 
 
-def enviar_correo_smtp(config: dict, destinatario: str, asunto: str, cuerpo: str) -> str:
-    """Envía un correo de texto por SMTP. Devuelve el Message-ID asignado."""
+def enviar_correo_smtp(
+    config: dict, destinatario: str, asunto: str, cuerpo: str, html: str | None = None
+) -> str:
+    """Envía un correo de texto (y alternativa HTML opcional) por SMTP."""
     host = (config.get("host") or "").strip()
     if not host:
         raise ErrorFlujo("Falta el servidor SMTP en la configuración de correo saliente.")
@@ -866,6 +909,8 @@ def enviar_correo_smtp(config: dict, destinatario: str, asunto: str, cuerpo: str
     mensaje["Subject"] = asunto
     mensaje["Message-ID"] = make_msgid(domain=remitente.rsplit("@", 1)[-1])
     mensaje.set_content(cuerpo)
+    if html:
+        mensaje.add_alternative(html, subtype="html")
 
     if seguridad == "ssl":
         servidor = smtplib.SMTP_SSL(host, puerto, timeout=timeout, context=contexto)
@@ -928,8 +973,10 @@ def mensaje_error_correo(error: Exception) -> str:
     return mensaje_error_smtp(error)
 
 
-def enviar_correo_https(config: dict, destinatario: str, asunto: str, cuerpo: str) -> str:
-    """Envía un correo de texto por la API HTTPS de Resend o Brevo. Devuelve el id del mensaje."""
+def enviar_correo_https(
+    config: dict, destinatario: str, asunto: str, cuerpo: str, html: str | None = None
+) -> str:
+    """Envía un correo de texto (y alternativa HTML opcional) por la API HTTPS de Resend o Brevo."""
     proveedor = _proveedor_correo(config.get("proveedor") or "smtp")
     if proveedor not in PROVEEDORES_HTTPS:
         raise ErrorFlujo("El proveedor de correo HTTPS debe ser Resend o Brevo.")
@@ -959,6 +1006,8 @@ def enviar_correo_https(config: dict, destinatario: str, asunto: str, cuerpo: st
             "subject": asunto,
             "text": cuerpo,
         }
+        if html:
+            carga["html"] = html
     else:
         cabeceras = {
             "api-key": clave,
@@ -972,6 +1021,8 @@ def enviar_correo_https(config: dict, destinatario: str, asunto: str, cuerpo: st
             "subject": asunto,
             "textContent": cuerpo,
         }
+        if html:
+            carga["htmlContent"] = html
     solicitud = urllib.request.Request(
         str(datos["url"]),
         data=json.dumps(carga, ensure_ascii=False).encode("utf-8"),
@@ -1016,12 +1067,14 @@ def enviar_correo_https(config: dict, destinatario: str, asunto: str, cuerpo: st
     return str(identificador or make_msgid(domain=remitente.rsplit("@", 1)[-1]))
 
 
-def enviar_correo(config: dict, destinatario: str, asunto: str, cuerpo: str) -> str:
+def enviar_correo(
+    config: dict, destinatario: str, asunto: str, cuerpo: str, html: str | None = None
+) -> str:
     """Envía por el transporte configurado: SMTP o API HTTPS (Resend/Brevo)."""
     proveedor = _proveedor_correo(config.get("proveedor") or "smtp")
     if proveedor == "smtp":
-        return enviar_correo_smtp(config, destinatario, asunto, cuerpo)
-    return enviar_correo_https(config, destinatario, asunto, cuerpo)
+        return enviar_correo_smtp(config, destinatario, asunto, cuerpo, html=html)
+    return enviar_correo_https(config, destinatario, asunto, cuerpo, html=html)
 
 
 def _con_tenant(dsn: str, tenant_id: str):
@@ -1031,17 +1084,235 @@ def _con_tenant(dsn: str, tenant_id: str):
     return con
 
 
-def despachar_avisos(dsn: str | None = None, limite: int = 20) -> dict:
-    """Reclama avisos pendientes y los envía por SMTP, con reintentos escalonados.
+def _solo_fecha(valor: Any) -> str:
+    if valor is None:
+        return ""
+    if hasattr(valor, "isoformat"):
+        return str(valor.isoformat())[:10]
+    return str(valor)[:10]
 
-    Los avisos con dirección de ejemplo quedan como ``omitido`` para que nadie
-    los confunda con un envío real. Si falta configurar el correo saliente, el
-    aviso sigue ``pendiente`` y se reintenta más tarde; al guardar la
-    configuración se adelanta el siguiente intento.
+
+def _armar_paquete_aviso(empresa: str, rol_nombre: str, filas: list[dict]) -> tuple[str, str, str]:
+    """Devuelve (asunto, texto, html) de un paquete de avisos para un responsable.
+
+    Cada aviso es una fila de la tabla (factura, emisor, fecha, total y
+    hallazgos) y debajo va el detalle de cada hallazgo. El texto plano conserva
+    la misma información para clientes de correo que no muestran HTML.
+    """
+    avisos: list[dict] = []
+    for fila in filas:
+        hallazgos = fila.get("hallazgos") or []
+        if isinstance(hallazgos, str):
+            try:
+                hallazgos = json.loads(hallazgos)
+            except (TypeError, ValueError):
+                hallazgos = []
+        if not isinstance(hallazgos, list):
+            hallazgos = []
+        hallazgos = [h for h in hallazgos if isinstance(h, dict)]
+        emisor = str(fila.get("nombre_emisor") or fila.get("rfc_emisor") or "Proveedor").strip()
+        rfc = str(fila.get("rfc_emisor") or "").strip()
+        total = fila.get("total")
+        moneda = str(fila.get("moneda") or "MXN").strip()
+        resumen_partes = []
+        for h in hallazgos:
+            gravedad = str(h.get("gravedad") or "").strip().upper()
+            codigo = str(h.get("codigo") or "").strip()
+            if codigo:
+                resumen_partes.append(f"{gravedad}: {codigo}" if gravedad else codigo)
+            elif h.get("mensaje"):
+                resumen_partes.append(str(h.get("mensaje")))
+        resumen = "; ".join(resumen_partes[:4])
+        if len(resumen_partes) > 4:
+            resumen += f" (+{len(resumen_partes) - 4} más)"
+        if not resumen:
+            resumen = "Sin hallazgos"
+        avisos.append(
+            {
+                "uuid": str(fila.get("uuid_cfdi") or ""),
+                "emisor": emisor,
+                "rfc": rfc,
+                "fecha": _solo_fecha(fila.get("fecha")),
+                "total": _dinero(total, moneda) if total is not None else "",
+                "cuenta": str(fila.get("cuenta") or "").strip(),
+                "hallazgos": hallazgos,
+                "resumen": resumen,
+                "bloqueos": sum(1 for h in hallazgos if str(h.get("gravedad") or "").upper() == "BLOQUEO"),
+                "alertas": sum(1 for h in hallazgos if str(h.get("gravedad") or "").upper() == "ALERTA"),
+            }
+        )
+    if not avisos:
+        raise ErrorFlujo("El paquete de avisos está vacío.")
+    total = len(avisos)
+    total_hallazgos = sum(len(a["hallazgos"]) for a in avisos)
+    bloqueos = sum(a["bloqueos"] for a in avisos)
+    alertas = sum(a["alertas"] for a in avisos)
+    resumen_conteo = f"{bloqueos} bloqueo(s), {alertas} alerta(s)"
+    if total == 1:
+        emisor_corto = avisos[0]["emisor"]
+        if len(emisor_corto) > 48:
+            emisor_corto = emisor_corto[:45].rstrip() + "…"
+        tipo = f"{bloqueos} bloqueo(s)" if bloqueos else "alerta(s)"
+        asunto = f"[Auditoría CFDI] {empresa}: {rol_nombre}, atender factura de {emisor_corto} ({tipo})"
+    else:
+        asunto = f"[Auditoría CFDI] {empresa}: {rol_nombre}, {total} facturas por atender ({resumen_conteo})"
+
+    lineas = [
+        f"Hola, equipo de {rol_nombre}:",
+        "",
+        f"El sistema de auditoría de {empresa} revisó {total} factura(s) y encontró "
+        f"{total_hallazgos} hallazgo(s) ({resumen_conteo}) que corresponden a tu área.",
+    ]
+    if total > 1:
+        lineas.append("Este paquete reúne los avisos en una sola tabla para que los atiendas por orden.")
+    lineas.extend(
+        [
+            "",
+            "| # | Factura (UUID) | Emisor | Fecha | Total | Hallazgos |",
+            "|---|----------------|--------|-------|-------|-----------|",
+        ]
+    )
+    for indice, aviso in enumerate(avisos, 1):
+        emisor_celda = f"{aviso['emisor']} ({aviso['rfc']})" if aviso["rfc"] else aviso["emisor"]
+        celdas = [
+            str(indice),
+            aviso["uuid"],
+            emisor_celda.replace("|", "/"),
+            aviso["fecha"],
+            aviso["total"],
+            aviso["resumen"].replace("|", "/"),
+        ]
+        lineas.append("| " + " | ".join(celdas) + " |")
+    lineas.extend(["", "Detalle por factura:", ""])
+    for indice, aviso in enumerate(avisos, 1):
+        emisor_detalle = f"{aviso['emisor']} ({aviso['rfc']})" if aviso["rfc"] else aviso["emisor"]
+        lineas.append(
+            f"{indice}. Factura {aviso['uuid']} · {emisor_detalle} · "
+            f"{aviso['fecha']} · {aviso['total']}"
+        )
+        if aviso["cuenta"]:
+            lineas.append(f"   Cuenta contable: {aviso['cuenta']}")
+        for h in aviso["hallazgos"]:
+            lineas.append(
+                f"   [{h.get('gravedad', '')}] {h.get('gate', '')} · {h.get('codigo', '')}: {h.get('mensaje', '')}"
+            )
+            if h.get("esperado"):
+                lineas.append(f"     Esperado: {h['esperado']}")
+            if h.get("encontrado"):
+                lineas.append(f"     Encontrado: {h['encontrado']}")
+            if h.get("accion"):
+                lineas.append(f"     Acción sugerida: {h['accion']}")
+        lineas.append("")
+    lineas.extend(
+        [
+            f"Este paquete lo envía el área de Auditoría desde el sistema de auditoría de facturas de {empresa}.",
+            "Si ya lo atendiste o necesitas aclarar algo, responde a este correo para dar seguimiento.",
+        ]
+    )
+    texto = "\n".join(lineas) + "\n"
+
+    def esc(valor: Any) -> str:
+        return _html_escape(str(valor if valor is not None else ""))
+
+    filas_html: list[str] = []
+    for indice, aviso in enumerate(avisos, 1):
+        emisor_html = esc(aviso["emisor"]) + (f" <span style=\"color:#666;\">({esc(aviso['rfc'])})</span>" if aviso["rfc"] else "")
+        hallazgos_html = "<br>".join(
+            f"<strong>[{esc(h.get('gravedad', ''))}]</strong> {esc(h.get('codigo', ''))}" for h in aviso["hallazgos"]
+        ) or "Sin hallazgos"
+        filas_html.append(
+            "<tr>"
+            f"<td style=\"text-align:right;vertical-align:top;\">{indice}</td>"
+            f"<td style=\"font-family:Consolas,monospace;font-size:12px;vertical-align:top;word-break:break-all;\">{esc(aviso['uuid'])}</td>"
+            f"<td style=\"vertical-align:top;\">{emisor_html}</td>"
+            f"<td style=\"white-space:nowrap;vertical-align:top;\">{esc(aviso['fecha'])}</td>"
+            f"<td style=\"white-space:nowrap;vertical-align:top;\">{esc(aviso['total'])}</td>"
+            f"<td style=\"vertical-align:top;\">{hallazgos_html}</td>"
+            "</tr>"
+        )
+    detalles_html: list[str] = []
+    for indice, aviso in enumerate(avisos, 1):
+        emisor_html = esc(aviso["emisor"]) + (f" ({esc(aviso['rfc'])})" if aviso["rfc"] else "")
+        partes = [
+            f"<p style=\"margin:14px 0 4px;\"><strong>{indice}. Factura </strong>"
+            f"<span style=\"font-family:Consolas,monospace;font-size:12px;\">{esc(aviso['uuid'])}</span>"
+            f" · {emisor_html} · {esc(aviso['fecha'])} · {esc(aviso['total'])}</p>"
+        ]
+        if aviso["cuenta"]:
+            partes.append(f"<p style=\"margin:0 0 4px;color:#555;\">Cuenta contable: {esc(aviso['cuenta'])}</p>")
+        if aviso["hallazgos"]:
+            partes.append("<ul style=\"margin:4px 0 0 18px;padding:0;\">")
+            for h in aviso["hallazgos"]:
+                detalle = f"<strong>[{esc(h.get('gravedad', ''))}]</strong> {esc(h.get('gate', ''))} · {esc(h.get('codigo', ''))}: {esc(h.get('mensaje', ''))}"
+                extras = []
+                if h.get("esperado"):
+                    extras.append(f"Esperado: {esc(h['esperado'])}")
+                if h.get("encontrado"):
+                    extras.append(f"Encontrado: {esc(h['encontrado'])}")
+                if h.get("accion"):
+                    extras.append(f"Acción sugerida: {esc(h['accion'])}")
+                if extras:
+                    detalle += "<br><span style=\"color:#555;\">" + " · ".join(extras) + "</span>"
+                partes.append(f"<li style=\"margin-bottom:6px;\">{detalle}</li>")
+            partes.append("</ul>")
+        detalles_html.append("".join(partes))
+    html = (
+        "<!doctype html><html><head><meta charset=\"utf-8\"></head>"
+        "<body style=\"margin:0;padding:18px;font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.45;color:#222;\">"
+        f"<p style=\"margin:0 0 10px;\">Hola, equipo de <strong>{esc(rol_nombre)}</strong>:</p>"
+        f"<p style=\"margin:0 0 10px;\">El sistema de auditoría de {esc(empresa)} revisó {total} factura(s) y encontró "
+        f"{total_hallazgos} hallazgo(s) ({esc(resumen_conteo)}) que corresponden a tu área."
+        + (" Este paquete reúne los avisos en una sola tabla para que los atiendas por orden." if total > 1 else "")
+        + "</p>"
+        "<table cellpadding=\"6\" cellspacing=\"0\" border=\"1\" style=\"border-collapse:collapse;width:100%;font-size:13px;border-color:#d0ccc2;\">"
+        "<thead><tr style=\"background-color:#f2f0eb;text-align:left;\">"
+        "<th>#</th><th>Factura (UUID)</th><th>Emisor</th><th>Fecha</th><th>Total</th><th>Hallazgos</th>"
+        "</tr></thead><tbody>"
+        + "".join(filas_html)
+        + "</tbody></table>"
+        "<h3 style=\"margin:18px 0 4px;font-size:15px;\">Detalle por factura</h3>"
+        + "".join(detalles_html)
+        + f"<p style=\"margin:18px 0 0;color:#666;font-size:12px;\">Este paquete lo envía el área de Auditoría desde el sistema de auditoría de facturas de {esc(empresa)}. "
+        "Si ya lo atendiste o necesitas aclarar algo, responde a este correo para dar seguimiento.</p>"
+        "</body></html>"
+    )
+    return asunto, texto, html
+
+
+def _marcar_grupo_omitido(con, ids: list[int], motivo: str, destinatario: str | None) -> None:
+    con.execute(
+        """
+        UPDATE flujo_avisos
+           SET estado = 'omitido', ultimo_error = %s,
+               destinatario = COALESCE(%s, destinatario),
+               reclamado_en = NULL, proximo_intento_en = NULL, actualizado_en = now()
+         WHERE id = ANY(%s)
+        """,
+        (motivo, destinatario, ids),
+    )
+
+
+def despachar_avisos(dsn: str | None = None, limite: int = 200) -> dict:
+    """Reclama avisos pendientes y los envía por paquetes por empresa y responsable.
+
+    Cada paquete reúne hasta ``avisos_por_paquete`` avisos (configurable por
+    empresa; 25 por omisión) en un solo correo con una tabla. Los avisos con
+    dirección de ejemplo quedan como ``omitido``; si falta configurar el correo
+    saliente quedan ``pendiente`` para el siguiente ciclo. Los contadores
+    ``enviados``, ``omitidos``, ``fallidos`` y ``reintentos`` cuentan avisos;
+    ``correos`` cuenta los correos físicos enviados.
     """
     dsn = dsn or os.environ.get("DATABASE_URL", DSN_POR_OMISION)
-    resumen = {"revisados": 0, "enviados": 0, "omitidos": 0, "sin_correo": 0, "fallidos": 0, "reintentos": 0}
-    limite = max(1, min(int(limite), 100))
+    resumen = {
+        "revisados": 0,
+        "enviados": 0,
+        "omitidos": 0,
+        "sin_correo": 0,
+        "fallidos": 0,
+        "reintentos": 0,
+        "correos": 0,
+    }
+    limite = max(1, min(int(limite), 500))
     max_intentos = _env_int("AUDITORIA_FLUJO_MAX_INTENTOS", 5, 1, 50)
     with psycopg.connect(dsn, row_factory=dict_row) as admin:
         admin.execute(
@@ -1059,10 +1330,10 @@ def despachar_avisos(dsn: str | None = None, limite: int = 20) -> dict:
         )
         filas = admin.execute(
             """
-            SELECT id, tenant_id FROM flujo_avisos
+            SELECT id, tenant_id, rol FROM flujo_avisos
              WHERE estado = 'pendiente'
                AND (proximo_intento_en IS NULL OR proximo_intento_en <= now())
-             ORDER BY id
+             ORDER BY tenant_id, rol, id
              FOR UPDATE SKIP LOCKED
              LIMIT %s
             """,
@@ -1081,33 +1352,37 @@ def despachar_avisos(dsn: str | None = None, limite: int = 20) -> dict:
             (ids,),
         )
         admin.commit()
-    parejas = [(fila["id"], str(fila["tenant_id"])) for fila in filas]
 
-    for aviso_id, tenant_id in parejas:
-        resumen["revisados"] += 1
+    grupos: list[tuple[str, str, list[int]]] = []
+    for fila in filas:
+        tenant = str(fila["tenant_id"])
+        rol = fila["rol"]
+        if grupos and grupos[-1][0] == tenant and grupos[-1][1] == rol:
+            grupos[-1][2].append(fila["id"])
+        else:
+            grupos.append((tenant, rol, [fila["id"]]))
+
+    for tenant_id, rol, ids_grupo in grupos:
+        resumen["revisados"] += len(ids_grupo)
         try:
             with _con_tenant(dsn, tenant_id) as con:
-                aviso = con.execute("SELECT * FROM flujo_avisos WHERE id = %s", (aviso_id,)).fetchone()
-                if not aviso:
-                    con.commit()
-                    continue
                 directorio = _leer_directorio(con.cursor(), tenant_id)
-                destino = directorio.get(aviso["rol"])
+                destino = directorio.get(rol)
                 if not destino or not destino["activo"]:
-                    _marcar_omitido(con, aviso_id, "El área responsable está inactiva en el directorio.", None)
+                    _marcar_grupo_omitido(con, ids_grupo, "El área responsable está inactiva en el directorio.", None)
                     con.commit()
-                    resumen["omitidos"] += 1
+                    resumen["omitidos"] += len(ids_grupo)
                     continue
                 destinatario = destino["email"]
                 if not _EMAIL_RE.match(destinatario):
-                    _marcar_omitido(
+                    _marcar_grupo_omitido(
                         con,
-                        aviso_id,
+                        ids_grupo,
                         "La dirección del responsable no es válida. Corrígela y pulsa Reintentar.",
                         destinatario,
                     )
                     con.commit()
-                    resumen["omitidos"] += 1
+                    resumen["omitidos"] += len(ids_grupo)
                     continue
                 config = config_correo_para_envio(con, tenant_id)
                 sandbox_local = bool(
@@ -1116,15 +1391,15 @@ def despachar_avisos(dsn: str | None = None, limite: int = 20) -> dict:
                     and es_host_local(config.get("host"))
                 )
                 if es_email_de_ejemplo(destinatario) and not sandbox_local:
-                    _marcar_omitido(
+                    _marcar_grupo_omitido(
                         con,
-                        aviso_id,
+                        ids_grupo,
                         "La dirección del responsable es de ejemplo y no puede recibir correo real. "
                         "Escribe su correo verdadero y pulsa Reintentar.",
                         destinatario,
                     )
                     con.commit()
-                    resumen["omitidos"] += 1
+                    resumen["omitidos"] += len(ids_grupo)
                     continue
                 if not config or not config.get("activo"):
                     con.execute(
@@ -1135,74 +1410,99 @@ def despachar_avisos(dsn: str | None = None, limite: int = 20) -> dict:
                                ultimo_error = %s,
                                proximo_intento_en = now() + interval '60 seconds',
                                actualizado_en = now()
-                         WHERE id = %s
+                         WHERE id = ANY(%s)
                         """,
                         (
                             destinatario,
                             "Falta configurar el correo saliente (SMTP o API HTTPS). El aviso se enviará cuando lo actives.",
-                            aviso_id,
+                            ids_grupo,
                         ),
                     )
                     con.commit()
-                    resumen["sin_correo"] += 1
+                    resumen["sin_correo"] += len(ids_grupo)
                     continue
+                fila_empresa = con.execute("SELECT nombre FROM tenants WHERE id = %s", (tenant_id,)).fetchone()
+                empresa_nombre = (fila_empresa["nombre"] if fila_empresa else None) or "la empresa"
+                avisos_filas = con.execute(
+                    """
+                    SELECT a.id, a.uuid_cfdi, a.rol, a.hallazgos,
+                           f.nombre_emisor, f.rfc_emisor, f.fecha, f.total, f.moneda,
+                           au.cuenta
+                      FROM flujo_avisos a
+                      LEFT JOIN facturas f
+                        ON f.tenant_id = a.tenant_id AND f.uuid_cfdi = a.uuid_cfdi
+                      LEFT JOIN auditorias au
+                        ON au.id = a.auditoria_id
+                     WHERE a.id = ANY(%s)
+                     ORDER BY a.id
+                    """,
+                    (ids_grupo,),
+                ).fetchall()
+                tamano = _tamano_paquete(config.get("avisos_por_paquete"))
                 con.commit()
-            # El envío ocurre fuera de la transacción para no retener la fila
-            # mientras responde el servidor SMTP o la API del proveedor.
-            error_texto: str | None = None
-            try:
-                enviar_correo(config, destinatario, aviso["asunto"], aviso["cuerpo"])
-            except Exception as error:  # noqa: BLE001
-                error_texto = mensaje_error_correo(error)
-            with _con_tenant(dsn, tenant_id) as con:
-                if error_texto is None:
-                    con.execute(
-                        """
-                        UPDATE flujo_avisos
-                           SET estado = 'enviado', destinatario = %s, remitente = %s,
-                               intentos = intentos + 1, ultimo_error = NULL,
-                               enviado_en = now(), proximo_intento_en = NULL,
-                               reclamado_en = NULL, actualizado_en = now()
-                         WHERE id = %s
-                        """,
-                        (destinatario, config.get("remitente_email"), aviso_id),
-                    )
-                    con.commit()
-                    resumen["enviados"] += 1
-                else:
-                    nuevo_estado = _programar_fallo(
-                        con,
-                        aviso_id,
-                        destinatario=destinatario,
-                        remitente=config.get("remitente_email"),
-                        error_texto=error_texto,
-                        max_intentos=max_intentos,
-                    )
-                    con.commit()
-                    if nuevo_estado == "fallido":
-                        resumen["fallidos"] += 1
-                    elif nuevo_estado == "pendiente":
-                        resumen["reintentos"] += 1
-        except Exception as error:  # noqa: BLE001
-            # Si falla la base o el descifrado, el aviso no debe quedar colgado
-            # en 'enviando': se registra el intento con el mismo backoff y límite.
-            try:
+            for inicio in range(0, len(avisos_filas), tamano):
+                paquete = avisos_filas[inicio : inicio + tamano]
+                ids_paquete = [int(a["id"]) for a in paquete]
+                asunto, cuerpo, html = _armar_paquete_aviso(empresa_nombre, destino["nombre"], paquete)
+                error_texto: str | None = None
+                try:
+                    enviar_correo(config, destinatario, asunto, cuerpo, html=html)
+                except Exception as error:  # noqa: BLE001
+                    error_texto = mensaje_error_correo(error)
                 with _con_tenant(dsn, tenant_id) as con:
-                    nuevo_estado = _programar_fallo(
-                        con,
-                        aviso_id,
-                        destinatario=None,
-                        remitente=None,
-                        error_texto=f"No se pudo preparar el envío: {str(error)[:300]}",
-                        max_intentos=max_intentos,
-                    )
-                    con.commit()
-                    if nuevo_estado == "fallido":
-                        resumen["fallidos"] += 1
-                    elif nuevo_estado == "pendiente":
-                        resumen["reintentos"] += 1
-            except Exception:  # noqa: BLE001
-                pass
+                    if error_texto is None:
+                        con.execute(
+                            """
+                            UPDATE flujo_avisos
+                               SET estado = 'enviado', destinatario = %s, remitente = %s,
+                                   asunto = %s, cuerpo = %s,
+                                   intentos = intentos + 1, ultimo_error = NULL,
+                                   enviado_en = now(), proximo_intento_en = NULL,
+                                   reclamado_en = NULL, actualizado_en = now()
+                             WHERE id = ANY(%s)
+                            """,
+                            (destinatario, config.get("remitente_email"), asunto, cuerpo, ids_paquete),
+                        )
+                        con.commit()
+                        resumen["enviados"] += len(ids_paquete)
+                        resumen["correos"] += 1
+                    else:
+                        for aviso_id in ids_paquete:
+                            nuevo_estado = _programar_fallo(
+                                con,
+                                aviso_id,
+                                destinatario=destinatario,
+                                remitente=config.get("remitente_email"),
+                                error_texto=error_texto,
+                                max_intentos=max_intentos,
+                            )
+                            if nuevo_estado == "fallido":
+                                resumen["fallidos"] += 1
+                            elif nuevo_estado == "pendiente":
+                                resumen["reintentos"] += 1
+                        con.commit()
+        except Exception as error:  # noqa: BLE001
+            # Si falla la base, el descifrado o el armado del paquete, ningún
+            # aviso debe quedar colgado en 'enviando'.
+            motivo = f"No se pudo preparar el envío: {str(error)[:300]}"
+            for aviso_id in ids_grupo:
+                try:
+                    with _con_tenant(dsn, tenant_id) as con:
+                        nuevo_estado = _programar_fallo(
+                            con,
+                            aviso_id,
+                            destinatario=None,
+                            remitente=None,
+                            error_texto=motivo,
+                            max_intentos=max_intentos,
+                        )
+                        con.commit()
+                        if nuevo_estado == "fallido":
+                            resumen["fallidos"] += 1
+                        elif nuevo_estado == "pendiente":
+                            resumen["reintentos"] += 1
+                except Exception:  # noqa: BLE001
+                    pass
     return resumen
 
 
@@ -1244,15 +1544,3 @@ def _programar_fallo(
     )
     return nuevo_estado
 
-
-def _marcar_omitido(con, aviso_id: int, motivo: str, destinatario: str | None) -> None:
-    con.execute(
-        """
-        UPDATE flujo_avisos
-           SET estado = 'omitido', ultimo_error = %s,
-               destinatario = COALESCE(%s, destinatario),
-               reclamado_en = NULL, proximo_intento_en = NULL, actualizado_en = now()
-         WHERE id = %s
-        """,
-        (motivo, destinatario, aviso_id),
-    )

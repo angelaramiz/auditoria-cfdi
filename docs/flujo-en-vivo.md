@@ -1,7 +1,7 @@
 # Flujo en vivo, responsables y avisos por correo
 
-Panel de la app de escritorio de **Auditoría CFDI** (versión `0.5.4`, backend
-`0.23.4`) que muestra cada factura recorriendo sus etapas reales y a qué área
+Panel de la app de escritorio de **Auditoría CFDI** (versión `0.5.5`, backend
+`0.24.0`) que muestra cada factura recorriendo sus etapas reales y a qué área
 responsable se avisa por correo cuando encuentra hallazgos. Auditoría opera el
 sistema y firma los avisos; los destinatarios son las siete áreas de la
 empresa.
@@ -41,10 +41,12 @@ La sección **Flujo en vivo** del menú *Día a día* se agregó en
   envío: **SMTP** (host, puerto, SSL/TLS, STARTTLS o sin cifrado para un relay
   local, usuario y contraseña) o **API HTTPS** de **Resend** o **Brevo** (solo
   clave API; el envío sale por HTTPS al puerto 443 y funciona en el plan
-  gratuito de Render, que bloquea los puertos SMTP). La contraseña o clave API
-  se guarda cifrada y nunca se devuelve por la API ni aparece en la bitácora.
-  El botón **Enviar prueba** manda un correo a la cuenta de quien tiene la
-  sesión.
+  gratuito de Render, que bloquea los puertos SMTP). El modal también define
+  **Avisos por correo (paquete)**, entre 1 y 100 (25 por omisión): el
+  despachador agrupa hasta esa cantidad de avisos de un mismo responsable en un
+  solo correo con una tabla. La contraseña o clave API se guarda cifrada y
+  nunca se devuelve por la API ni aparece en la bitácora. El botón **Enviar
+  prueba** manda un correo a la cuenta de quien tiene la sesión.
 - **Facturas recientes y avisos:** lista de facturas con su último estado y
   detalle al hacer clic, y bandeja de avisos con el área destinataria, los
   códigos de hallazgo que lo originan, el asunto firmado por Auditoría y el
@@ -73,6 +75,8 @@ La migración `db/migraciones/029_flujo_correo_https.sql` agrega la columna
 Las filas existentes siguen siendo SMTP; para los proveedores HTTPS, `host` y
 `puerto` guardan el endpoint fijo del proveedor (`api.resend.com:443` o
 `api.brevo.com:443`) y la clave API viaja cifrada en `password_cifrado`.
+La migración `031_flujo_avisos_por_paquete.sql` agrega `avisos_por_paquete`
+(entero entre 1 y 100, 25 por omisión) a `flujo_correo_config`.
 
 La migración `db/migraciones/028_flujo_avisos_dedupe.sql` agrega el índice único
 parcial `flujo_avisos_factura_rol_vigente_idx` sobre `(tenant_id, uuid_cfdi,
@@ -124,21 +128,35 @@ despachador:
 
 1. Recupera avisos que quedaron en `enviando` por más de diez minutos: cuenta
    ese intento, los devuelve a `pendiente` con espera o los marca `fallido` si
-   ya llegaron al máximo. Reclama hasta 20 pendientes cuyo
-   `proximo_intento_en` ya venció, con `FOR UPDATE SKIP LOCKED`.
-2. Si el responsable está inactivo, marca el aviso como `omitido` con el motivo.
+   ya llegaron al máximo. Reclama hasta 200 avisos pendientes cuyo
+   `proximo_intento_en` ya venció, con `FOR UPDATE SKIP LOCKED`, y los agrupa
+   por empresa y responsable.
+2. Si el responsable está inactivo, su dirección no es válida o es de ejemplo
+   (fuera del sandbox local), marca **todo el grupo** como `omitido` con el
+   motivo. El botón **Reintentar** de la tarjeta devuelve esos avisos a la cola.
 3. Si falta configuración del correo saliente (SMTP o API HTTPS) o está
-   inactiva, deja el aviso `pendiente` y lo reintenta más tarde; al guardar y
+   inactiva, deja el grupo `pendiente` y lo reintenta más tarde; al guardar y
    activar el correo se adelanta el siguiente intento.
-4. Envía el correo fuera de la transacción para no retener la fila mientras
-   responde el servidor o el proveedor. Cada fallo de envío o de preparación
-   (por ejemplo, una contraseña o clave API que no se puede descifrar)
-   incrementa `intentos` y programa una espera exponencial (60 s, 120 s, y así
-   hasta una hora) con un máximo configurable (`AUDITORIA_FLUJO_MAX_INTENTOS`,
-   por omisión 5) antes de pasar a `fallido`.
-5. Guarda el identificador del mensaje en la bitácora al enviar una prueba y
-   registra en `flujo_avisos` remitente, destinatario, fecha de envío y último
-   error.
+4. Parte cada grupo en paquetes de hasta `avisos_por_paquete` avisos (25 por
+   omisión; se configura entre 1 y 100 desde el modal o con
+   `AUDITORIA_FLUJO_AVISOS_POR_CORREO` cuando la configuración viene del
+   entorno). Cada paquete sale en **un solo correo** dirigido al responsable,
+   con una tabla (texto plano y HTML) que tiene una fila por factura con UUID,
+   emisor, fecha, total y hallazgos; debajo va el detalle de cada hallazgo. Si
+   hay 60 avisos para el mismo responsable y el paquete es de 25, salen tres
+   correos (25, 25 y 10), no 60.
+5. Envía el correo fuera de la transacción para no retener las filas mientras
+   responde el servidor o el proveedor. Al entregarse, marca `enviado` a todos
+   los avisos del paquete con el asunto y el cuerpo del correo realmente
+   enviado. Cada fallo de envío o de preparación (por ejemplo, una contraseña o
+   clave API que no se puede descifrar) incrementa `intentos` de cada aviso y
+   programa una espera exponencial (60 s, 120 s, y así hasta una hora) con un
+   máximo configurable (`AUDITORIA_FLUJO_MAX_INTENTOS`, por omisión 5) antes de
+   pasar a `fallido`. El resumen del despacho cuenta avisos en `enviados`,
+   `omitidos`, `fallidos` y `reintentos`, y correos físicos en `correos`.
+6. Guarda el identificador del mensaje en la bitácora al enviar una prueba y
+   registra en `flujo_avisos` remitente, destinatario, asunto, cuerpo, fecha de
+   envío y último error.
 
 La contraseña SMTP guardada solo se conserva cuando el administrador o
 fiscalista deja el campo vacío y no cambia el servidor, el puerto, la seguridad
@@ -158,9 +176,10 @@ proveedores:
 - **smtp:** el comportamiento clásico con `smtplib` (útil en local o en un
   servidor que permita SMTP).
 - **resend:** `POST https://api.resend.com/emails` con `Authorization: Bearer`
-  y cuerpo `from`, `to`, `subject` y `text`.
+  y cuerpo `from`, `to`, `subject`, `text` y `html` (tabla del paquete).
 - **brevo:** `POST https://api.brevo.com/v3/smtp/email` con el encabezado
-  `api-key` y cuerpo `sender`, `to`, `subject` y `textContent`.
+  `api-key` y cuerpo `sender`, `to`, `subject`, `textContent` y `htmlContent`
+  (tabla del paquete).
 
 El correo remitente debe estar verificado en el proveedor: con un dominio
 propio se puede usar cualquier dirección de ese dominio; en Resend sin dominio

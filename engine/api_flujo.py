@@ -32,6 +32,7 @@ class CorreoEntrada(BaseModel):
     remitente_email: str = Field(min_length=3, max_length=254)
     seguridad: str = Field(default="ssl", pattern="^(ssl|starttls|ninguna)$")
     activo: bool = True
+    avisos_por_paquete: int | None = Field(default=None, ge=1, le=100)
 
 
 class PruebaEntrada(BaseModel):
@@ -440,6 +441,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                     seguridad=entrada.seguridad,
                     activo=entrada.activo,
                     usuario_id=sesion["usuario_id"],
+                    avisos_por_paquete=entrada.avisos_por_paquete,
                 )
             except flujo.ErrorFlujo as error:
                 raise HTTPException(status_code=error.status, detail=error.mensaje) from error
@@ -456,6 +458,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                     "remitente_email": correo["remitente_email"],
                     "seguridad": correo["seguridad"],
                     "activo": bool(correo["activo"]),
+                    "avisos_por_paquete": correo["avisos_por_paquete"],
                     "password_actualizada": bool(entrada.password),
                 },
             )
