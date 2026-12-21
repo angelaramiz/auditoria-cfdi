@@ -224,13 +224,23 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 - `python pruebas_ota.py` valida el canal OTA, el manifiesto y la API sin base
   de datos.
 
-## Estado del despliegue en Render (actualizado el 20 de diciembre de 2026)
+## Estado del despliegue en Render (actualizado el 21 de diciembre de 2026)
 
 | Servicio | URL | Versión / servicio en `/salud` | Base |
 |---|---|---|---|
-| Auditoría | https://auditoria-cfdi.onrender.com | `0.31.0` · `auditoria` | `auditoria_hutk` + `identidad` en la instancia gestionada `auditoria-db` |
-| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.31.0` · `contabilidad` | `contabilidad` + `identidad` (bases lógicas separadas en la misma instancia `auditoria-db`; `identidad` es compartida) |
+| Auditoría | https://auditoria-cfdi.onrender.com | `0.31.0` · `auditoria` | base lógica `auditoria` + `identidad` en el proyecto Supabase `auditoria-cfdi` (`us-west-2`, session pooler IPv4) |
+| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.31.0` · `contabilidad` | base lógica `contabilidad` + `identidad` (bases lógicas separadas en el mismo proyecto Supabase; `identidad` es compartida) |
 
+- **21 dic 2026, migración de base a Supabase (escritorio 0.6.2):** las tres
+  bases lógicas de producción (`auditoria`, `contabilidad` e `identidad`) viven
+  ahora en un solo proyecto de Supabase en `us-west-2` (plan Free), con el
+  session pooler IPv4 para los dos servicios de Render. La copia desde
+  `auditoria-db` se verificó por conteos de filas y secuencias (Auditoría 1,365;
+  Contabilidad 36; Identidad 67); la instancia de Render queda como respaldo
+  temporal hasta el 17 de enero de 2027. El escritorio `0.6.2` concentra
+  empresa, usuario, servidor, Actualización OTA y Cerrar sesión en una tarjeta
+  **Cuenta y sesión** que abre una ventana al pulsarla; publicado por OTA como
+  `escritorio-v0.6.2`.
 - **21 dic 2026, versión 0.31.0 (escritorio 0.6.1):** dos eventos de negocio
   más para webhooks y revocación OCSP opcional. La migración
   `036_webhooks_eventos_negocio.sql` amplía los eventos válidos a
