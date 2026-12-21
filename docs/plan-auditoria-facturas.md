@@ -87,6 +87,7 @@ Se recalcula y se compara contra el XML:
 - IVA por tasa del concepto: 16%, 8% (frontera), 0%, exento, y objeto de impuesto "no aplica"
 - Redondeo a 2 decimales, modo half-up, sin tolerancia salvo `±0.01` configurable
 - Moneda extranjera: tipo de cambio del XML vs tipo de cambio DOF del día de emisión (bandera si difiere)
+- Retenciones de honorarios de persona física a persona moral: ISR 10% (612 y 621) o 1.25% (RESICO 626), IVA retenido como 2/3 exactos del IVA trasladado (16% → 10.6667%; 8% → 5.3333%), omisión de retenciones obligatorias y cuadre entre las retenciones por concepto y la cabecera. Documentos sin conceptos: solo coherencia contra base e IVA, sin inventar régimen. Detalle en [retenciones-honorarios.md](retenciones-honorarios.md)
 
 **Cada regla devuelve:** `pasa / falla / no aplica`, valor esperado, valor encontrado, y la línea del XML que lo sustenta.
 

@@ -27,6 +27,7 @@ from dominio import (
     DoctoRelacionado,
     Factura,
     Hallazgo,
+    Impuesto,
     d,
 )
 from esquemas import NS_CFDI, NS_CFDI33, NS_PAGOS10, NS_PAGOS20, NS_TFD, ResultadoEsquema
@@ -524,6 +525,34 @@ def parsear(
         exento = True
         tasa_ieps = d("0")
         tiene_traslados = False
+        retenciones_concepto: list[Impuesto] = []
+
+        for retencion in _hijos(_hijo(_hijo(nodo, ns, "Impuestos"), ns, "Retenciones"), ns, "Retencion"):
+            codigo_impuesto = _texto(retencion, "Impuesto")
+            tipo_retencion = {"001": "ISR", "002": "IVA", "003": "IEPS"}.get(codigo_impuesto)
+            if not tipo_retencion:
+                lector.aviso(
+                    "XML_RETENCION_IMPUESTO",
+                    f"El concepto '{descripcion[:40]}' trae una retención con Impuesto '{codigo_impuesto or 'vacío'}' desconocido.",
+                    "001 (ISR), 002 (IVA) o 003 (IEPS)",
+                    codigo_impuesto or "vacío",
+                    "proveedor",
+                    "revisar manualmente la retención",
+                )
+                continue
+            factor_retencion = _texto(retencion, "TipoFactor")
+            tasa_retencion = _num(_texto(retencion, "TasaOCuota")) if factor_retencion == "Tasa" else d("0")
+            base_retencion = _num(_texto(retencion, "Base"))
+            importe_retencion = _num(_texto(retencion, "Importe"))
+            retenciones_concepto.append(
+                Impuesto(
+                    tipo=tipo_retencion,
+                    naturaleza="retencion",
+                    tasa=tasa_retencion,
+                    base=base_retencion,
+                    importe=importe_retencion,
+                )
+            )
 
         for traslado in _hijos(_hijo(_hijo(nodo, ns, "Impuestos"), ns, "Traslados"), ns, "Traslado"):
             impuesto = _texto(traslado, "Impuesto")
@@ -615,6 +644,7 @@ def parsear(
                 tasa_iva=tasa_iva,
                 iva_exento=exento,
                 tasa_ieps=tasa_ieps,
+                retenciones=retenciones_concepto,
             )
         )
 
@@ -722,6 +752,8 @@ def parsear(
             metodo_pago=metodo_pago,
             forma_pago=forma_pago,
             tipo=tipo,
+            regimen_emisor=meta.regimen_emisor,
+            regimen_receptor=meta.regimen_receptor,
             # El XML no trae el estatus del SAT; se asume vigente solo para
             # facturas nuevas. La ingesta preserva un estatus ya consultado
             # (por ejemplo, cancelada) cuando se reimporta el mismo CFDI.

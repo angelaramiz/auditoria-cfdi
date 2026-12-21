@@ -299,7 +299,7 @@ autenticadora** muestra el QR y la clave, pide el código de 6 dígitos y activa
 MFA en el mismo paso. Si la cuenta no tiene un dispositivo de confianza con
 passkey en ese servicio, la opción del móvil lo explica y se usa MFA.
 
-Desde el escritorio `0.6.5` (backend `0.33.0`) el formulario de login ofrece
+Desde el escritorio `0.6.5` (backend `0.34.0`) el formulario de login ofrece
 **Entrar con la passkey de mi móvil** directamente: basta escribir el correo y
 la app pide al servidor (`POST /api/v1/cuenta/escritorio/solicitud-movil`) el
 QR y el enlace a la PWA de aprobaciones; no hace falta contraseña, código ni

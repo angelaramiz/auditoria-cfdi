@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<cfdi:Comprobante xmlns:cfdi="http://www.sat.gob.mx/cfd/4" Version="4.0" Serie="H" Folio="205" Fecha="2026-11-22T16:30:00" FormaPago="03" NoCertificado="30001000000400002434" Certificado="MIIF0jCCA7qgAwIBAgIUMDAwMDEwMDAwMDA0MDAwMDIzNDQwDQYJKoZIhvcNAQELBQAwggGyMTgwNgYDVQQDDC9BLkMuIGRlbCBTZXJ2aWNpbyBkZSBBZG1pbmlzdHJhY2nDs24gVHJpYnV0YXJpYTE=" SubTotal="10000.00" Moneda="MXN" Total="9266.67" TipoDeComprobante="I" Exportacion="01" MetodoPago="PUE" LugarExpedicion="44100" Sello="ZmlybWEgZGUgcHJ1ZWJhIG5vIHZhbGlkYQ==">
+  <cfdi:Emisor Rfc="RALA850101AB1" Nombre="RAMIREZ LOPEZ ANGEL" RegimenFiscal="612"/>
+  <cfdi:Receptor Rfc="GHA180912Q34" Nombre="GRUPO HALCON SA DE CV" DomicilioFiscalReceptor="22000" RegimenFiscalReceptor="601" UsoCFDI="G03"/>
+  <cfdi:Conceptos>
+    <cfdi:Concepto ClaveProdServ="80111600" Cantidad="1" ClaveUnidad="E48" Descripcion="Servicios profesionales de consultoria, honorarios" ValorUnitario="10000.00" Importe="10000.00" ObjetoImp="02">
+      <cfdi:Impuestos>
+        <cfdi:Traslados>
+          <cfdi:Traslado Base="10000.00" Impuesto="002" TipoFactor="Tasa" TasaOCuota="0.080000" Importe="800.00"/>
+        </cfdi:Traslados>
+      </cfdi:Impuestos>
+    </cfdi:Concepto>
+  </cfdi:Conceptos>
+  <cfdi:Impuestos TotalImpuestosTrasladados="800.00" TotalImpuestosRetenidos="1533.33">
+    <cfdi:Retenciones>
+      <cfdi:Retencion Impuesto="002" Importe="533.33"/>
+      <cfdi:Retencion Impuesto="001" Importe="1000.00"/>
+    </cfdi:Retenciones>
+    <cfdi:Traslados>
+      <cfdi:Traslado Base="10000.00" Impuesto="002" TipoFactor="Tasa" TasaOCuota="0.080000" Importe="800.00"/>
+    </cfdi:Traslados>
+  </cfdi:Impuestos>
+  <cfdi:Complemento>
+    <tfd:TimbreFiscalDigital xmlns:tfd="http://www.sat.gob.mx/TimbreFiscalDigital" Version="1.1" UUID="77777777-7777-4777-8777-777777777705" FechaTimbrado="2026-11-22T16:31:00" RfcProvCertif="SPR190613I52" SelloCFD="c2VsbG8gZGUgcHJ1ZWJh" NoCertificadoSAT="30001000000400002495" SelloSAT="c2VsbG8gc2F0IGRlIHBydWViYQ=="/>
+  </cfdi:Complemento>
+</cfdi:Comprobante>

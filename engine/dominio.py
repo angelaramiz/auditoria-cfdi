@@ -32,6 +32,11 @@ class Concepto:
     tasa_iva: Decimal = field(default_factory=lambda: d("0.16"))
     iva_exento: bool = False
     tasa_ieps: Decimal = field(default_factory=lambda: d("0"))
+    # Retenciones desglosadas en cfdi:Concepto/cfdi:Impuestos/cfdi:Retenciones.
+    # Cada una es un Impuesto con naturaleza="retencion" (tipo ISR, IVA o IEPS),
+    # su base, tasa e importe tal como vienen en el XML. Los XML que solo traen
+    # retenciones en la cabecera dejan esta lista vacía.
+    retenciones: list[Impuesto] = field(default_factory=list)
 
     @property
     def importe(self) -> Decimal:
@@ -46,6 +51,19 @@ class Concepto:
     @property
     def ieps(self) -> Decimal:
         return q(self.importe * self.tasa_ieps)
+
+    def retencion(self, tipo: str) -> list[Impuesto]:
+        return [r for r in self.retenciones if r.naturaleza == "retencion" and r.tipo == tipo]
+
+    @property
+    def isr_retenido(self) -> Decimal:
+        importes = [r.importe for r in self.retencion("ISR")]
+        return q(sum(importes, CERO)) if importes else CERO
+
+    @property
+    def iva_retenido(self) -> Decimal:
+        importes = [r.importe for r in self.retencion("IVA")]
+        return q(sum(importes, CERO)) if importes else CERO
 
 
 @dataclass
@@ -67,6 +85,11 @@ class Factura:
     metodo_pago: str = "PUE"
     forma_pago: str = "03"
     tipo: str = "I"
+    # Régimen fiscal del emisor y del receptor (catálogo c_RegimenFiscal). Se usa
+    # para validar retenciones de honorarios; los documentos sin XML quedan con
+    # cadena vacía y no se inventa régimen.
+    regimen_emisor: str = ""
+    regimen_receptor: str = ""
     estatus_sat: str = "vigente"
     uuid_relacionado: str | None = None
     # Hora local del atributo Fecha del CFDI (sin zona horaria). Se usa para

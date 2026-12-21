@@ -113,10 +113,124 @@ def test_retenciones() -> None:
     revisar(r.factura.iva_retenido == d("1066.67"), "lee la retención de IVA")
     revisar(r.factura.isr_retenido == d("1000.00"), "lee la retención de ISR")
     revisar(r.factura.total == d("9533.33"), "total con retenciones")
+    revisar(r.factura.regimen_emisor == "612" and r.factura.regimen_receptor == "601", "lee los regímenes del emisor y del receptor")
+    revisar(r.factura.conceptos[0].retenciones == [], "sin retenciones por concepto la lista queda vacía")
 
     totales, hallazgos = calcular(r.factura)
-    revisar(not hallazgos, "el recálculo cuadra con retenciones")
+    revisar(not hallazgos, "el recálculo cuadra con retenciones y valida 10% de ISR y 2/3 de IVA")
     revisar(totales.total == d("9533.33"), "el motor llega al mismo total")
+
+
+def test_retenciones_honorarios_fixtures() -> None:
+    print("Retenciones de honorarios: recálculo y validación (ISR e IVA)")
+    from dominio import Contexto
+
+    carpeta = os.path.join(AQUI, "fixtures_retenciones")
+
+    def leer_ret(nombre: str):
+        with open(os.path.join(carpeta, nombre), "rb") as archivo:
+            return parsear(archivo.read(), nombre)
+
+    def g3(resultado):
+        auditoria = auditar(resultado.factura, Contexto())
+        gate = next(g for g in auditoria.gates if g.codigo == "G3")
+        return auditoria, gate
+
+    r = leer_ret("01_honorarios_612_correcto.xml")
+    revisar(r.estado == "ACEPTADO", "el XML de honorarios 612 válido se acepta en la importación")
+    auditoria, gate = g3(r)
+    revisar(gate.estado == "PASA" and not gate.hallazgos, "honorarios 612 con 10% de ISR y 2/3 de IVA pasan G3 sin hallazgos")
+
+    r = leer_ret("02_isr_cinco_porciento.xml")
+    auditoria, gate = g3(r)
+    por_codigo = {h.codigo: h for h in gate.hallazgos}
+    revisar(gate.estado == "FALLA" and auditoria.estado == "EXCEPCION", "ISR retenido al 5% hace fallar G3")
+    revisar(
+        "FISCAL_RET_ISR_TASA" in por_codigo and por_codigo["FISCAL_RET_ISR_TASA"].esperado == "10%"
+        and por_codigo["FISCAL_RET_ISR_TASA"].encontrado == "5%",
+        "la tasa de ISR incorrecta se reporta con evidencia 10% vs 5%",
+    )
+    revisar(
+        "FISCAL_RET_ISR_IMPORTE" in por_codigo and por_codigo["FISCAL_RET_ISR_IMPORTE"].esperado == "$1,000.00"
+        and por_codigo["FISCAL_RET_ISR_IMPORTE"].encontrado == "$500.00",
+        "el importe de ISR incorrecto se reporta con evidencia $1,000.00 vs $500.00",
+    )
+
+    r = leer_ret("03_iva_ocho_porciento.xml")
+    auditoria, gate = g3(r)
+    por_codigo = {h.codigo: h for h in gate.hallazgos}
+    revisar(gate.estado == "FALLA" and auditoria.estado == "EXCEPCION", "IVA retenido al 8% de la base hace fallar G3")
+    revisar(
+        "FISCAL_RET_IVA_TASA" in por_codigo and por_codigo["FISCAL_RET_IVA_TASA"].esperado == "10.6667%"
+        and por_codigo["FISCAL_RET_IVA_TASA"].encontrado == "8%",
+        "la tasa de IVA incorrecta se reporta con evidencia 10.6667% vs 8%",
+    )
+    revisar(
+        "FISCAL_RET_IVA_IMPORTE" in por_codigo and por_codigo["FISCAL_RET_IVA_IMPORTE"].esperado == "$1,066.67"
+        and por_codigo["FISCAL_RET_IVA_IMPORTE"].encontrado == "$800.00",
+        "el importe de IVA incorrecto se reporta con evidencia $1,066.67 vs $800.00",
+    )
+    revisar("FISCAL_RET_ISR_TASA" not in por_codigo and "FISCAL_RET_ISR_IMPORTE" not in por_codigo, "el ISR correcto no se marca")
+
+    r = leer_ret("04_retenciones_omitidas.xml")
+    auditoria, gate = g3(r)
+    por_codigo = {h.codigo: h for h in gate.hallazgos}
+    revisar(gate.estado == "FALLA" and auditoria.estado == "EXCEPCION", "honorarios sin retenciones no pasan como LISTO")
+    revisar(
+        "FISCAL_RET_OMITIDA_ISR" in por_codigo and "FISCAL_RET_OMITIDA_IVA" in por_codigo,
+        "se detectan la retención de ISR y la de IVA omitidas",
+    )
+    revisar(
+        por_codigo["FISCAL_RET_OMITIDA_ISR"].gravedad == "BLOQUEO"
+        and por_codigo["FISCAL_RET_OMITIDA_ISR"].causante == "proveedor"
+        and "sustitución" in por_codigo["FISCAL_RET_OMITIDA_ISR"].accion,
+        "la omisión es bloqueo del proveedor y pide sustituir el CFDI",
+    )
+
+    r = leer_ret("05_frontera_iva_8_correcto.xml")
+    _, gate = g3(r)
+    revisar(gate.estado == "PASA" and not gate.hallazgos, "honorarios en frontera (IVA 8%): retención de IVA de 2/3 = 533.33 correcta")
+
+    r = leer_ret("06_resico_626_correcto.xml")
+    _, gate = g3(r)
+    revisar(gate.estado == "PASA" and not gate.hallazgos, "RESICO 626 con retención de ISR de 1.25% pasa sin falsos positivos")
+
+    r = leer_ret("07_retenciones_por_concepto_correctas.xml")
+    revisar(
+        len(r.factura.conceptos[0].retenciones) == 2
+        and r.factura.conceptos[0].isr_retenido == d("1000.00")
+        and r.factura.conceptos[0].iva_retenido == d("1066.67")
+        and r.factura.conceptos[0].retencion("ISR")[0].tasa == d("0.10"),
+        "lee las retenciones por concepto con su tasa e importe",
+    )
+    _, gate = g3(r)
+    revisar(gate.estado == "PASA" and not gate.hallazgos, "las retenciones por concepto que suman la cabecera pasan G3")
+
+    r = leer_ret("08_concepto_no_cuadra_cabecera.xml")
+    _, gate = g3(r)
+    por_codigo = {h.codigo: h for h in gate.hallazgos}
+    revisar(gate.estado == "FALLA", "el desglose por concepto que no suma la cabecera hace fallar G3")
+    revisar(
+        "FISCAL_RET_CABECERA" in por_codigo and por_codigo["FISCAL_RET_CABECERA"].esperado == "$1,000.00"
+        and por_codigo["FISCAL_RET_CABECERA"].encontrado == "$900.00",
+        "el descuadre entre concepto y cabecera se reporta con evidencia $1,000.00 vs $900.00",
+    )
+
+    r = leer_ret("09_pm_sin_retencion.xml")
+    _, gate = g3(r)
+    revisar(gate.estado == "PASA" and not gate.hallazgos, "persona moral a persona moral sin retenciones pasa sin falsos positivos")
+
+    r = leer_ret("10_honorarios_sin_regimen_profesional.xml")
+    _, gate = g3(r)
+    por_codigo = {h.codigo: h for h in gate.hallazgos}
+    revisar(
+        "FISCAL_RET_OMITIDA_ISR" in por_codigo and por_codigo["FISCAL_RET_OMITIDA_ISR"].gravedad == "ALERTA",
+        "fuera de los regímenes profesionales la omisión se avisa como ALERTA",
+    )
+    revisar(
+        "FISCAL_RET_OMITIDA_IVA" in por_codigo and por_codigo["FISCAL_RET_OMITIDA_IVA"].gravedad == "ALERTA",
+        "la omisión de IVA fuera de regímenes profesionales también es ALERTA",
+    )
 
 
 def test_tipo_cambio() -> None:
@@ -346,6 +460,7 @@ if __name__ == "__main__":
     test_tasa_invalida()
     test_exento()
     test_retenciones()
+    test_retenciones_honorarios_fixtures()
     test_tipo_cambio()
     test_nota_credito()
     test_sin_timbre()

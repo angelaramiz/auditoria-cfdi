@@ -8,13 +8,41 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import Decimal
+from fractions import Fraction
 
-from dinero import CENTAVO, m, q
-from dominio import Factura, Hallazgo, d
+from dinero import CENTAVO, m, q, q_fraccion, sumar
+from dominio import Concepto, Factura, Hallazgo, d
 
 TASAS_VALIDAS = {Decimal("0"), Decimal("0.08"), Decimal("0.16")}
 TOLERANCIA = Decimal("0.01")
 FORMAS_PAGO_VALIDAS = {f"{i:02d}" for i in range(1, 100)}
+
+# --- retenciones de honorarios (persona física -> persona moral) ------------
+# Retención de ISR por servicios profesionales. La tabla es determinista y solo
+# usa el régimen del emisor; los regímenes que no son profesionales no retienen
+# ISR por honorarios.
+REGIMENES_ISR_HONORARIOS = {
+    "612": Decimal("0.10"),    # Actividades empresariales y profesionales
+    "621": Decimal("0.10"),    # Incorporación de personas físicas a actividades productivas
+    "626": Decimal("0.0125"),  # RESICO personas físicas
+}
+TASA_ISR_HONORARIOS_OTROS = Decimal("0.10")
+FACTOR_IVA_RETENIDO_HONORARIOS = Fraction(2, 3)
+TOLERANCIA_TASA_ISR = Decimal("0.0005")   # 0.05 puntos porcentuales
+TOLERANCIA_TASA_IVA = Decimal("0.0001")   # el SAT publica 0.106667 frente a 2/3 exacto de 0.16
+CLAVES_SERVICIO_PROFESIONAL = ("8011",)
+PALABRAS_SERVICIO_PROFESIONAL = (
+    "honorario",
+    "servicios profesionales",
+    "servicio profesional",
+    "consultoria",
+    "asesoria",
+    "auditoria",
+    "servicios contables",
+    "servicios legales",
+    "servicios medicos",
+)
+TASAS_ISR_CABECERA_PLAUSIBLES = (Decimal("0.10"), Decimal("0.0125"))
 
 
 @dataclass
@@ -109,8 +137,325 @@ def calcular(factura: Factura) -> tuple[Totales, list[Hallazgo]]:
                 )
             )
 
+    hallazgos.extend(_retenciones(factura))
     hallazgos.extend(_coherencia(factura))
     return calculado, hallazgos
+
+
+def _normalizar(texto: str) -> str:
+    import unicodedata
+
+    sin_acentos = "".join(
+        letra for letra in unicodedata.normalize("NFD", texto or "") if unicodedata.category(letra) != "Mn"
+    )
+    return sin_acentos.lower()
+
+
+def _porcentaje(tasa: Decimal) -> str:
+    porcentaje = (tasa * Decimal("100")).quantize(Decimal("0.0001")).normalize()
+    return format(porcentaje, "f") + "%"
+
+
+def _es_servicio_profesional(concepto: Concepto) -> bool:
+    """Honorarios / servicios profesionales según la clave SAT o la descripción."""
+    clave = (concepto.clave_prod_serv or "").strip()
+    if clave.startswith(CLAVES_SERVICIO_PROFESIONAL):
+        return True
+    descripcion = _normalizar(concepto.descripcion)
+    return any(palabra in descripcion for palabra in PALABRAS_SERVICIO_PROFESIONAL)
+
+
+def _honorarios_persona_fisica(factura: Factura) -> tuple[Decimal, list[Concepto], str] | None:
+    """Clasifica un CFDI de honorarios de persona física a persona moral.
+
+    Devuelve (tasa de ISR esperada, conceptos sujetos a retención, gravedad de
+    la omisión) o None si la factura no es de servicios profesionales. La
+    gravedad es BLOQUEO cuando el régimen del emisor confirma la obligación
+    (612, 621, 626) y ALERTA cuando solo la clave o descripción del concepto la
+    sugieren, para que el fiscalista lo confirme sin falsos positivos.
+    """
+    rfc_emisor = (factura.rfc_emisor or "").strip().upper()
+    rfc_receptor = (factura.rfc_receptor or "").strip().upper()
+    if factura.tipo != "I" or len(rfc_emisor) != 13 or len(rfc_receptor) != 12:
+        return None
+    if not factura.conceptos:
+        return None
+    profesionales = [c for c in factura.conceptos if _es_servicio_profesional(c)]
+    if not profesionales:
+        return None
+    regimen = (factura.regimen_emisor or "").strip()
+    if regimen in REGIMENES_ISR_HONORARIOS:
+        return REGIMENES_ISR_HONORARIOS[regimen], profesionales, "BLOQUEO"
+    if len(profesionales) == len(factura.conceptos):
+        return TASA_ISR_HONORARIOS_OTROS, profesionales, "ALERTA"
+    return None
+
+
+def _retenciones(factura: Factura) -> list[Hallazgo]:
+    """Valida las retenciones de ISR e IVA de un CFDI con conceptos.
+
+    No confía en lo declarado: recalcula la tasa de ISR según el régimen, la
+    retención de IVA como 2/3 exactos del IVA trasladado de los servicios
+    profesionales y revisa el cuadre entre el desglose por concepto y la
+    cabecera. Todo con Decimal/Fraction y la tolerancia de un centavo.
+    """
+    out: list[Hallazgo] = []
+    emitidos: set[str] = set()
+
+    def agregar(hallazgo: Hallazgo) -> None:
+        if hallazgo.codigo in emitidos:
+            return
+        emitidos.add(hallazgo.codigo)
+        out.append(hallazgo)
+
+    iva_retenido = q(factura.iva_retenido)
+    isr_retenido = q(factura.isr_retenido)
+
+    # Cuadre cabecera vs. retenciones desglosadas por concepto.
+    if any(c.retenciones for c in factura.conceptos):
+        for tipo, etiqueta, cabecera in (("ISR", "ISR", isr_retenido), ("IVA", "IVA", iva_retenido)):
+            suma = q(sumar(*(r.importe for c in factura.conceptos for r in c.retencion(tipo))))
+            if abs(suma - cabecera) > TOLERANCIA:
+                agregar(
+                    Hallazgo(
+                        "FISCAL_RET_CABECERA",
+                        "BLOQUEO",
+                        f"La suma de retenciones de {etiqueta} por concepto no coincide con la retención de {etiqueta} de la cabecera.",
+                        m(suma),
+                        m(cabecera),
+                        "proveedor",
+                        "solicitar sustitución: el desglose por concepto debe sumar la cabecera",
+                    )
+                )
+
+    honorarios = _honorarios_persona_fisica(factura)
+    if honorarios is None:
+        return out
+    tasa_isr, sujetos, certeza = honorarios
+    base = q(sumar(*(c.importe for c in sujetos)))
+    iva_sujeto = q(sumar(*(c.iva for c in sujetos)))
+    isr_esperado = q(base * tasa_isr)
+    iva_esperado = q_fraccion(Fraction(iva_sujeto) * FACTOR_IVA_RETENIDO_HONORARIOS)
+    accion = "solicitar sustitución del CFDI con las retenciones de honorarios"
+    texto_tasa_isr = "1.25% (RESICO)" if tasa_isr == Decimal("0.0125") else "10%"
+
+    # --- ISR ---
+    if isr_esperado > 0:
+        if isr_retenido <= 0:
+            agregar(
+                Hallazgo(
+                    "FISCAL_RET_OMITIDA_ISR",
+                    certeza,
+                    f"El CFDI de servicios profesionales de persona física a persona moral no trae retención de ISR ({texto_tasa_isr} de {m(base)}).",
+                    m(isr_esperado),
+                    m(isr_retenido),
+                    "proveedor",
+                    accion,
+                )
+            )
+        else:
+            con_tasa_concepto = False
+            for c in sujetos:
+                for r in c.retencion("ISR"):
+                    if r.tasa > 0:
+                        con_tasa_concepto = True
+                        if abs(r.tasa - tasa_isr) > TOLERANCIA_TASA_ISR:
+                            agregar(
+                                Hallazgo(
+                                    "FISCAL_RET_ISR_TASA",
+                                    "BLOQUEO",
+                                    f"La tasa de retención de ISR en '{c.descripcion[:60]}' no corresponde a servicios profesionales.",
+                                    _porcentaje(tasa_isr),
+                                    _porcentaje(r.tasa),
+                                    "proveedor",
+                                    accion,
+                                )
+                            )
+            if not con_tasa_concepto and base > 0:
+                implicita = isr_retenido / base
+                if abs(implicita - tasa_isr) > TOLERANCIA_TASA_ISR:
+                    agregar(
+                        Hallazgo(
+                            "FISCAL_RET_ISR_TASA",
+                            "BLOQUEO",
+                            f"La tasa implícita de la retención de ISR no corresponde a servicios profesionales ({texto_tasa_isr}).",
+                            _porcentaje(tasa_isr),
+                            _porcentaje(implicita),
+                            "proveedor",
+                            accion,
+                        )
+                    )
+            if abs(isr_retenido - isr_esperado) > TOLERANCIA:
+                agregar(
+                    Hallazgo(
+                        "FISCAL_RET_ISR_IMPORTE",
+                        "BLOQUEO",
+                        f"La retención de ISR no coincide con {texto_tasa_isr} de la base de servicios profesionales.",
+                        m(isr_esperado),
+                        m(isr_retenido),
+                        "proveedor",
+                        accion,
+                    )
+                )
+    elif isr_retenido > 0:
+        agregar(
+            Hallazgo(
+                "FISCAL_RET_ISR_IMPORTE",
+                "BLOQUEO",
+                "Hay retención de ISR sin base de honorarios que la sustente.",
+                m(0),
+                m(isr_retenido),
+                "proveedor",
+                "revisar la retención con el proveedor",
+            )
+        )
+
+    # --- IVA ---
+    if iva_esperado > 0:
+        if iva_retenido <= 0:
+            agregar(
+                Hallazgo(
+                    "FISCAL_RET_OMITIDA_IVA",
+                    certeza,
+                    "El CFDI de servicios profesionales de persona física a persona moral no trae la retención de IVA (2/3 del IVA trasladado).",
+                    m(iva_esperado),
+                    m(iva_retenido),
+                    "proveedor",
+                    accion,
+                )
+            )
+        else:
+            con_tasa_concepto = False
+            for c in sujetos:
+                if c.iva_exento or c.tasa_iva <= 0:
+                    continue
+                esperada_concepto = (Decimal(2) / Decimal(3)) * c.tasa_iva
+                for r in c.retencion("IVA"):
+                    if r.tasa > 0:
+                        con_tasa_concepto = True
+                        if abs(r.tasa - esperada_concepto) > TOLERANCIA_TASA_IVA:
+                            agregar(
+                                Hallazgo(
+                                    "FISCAL_RET_IVA_TASA",
+                                    "BLOQUEO",
+                                    f"La tasa de retención de IVA en '{c.descripcion[:60]}' no equivale a 2/3 del IVA trasladado.",
+                                    _porcentaje(esperada_concepto),
+                                    _porcentaje(r.tasa),
+                                    "proveedor",
+                                    accion,
+                                )
+                            )
+            if not con_tasa_concepto and base > 0:
+                tasa_iva_efectiva = iva_sujeto / base
+                implicita = iva_retenido / base
+                esperada = (Decimal(2) / Decimal(3)) * tasa_iva_efectiva
+                if abs(implicita - esperada) > TOLERANCIA_TASA_IVA:
+                    agregar(
+                        Hallazgo(
+                            "FISCAL_RET_IVA_TASA",
+                            "BLOQUEO",
+                            "La tasa implícita de la retención de IVA no equivale a 2/3 del IVA trasladado de los servicios profesionales.",
+                            _porcentaje(esperada),
+                            _porcentaje(implicita),
+                            "proveedor",
+                            accion,
+                        )
+                    )
+            if abs(iva_retenido - iva_esperado) > TOLERANCIA:
+                agregar(
+                    Hallazgo(
+                        "FISCAL_RET_IVA_IMPORTE",
+                        "BLOQUEO",
+                        "La retención de IVA no equivale a 2/3 del IVA trasladado de los servicios profesionales.",
+                        m(iva_esperado),
+                        m(iva_retenido),
+                        "proveedor",
+                        accion,
+                    )
+                )
+    elif iva_retenido > 0:
+        agregar(
+            Hallazgo(
+                "FISCAL_RET_IVA_IMPORTE",
+                "BLOQUEO",
+                "Hay retención de IVA sin IVA trasladado en los servicios profesionales que la sustente.",
+                m(0),
+                m(iva_retenido),
+                "proveedor",
+                "revisar la retención con el proveedor",
+            )
+        )
+    return out
+
+
+def _retenciones_cabecera(factura: Factura) -> list[Hallazgo]:
+    """Revisa retenciones declaradas en documentos sin conceptos (PDF, Excel, CSV).
+
+    No inventa líneas ni supone régimen: solo comprueba que la retención tenga
+    sentido frente a la base y al IVA trasladado. Una incoherencia que no se
+    puede confirmar sin el XML queda como ALERTA; lo imposible (retener IVA sin
+    IVA, retener ISR mayor que la base) es BLOQUEO.
+    """
+    out: list[Hallazgo] = []
+    iva_retenido = q(factura.iva_retenido)
+    isr_retenido = q(factura.isr_retenido)
+    if iva_retenido == 0 and isr_retenido == 0:
+        return out
+    base = q(q(factura.sub_total) - q(factura.descuento))
+    iva = q(factura.iva_trasladado)
+    if iva_retenido < 0 or isr_retenido < 0:
+        out.append(
+            Hallazgo(
+                "FISCAL_RET_NEGATIVA", "BLOQUEO",
+                "El documento declara una retención negativa.",
+                "retención mayor o igual a cero",
+                m(iva_retenido if iva_retenido < 0 else isr_retenido), "proveedor",
+                "corregir la captura o pedir el XML",
+            )
+        )
+    if iva_retenido > 0:
+        if iva <= 0:
+            out.append(
+                Hallazgo(
+                    "FISCAL_RET_IVA_IMPORTE", "BLOQUEO",
+                    "El documento retiene IVA sin IVA trasladado que retener.",
+                    m(0), m(iva_retenido), "proveedor",
+                    "revisar la retención o pedir el XML",
+                )
+            )
+        else:
+            esperado = q_fraccion(Fraction(iva) * FACTOR_IVA_RETENIDO_HONORARIOS)
+            if abs(iva_retenido - esperado) > TOLERANCIA:
+                out.append(
+                    Hallazgo(
+                        "FISCAL_RET_IVA_INCOHERENTE", "ALERTA",
+                        "La retención de IVA no equivale a 2/3 del IVA trasladado; sin conceptos no se puede confirmar el tipo de servicio.",
+                        m(esperado), m(iva_retenido), "proveedor",
+                        "pedir el XML para validar la retención",
+                    )
+                )
+    if isr_retenido > 0 and base > 0:
+        if isr_retenido > base:
+            out.append(
+                Hallazgo(
+                    "FISCAL_RET_ISR_IMPORTE", "BLOQUEO",
+                    "La retención de ISR excede la base del documento.",
+                    m(base), m(isr_retenido), "proveedor",
+                    "revisar la retención o pedir el XML",
+                )
+            )
+        else:
+            tasa = isr_retenido / base
+            if all(abs(tasa - conocida) > TOLERANCIA_TASA_ISR for conocida in TASAS_ISR_CABECERA_PLAUSIBLES):
+                out.append(
+                    Hallazgo(
+                        "FISCAL_RET_ISR_INCOHERENTE", "ALERTA",
+                        "La retención de ISR no corresponde a 10% (honorarios) ni a 1.25% (RESICO) de la base; sin conceptos no se puede confirmar.",
+                        "10% o 1.25% de la base", _porcentaje(tasa), "proveedor",
+                        "pedir el XML para validar la retención",
+                    )
+                )
+    return out
 
 
 def _desde_cabecera(factura: Factura) -> tuple[Totales, list[Hallazgo]]:
@@ -179,6 +524,7 @@ def _desde_cabecera(factura: Factura) -> tuple[Totales, list[Hallazgo]]:
         )
     )
 
+    hallazgos.extend(_retenciones_cabecera(factura))
     hallazgos.extend(_coherencia(factura))
     return calculado, hallazgos
 

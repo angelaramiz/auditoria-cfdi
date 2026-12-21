@@ -228,8 +228,8 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 
 | Servicio | URL | Versión / servicio en `/salud` | Base |
 |---|---|---|---|
-| Auditoría | https://auditoria-cfdi.onrender.com | `0.33.0` · `auditoria` | base lógica `auditoria` + `identidad` en el proyecto Supabase `auditoria-cfdi` (`us-west-2`, session pooler IPv4) |
-| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.33.0` · `contabilidad` | base lógica `contabilidad` + `identidad` (bases lógicas separadas en el mismo proyecto Supabase; `identidad` es compartida) |
+| Auditoría | https://auditoria-cfdi.onrender.com | `0.34.0` · `auditoria` | base lógica `auditoria` + `identidad` en el proyecto Supabase `auditoria-cfdi` (`us-west-2`, session pooler IPv4) |
+| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.34.0` · `contabilidad` | base lógica `contabilidad` + `identidad` (bases lógicas separadas en el mismo proyecto Supabase; `identidad` es compartida) |
 
 - **21 dic 2026, migración de base a Supabase (escritorio 0.6.2):** las tres
   bases lógicas de producción (`auditoria`, `contabilidad` e `identidad`) viven
@@ -250,6 +250,7 @@ npm run empaquetar         # release/auditoria y release/contabilidad
   o justificación, filtros y totales). Sin cambios de backend ni migraciones.
   E2E de Auditoría 4/4 y Contabilidad 2/2 en verde; publicado por OTA como
   `escritorio-v0.6.3`.
+- **21 dic 2026, backend 0.34.0 (escritorio 0.6.5):** el motor fiscal valida y recalcula las retenciones de honorarios de persona física a persona moral en G3: ISR 10% (612 y 621) o 1.25% (RESICO 626), IVA retenido 2/3 exactos del IVA trasladado (16% → 10.6667%; frontera 8% → 5.3333%), omisiones de retenciones obligatorias, retenciones por concepto contra cabecera y coherencia en documentos sin conceptos. Determinista, con Decimal/Fraction y tolerancia de $0.01; sin cambios en escritorio. Detalle en `docs/retenciones-honorarios.md`.
 - **21 dic 2026, escritorio 0.6.5 (backend 0.33.0):** el login ofrece **Entrar con la passkey de mi móvil** escribiendo solo el correo (nuevo `POST /api/v1/cuenta/escritorio/solicitud-movil`, público y con límite de 10 solicitudes por cuenta y servicio cada 10 minutos; responde igual si el correo no existe para no revelar cuentas). La app reintenta ante cortes de red y no cancela la solicitud móvil si una consulta falla. Login más compacto, sin barra de desplazamiento en la ventana por omisión. E2E Auditoría 6/6, Contabilidad 2/2 y OTA 2/2; publicado por OTA como `escritorio-v0.6.5`.
 - **21 dic 2026, escritorio 0.6.4 (backend 0.32.0):** el modal **Actualización OTA** se dibuja sobre toda la ventana (portal al cuerpo de la página), así que en la pantalla de login ya no queda recortado por la tarjeta de inicio de sesión y sus botones se ven completos. En el login, una cuenta sin segundo factor activo ofrece autorizar con la passkey del móvil de confianza (QR y enlace a la PWA de aprobaciones, guardando la sesión recordada) o activar MFA con app autenticadora (QR y código de 6 dígitos) sin quedarse en el mensaje de error. La API 0.32.0 agrega `requiere_configurar_segundo_factor` a la respuesta de login y `POST /api/v1/cuenta/escritorio/autorizar-movil`. E2E OTA 2/2, Auditoría 5/5 y Contabilidad 2/2 en verde; publicado por OTA como `escritorio-v0.6.4`.
 - **21 dic 2026, versión 0.31.0 (escritorio 0.6.1):** dos eventos de negocio

@@ -72,7 +72,7 @@ from servicio import (
 )
 
 DSN_POR_OMISION = "postgresql://auditoria:auditoria@127.0.0.1:5433/auditoria"
-VERSION = "0.33.0"
+VERSION = "0.34.0"
 
 
 def _max_intentos() -> int:

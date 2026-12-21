@@ -87,6 +87,10 @@ def _armar(
 
     rfc_emisor = (campos.get("rfc_emisor", "") or "").upper()
     rfc_receptor = (campos.get("rfc_receptor", "") or "").upper()
+    # Régimen fiscal solo si el documento lo imprime; si no, queda vacío y no se
+    # inventa (el motor no supone honorarios sin régimen ni concepto).
+    regimen_emisor = re.sub(r"\D", "", campos.get("regimen_emisor", "") or "")[:3]
+    regimen_receptor = re.sub(r"\D", "", campos.get("regimen_receptor", "") or "")[:3]
     for etiqueta, valor in (("emisor", rfc_emisor), ("receptor", rfc_receptor)):
         if valor and not RE_RFC.match(valor):
             hallazgos.append(
@@ -294,6 +298,8 @@ def _armar(
         metodo_pago=metodo,
         forma_pago=forma,
         tipo=tipo,
+        regimen_emisor=regimen_emisor,
+        regimen_receptor=regimen_receptor,
         estatus_sat=estatus,
         conceptos=[],
         hash_xml=sha,
