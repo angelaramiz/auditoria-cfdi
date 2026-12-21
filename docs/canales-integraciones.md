@@ -199,11 +199,40 @@ Detalles de correo:
   `archivo_canal_duplicado` y `cuarentena_canal`, con remitente y UID del
   mensaje en el detalle.
 
+### Pantalla de correo entrante (U1, escritorio `0.5.7`)
+
+La sección **Correo entrante** del escritorio de Auditoría (menú Conexiones,
+solo para administrador y fiscalista) lista los buzones IMAP de la empresa y
+permite:
+
+- **Crear y editar** el buzón: nombre, servidor, puerto, seguridad
+  (SSL/TLS 993, STARTTLS 143 o sin cifrado solo local), usuario, contraseña de
+  aplicación u OAuth2 (Gmail o Microsoft 365), carpeta, máximo de mensajes por
+  revisión, intervalo de sondeo, remitentes o dominios permitidos y plantilla
+  de mapeo opcional.
+- **Ver el estado**: activo, último sondeo, mensajes procesados, último error,
+  remitentes permitidos y frecuencia de revisión.
+- **Probar conexión** (`POST /api/v1/canales/correo/{id}/probar`: TLS y
+  autenticación sin leer mensajes) y **Revisar ahora**
+  (`POST /api/v1/canales/correo/{id}/revisar`: encola la revisión en el
+  worker), además de **Eliminar** con confirmación.
+
+La contraseña, los tokens OAuth2 y el usuario del buzón no se devuelven en la
+lista; al editar hay que volver a escribir el usuario y, si cambia el destino,
+la contraseña. `GET /api/v1/canales/configuracion` expone solo los campos no
+secretos del buzón (`host`, `puerto`, `seguridad`, `autenticacion`, `carpeta`,
+`remitentes_permitidos`, `mapeo`, `intervalo_segundos`, `max_mensajes`,
+`password_configurada`, `oauth2_proveedor`, `oauth_configurado`).
+
+La prueba E2E `administrador: correo entrante IMAP se crea, se edita
+conservando la contraseña y se elimina` (en `escritorio/e2e/escritorio.spec.ts`)
+recorre ese flujo con Electron y la API reales: inicia sesión con TOTP, crea el
+buzón desde el modal, comprueba que la contraseña y el usuario no se muestran
+en la tarjeta, edita conservando la contraseña, elimina con confirmación y
+verifica que el capturista no ve la sección.
+
 ### Pendiente de M4
 
-- Pantalla de escritorio para configurar, ver el estado y probar el buzón IMAP
-  (U1): hoy se configura por API y el endpoint de prueba ya existe, pero falta
-  la vista en la app.
 - Falta una prueba de entrega real del correo saliente por Resend o Brevo con
   clave y remitente verificados, además de la prueba de IMAP contra buzones
   reales de Gmail, Microsoft 365 y un IMAP con contraseña de aplicación; aquí

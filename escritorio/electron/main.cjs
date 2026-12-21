@@ -1,7 +1,9 @@
-const { app, BrowserWindow, ipcMain, safeStorage, shell } = require("electron");
+const { app, BrowserWindow, ipcMain, safeStorage, shell, protocol, net } = require("electron");
 const fs = require("node:fs");
 const path = require("node:path");
+const { pathToFileURL } = require("node:url");
 const { registrarOta } = require("./ota.cjs");
+const urls = require("./urls.cjs");
 
 let ventana = null;
 let ventanaPasskey = null;
@@ -34,6 +36,47 @@ function productoResuelto() {
 
 const PRODUCTO = productoResuelto();
 const MARCA = PRODUCTOS[PRODUCTO];
+
+// La app se sirve desde app://<producto> en lugar de file://: así su origen es
+// explícito (app://auditoria o app://contabilidad) y el servidor puede dejar de
+// aceptar el origen opaco `null`.
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: urls.ESQUEMA_APP,
+    privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true },
+  },
+]);
+
+function registrarProtocoloApp() {
+  const distDir = path.join(__dirname, "..", `dist-${PRODUCTO}`);
+  protocol.handle(urls.ESQUEMA_APP, (solicitud) => {
+    const archivo = urls.resolverArchivoApp(solicitud.url, PRODUCTO, distDir);
+    if (!archivo || !fs.existsSync(archivo)) {
+      return new Response("No encontrado", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
+    }
+    return net.fetch(pathToFileURL(archivo).toString());
+  });
+}
+
+// Solo se abre en el navegador del sistema el propio servicio (el configurado
+// o el de Render) y, en desarrollo, su servidor local. Cualquier otro dominio
+// se rechaza aunque el renderer lo pida.
+function origenesExternos() {
+  const actual = leerConfig();
+  return urls.origenesPermitidos([
+    MARCA.servidorRender,
+    MARCA.servidorLocal,
+    actual.servidor,
+    actual.recordado && actual.recordado.servidor,
+  ]);
+}
+
+function abrirExternoSiPermitido(crudo) {
+  const destino = urls.urlExternaPermitida(crudo, origenesExternos());
+  if (!destino) return false;
+  void shell.openExternal(destino.toString()).catch(() => {});
+  return true;
+}
 
 // El ejecutable instalado apunta por omisión a su API desplegada en Render.
 // En desarrollo (sin empaquetar) usa su servidor local (8080 Auditoría, 8081 Contabilidad).
@@ -140,10 +183,10 @@ function crearVentana() {
   if (urlDev) {
     ventana.loadURL(urlDev);
   } else {
-    ventana.loadFile(path.join(__dirname, "..", `dist-${PRODUCTO}`, "index.html"));
+    ventana.loadURL(`app://${PRODUCTO}/index.html`);
   }
   ventana.webContents.setWindowOpenHandler(({ url }) => {
-    if (url.startsWith("https://") || url.startsWith("http://")) shell.openExternal(url);
+    abrirExternoSiPermitido(url);
     return { action: "deny" };
   });
   ventana.webContents.on("will-navigate", (evento, url) => {
@@ -152,21 +195,11 @@ function crearVentana() {
   });
 }
 
-function urlPasskeyPermitida(crudo) {
-  try {
-    const destino = new URL(String(crudo || ""));
-    const local = destino.protocol === "http:" && (destino.hostname === "localhost" || destino.hostname === "127.0.0.1");
-    return destino.protocol === "https:" || local ? destino : null;
-  } catch {
-    return null;
-  }
-}
-
 ipcMain.handle("config:leer", () => leerConfig());
 ipcMain.handle("config:guardar", (_evento, datos) => guardarConfig(datos));
 ipcMain.handle("auth:abrir-passkey", (_evento, url) => {
   if (!ventana || ventana.isDestroyed()) return { ok: false, error: "La ventana principal no está disponible." };
-  const destino = urlPasskeyPermitida(url);
+  const destino = urls.urlExternaPermitida(url, origenesExternos());
   if (!destino) return { ok: false, error: "La dirección de passkey no está permitida." };
   if (ventanaPasskey && !ventanaPasskey.isDestroyed()) {
     ventanaPasskey.focus();
@@ -205,7 +238,7 @@ ipcMain.handle("auth:abrir-passkey", (_evento, url) => {
   return { ok: true };
 });
 ipcMain.handle("auth:abrir-navegador", async (_evento, url) => {
-  const destino = urlPasskeyPermitida(url);
+  const destino = urls.urlExternaPermitida(url, origenesExternos());
   if (!destino) return { ok: false, error: "La dirección no está permitida." };
   try {
     await shell.openExternal(destino.toString());
@@ -229,6 +262,7 @@ if (!bloqueoInstancia) {
   });
 
   app.whenReady().then(() => {
+    registrarProtocoloApp();
     registrarOta({
       app,
       ipcMain,

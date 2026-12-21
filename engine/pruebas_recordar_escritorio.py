@@ -156,6 +156,18 @@ def main() -> int:
     revisar(r.status_code == 200 and "aprobaciones-v4" in r.text, "el service worker de la PWA sube a aprobaciones-v4")
 
     print("3. Registrar la passkey de esta PC con un ticket de un solo uso")
+    for mala in (
+        "https://atacante.example",
+        "https://auditoria-cfdi.onrender.com@atacante.example",
+        "http://192.168.1.5:8080",
+        "http://localhost:8080/ruta",
+    ):
+        r_mala = cliente.post(
+            "/api/v1/cuenta/escritorio/recordar/registro",
+            json={"recordado_id": recordado_id, "base_url": mala},
+            headers=cabecera(token_cuenta),
+        )
+        revisar(r_mala.status_code == 400, f"el registro de passkey rechaza una base_url ajena ({mala})")
     r = cliente.post(
         "/api/v1/cuenta/escritorio/recordar/registro",
         json={"recordado_id": recordado_id, "base_url": BASE},
@@ -210,6 +222,11 @@ def main() -> int:
     )
 
     print("4. Entrar con la passkey de esta PC")
+    r_ajena = cliente.post(
+        "/api/v1/cuenta/escritorio/recordar/acceso",
+        json={"token": token_rec, "metodo": "pc", "base_url": "https://atacante.example"},
+    )
+    revisar(r_ajena.status_code == 400, "el acceso recordado no arma enlaces hacia un dominio ajeno")
     r = cliente.post(
         "/api/v1/cuenta/escritorio/recordar/acceso",
         json={"token": token_rec, "metodo": "pc", "base_url": BASE},
@@ -315,6 +332,43 @@ def main() -> int:
     )
     token_movil = r.json()["token"]
     revisar(cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_movil)).status_code == 200, "la sesión aprobada por el móvil también sirve para la cuenta")
+
+    print("5b. En produccion solo se acepta la URL publica del servicio")
+    entorno_previo = os.environ.get("AUDITORIA_ENTORNO")
+    url_previa = os.environ.get("AUDITORIA_URL_AUDITORIA")
+    os.environ["AUDITORIA_ENTORNO"] = "produccion"
+    os.environ["AUDITORIA_URL_AUDITORIA"] = "https://auditoria-cfdi.onrender.com"
+    try:
+        r_prod = cliente.post(
+            "/api/v1/cuenta/escritorio/recordar/acceso",
+            json={"token": token_rec, "metodo": "pc", "base_url": "https://auditoria-cfdi.onrender.com"},
+        )
+        revisar(
+            r_prod.status_code == 201
+            and r_prod.json()["url_pc"].startswith("https://auditoria-cfdi.onrender.com/recordar/?solicitud="),
+            "produccion acepta la URL publica configurada",
+        )
+        for mala in ("https://atacante.example", "http://localhost:8080", "https://localhost:8080", "http://auditoria-cfdi.onrender.com"):
+            r_m = cliente.post(
+                "/api/v1/cuenta/escritorio/recordar/acceso",
+                json={"token": token_rec, "metodo": "pc", "base_url": mala},
+            )
+            revisar(r_m.status_code == 400, f"produccion rechaza base_url no permitida ({mala})")
+        r_sin = cliente.post("/api/v1/cuenta/escritorio/recordar/acceso", json={"token": token_rec, "metodo": "pc"})
+        revisar(
+            r_sin.status_code == 201
+            and r_sin.json()["url_pc"].startswith("https://auditoria-cfdi.onrender.com/recordar/?solicitud="),
+            "sin base_url en produccion se usa la URL publica del servicio",
+        )
+    finally:
+        if entorno_previo is None:
+            os.environ.pop("AUDITORIA_ENTORNO", None)
+        else:
+            os.environ["AUDITORIA_ENTORNO"] = entorno_previo
+        if url_previa is None:
+            os.environ.pop("AUDITORIA_URL_AUDITORIA", None)
+        else:
+            os.environ["AUDITORIA_URL_AUDITORIA"] = url_previa
 
     print("6. Revocar al olvidar el equipo y al cambiar la contraseña")
     rec2 = crear_recordado(token_cuenta, "PC secundaria")

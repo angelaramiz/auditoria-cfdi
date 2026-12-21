@@ -210,6 +210,18 @@ def main() -> int:
         revisar(cifrada.startswith("pqc1:") and "S3creto-IMAP" not in cifrada, "la contraseña del buzón queda cifrada en sobre híbrido")
         r_lista_cfg = cliente.get("/api/v1/canales/configuracion", headers=cab(tok_fiscal))
         revisar(r_lista_cfg.status_code == 200 and "S3creto-IMAP" not in r_lista_cfg.text, "la lista de configuraciones no filtra secretos")
+        cfg_publica = next((c for c in r_lista_cfg.json()["configuraciones"] if c["id"] == cfg_id), {})
+        publica = cfg_publica.get("config") or {}
+        revisar(
+            r_cfg.json()["configuracion"]["config"].get("host") == "imap.ejemplo.mx"
+            and publica.get("host") == "imap.ejemplo.mx"
+            and publica.get("carpeta") == "Facturas"
+            and publica.get("remitentes_permitidos") == ["ejemplo.mx"]
+            and publica.get("password_configurada") is True
+            and "password" not in publica
+            and "usuario" not in publica,
+            "la configuración expone los datos no secretos del buzón para editarla en el escritorio sin usuario ni contraseña",
+        )
         revisar(cliente.delete(f"/api/v1/canales/configuracion/{cfg_id}", headers=cab(tok_fiscal)).status_code == 200, "borra la configuración del canal")
 
         print("Revocación y bitácora")

@@ -1,6 +1,7 @@
 import { test, expect } from "@playwright/test";
 import { _electron as electron, type ElectronApplication, type Page } from "playwright";
 import { spawnSync } from "node:child_process";
+import { createHmac } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -20,8 +21,37 @@ type DatosPrueba = {
   empresa: string;
   password: string;
   usuarios: Record<string, string>;
+  mfa: Record<string, string>;
   fixture: { ruta: string; nombre: string; uuid: string; anio: number; mes: number };
 };
+
+function codigoTotp(secretoBase32: string): string {
+  const alfabeto = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  const limpio = secretoBase32.replace(/=+$/g, "").replace(/\s+/g, "").toUpperCase();
+  let bits = "";
+  for (const caracter of limpio) {
+    const valor = alfabeto.indexOf(caracter);
+    if (valor < 0) throw new Error("Secreto TOTP inválido en los datos E2E");
+    bits += valor.toString(2).padStart(5, "0");
+  }
+  const bytes: number[] = [];
+  for (let i = 0; i + 8 <= bits.length; i += 8) bytes.push(parseInt(bits.slice(i, i + 8), 2));
+  const contador = Math.floor(Date.now() / 1000 / 30);
+  const mensaje = Buffer.alloc(8);
+  mensaje.writeUInt32BE(Math.floor(contador / 0x100000000), 0);
+  mensaje.writeUInt32BE(contador >>> 0, 4);
+  const digest = createHmac("sha1", Buffer.from(bytes)).update(mensaje).digest();
+  const desplazamiento = digest[digest.length - 1] & 0x0f;
+  const numero = (digest.readUInt32BE(desplazamiento) & 0x7fffffff) % 1_000_000;
+  return String(numero).padStart(6, "0");
+}
+
+function secretoMfa(email: string): string {
+  const rol = Object.keys(datos.usuarios).find((clave) => datos.usuarios[clave] === email);
+  const secreto = rol ? datos.mfa?.[rol] : "";
+  if (!secreto) throw new Error(`No hay secreto MFA de prueba para ${email}`);
+  return secreto;
+}
 
 const MESES = [
   "enero", "febrero", "marzo", "abril", "mayo", "junio",
@@ -84,6 +114,7 @@ async function llenarLogin(page: Page, email: string, password: string): Promise
   await campoServidor.fill(SERVIDOR);
   await page.getByLabel("Correo de tu cuenta base").fill(email);
   await page.getByLabel("Contraseña").fill(password);
+  await page.getByLabel("Código MFA").fill(codigoTotp(secretoMfa(email)));
 }
 
 async function entrar(page: Page, email: string, password: string): Promise<void> {
@@ -189,6 +220,7 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
     await expect(page.locator(".aviso-error")).toContainText(/incorrect/i);
 
     await page.getByLabel("Contraseña").fill(datos.password);
+    await page.getByLabel("Código MFA").fill(codigoTotp(secretoMfa(datos.usuarios.administrador)));
     await page.getByRole("button", { name: "Entrar" }).click();
     await expect(page.locator(".principal header h1")).toHaveText("Bandeja de facturas", { timeout: 20_000 });
     await expect(page.locator(".empresa-chip")).toContainText(datos.rfc);
@@ -216,7 +248,9 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
   await test.step("la barra lateral llena el alto de la ventana y no deja franjas vacias abajo", async () => {
     const tamanoOriginal = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getContentSize());
     try {
-      for (const [ancho, alto] of [[1280, 820], [1120, 720], [1040, 640]] as const) {
+      // 680 es el alto mínimo que acepta la ventana (minHeight de BrowserWindow);
+      // pedir 640 hacía que Windows la recortara y la espera nunca coincidía.
+      for (const [ancho, alto] of [[1280, 820], [1120, 720], [1040, 680]] as const) {
         await app.evaluate(
           ({ BrowserWindow }, tamano) => {
             BrowserWindow.getAllWindows()[0].setContentSize(tamano[0], tamano[1]);
@@ -452,6 +486,7 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
     await expect(page.getByLabel("RFC de la empresa")).toHaveCount(0);
     await expect(page.getByLabel("Correo de tu cuenta base")).toHaveValue(datos.usuarios.administrador);
     await page.getByLabel("Contraseña").fill(datos.password);
+    await page.getByLabel("Código MFA").fill(codigoTotp(secretoMfa(datos.usuarios.administrador)));
     await page.getByRole("button", { name: "Entrar" }).click();
     await expect(page.locator(".principal header h1")).toHaveText("Bandeja de facturas", { timeout: 20_000 });
     await page.getByRole("button", { name: "Cerrar sesión" }).click();
@@ -466,6 +501,60 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
   });
 });
 
+test("administrador: correo entrante IMAP se crea, se edita conservando la contraseña y se elimina", async () => {
+  const erroresPagina: string[] = [];
+  const { app, page } = await abrirApp("admin-correo");
+  paginaActual = page;
+  page.on("pageerror", (error) => erroresPagina.push(String(error)));
+  try {
+    await entrar(page, datos.usuarios.administrador, datos.password);
+    await irASeccion(page, "Correo entrante", "Correo entrante");
+    await expect(page.locator(".principal")).toContainText("Sin buzones IMAP configurados");
+
+    await page.getByRole("button", { name: "Nuevo buzón" }).click();
+    const dialogo = page.getByRole("dialog");
+    await expect(dialogo.getByRole("heading", { name: "Nuevo buzón IMAP" })).toBeVisible();
+    await dialogo.getByLabel("Nombre del buzón").fill("Compras E2E");
+    await dialogo.getByLabel("Servidor IMAP").fill("imap.ejemplo.mx");
+    await dialogo.getByLabel("Usuario (dirección del buzón)").fill("compras@ejemplo.mx");
+    await dialogo.getByLabel("Contraseña", { exact: true }).fill("Clave-Imap-E2E");
+    await dialogo.getByLabel("Remitentes o dominios permitidos (separados por coma)").fill("proveedor.mx, facturas@otro.mx");
+    await dialogo.getByRole("button", { name: "Guardar buzón" }).click();
+    await expect(dialogo).toHaveCount(0);
+    await expect(page.locator(".aviso-info")).toContainText("Buzón “Compras E2E” guardado");
+
+    const tarjeta = page.locator("section.panel").filter({ hasText: "Compras E2E" });
+    await expect(tarjeta).toContainText("imap.ejemplo.mx:993");
+    await expect(tarjeta).toContainText("SSL/TLS");
+    await expect(tarjeta).toContainText("proveedor.mx, facturas@otro.mx");
+    await expect(tarjeta).toContainText("Contraseña");
+    await expect(tarjeta).not.toContainText("Clave-Imap-E2E");
+    await expect(tarjeta).not.toContainText("compras@ejemplo.mx");
+
+    await tarjeta.getByRole("button", { name: "Editar" }).click();
+    const edicion = page.getByRole("dialog");
+    await expect(edicion.getByRole("heading", { name: "Editar buzón IMAP" })).toBeVisible();
+    await expect(edicion.getByLabel("Servidor IMAP")).toHaveValue("imap.ejemplo.mx");
+    await expect(edicion.getByLabel("Usuario (dirección del buzón)")).toHaveValue("");
+    await expect(edicion.getByLabel("Contraseña", { exact: true })).toHaveAttribute("placeholder", /conservar/);
+    await edicion.getByLabel("Usuario (dirección del buzón)").fill("compras@ejemplo.mx");
+    await edicion.getByLabel("Remitentes o dominios permitidos (separados por coma)").fill("proveedor.mx");
+    await edicion.getByRole("button", { name: "Guardar cambios" }).click();
+    await expect(edicion).toHaveCount(0);
+    await expect(tarjeta).not.toContainText("facturas@otro.mx");
+    await expect(tarjeta).toContainText("proveedor.mx");
+
+    await tarjeta.getByRole("button", { name: "Eliminar" }).click();
+    await tarjeta.getByRole("button", { name: "Confirmar eliminación" }).click();
+    await expect(page.locator(".aviso-info")).toContainText("Buzón “Compras E2E” eliminado");
+    await expect(page.locator(".principal")).toContainText("Sin buzones IMAP configurados");
+    expect(erroresPagina, "sin errores no capturados en la interfaz").toEqual([]);
+  } finally {
+    await app.close().catch(() => undefined);
+    paginaActual = null;
+  }
+});
+
 test("capturista: consulta la fuente de verdad en solo lectura", async () => {
   const erroresPagina: string[] = [];
   const { app, page } = await abrirApp("capturista");
@@ -474,6 +563,7 @@ test("capturista: consulta la fuente de verdad en solo lectura", async () => {
   try {
     await entrar(page, datos.usuarios.capturista, datos.password);
     await expect(page.locator(".usuario-chip")).toContainText("capturista");
+    await expect(page.locator("nav.nav button.nav-item", { hasText: "Correo entrante" })).toHaveCount(0);
 
     await irASeccion(page, "Flujo en vivo", "Flujo en vivo");
     await expect(page.locator(".flujo-mapa-svg")).toBeVisible();

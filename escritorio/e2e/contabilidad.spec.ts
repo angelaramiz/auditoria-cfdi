@@ -1,6 +1,7 @@
 import { test, expect } from "@playwright/test";
 import { _electron as electron, type ElectronApplication, type Page } from "playwright";
 import { spawnSync } from "node:child_process";
+import { createHmac } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -36,8 +37,37 @@ type DatosPrueba = {
   empresa: string;
   password: string;
   usuarios: Record<string, string>;
+  mfa: Record<string, string>;
   fixture: { ruta: string; nombre: string; uuid: string; anio: number; mes: number };
 };
+
+function codigoTotp(secretoBase32: string): string {
+  const alfabeto = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  const limpio = secretoBase32.replace(/=+$/g, "").replace(/\s+/g, "").toUpperCase();
+  let bits = "";
+  for (const caracter of limpio) {
+    const valor = alfabeto.indexOf(caracter);
+    if (valor < 0) throw new Error("Secreto TOTP inválido en los datos E2E");
+    bits += valor.toString(2).padStart(5, "0");
+  }
+  const bytes: number[] = [];
+  for (let i = 0; i + 8 <= bits.length; i += 8) bytes.push(parseInt(bits.slice(i, i + 8), 2));
+  const contador = Math.floor(Date.now() / 1000 / 30);
+  const mensaje = Buffer.alloc(8);
+  mensaje.writeUInt32BE(Math.floor(contador / 0x100000000), 0);
+  mensaje.writeUInt32BE(contador >>> 0, 4);
+  const digest = createHmac("sha1", Buffer.from(bytes)).update(mensaje).digest();
+  const desplazamiento = digest[digest.length - 1] & 0x0f;
+  const numero = (digest.readUInt32BE(desplazamiento) & 0x7fffffff) % 1_000_000;
+  return String(numero).padStart(6, "0");
+}
+
+function secretoMfa(email: string): string {
+  const rol = Object.keys(datos.usuarios).find((clave) => datos.usuarios[clave] === email);
+  const secreto = rol ? datos.mfa?.[rol] : "";
+  if (!secreto) throw new Error(`No hay secreto MFA de prueba para ${email}`);
+  return secreto;
+}
 
 const MESES = [
   "enero", "febrero", "marzo", "abril", "mayo", "junio",
@@ -103,6 +133,7 @@ async function llenarLogin(page: Page, email: string, password: string): Promise
   await campoServidor.fill(SERVIDOR);
   await page.getByLabel("Correo de tu cuenta base").fill(email);
   await page.getByLabel("Contraseña").fill(password);
+  await page.getByLabel("Código MFA").fill(codigoTotp(secretoMfa(email)));
 }
 
 async function entrar(page: Page, email: string, password: string): Promise<void> {
@@ -201,6 +232,7 @@ test("contabilidad: login, carga con e.firma/XML, cola de dudas, clasificación,
     await expect(page.locator(".aviso-error")).toContainText(/incorrect/i);
 
     await page.getByLabel("Contraseña").fill(datos.password);
+    await page.getByLabel("Código MFA").fill(codigoTotp(secretoMfa(datos.usuarios.administrador)));
     await page.getByRole("button", { name: "Entrar" }).click();
     await expect(page.locator(".principal header h1")).toHaveText("Contabilidad y resultados", { timeout: 20_000 });
     await expect(page.locator(".marca-texto strong")).toHaveText("Contabilidad CFDI");
@@ -318,6 +350,7 @@ test("contabilidad: login, carga con e.firma/XML, cola de dudas, clasificación,
     await expect(page.getByLabel("RFC de la empresa")).toHaveCount(0);
     await expect(page.getByLabel("Correo de tu cuenta base")).toHaveValue(datos.usuarios.administrador);
     await page.getByLabel("Contraseña").fill(datos.password);
+    await page.getByLabel("Código MFA").fill(codigoTotp(secretoMfa(datos.usuarios.administrador)));
     await page.getByRole("button", { name: "Entrar" }).click();
     await expect(page.locator(".principal header h1")).toHaveText("Contabilidad y resultados", { timeout: 20_000 });
     await page.getByRole("button", { name: "Cerrar sesión" }).click();

@@ -22,10 +22,11 @@ import ContabilidadVista from "./ContabilidadVista";
 import VerdadVista from "./VerdadVista";
 import PuenteVista from "./PuenteVista";
 import FlujoVista from "./FlujoVista";
+import CorreoEntranteVista from "./CorreoEntranteVista";
 import OtaActualizacion from "./OtaActualizacion";
 import { ES_AUDITORIA, MARCA } from "./producto";
 
-type Vista = "facturas" | "flujo" | "excepciones" | "carga" | "sat" | "iva" | "banco" | "contabilidad" | "verdad" | "puente";
+type Vista = "facturas" | "flujo" | "excepciones" | "carga" | "sat" | "iva" | "banco" | "contabilidad" | "verdad" | "puente" | "correo";
 
 const VISTA_INICIAL: Vista = ES_AUDITORIA ? "facturas" : "contabilidad";
 const SERVIDOR_INICIAL = MARCA.servidorLocal;
@@ -94,6 +95,12 @@ const ICONOS_NAV: Record<Vista, ReactElement> = {
     <>
       <path d="M12 3l8 3v6c0 4.5-3.2 7.6-8 9-4.8-1.4-8-4.5-8-9V6z" />
       <path d="M8.5 12.2l2.4 2.4 4.6-4.8" />
+    </>
+  ),
+  correo: (
+    <>
+      <path d="M4 6h16v12H4z" />
+      <path d="M4 7l8 6 8-6" />
     </>
   ),
   puente: (
@@ -1338,6 +1345,7 @@ export default function App() {
     contabilidad: { titulo: "Contabilidad y resultados", sub: "Estado de resultados, cola de dudas, catálogo, reglas y alertas fiscales del mes." },
     verdad: { titulo: "Fuente de verdad", sub: "Expediente por factura: sello, XML, SAT, pagos, banco, IVA y contabilidad; descarta falsos positivos con motivo." },
     puente: { titulo: "Puente entre servicios", sub: "Enlace con el servicio par: comparte facturas verificadas y la base contable del mes." },
+    correo: { titulo: "Correo entrante", sub: "Buzones IMAP que reciben CFDI: configurar, revisar el estado y probar la conexión." },
   };
   const navegacionAuditoria: Array<{ grupo: string; clave: Vista; etiqueta: string; descripcion: string; contador: string | number }> = [
     { grupo: "Día a día", clave: "facturas", etiqueta: "Facturas", descripcion: "Bandeja de facturas recibidas y su resultado", contador: vista === "facturas" ? totalFacturas : "→" },
@@ -1349,6 +1357,9 @@ export default function App() {
     { grupo: "Cierre mensual", clave: "banco", etiqueta: "Banco", descripcion: "Conciliación bancaria de pagos", contador: "" },
     { grupo: "SAT", clave: "sat", etiqueta: "SAT / PAC", descripcion: "Descargas con e.firma, programación mensual y estatus", contador: "" },
     { grupo: "Conexiones", clave: "puente", etiqueta: "Puente", descripcion: "Enlace con el servicio de Contabilidad", contador: "" },
+    ...(puedeEditar
+      ? [{ grupo: "Conexiones", clave: "correo" as Vista, etiqueta: "Correo entrante", descripcion: "Buzones IMAP, estado de la revisión y prueba de conexión", contador: "" }]
+      : []),
   ];
   const navegacionContabilidad: Array<{ grupo: string; clave: Vista; etiqueta: string; descripcion: string; contador: string | number }> = [
     { grupo: "Cierre mensual", clave: "contabilidad", etiqueta: "Resultados", descripcion: "Estado de resultados, cola de dudas, catálogo, reglas y alertas", contador: "" },
@@ -1679,6 +1690,9 @@ export default function App() {
         {vista === "contabilidad" && <ContabilidadVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />}
         {vista === "verdad" && <VerdadVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />}
         {vista === "puente" && <PuenteVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />}
+        {vista === "correo" && ES_AUDITORIA && (
+          <CorreoEntranteVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />
+        )}
       </main>
 
       {detalle && (

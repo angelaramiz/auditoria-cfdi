@@ -63,7 +63,7 @@ python pruebas.py   # pruebas de las reglas fiscales
 Antes de publicar, desde la raíz y con el Python del proyecto:
 
 ```powershell
-.venv\Scripts\python.exe scripts\verificar.py   # 34 pruebas de backend + typecheck, test:ota y build del escritorio
+.venv\Scripts\python.exe scripts\verificar.py   # 34 pruebas de backend + typecheck, test:ota, test:seguridad y build del escritorio
 ```
 
 Sin dependencias externas para el motor. Python 3.10 o superior.

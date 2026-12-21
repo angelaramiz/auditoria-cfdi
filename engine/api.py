@@ -72,7 +72,7 @@ from servicio import (
 )
 
 DSN_POR_OMISION = "postgresql://auditoria:auditoria@127.0.0.1:5433/auditoria"
-VERSION = "0.25.0"
+VERSION = "0.26.0"
 
 
 def _max_intentos() -> int:
@@ -159,10 +159,15 @@ aplicacion = FastAPI(
     ),
     lifespan=_ciclo_vida,
 )
+# El escritorio Electron usa el esquema propio `app://<producto>` y Vite en
+# desarrollo los orígenes de localhost. `null` (file://, iframes sandbox) ya
+# no se acepta: la sesión viaja en Authorization y no debe leerla un origen
+# opaco ajeno a la app.
 _origenes = [
     o.strip()
     for o in os.environ.get(
-        "AUDITORIA_ORIGENES", "null,http://localhost:5173,http://127.0.0.1:5173"
+        "AUDITORIA_ORIGENES",
+        "app://auditoria,app://contabilidad,http://localhost:5173,http://127.0.0.1:5173",
     ).split(",")
     if o.strip()
 ]

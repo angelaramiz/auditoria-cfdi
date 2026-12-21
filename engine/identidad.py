@@ -1016,14 +1016,49 @@ def _passkeys_movil_confiable(con, cuenta_id: str, servicio: str) -> list[dict]:
     ).fetchall()
 
 
+def _origenes_recordar(servicio: str) -> set[str]:
+    """Orígenes de confianza donde viven la ventana de passkey y la PWA.
+
+    En producción solo se acepta la URL pública configurada para el servicio.
+    En desarrollo se permite además loopback (la app de escritorio y las
+    pruebas usan 127.0.0.1/localhost en distintos puertos).
+    """
+    configurada = urlsplit(url_servicio(servicio))
+    permitidos = {f"{configurada.scheme}://{configurada.netloc}".lower()} if configurada.netloc else set()
+    entorno = (os.environ.get("AUDITORIA_ENTORNO") or "").strip().lower()
+    if entorno not in ("produccion", "production"):
+        for host in ("localhost", "127.0.0.1", "[::1]"):
+            permitidos.add(f"http://{host}")
+            permitidos.add(f"https://{host}")
+    return permitidos
+
+
 def _url_base_recordar(base_url: str | None, servicio: str) -> str:
     valor = (base_url or "").strip().rstrip("/")
-    if valor:
-        partes = urlsplit(valor)
-        if partes.scheme not in ("http", "https") or not partes.netloc or len(valor) > 500:
-            raise ErrorIdentidad("La dirección base del servicio no es válida.", 400)
+    if not valor:
+        return url_servicio(servicio).rstrip("/")
+    if len(valor) > 500:
+        raise ErrorIdentidad("La dirección base del servicio no es válida.", 400)
+    partes = urlsplit(valor)
+    if (
+        partes.scheme not in ("http", "https")
+        or not partes.netloc
+        or partes.username is not None
+        or partes.password is not None
+        or partes.path not in ("", "/")
+        or partes.query
+        or partes.fragment
+    ):
+        raise ErrorIdentidad("La dirección base del servicio no es válida.", 400)
+    origen = f"{partes.scheme}://{partes.netloc}".lower()
+    permitidos = _origenes_recordar(servicio)
+    host_loopback = (partes.hostname or "").lower() in ("localhost", "127.0.0.1", "::1")
+    entorno = (os.environ.get("AUDITORIA_ENTORNO") or "").strip().lower()
+    if host_loopback and entorno not in ("produccion", "production") and partes.scheme in ("http", "https"):
         return valor
-    return url_servicio(servicio).rstrip("/")
+    if origen not in permitidos:
+        raise ErrorIdentidad("La dirección base del servicio no está permitida.", 400)
+    return valor
 
 
 def _recordado_por_token(con, token: str, servicio: str, *, bloquear: bool = False) -> dict:

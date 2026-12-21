@@ -9,8 +9,9 @@ Uso (desde la raíz del repo, con el Python del proyecto):
 Por omisión:
   * ejecuta `engine/pruebas.py` y todos los `engine/pruebas_*.py` en orden;
   * usa la base local de `.env` (o DATABASE_URL si ya está definida);
-  * ejecuta en `escritorio/` los chequeos `npm run typecheck`, `npm run test:ota`
-    y `npm run build` cuando existen las dependencias instaladas;
+  * ejecuta en `escritorio/` los chequeos `npm run typecheck`, `npm run test:ota`,
+    `npm run test:seguridad` y `npm run build` cuando existen las dependencias
+    instaladas;
   * guarda la salida completa de cada paso en una carpeta temporal y muestra
     el resumen al final.
 
@@ -103,7 +104,7 @@ def main(argv: list[str] | None = None) -> int:
     analizador = argparse.ArgumentParser(description="Verificación local previa a publicar.")
     analizador.add_argument("--timeout", type=int, default=600, help="Segundos máximos por prueba (omisión 600).")
     analizador.add_argument("--solo", default="", help="Filtra las pruebas del backend por nombre (ej. flujo).")
-    analizador.add_argument("--sin-escritorio", action="store_true", help="No ejecuta typecheck, test:ota ni build.")
+    analizador.add_argument("--sin-escritorio", action="store_true", help="No ejecuta typecheck, test:ota, test:seguridad ni build.")
     analizador.add_argument("--e2e", action="store_true", help="Incluye las E2E de escritorio (requieren backends 8080/8081).")
     analizador.add_argument("--logs", default="", help="Carpeta para los registros (por omisión una temporal).")
     opciones = analizador.parse_args(argv)
@@ -148,6 +149,7 @@ def main(argv: list[str] | None = None) -> int:
             pasos_escritorio = [
                 ("escritorio:typecheck", [npm, "run", "typecheck"]),
                 ("escritorio:test:ota", [npm, "run", "test:ota"]),
+                ("escritorio:test:seguridad", [npm, "run", "test:seguridad"]),
                 ("escritorio:build", [npm, "run", "build"]),
             ]
             if opciones.e2e:

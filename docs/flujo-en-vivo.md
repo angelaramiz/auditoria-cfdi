@@ -301,15 +301,22 @@ Solo se montan en el servicio Auditoría:
   IPv6, IPv4 mapeada, rangos privados/link-local/metadatos/CGNAT, DNS mixto,
   loopback solo en sandbox explícito, URL sin credenciales y sin seguir
   redirecciones).
+- `npm run test:seguridad` en `escritorio/`: pruebas unitarias de la lista
+  blanca de enlaces externos (N8), el rechazo de esquemas y orígenes ajenos,
+  y la resolución de archivos del origen `app://` sin salir del build.
 - `python engine/pruebas_worker_hilo.py`, `pruebas_api.py` y `pruebas_m2.py`:
-  regresión del worker en hilo, API e ingesta.
+  regresión del worker en hilo, API (incluido CORS con `app://` y sin `null`)
+  e ingesta.
 - `npm run e2e:auditoria` en `escritorio/`: Electron real con Playwright;
-  incluye abrir **Flujo en vivo**, verificar los nueve nodos, la factura en
-  dictamen, los siete responsables, un aviso firmado, el modal de correo, la
-  edición de un responsable, abrir el detalle de la factura y el modo de solo
+  incluye iniciar sesión con cuenta base y TOTP, abrir **Flujo en vivo**,
+  verificar los nueve nodos, la factura en dictamen, los siete responsables, un
+  aviso firmado, el modal de correo, la edición de un responsable, abrir el
+  detalle de la factura, la sección **Correo entrante** (alta de un buzón
+  IMAP, edición conservando la contraseña y eliminación) y el modo de solo
   lectura del capturista. El paso del modal verifica el selector de
   proveedor SMTP/Resend/Brevo y el campo de tamaño de paquete del escritorio
-  `0.5.6`.
+  `0.5.7`. `npm run e2e:contabilidad` y `npx playwright test e2e/ota.spec.ts`
+  también quedaron en verde contra los backends locales.
 - Verificación local con el buzón sandbox del sistema auditor: se configuró
   SMTP `127.0.0.1:2525` sin TLS desde el panel/API, se envió el correo de prueba
   y los avisos pendientes, y se confirmó por IMAP en `127.0.0.1:1143` que los
@@ -333,7 +340,14 @@ Solo se montan en el servicio Auditoría:
 - La revisión del subsistema de correos y el Bloque 2 (MFA obligatorio en
   soporte, TOTP en el login heredado, sesión de alta restringida en cuentas
   base y validador anti-SSRF para puente, IMAP y SMTP) quedaron atendidos en
-  `0.25.0`. Siguen fuera de esta entrega: pantalla de configuración/estado de
-  IMAP en el escritorio (U1), firma de código OTA (N4), lista blanca de
-  `openExternal` (N8), CORS `null` y `base_url` M4, y la lista de verificación
-  de SPF/DKIM cuando el servidor IMAP no agrega `Authentication-Results`.
+  `0.25.0`. En `0.26.0` se cerraron los hallazgos de código que seguían
+  abiertos: el escritorio se sirve desde `app://auditoria` o
+  `app://contabilidad` y CORS ya no acepta `null` (M6); `base_url` de los
+  enlaces de recordado y passkey solo admite el origen público del servicio o
+  loopback en desarrollo (M4); `openExternal`, la ventana de passkey y
+  `abrir-navegador` usan lista blanca de orígenes propios (N8); y el
+  escritorio de Auditoría agrega la sección **Correo entrante** (U1) para
+  listar, crear, editar, probar conexión, revisar ahora y eliminar buzones
+  IMAP. Siguen fuera: firma de código OTA (N4), decisión de plan pagado de
+  Render con disco persistente (M9) y la lista de verificación de SPF/DKIM
+  cuando el servidor IMAP no agrega `Authentication-Results`.

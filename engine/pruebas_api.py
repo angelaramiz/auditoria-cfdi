@@ -140,6 +140,31 @@ def main() -> int:
         r = cliente.get("/salud")
         revisar(r.status_code == 200 and r.json()["estado"] == "ok", "la API responde y conecta a la base")
 
+        print("CORS")
+        r_cors = cliente.get("/salud", headers={"Origin": "app://auditoria"})
+        revisar(
+            r_cors.headers.get("access-control-allow-origin") == "app://auditoria",
+            "CORS acepta el origen propio del escritorio app://auditoria",
+        )
+        r_cont = cliente.get("/salud", headers={"Origin": "app://contabilidad"})
+        revisar(
+            r_cont.headers.get("access-control-allow-origin") == "app://contabilidad",
+            "CORS acepta el origen propio del escritorio app://contabilidad",
+        )
+        r_null = cliente.get("/salud", headers={"Origin": "null"})
+        revisar("access-control-allow-origin" not in r_null.headers, "CORS ya no acepta el origen opaco null")
+        r_pre = cliente.options(
+            "/api/v1/sesiones",
+            headers={
+                "Origin": "null",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type,authorization",
+            },
+        )
+        revisar("access-control-allow-origin" not in r_pre.headers, "el preflight desde null tampoco se autoriza")
+        r_ajeno = cliente.get("/salud", headers={"Origin": "https://ajeno.example"})
+        revisar("access-control-allow-origin" not in r_ajeno.headers, "CORS no refleja orígenes ajenos")
+
         print("Login y sesión")
         revisar(cliente.post("/api/v1/sesiones", json={"empresa": RFC_A, "email": "admin.a@prueba.mx", "password": "mala-mala"}).status_code == 401, "contraseña incorrecta da 401")
         revisar(cliente.post("/api/v1/sesiones", json={"empresa": "XXX010101XX0", "email": "admin.a@prueba.mx", "password": PWD}).status_code == 401, "empresa inexistente da 401")

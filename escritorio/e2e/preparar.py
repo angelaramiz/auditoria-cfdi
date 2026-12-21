@@ -137,6 +137,7 @@ def preparar(args: argparse.Namespace) -> dict:
     os.environ["AUDITORIA_SERVICIO"] = srv
     import api_cli
     import identidad
+    import seguridad
 
     rfc = args.rfc.strip().upper()
     _borrar_empresa(rfc)
@@ -145,10 +146,14 @@ def preparar(args: argparse.Namespace) -> dict:
     tenant_id = api_cli.crear_empresa(nombre, rfc)
 
     correos: dict[str, str] = {}
+    mfa: dict[str, str] = {}
     for rol, email, nombre_usuario in USUARIOS:
         with identidad.conexion() as ic:
             cuenta = identidad.crear_cuenta(ic, email, nombre_usuario, PASSWORD)
             cid = str(cuenta["id"])
+            inicio_mfa = identidad.iniciar_mfa(ic, cid)
+            identidad.activar_mfa(ic, cid, seguridad.codigo_totp(inicio_mfa["secreto"]))
+            mfa[rol] = inicio_mfa["secreto"]
             identidad.instalar_servicio(ic, cid, srv, TECNICO_E2E, None)
         with _conectar() as con:
             con.execute("SET ROLE rol_app")
@@ -184,6 +189,7 @@ def preparar(args: argparse.Namespace) -> dict:
         "empresa": nombre,
         "password": PASSWORD,
         "usuarios": correos,
+        "mfa": mfa,
         "fixture": {
             "ruta": str(destino),
             "nombre": destino.name,

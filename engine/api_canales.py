@@ -180,6 +180,33 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
         }
 
     # --- configuración cifrada de canales (IMAP, mapeo de Excel, webhook) ---
+    def _config_publica_imap(cifrada: str | None) -> dict:
+        """Campos no secretos del buzón para mostrarlos y editarlos en el escritorio."""
+        try:
+            datos = json.loads(descifrar_secreto(cifrada)) if cifrada else {}
+        except Exception:  # noqa: BLE001
+            return {}
+        if not isinstance(datos, dict):
+            return {}
+        publica: dict = {}
+        # El usuario del buzón no sale en la lista (igual que la contraseña):
+        # el escritorio lo pide de nuevo al editar.
+        for campo in (
+            "host", "puerto", "seguridad", "autenticacion", "carpeta",
+            "remitentes_permitidos", "mapeo", "intervalo_segundos", "max_mensajes",
+        ):
+            if campo in datos:
+                publica[campo] = datos[campo]
+        if isinstance(datos.get("password"), str) and datos.get("password"):
+            publica["password_configurada"] = True
+        oauth = datos.get("oauth2")
+        if isinstance(oauth, dict):
+            if oauth.get("proveedor"):
+                publica["oauth2_proveedor"] = oauth.get("proveedor")
+            if oauth.get("refresh_token") or oauth.get("access_token"):
+                publica["oauth_configurado"] = True
+        return publica
+
     def _meta_config(f: dict) -> dict:
         return {
             "id": str(f["id"]),
@@ -191,6 +218,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             "ultimos_mensajes": f.get("ultimos_mensajes") or 0,
             "creado_en": f["creado_en"].isoformat(),
             "actualizado_en": f["actualizado_en"].isoformat(),
+            "config": _config_publica_imap(f.get("config_cifrada")) if f["tipo"] == "imap" else None,
         }
 
     @router.get("/configuracion")
@@ -201,7 +229,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             filas = con.execute(
                 """
                 SELECT id, tipo, nombre, activo, creado_en, actualizado_en,
-                       ultimo_sondeo_en, ultimo_error, ultimos_mensajes
+                       ultimo_sondeo_en, ultimo_error, ultimos_mensajes, config_cifrada
                   FROM canales_config ORDER BY tipo, nombre
                 """
             ).fetchall()
@@ -281,7 +309,9 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                 con, sesion["tenant_id"], sesion["usuario_id"], "canal_config_guardada",
                 {"config_id": str(fila["id"]), "tipo": entrada.tipo, "nombre": fila["nombre"]},
             )
-        return {"configuracion": _meta_config(fila)}
+        fila_publica = dict(fila)
+        fila_publica["config_cifrada"] = cifrada
+        return {"configuracion": _meta_config(fila_publica)}
 
     @router.delete("/configuracion/{config_id}")
     def borrar_configuracion(config_id: str, sesion: dict = Depends(sesion_actual)) -> dict:

@@ -172,8 +172,8 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 
 | Producto | Instalador | Portable | URL por omisión (empaquetado) | Servidor local en desarrollo |
 |---|---|---|---|---|
-| Auditoría | `release/auditoria/Auditoria-CFDI-Setup-0.5.6.exe` | `Auditoria-CFDI-Portable-0.5.6.exe` | `https://auditoria-cfdi.onrender.com` | `http://127.0.0.1:8000` |
-| Contabilidad | `release/contabilidad/Contabilidad-CFDI-Setup-0.5.6.exe` | `Contabilidad-CFDI-Portable-0.5.6.exe` | `https://contabilidad-cfdi.onrender.com` | `http://127.0.0.1:8081` |
+| Auditoría | `release/auditoria/Auditoria-CFDI-Setup-0.5.7.exe` | `Auditoria-CFDI-Portable-0.5.7.exe` | `https://auditoria-cfdi.onrender.com` | `http://127.0.0.1:8000` |
+| Contabilidad | `release/contabilidad/Contabilidad-CFDI-Setup-0.5.7.exe` | `Contabilidad-CFDI-Portable-0.5.7.exe` | `https://contabilidad-cfdi.onrender.com` | `http://127.0.0.1:8081` |
 
 - Cada escritorio tiene su propio `name` de paquete, por lo que guarda su
   configuración y sus tarjetas de empresa en carpetas distintas.
@@ -199,7 +199,8 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 - `python scripts/verificar.py` (desde la raíz con el Python del proyecto) es la
   verificación local previa a publicar: corre `engine/pruebas.py`, todos los
   `engine/pruebas_*.py` (33 archivos) y en `escritorio/` ejecuta `npm run
-  typecheck`, `npm run test:ota` y `npm run build`. Guarda los registros en una
+  typecheck`, `npm run test:ota`, `npm run test:seguridad` y `npm run build`.
+  Guarda los registros en una
   carpeta temporal y devuelve código distinto de cero si algo falla. Con
   `--e2e` agrega Playwright (necesita los backends locales) y con `--solo PATRON`
   filtra las pruebas del backend para una iteración rápida.
@@ -213,7 +214,10 @@ npm run empaquetar         # release/auditoria y release/contabilidad
   (login, menú propio, carga, procesamiento con el worker, Flujo en vivo con sus
   responsables y modal de correo (SMTP o API HTTPS), verdad o clasificación, Puente y tarjeta de empresa
   en modo solo lectura) y prueban la descarga y verificación OTA con un servidor
-  simulado.
+  simulado. Los datos de prueba crean cada cuenta base con MFA TOTP activo y
+  las pruebas capturan el código de 6 dígitos; la prueba de Auditoría recorre
+  además **Correo entrante** (alta, edición conservando la contraseña y
+  eliminación de un buzón IMAP).
 - Las E2E de escritorio necesitan los cuatro contenedores levantados:
   `docker compose up -d api worker api-contabilidad worker-contabilidad`; la de
   OTA no necesita backends.
@@ -227,6 +231,24 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 | Auditoría | https://auditoria-cfdi.onrender.com | `0.25.0` · `auditoria` | `auditoria_hutk` + `identidad` en la instancia gestionada `auditoria-db` |
 | Contabilidad | https://contabilidad-cfdi.onrender.com | `0.25.0` · `contabilidad` | `contabilidad` + `identidad` (bases lógicas separadas en la misma instancia `auditoria-db`; `identidad` es compartida) |
 
+- **21 dic 2026, versión 0.26.0:** cierre de los hallazgos de código de la
+  reauditoría. El escritorio Electron se sirve desde el origen propio
+  `app://auditoria` o `app://contabilidad` en lugar de `file://`, y CORS deja
+  de aceptar `null` (M6): `AUDITORIA_ORIGENES` por omisión incluye los dos
+  orígenes `app://` y los de Vite en desarrollo; en Render se captura
+  `AUDITORIA_ORIGENES=app://auditoria,app://contabilidad` en ambos servicios.
+  Los enlaces de sesión recordada y passkey solo se arman sobre la URL pública
+  configurada del servicio (o loopback en desarrollo), nunca sobre un
+  `base_url` ajeno (M4). `openExternal`, la ventana de passkey y
+  `abrir-navegador` usan una lista blanca de orígenes propios (N8). El
+  escritorio de Auditoría agrega la sección **Correo entrante** (U1): listar,
+  crear, editar, ver estado, probar conexión, revisar ahora y eliminar buzones
+  IMAP; `GET /api/v1/canales/configuracion` expone solo campos no secretos del
+  buzón (sin usuario ni contraseña). Escritorio `0.5.7`, backend `0.26.0`.
+  Verificado con `scripts/verificar.py` (38 pasos: 34 de backend + typecheck,
+  test:ota, test:seguridad y build del escritorio). Desplegado en Render y
+  publicado por OTA como `escritorio-v0.5.7`. Sigue pendiente la firma de
+  código OTA (N4) y el plan pagado de Render con disco persistente (M9).
 - **21 dic 2026, versión 0.25.0:** Bloque 2 y correo endurecido. Técnicos de
   soporte con MFA TOTP obligatorio; login heredado con TOTP cuando el MFA está
   activo; sesión de alta restringida en cuentas base hasta activar MFA o
