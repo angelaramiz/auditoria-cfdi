@@ -228,8 +228,8 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 
 | Servicio | URL | Versión / servicio en `/salud` | Base |
 |---|---|---|---|
-| Auditoría | https://auditoria-cfdi.onrender.com | `0.31.0` · `auditoria` | base lógica `auditoria` + `identidad` en el proyecto Supabase `auditoria-cfdi` (`us-west-2`, session pooler IPv4) |
-| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.31.0` · `contabilidad` | base lógica `contabilidad` + `identidad` (bases lógicas separadas en el mismo proyecto Supabase; `identidad` es compartida) |
+| Auditoría | https://auditoria-cfdi.onrender.com | `0.32.0` · `auditoria` | base lógica `auditoria` + `identidad` en el proyecto Supabase `auditoria-cfdi` (`us-west-2`, session pooler IPv4) |
+| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.32.0` · `contabilidad` | base lógica `contabilidad` + `identidad` (bases lógicas separadas en el mismo proyecto Supabase; `identidad` es compartida) |
 
 - **21 dic 2026, migración de base a Supabase (escritorio 0.6.2):** las tres
   bases lógicas de producción (`auditoria`, `contabilidad` e `identidad`) viven
