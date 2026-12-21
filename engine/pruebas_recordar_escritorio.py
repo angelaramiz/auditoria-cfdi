@@ -63,7 +63,7 @@ os.environ["AUDITORIA_URL_CONTABILIDAD"] = "http://localhost:8081"
 from fastapi.testclient import TestClient  # noqa: E402
 
 import identidad  # noqa: E402
-from api import aplicacion  # noqa: E402
+from api import VERSION, aplicacion  # noqa: E402
 from autenticador_prueba import AutenticadorFalso  # noqa: E402
 from webauthn import b64url  # noqa: E402
 
@@ -320,7 +320,7 @@ def main() -> int:
 
     print("7. Cierre")
     r = cliente.get("/salud")
-    revisar(r.status_code == 200 and r.json()["version"] == "0.23.1", "/salud reporta la versión 0.23.1")
+    revisar(r.status_code == 200 and r.json()["version"] == VERSION, f"/salud reporta la versión {VERSION}")
     limpiar()
     print()
     if FALLOS:

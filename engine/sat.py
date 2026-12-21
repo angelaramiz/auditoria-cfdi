@@ -215,10 +215,13 @@ def encolar_programadas(dsn: str | None = None, ahora: datetime | None = None) -
         ).fetchall()
         for fila in filas:
             if modo == "sat":
-                tiene_fiel = con.execute(
-                    "SELECT 1 FROM secretos_boveda WHERE tenant_id = %s AND tipo = 'fiel' LIMIT 1",
-                    (str(fila["tenant_id"]),),
-                ).fetchone()
+                # La bóveda tiene FORCE RLS: se consulta con rol_app y el tenant
+                # fijado, nunca con la conexión de dueño sin app.tenant_id.
+                with _con(dsn, fila["tenant_id"]) as con_tenant:
+                    tiene_fiel = con_tenant.execute(
+                        "SELECT 1 FROM secretos_boveda WHERE tenant_id = %s AND tipo = 'fiel' LIMIT 1",
+                        (str(fila["tenant_id"]),),
+                    ).fetchone()
                 if not tiene_fiel:
                     continue
             hora_h, hora_m = [int(parte) for parte in str(fila["hora"]).split(":")]

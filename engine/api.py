@@ -30,6 +30,7 @@ from psycopg.rows import dict_row
 try:  # FastAPI solo hace falta para el servidor HTTP, no para el motor.
     from fastapi import Depends, FastAPI, Header, HTTPException, Query
     from fastapi.middleware.cors import CORSMiddleware
+    from fastapi.responses import JSONResponse
     from pydantic import BaseModel, Field
 except ImportError as error:  # pragma: no cover
     raise SystemExit("Faltan dependencias de la API: pip install fastapi uvicorn") from error
@@ -71,7 +72,7 @@ from servicio import (
 )
 
 DSN_POR_OMISION = "postgresql://auditoria:auditoria@127.0.0.1:5433/auditoria"
-VERSION = "0.23.3"
+VERSION = "0.23.4"
 
 
 def _max_intentos() -> int:
@@ -114,6 +115,33 @@ def _iniciar_worker_si_configurado() -> None:
     except Exception as error:  # noqa: BLE001
         _WORKER_ERROR = f"{type(error).__name__}: {error}"[:500]
         print(f"No se pudo iniciar el worker en hilo: {_WORKER_ERROR}", file=sys.stderr, flush=True)
+
+
+def _margen_latido_worker() -> float:
+    """Segundos tolerados sin latido del worker en hilo antes de degradar /salud."""
+    try:
+        valor = float(os.environ.get("AUDITORIA_WORKER_LATIDO_MARGEN", "60"))
+    except (TypeError, ValueError):
+        valor = 60.0
+    return max(5.0, min(valor, 3600.0))
+
+
+def _worker_en_hilo_con_latido(info_worker: dict) -> bool:
+    if info_worker.get("en_hilo") is not True:
+        return True
+    if info_worker.get("vivo") is not True or _WORKER_ERROR:
+        return False
+    referencia = info_worker.get("ultimo_latido") or info_worker.get("iniciado_en")
+    if not referencia:
+        return False
+    try:
+        momento = datetime.fromisoformat(str(referencia).replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if momento.tzinfo is None:
+        momento = momento.replace(tzinfo=timezone.utc)
+    edad = (datetime.now(timezone.utc) - momento).total_seconds()
+    return edad <= _margen_latido_worker()
 
 
 @asynccontextmanager
@@ -318,13 +346,17 @@ def salud() -> dict:
         info_worker = {"en_hilo": False, "vivo": None}
     if _WORKER_ERROR:
         info_worker["error"] = _WORKER_ERROR
-    return {
+    cuerpo = {
         "estado": "ok",
         "version": VERSION,
         "servicio": servicio,
         "nombre": nombre_servicio(servicio),
         "worker": info_worker,
     }
+    if not _worker_en_hilo_con_latido(info_worker):
+        cuerpo["estado"] = "degradado"
+        return JSONResponse(status_code=503, content=cuerpo)
+    return cuerpo
 
 
 @aplicacion.get("/api/v1/escritorio/actualizacion")

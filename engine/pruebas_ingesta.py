@@ -98,6 +98,57 @@ def main() -> None:
     revisar(contar(repo, empresa, "importacion_archivos") == 32, "guarda los 16 archivos de cada lote")
     revisar(contar(repo, empresa, "auditorias") == 22, "la reimportación deja su nueva foto de auditoría")
 
+    print("\nReimportar preserva el estatus consultado al SAT")
+    uuid_cancelado = "11111111-1111-1111-1111-111111111111"
+    with repo.sesion(empresa) as conexion:
+        conexion.execute(
+            "UPDATE facturas SET estatus_sat = 'cancelada' WHERE uuid_cfdi = %s",
+            (uuid_cancelado,),
+        )
+    guardar_lote(repo, empresa, lote)
+    with repo.sesion(empresa) as conexion:
+        estatus_tras = conexion.execute(
+            "SELECT estatus_sat FROM facturas WHERE uuid_cfdi = %s", (uuid_cancelado,)
+        ).fetchone()[0]
+    revisar(estatus_tras == "cancelada", "reimportar el XML de una factura cancelada conserva cancelada")
+    revisar(contar(repo, empresa, "facturas") == 11, "la reimportación con estatus preservado no duplica facturas")
+
+    with repo.sesion(empresa) as conexion:
+        uuid_repo = conexion.execute(
+            "SELECT uuid_cfdi FROM facturas WHERE uuid_cfdi <> %s ORDER BY uuid_cfdi LIMIT 1",
+            (uuid_cancelado,),
+        ).fetchone()[0]
+        conexion.execute(
+            "UPDATE facturas SET estatus_sat = 'no_encontrada' WHERE uuid_cfdi = %s",
+            (uuid_repo,),
+        )
+        fila = conexion.execute(
+            """
+            SELECT uuid_cfdi, tipo, rfc_emisor, nombre_emisor, rfc_receptor, fecha, moneda,
+                   tipo_cambio, metodo_pago, forma_pago, subtotal, descuento, total,
+                   iva_trasladado, iva_retenido, isr_retenido, ieps, estatus_sat,
+                   uuid_relacionado, xml_hash
+              FROM facturas WHERE uuid_cfdi = %s
+            """,
+            (uuid_repo,),
+        ).fetchone()
+    revisar(fila is not None, "existe una segunda factura de prueba para el guardado directo")
+    if fila is not None:
+        datos = dict(zip(
+            ("uuid_cfdi", "tipo", "rfc_emisor", "nombre_emisor", "rfc_receptor", "fecha", "moneda",
+             "tipo_cambio", "metodo_pago", "forma_pago", "subtotal", "descuento", "total",
+             "iva_trasladado", "iva_retenido", "isr_retenido", "ieps", "estatus_sat",
+             "uuid_relacionado", "xml_hash"),
+            fila,
+        ))
+        datos["estatus_sat"] = "vigente"
+        repo.guardar_factura(empresa, datos)
+        with repo.sesion(empresa) as conexion:
+            estatus_repo = conexion.execute(
+                "SELECT estatus_sat FROM facturas WHERE uuid_cfdi = %s", (uuid_repo,)
+            ).fetchone()[0]
+        revisar(estatus_repo == "no_encontrada", "guardar_factura tampoco pisa un estatus consultado con vigente")
+
     print("\nAislamiento")
     revisar(contar(repo, otra, "facturas") == 0, "la otra empresa no ve facturas")
     revisar(contar(repo, otra, "importaciones") == 0, "la otra empresa no ve importaciones")

@@ -47,11 +47,85 @@ def _puerto_libre() -> int:
         return int(s.getsockname()[1])
 
 
+def probar_salud_degradada(dsn: str) -> None:
+    """Sin latido reciente o con el hilo muerto, /salud responde 503 degradado."""
+    from datetime import datetime, timedelta, timezone
+
+    from fastapi.testclient import TestClient
+
+    os.environ["DATABASE_URL"] = dsn
+    os.environ.setdefault("AUDITORIA_SERVICIO", "auditoria")
+    os.environ["AUDITORIA_WORKER_LATIDO_MARGEN"] = "5"
+    import api
+
+    cliente = TestClient(api.aplicacion)
+    original = api._WORKER_MOD
+    ahora = datetime.now(timezone.utc)
+
+    class FalsoWorker:
+        def __init__(self, info: dict):
+            self.info = info
+
+        def estado_worker(self) -> dict:
+            return dict(self.info)
+
+    try:
+        api._WORKER_MOD = FalsoWorker(
+            {
+                "en_hilo": True,
+                "vivo": True,
+                "iniciado_en": (ahora - timedelta(minutes=5)).isoformat(),
+                "ultimo_latido": (ahora - timedelta(seconds=30)).isoformat(),
+                "intervalo_seg": 2.0,
+            }
+        )
+        r = cliente.get("/salud")
+        revisar(
+            r.status_code == 503 and r.json().get("estado") == "degradado",
+            "/salud responde 503 degradado si el worker no late dentro del margen",
+        )
+        revisar(r.json().get("worker", {}).get("vivo") is True, "el cuerpo degradado conserva el detalle del worker")
+        api._WORKER_MOD = FalsoWorker(
+            {
+                "en_hilo": True,
+                "vivo": False,
+                "iniciado_en": ahora.isoformat(),
+                "ultimo_latido": ahora.isoformat(),
+                "intervalo_seg": 2.0,
+            }
+        )
+        r = cliente.get("/salud")
+        revisar(
+            r.status_code == 503 and r.json().get("estado") == "degradado",
+            "/salud responde 503 degradado si el hilo del worker no está vivo",
+        )
+        api._WORKER_MOD = FalsoWorker(
+            {
+                "en_hilo": True,
+                "vivo": True,
+                "iniciado_en": ahora.isoformat(),
+                "ultimo_latido": datetime.now(timezone.utc).isoformat(),
+                "intervalo_seg": 2.0,
+            }
+        )
+        r = cliente.get("/salud")
+        revisar(
+            r.status_code == 200 and r.json().get("estado") == "ok",
+            "/salud responde 200 ok cuando el worker late dentro del margen",
+        )
+    finally:
+        api._WORKER_MOD = original
+        os.environ.pop("AUDITORIA_WORKER_LATIDO_MARGEN", None)
+
+
 def main() -> int:
     dsn = _dsn()
     if not dsn:
         print("Falta DATABASE_URL (o .env con POSTGRES_PASSWORD) para la prueba del worker en hilo.")
         return 2
+    print("Salud degradada sin latido")
+    probar_salud_degradada(dsn)
+    print("Worker en hilo con uvicorn")
     puerto = _puerto_libre()
     entorno = {
         **os.environ,

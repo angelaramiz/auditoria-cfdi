@@ -48,7 +48,14 @@ def _insertar_factura(cursor, tenant_id, factura: Factura) -> UUID:
             iva_retenido    = EXCLUDED.iva_retenido,
             isr_retenido    = EXCLUDED.isr_retenido,
             ieps            = EXCLUDED.ieps,
-            estatus_sat     = EXCLUDED.estatus_sat,
+            -- Reimportar el XML no debe borrar un estatus ya consultado al SAT
+            -- (cancelada, no encontrada): el XML no trae estatus y el parser
+            -- propone "vigente" por omisión.
+            estatus_sat     = CASE
+                WHEN EXCLUDED.estatus_sat = 'vigente' AND facturas.estatus_sat <> 'vigente'
+                THEN facturas.estatus_sat
+                ELSE EXCLUDED.estatus_sat
+            END,
             xml_hash        = EXCLUDED.xml_hash,
             fecha_hora      = COALESCE(EXCLUDED.fecha_hora, facturas.fecha_hora)
         RETURNING id

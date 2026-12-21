@@ -722,6 +722,9 @@ def parsear(
             metodo_pago=metodo_pago,
             forma_pago=forma_pago,
             tipo=tipo,
+            # El XML no trae el estatus del SAT; se asume vigente solo para
+            # facturas nuevas. La ingesta preserva un estatus ya consultado
+            # (por ejemplo, cancelada) cuando se reimporta el mismo CFDI.
             estatus_sat=(estatus_por_uuid or {}).get(uuid, "vigente"),
             uuid_relacionado=uuid_relacionado,
             conceptos=conceptos,

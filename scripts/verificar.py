@@ -1,0 +1,191 @@
+"""Verificación local previa a publicar: corre toda la suite del backend y del escritorio.
+
+Uso (desde la raíz del repo, con el Python del proyecto):
+
+    .venv\\Scripts\\python.exe scripts\\verificar.py
+    .venv\\Scripts\\python.exe scripts\\verificar.py --solo flujo
+    .venv\\Scripts\\python.exe scripts\\verificar.py --e2e
+
+Por omisión:
+  * ejecuta `engine/pruebas.py` y todos los `engine/pruebas_*.py` en orden;
+  * usa la base local de `.env` (o DATABASE_URL si ya está definida);
+  * ejecuta en `escritorio/` los chequeos `npm run typecheck`, `npm run test:ota`
+    y `npm run build` cuando existen las dependencias instaladas;
+  * guarda la salida completa de cada paso en una carpeta temporal y muestra
+    el resumen al final.
+
+Las E2E de Playwright solo se ejecutan con `--e2e` porque necesitan los
+backends locales levantados en los puertos 8080 y 8081.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.stdout.reconfigure(encoding="utf-8")
+RAIZ = pathlib.Path(__file__).resolve().parent.parent
+ESCRITORIO = RAIZ / "escritorio"
+
+
+def _leer_env_local(ruta: pathlib.Path) -> dict[str, str]:
+    valores: dict[str, str] = {}
+    if not ruta.exists():
+        return valores
+    for linea in ruta.read_text(encoding="utf-8", errors="replace").splitlines():
+        limpia = linea.strip()
+        if not limpia or limpia.startswith("#") or "=" not in limpia:
+            continue
+        clave, valor = limpia.split("=", 1)
+        valores[clave.strip()] = valor.strip().strip('"').strip("'")
+    return valores
+
+
+def _entorno_base() -> dict[str, str]:
+    entorno = dict(os.environ)
+    # Cada prueba fija su propio servicio y modo; que no herede valores de la terminal.
+    for clave in ("AUDITORIA_WORKER_EN_HILO", "AUDITORIA_SERVICIO", "AUDITORIA_PAC_MODO", "AUDITORIA_PAC_SIMULADO_DIR"):
+        entorno.pop(clave, None)
+    local = _leer_env_local(RAIZ / ".env")
+    clave_pg = local.get("POSTGRES_PASSWORD") or entorno.get("POSTGRES_PASSWORD") or ""
+    if not entorno.get("POSTGRES_PASSWORD") and clave_pg:
+        entorno["POSTGRES_PASSWORD"] = clave_pg
+    if not entorno.get("DATABASE_URL") and clave_pg:
+        entorno["DATABASE_URL"] = f"postgresql://auditoria:{clave_pg}@127.0.0.1:5433/auditoria"
+    entorno.setdefault("PYTHONUTF8", "1")
+    entorno.setdefault("PYTHONIOENCODING", "utf-8")
+    return entorno
+
+
+def _ejecutar(
+    nombre: str,
+    comando: list[str],
+    *,
+    cwd: pathlib.Path,
+    entorno: dict[str, str],
+    timeout: int,
+    logs: pathlib.Path,
+) -> tuple[bool, float, str]:
+    inicio = time.perf_counter()
+    try:
+        resultado = subprocess.run(
+            comando,
+            cwd=str(cwd),
+            env=entorno,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+        salida = resultado.stdout or ""
+        codigo = resultado.returncode
+    except subprocess.TimeoutExpired as error:
+        salida = (error.stdout or "") if isinstance(error.stdout, str) else ""
+        salida += f"\n[tiempo límite de {timeout}s agotado]\n"
+        codigo = 124
+    except OSError as error:
+        salida = f"No se pudo ejecutar {comando[0]}: {error}\n"
+        codigo = 127
+    duracion = time.perf_counter() - inicio
+    (logs / f"{nombre}.log").write_text(salida, encoding="utf-8", errors="replace")
+    return codigo == 0, duracion, salida
+
+
+def main(argv: list[str] | None = None) -> int:
+    analizador = argparse.ArgumentParser(description="Verificación local previa a publicar.")
+    analizador.add_argument("--timeout", type=int, default=600, help="Segundos máximos por prueba (omisión 600).")
+    analizador.add_argument("--solo", default="", help="Filtra las pruebas del backend por nombre (ej. flujo).")
+    analizador.add_argument("--sin-escritorio", action="store_true", help="No ejecuta typecheck, test:ota ni build.")
+    analizador.add_argument("--e2e", action="store_true", help="Incluye las E2E de escritorio (requieren backends 8080/8081).")
+    analizador.add_argument("--logs", default="", help="Carpeta para los registros (por omisión una temporal).")
+    opciones = analizador.parse_args(argv)
+
+    entorno = _entorno_base()
+    if not entorno.get("DATABASE_URL"):
+        print("Aviso: no hay DATABASE_URL ni POSTGRES_PASSWORD en .env; las pruebas con base fallarán.")
+    logs = pathlib.Path(opciones.logs) if opciones.logs else pathlib.Path(tempfile.mkdtemp(prefix="auditoria_verificacion_"))
+    logs.mkdir(parents=True, exist_ok=True)
+
+    pruebas = [RAIZ / "engine" / "pruebas.py"] + sorted((RAIZ / "engine").glob("pruebas_*.py"))
+    pruebas = [p for p in pruebas if p.exists()]
+    if opciones.solo:
+        filtro = opciones.solo.lower()
+        pruebas = [p for p in pruebas if filtro in p.stem.lower()]
+
+    resultados: list[tuple[str, bool, float]] = []
+    print(f"Verificación local de auditoria-cfdi ({len(pruebas)} prueba(s) de backend)")
+    print(f"Python: {sys.executable}")
+    print(f"Registros: {logs}\n")
+    for indice, prueba in enumerate(pruebas, 1):
+        print(f"[{indice}/{len(pruebas)}] {prueba.name} ...", end=" ", flush=True)
+        ok, duracion, salida = _ejecutar(
+            prueba.stem,
+            [sys.executable, str(prueba)],
+            cwd=RAIZ,
+            entorno=entorno,
+            timeout=opciones.timeout,
+            logs=logs,
+        )
+        resultados.append((prueba.name, ok, duracion))
+        print(f"{'OK' if ok else 'FALLA'} ({duracion:.1f}s)", flush=True)
+        if not ok:
+            cola = [linea for linea in salida.splitlines() if linea.strip()][-25:]
+            for linea in cola:
+                print(f"    {linea}")
+
+    pasos_escritorio: list[tuple[str, list[str]]] = []
+    if not opciones.sin_escritorio and ESCRITORIO.exists():
+        npm = shutil.which("npm.cmd") or shutil.which("npm")
+        if npm and (ESCRITORIO / "node_modules").exists():
+            pasos_escritorio = [
+                ("escritorio:typecheck", [npm, "run", "typecheck"]),
+                ("escritorio:test:ota", [npm, "run", "test:ota"]),
+                ("escritorio:build", [npm, "run", "build"]),
+            ]
+            if opciones.e2e:
+                pasos_escritorio.append(("escritorio:e2e", [npm, "run", "e2e"]))
+        else:
+            print("\nAviso: no hay npm o node_modules en escritorio/; se omiten los chequeos del escritorio.")
+
+    if pasos_escritorio:
+        print("\nEscritorio")
+        for nombre, comando in pasos_escritorio:
+            print(f"  {nombre} ...", end=" ", flush=True)
+            ok, duracion, salida = _ejecutar(
+                nombre.replace(":", "_"),
+                comando,
+                cwd=ESCRITORIO,
+                entorno=entorno,
+                timeout=opciones.timeout,
+                logs=logs,
+            )
+            resultados.append((nombre, ok, duracion))
+            print(f"{'OK' if ok else 'FALLA'} ({duracion:.1f}s)", flush=True)
+            if not ok:
+                cola = [linea for linea in salida.splitlines() if linea.strip()][-20:]
+                for linea in cola:
+                    print(f"    {linea}")
+
+    fallos = [nombre for nombre, ok, _ in resultados if not ok]
+    print("\nResumen")
+    for nombre, ok, duracion in resultados:
+        print(f"  {'ok   ' if ok else 'FALLA'} {nombre:<42} {duracion:6.1f}s")
+    print(f"\n{len(resultados) - len(fallos)}/{len(resultados)} paso(s) en verde.")
+    print(f"Registros completos en: {logs}")
+    if fallos:
+        print("Fallaron: " + ", ".join(fallos))
+        return 1
+    print("Verificación completa en verde.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

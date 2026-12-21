@@ -70,7 +70,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 import api_cli  # noqa: E402
 import seguridad as S  # noqa: E402
-from api import aplicacion  # noqa: E402
+from api import VERSION, aplicacion  # noqa: E402
 from autenticador_prueba import AutenticadorFalso  # noqa: E402
 
 RFC_A = "SOP260101AA1"
@@ -348,7 +348,7 @@ def main() -> int:
     revisar(r.status_code == 200 and "aprobaciones-v4" in r.text, "el service worker de la PWA se sirve")
     r = cliente.get("/aprobaciones/icon-192.png")
     revisar(r.status_code == 200 and r.headers.get("content-type", "").startswith("image/png") and r.content[:8] == b"\x89PNG\r\n\x1a\n", "los iconos PNG de la PWA se sirven")
-    revisar(cliente.get("/salud").json()["version"] == "0.23.1", "/salud reporta la versión 0.23.1")
+    revisar(cliente.get("/salud").json()["version"] == VERSION, f"/salud reporta la versión {VERSION}")
 
     print("CLI cli/agente.py contra un servidor real")
     puerto = _puerto_libre()

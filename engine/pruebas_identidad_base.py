@@ -68,7 +68,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 import api_cli  # noqa: E402
 import identidad  # noqa: E402
 import seguridad as S  # noqa: E402
-from api import aplicacion  # noqa: E402
+from api import VERSION, aplicacion  # noqa: E402
 from autenticador_prueba import AutenticadorFalso  # noqa: E402
 
 RFC = "IDE260101AA1"
@@ -386,7 +386,7 @@ def main() -> int:
     revisar(r.status_code == 200 and 'cache: opciones.cache || "no-store"' in r.text and 'accion === "actualizar"' in r.text, "/soporte/ consulta sin caché y ofrece Actualizar datos")
     revisar('id="form-vincular-empresa"' in r.text and 'Vincular empresa existente' in r.text, "/soporte/ permite vincular una empresa ya creada a la cuenta")
     revisar('accion === "cuenta-eliminar"' in r.text and 'Eliminar cuenta' in r.text, "/soporte/ permite a un Admin eliminar una cuenta base")
-    revisar(cliente.get("/salud").json()["version"] == "0.23.1", "/salud reporta la versión 0.23.1")
+    revisar(cliente.get("/salud").json()["version"] == VERSION, f"/salud reporta la versión {VERSION}")
     revisar(cliente.delete("/api/v1/cuenta/sesiones/actual", headers=cabecera(token_ana)).status_code == 200, "la cuenta base cierra su sesión")
     revisar(cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_ana)).status_code == 401, "la sesión base cerrada ya no sirve")
 

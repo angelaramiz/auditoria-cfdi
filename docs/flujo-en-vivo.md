@@ -1,7 +1,7 @@
 # Flujo en vivo, responsables y avisos por correo
 
 Panel de la app de escritorio de **Auditoría CFDI** (versión `0.5.4`, backend
-`0.23.3`) que muestra cada factura recorriendo sus etapas reales y a qué área
+`0.23.4`) que muestra cada factura recorriendo sus etapas reales y a qué área
 responsable se avisa por correo cuando encuentra hallazgos. Auditoría opera el
 sistema y firma los avisos; los destinatarios son las siete áreas de la
 empresa.

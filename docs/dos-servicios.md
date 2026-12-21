@@ -196,7 +196,14 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 
 ## Pruebas
 
-- `python pruebas_puente.py` (25.º archivo de la regresión del backend): monta
+- `python scripts/verificar.py` (desde la raíz con el Python del proyecto) es la
+  verificación local previa a publicar: corre `engine/pruebas.py`, todos los
+  `engine/pruebas_*.py` (33 archivos) y en `escritorio/` ejecuta `npm run
+  typecheck`, `npm run test:ota` y `npm run build`. Guarda los registros en una
+  carpeta temporal y devuelve código distinto de cero si algo falla. Con
+  `--e2e` agrega Playwright (necesita los backends locales) y con `--solo PATRON`
+  filtra las pruebas del backend para una iteración rápida.
+- `python pruebas_puente.py` (incluido en la suite): monta
   dos servidores uvicorn reales contra dos bases, verifica superficies
   separadas, e.firma/SAT en ambos, cola automática de Contabilidad, idempotencia,
   claves revocadas, permisos y el ciclo completo del puente en ambos sentidos,
@@ -217,9 +224,20 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 
 | Servicio | URL | Versión / servicio en `/salud` | Base |
 |---|---|---|---|
-| Auditoría | https://auditoria-cfdi.onrender.com | `0.23.3` · `auditoria` | `auditoria_hutk` + `identidad` en la instancia gestionada `auditoria-db` |
-| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.23.3` · `contabilidad` | `contabilidad` + `identidad` (bases lógicas separadas en la misma instancia `auditoria-db`; `identidad` es compartida) |
+| Auditoría | https://auditoria-cfdi.onrender.com | `0.23.4` · `auditoria` | `auditoria_hutk` + `identidad` en la instancia gestionada `auditoria-db` |
+| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.23.4` · `contabilidad` | `contabilidad` + `identidad` (bases lógicas separadas en la misma instancia `auditoria-db`; `identidad` es compartida) |
 
+- **21 dic 2026, versión 0.23.4:** endurecimiento del bloque 1 de la auditoría:
+  reimportar un XML preserva el `estatus_sat` consultado (A2); `FORCE ROW LEVEL
+  SECURITY` vuelve a `secretos_boveda` y `bitacora` con `sat.encolar_programadas`
+  leyendo la e.firma como `rol_app` por empresa (N1); `/salud` devuelve 503
+  `degradado` sin latido reciente del worker, con margen configurable por
+  `AUDITORIA_WORKER_LATIDO_MARGEN` (M8); pruebas de versión dinámicas y
+  `scripts/verificar.py` para correr la suite completa en local (N5); RFC real
+  sustituido por uno ficticio en docs (M7). Verificado en local con 33 pruebas
+  de backend, `typecheck`, `test:ota` y `build` del escritorio, incluida una
+  prueba con dueño no superusuario para `FORCE RLS`; pendiente desplegar en
+  Render.
 - **20 dic 2026, versión 0.23.3:** correo saliente por API HTTPS (Resend y
   Brevo) además de SMTP, para salir desde Render plan gratuito sin depender de
   los puertos SMTP bloqueados. La migración `029_flujo_correo_https.sql` agrega

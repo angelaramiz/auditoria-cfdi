@@ -364,7 +364,11 @@ ON CONFLICT (tenant_id, uuid_cfdi) DO UPDATE SET
     iva_retenido = EXCLUDED.iva_retenido,
     isr_retenido = EXCLUDED.isr_retenido,
     ieps = EXCLUDED.ieps,
-    estatus_sat = EXCLUDED.estatus_sat,
+    estatus_sat = CASE
+        WHEN EXCLUDED.estatus_sat = 'vigente' AND facturas.estatus_sat <> 'vigente'
+        THEN facturas.estatus_sat
+        ELSE EXCLUDED.estatus_sat
+    END,
     uuid_relacionado = EXCLUDED.uuid_relacionado,
     xml_hash = COALESCE(EXCLUDED.xml_hash, facturas.xml_hash)
 RETURNING id, (xmax = 0) AS creada

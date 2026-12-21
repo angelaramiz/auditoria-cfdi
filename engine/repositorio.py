@@ -91,7 +91,13 @@ class Repositorio:
                     )
                     ON CONFLICT (tenant_id, uuid_cfdi) DO UPDATE SET
                         total = EXCLUDED.total,
-                        estatus_sat = EXCLUDED.estatus_sat
+                        -- Preserva el estatus consultado al SAT (cancelada/no encontrada)
+                        -- si el guardado solo aporta el "vigente" por omisión.
+                        estatus_sat = CASE
+                            WHEN EXCLUDED.estatus_sat = 'vigente' AND facturas.estatus_sat <> 'vigente'
+                            THEN facturas.estatus_sat
+                            ELSE EXCLUDED.estatus_sat
+                        END
                     RETURNING id
                     """,
                     {**factura, "tenant_id": str(tenant_id)},

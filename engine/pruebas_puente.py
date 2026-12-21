@@ -237,6 +237,7 @@ def probar_integracion() -> None:
     archivos_cont.mkdir(parents=True, exist_ok=True)
 
     import api_cli
+    from api import VERSION as VERSION_API
 
     print("Preparación de empresas y usuarios en cada base")
     with _entorno("auditoria", aud_dsn, str(archivos_aud)):
@@ -296,7 +297,12 @@ def probar_integracion() -> None:
         tok_cont_fiscal = login(url_cont, "fiscal@puente.mx")
 
         print("Salud y superficies separadas por servicio")
-        revisar(salud_aud.get("servicio") == "auditoria" and salud_aud.get("estado") == "ok" and salud_aud.get("version") == "0.23.1", "/salud de Auditoría dice servicio auditoria, versión 0.23.1")
+        revisar(
+            salud_aud.get("servicio") == "auditoria"
+            and salud_aud.get("estado") == "ok"
+            and salud_aud.get("version") == VERSION_API,
+            f"/salud de Auditoría dice servicio auditoria, versión {VERSION_API}",
+        )
         revisar(salud_cont.get("servicio") == "contabilidad" and salud_cont.get("nombre") == "Contabilidad CFDI", "/salud de Contabilidad dice servicio contabilidad")
 
         _, open_aud = _http("GET", url_aud + "/openapi.json")
