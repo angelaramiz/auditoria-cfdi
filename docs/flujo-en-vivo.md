@@ -355,11 +355,13 @@ Solo se montan en el servicio Auditoría:
   cuerpo cuando no hay adjuntos: XML CFDI incrustado (también escapado en HTML)
   o tablas de datos en HTML, CSV/TSV o bloques `Campo: valor`, con la plantilla
   de mapeo del buzón si los encabezados son personalizados. En `0.29.0` se
-  agregaron los webhooks de salida (`factura.auditada` y, desde `0.30.0`,
-  `factura.estatus_cambio`, con suscripción por webhook, firmados con
-  HMAC-SHA256, reintentos y API `/api/v1/webhooks`; su pantalla en el
-  escritorio de Auditoría está desde `0.5.9` y los eventos por webhook desde
-  `0.6.0`). Siguen fuera:
+  agregaron los webhooks de salida (`factura.auditada`, `factura.estatus_cambio`,
+  `factura.conciliada` y `complemento_pago.registrado`, con suscripción por
+  webhook, firmados con HMAC-SHA256, reintentos y API `/api/v1/webhooks`; su
+  pantalla en el escritorio de Auditoría está desde `0.5.9` y los eventos por
+  webhook desde `0.6.0`). La revocación OCSP del certificado del emisor quedó
+  disponible como hecho opcional de la fuente de verdad con
+  `AUDITORIA_OCSP=1`. Siguen fuera:
   firma de código OTA (N4), decisión de plan pagado de
   Render con disco persistente (M9) y la lista de verificación de SPF/DKIM
   cuando el servidor IMAP no agrega `Authentication-Results`.

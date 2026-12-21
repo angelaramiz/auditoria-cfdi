@@ -16,14 +16,14 @@ import webhooks
 class WebhookEntrada(BaseModel):
     url: str = Field(min_length=8, max_length=500)
     descripcion: str = Field(default="", max_length=120)
-    eventos: list[str] | None = Field(default=None, max_length=2)
+    eventos: list[str] | None = Field(default=None, max_length=4)
 
 
 class WebhookCambio(BaseModel):
     url: str | None = Field(default=None, min_length=8, max_length=500)
     descripcion: str | None = Field(default=None, max_length=120)
     activo: bool | None = None
-    eventos: list[str] | None = Field(default=None, max_length=2)
+    eventos: list[str] | None = Field(default=None, max_length=4)
 
 
 def _http(error: webhooks.ErrorWebhooks) -> HTTPException:

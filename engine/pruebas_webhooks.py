@@ -109,8 +109,8 @@ def probar_unidad() -> None:
 
     print("Eventos por webhook")
     revisar(
-        webhooks._normalizar_eventos(None, por_omision=list(webhooks.EVENTOS_VALIDOS)) == ["factura.auditada", "factura.estatus_cambio"],
-        "sin eventos explícitos el webhook nuevo se suscribe a ambos",
+        webhooks._normalizar_eventos(None, por_omision=list(webhooks.EVENTOS_VALIDOS)) == list(webhooks.EVENTOS_VALIDOS),
+        "sin eventos explícitos el webhook nuevo se suscribe a los cuatro eventos",
     )
     revisar(
         webhooks._normalizar_eventos(["factura.estatus_cambio", "factura.auditada", "factura.auditada"]) == ["factura.estatus_cambio", "factura.auditada"],
@@ -249,7 +249,7 @@ def probar_con_base() -> None:
         revisar(cliente.post("/api/v1/webhooks", json={"url": "https://10.0.0.5/hook"}, headers=cab(tok_admin)).status_code == 400, "rechaza una URL que apunta a una IP privada")
         r_crear = cliente.post("/api/v1/webhooks", json={"url": servidor.url, "descripcion": "ERP de pruebas"}, headers=cab(tok_admin))
         revisar(r_crear.status_code == 201 and r_crear.json()["webhook"]["id"] and r_crear.json()["webhook"]["activo"] is True, "el administrador registra un webhook")
-        revisar(r_crear.json()["webhook"]["eventos"] == ["factura.auditada", "factura.estatus_cambio"], "un webhook nuevo nace suscrito a factura.auditada y factura.estatus_cambio")
+        revisar(r_crear.json()["webhook"]["eventos"] == list(webhooks.EVENTOS_VALIDOS), "un webhook nuevo nace suscrito a los cuatro eventos")
         revisar(cliente.post("/api/v1/webhooks", json={"url": servidor.url + "?x=1", "eventos": []}, headers=cab(tok_admin)).status_code == 400, "rechaza un webhook sin eventos")
         revisar(cliente.post("/api/v1/webhooks", json={"url": servidor.url + "?x=2", "eventos": ["otro.evento"]}, headers=cab(tok_admin)).status_code == 400, "rechaza un webhook con evento desconocido")
         webhook_id = r_crear.json()["webhook"]["id"]
@@ -263,13 +263,13 @@ def probar_con_base() -> None:
         r_patch = cliente.patch(f"/api/v1/webhooks/{webhook_id}", json={"descripcion": "ERP producción", "activo": False}, headers=cab(tok_fiscal))
         revisar(r_patch.status_code == 200 and r_patch.json()["webhook"]["activo"] is False and r_patch.json()["webhook"]["descripcion"] == "ERP producción" and "secreto" not in r_patch.json(), "se edita descripción y estado sin rotar el secreto")
         r_on = cliente.patch(f"/api/v1/webhooks/{webhook_id}", json={"activo": True}, headers=cab(tok_fiscal))
-        revisar(r_on.status_code == 200 and r_on.json()["webhook"]["activo"] is True and r_on.json()["webhook"]["eventos"] == ["factura.auditada", "factura.estatus_cambio"], "se reactiva el webhook sin perder sus eventos")
+        revisar(r_on.status_code == 200 and r_on.json()["webhook"]["activo"] is True and r_on.json()["webhook"]["eventos"] == list(webhooks.EVENTOS_VALIDOS), "se reactiva el webhook sin perder sus eventos")
         r_solo_aud = cliente.patch(f"/api/v1/webhooks/{webhook_id}", json={"eventos": ["factura.auditada"]}, headers=cab(tok_admin))
         revisar(r_solo_aud.status_code == 200 and r_solo_aud.json()["webhook"]["eventos"] == ["factura.auditada"], "se editan los eventos de un webhook")
         revisar(cliente.patch(f"/api/v1/webhooks/{webhook_id}", json={"eventos": []}, headers=cab(tok_admin)).status_code == 400, "un PATCH con lista de eventos vacía se rechaza")
         revisar(cliente.patch(f"/api/v1/webhooks/{webhook_id}", json={"eventos": ["otro.evento"]}, headers=cab(tok_admin)).status_code == 400, "un PATCH con evento desconocido se rechaza")
-        r_ambos = cliente.patch(f"/api/v1/webhooks/{webhook_id}", json={"eventos": ["factura.auditada", "factura.estatus_cambio"]}, headers=cab(tok_admin))
-        revisar(r_ambos.status_code == 200 and r_ambos.json()["webhook"]["eventos"] == ["factura.auditada", "factura.estatus_cambio"], "el webhook vuelve a quedar suscrito a ambos eventos")
+        r_ambos = cliente.patch(f"/api/v1/webhooks/{webhook_id}", json={"eventos": list(webhooks.EVENTOS_VALIDOS)}, headers=cab(tok_admin))
+        revisar(r_ambos.status_code == 200 and r_ambos.json()["webhook"]["eventos"] == list(webhooks.EVENTOS_VALIDOS), "el webhook vuelve a quedar suscrito a los cuatro eventos")
         r_patch_vacio = cliente.patch(f"/api/v1/webhooks/{webhook_id}", json={}, headers=cab(tok_admin))
         revisar(r_patch_vacio.status_code == 400, "un PATCH sin cambios se rechaza")
         r_url = cliente.patch(f"/api/v1/webhooks/{webhook_id}", json={"url": servidor.url + "?version=2"}, headers=cab(tok_admin))
@@ -489,6 +489,66 @@ def probar_con_base() -> None:
                 else:
                     os.environ[clave] = valor
         revisar(cliente.delete(f"/api/v1/webhooks/{webhook_solo}", headers=cab(tok_admin)).status_code == 200, "se elimina el webhook auxiliar")
+
+        print("Eventos factura.conciliada y complemento_pago.registrado")
+        import banco
+
+        r_todos = cliente.patch(f"/api/v1/webhooks/{webhook_id}", json={"eventos": list(webhooks.EVENTOS_VALIDOS)}, headers=cab(tok_admin))
+        revisar(r_todos.status_code == 200 and r_todos.json()["webhook"]["eventos"] == list(webhooks.EVENTOS_VALIDOS), "el webhook principal queda suscrito a los cuatro eventos")
+        r_solo2 = cliente.post(
+            "/api/v1/webhooks",
+            json={"url": servidor.url + "?solo=2", "descripcion": "Solo auditorías 2", "eventos": ["factura.auditada"]},
+            headers=cab(tok_admin),
+        )
+        webhook_solo2 = r_solo2.json()["webhook"]["id"]
+        uuid_exento = "33333333-3333-3333-3333-333333333333"
+        csv_banco = (
+            "Fecha,Descripción,Referencia,Cargo,Abono,Saldo\n"
+            ",SALDO ANTERIOR,,,,\"$50,000.00\"\n"
+            "20/11/2026,PAGO PROVEEDOR EXENTO,SPEI 001,\"$1,000.00\",,\"$49,000.00\"\n"
+        ).encode("utf-8")
+        with psycopg.connect(dsn, row_factory=dict_row) as con:
+            con.execute("SET ROLE rol_app")
+            con.execute("SELECT set_config('app.tenant_id', %s, true)", (str(empresa_a),))
+            cuenta = banco.crear_cuenta(con, str(empresa_a), {"banco": "Banco Prueba", "nombre": "Cuenta operativa", "cuenta": "0001234567", "moneda": "MXN"})
+            importado = banco.importar_estado(con, str(empresa_a), None, "estado.csv", csv_banco, cuenta["id"])
+            con.commit()
+        revisar(importado["auto_conciliacion"]["conciliados"] == 1, "el movimiento bancario se concilia automáticamente con la factura exenta")
+        eventos_conc = [e for e in entregas_db(webhook_id) if e["evento"] == "factura.conciliada"]
+        revisar(
+            len(eventos_conc) == 1 and eventos_conc[0]["payload"]["datos"]["uuid_cfdi"] == uuid_exento
+            and eventos_conc[0]["payload"]["datos"]["movimiento_id"] and eventos_conc[0]["payload"]["datos"]["origen"] == "automatica",
+            "la conciliación encola factura.conciliada con la factura, el movimiento y el origen",
+        )
+        revisar(
+            eventos_conc[0]["payload"]["datos"]["importe"] == "1000.00" and eventos_conc[0]["payload"]["datos"]["moneda"] == "MXN",
+            "el payload de conciliación trae importe y moneda del movimiento",
+        )
+        revisar(entregas_db(webhook_solo2) == [], "el webhook suscrito solo a auditorías no recibe la conciliación")
+        servidor.responder(200)
+        r_conc = webhooks.despachar_webhooks(dsn=dsn, limite=50)
+        revisar(r_conc["enviados"] == 1 and json.loads(servidor.recibidas[-1]["cuerpo"])["evento"] == "factura.conciliada", "la entrega factura.conciliada se envía firmada")
+
+        xml_rep = (FIX / "08_rep_pago.xml").read_bytes()
+        revisar(subir(tok_admin, "08_rep_pago.xml", xml_rep).status_code == 202, "se sube un complemento de pago (REP)")
+        proc_rep = worker.procesar_todos(tenant_id=str(empresa_a))
+        revisar(len(proc_rep) == 1 and proc_rep[0]["estado"] == "terminado", "el worker procesa el REP")
+        eventos_rep = [e for e in entregas_db(webhook_id) if e["evento"] == "complemento_pago.registrado"]
+        revisar(len(eventos_rep) == 1 and eventos_rep[0]["payload"]["datos"]["uuid_rep"] == eventos_rep[0]["recurso_id"], "el complemento de pago encola complemento_pago.registrado con el UUID del REP")
+        datos_rep = eventos_rep[0]["payload"]["datos"]
+        revisar(
+            datos_rep["monto_total_pagos"] and datos_rep["fecha_pago"] and isinstance(datos_rep["doctos"], list) and len(datos_rep["doctos"]) >= 1
+            and datos_rep["doctos"][0]["uuid_factura"],
+            "el payload del REP trae monto, fecha de pago y documentos relacionados",
+        )
+        revisar(entregas_db(webhook_solo2) == [], "el webhook suscrito solo a auditorías no recibe el complemento de pago")
+        servidor.responder(200)
+        r_rep = webhooks.despachar_webhooks(dsn=dsn, limite=50)
+        revisar(r_rep["enviados"] == 1 and json.loads(servidor.recibidas[-1]["cuerpo"])["evento"] == "complemento_pago.registrado", "la entrega del REP se envía firmada")
+        subir(tok_admin, "08_rep_pago.xml", xml_rep)
+        worker.procesar_todos(tenant_id=str(empresa_a))
+        revisar(len([e for e in entregas_db(webhook_id) if e["evento"] == "complemento_pago.registrado"]) == 1, "reimportar el mismo REP con el mismo monto y fecha no repite el aviso")
+        revisar(cliente.delete(f"/api/v1/webhooks/{webhook_solo2}", headers=cab(tok_admin)).status_code == 200, "se elimina el segundo webhook auxiliar")
 
         print("Aislamiento entre empresas")
         r_b = cliente.post("/api/v1/webhooks", json={"url": servidor_b.url, "descripcion": "ERP Beta"}, headers=cab(tok_b))

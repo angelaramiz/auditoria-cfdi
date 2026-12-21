@@ -117,8 +117,9 @@ def _guardar_conceptos(cursor, tenant_id, factura_id, factura: Factura) -> int:
     return len(factura.conceptos)
 
 
-def _guardar_complementos(cursor, tenant_id, resultado) -> int:
+def _guardar_complementos(cursor, tenant_id, resultado, empresa_nombre: str | None = None) -> tuple[int, int]:
     guardados = 0
+    webhooks_creados = 0
     for rep in resultado.complementos:
         if not rep.uuid:
             continue
@@ -167,8 +168,9 @@ def _guardar_complementos(cursor, tenant_id, resultado) -> int:
                     docto.saldo_insoluto,
                 ),
             )
+        webhooks_creados += webhooks.encolar_complemento(cursor, str(tenant_id), rep, empresa_nombre)
         guardados += 1
-    return guardados
+    return guardados, webhooks_creados
 
 
 def _guardar_auditoria(cursor, tenant_id, factura_id, revision) -> tuple[int, UUID]:
@@ -412,7 +414,9 @@ def guardar_lote(
                             )
                             if observador is not None:
                                 _eventos_de_revision(observador, uuid_cfdi, revision, resultado)
-                        complementos += _guardar_complementos(cursor, tenant_id, resultado)
+                        guardados_comp, webhooks_comp = _guardar_complementos(cursor, tenant_id, resultado, empresa_nombre)
+                        complementos += guardados_comp
+                        webhooks_encolados += webhooks_comp
                 except psycopg.Error as error:
                     # Un archivo que la base rechaza no tumba el lote completo.
                     cursor.execute(

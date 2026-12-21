@@ -40,7 +40,9 @@ from servicio import es_contabilidad
 DSN_POR_OMISION = "postgresql://auditoria:auditoria@127.0.0.1:5433/auditoria"
 EVENTO_FACTURA = "factura.auditada"
 EVENTO_ESTATUS = "factura.estatus_cambio"
-EVENTOS_VALIDOS = (EVENTO_FACTURA, EVENTO_ESTATUS)
+EVENTO_CONCILIACION = "factura.conciliada"
+EVENTO_REP = "complemento_pago.registrado"
+EVENTOS_VALIDOS = (EVENTO_FACTURA, EVENTO_ESTATUS, EVENTO_CONCILIACION, EVENTO_REP)
 EVENTO_PRUEBA = "webhook.prueba"
 MAX_WEBHOOKS_POR_EMPRESA = 10
 TIMEOUT_ENVIO = 10.0
@@ -374,7 +376,7 @@ def _ultimo_valor(cursor, webhook_id: str, evento: str, recurso_id: str, campo: 
 
 
 def _insertar_entrega(cursor, tenant_id: str, webhook_id: str, evento: str, recurso_id: str, dedupe: str, payload: dict) -> bool:
-    cursor.execute(
+    resultado = cursor.execute(
         """
         INSERT INTO webhook_entregas (
             id, tenant_id, webhook_id, evento, recurso_id, dedupe_clave, payload
@@ -391,7 +393,7 @@ def _insertar_entrega(cursor, tenant_id: str, webhook_id: str, evento: str, recu
             json.dumps(payload, ensure_ascii=False, default=str),
         ),
     )
-    return bool(cursor.rowcount)
+    return bool(getattr(resultado, "rowcount", 0))
 
 
 def encolar_factura(
@@ -527,6 +529,211 @@ def encolar_estatus(
             ocurrido_en=ocurrido,
         )
         if _insertar_entrega(cursor, tenant_id, webhook["id"], EVENTO_ESTATUS, uuid_cfdi, dedupe, payload):
+            creadas += 1
+    return creadas
+
+
+def _iso_campo(valor: Any) -> str | None:
+    if valor is None:
+        return None
+    if hasattr(valor, "isoformat"):
+        return valor.isoformat()
+    return str(valor)
+
+
+def payload_conciliacion(
+    entrega_id: str,
+    *,
+    factura_uuid: str,
+    movimiento: dict,
+    tipo_objetivo: str,
+    objetivo_uuid: str,
+    origen: str,
+    empresa: dict,
+    ocurrido_en: str,
+) -> dict:
+    mov = movimiento if isinstance(movimiento, dict) else {}
+    return {
+        "entrega_id": str(entrega_id),
+        "evento": EVENTO_CONCILIACION,
+        "ocurrido_en": ocurrido_en,
+        "empresa": {"rfc": empresa.get("rfc"), "nombre": empresa.get("nombre")},
+        "datos": {
+            "uuid_cfdi": str(factura_uuid),
+            "movimiento_id": str(mov.get("id") or ""),
+            "cuenta_id": str(mov.get("cuenta_id") or "") or None,
+            "fecha": _iso_campo(mov.get("fecha")),
+            "tipo": mov.get("tipo"),
+            "importe": _iso_campo(mov.get("importe")),
+            "moneda": mov.get("moneda"),
+            "descripcion": mov.get("descripcion"),
+            "referencia": mov.get("referencia"),
+            "tipo_objetivo": tipo_objetivo,
+            "objetivo_uuid": str(objetivo_uuid),
+            "origen": origen,
+        },
+    }
+
+
+def encolar_conciliacion(
+    cursor,
+    tenant_id: str,
+    *,
+    tipo_objetivo: str,
+    objetivo_uuid: str,
+    movimiento: dict,
+    origen: str = "manual",
+    empresa_nombre: str | None = None,
+) -> int:
+    """Encola ``factura.conciliada`` para las facturas enlazadas a un movimiento.
+
+    Si el enlace es a una factura PUE se avisa por esa factura; si es a un REP
+    se avisa por cada factura referida en sus documentos (doctos_pago). No
+    repite el aviso si ese movimiento ya se notificó para la misma factura.
+    """
+    if es_contabilidad():
+        return 0
+    tipo = str(tipo_objetivo or "")
+    objetivo = str(objetivo_uuid or "")
+    if tipo not in ("factura", "rep") or not objetivo:
+        return 0
+    if tipo == "factura":
+        facturas = [objetivo]
+    else:
+        cursor.execute(
+            """
+            SELECT DISTINCT d.uuid_factura
+              FROM doctos_pago d
+              JOIN complementos_pago cp ON cp.id = d.complemento_id
+             WHERE cp.uuid_rep = %s
+             ORDER BY d.uuid_factura
+            """,
+            (objetivo,),
+        )
+        facturas = [str(fila["uuid_factura"]) if isinstance(fila, dict) else str(fila[0]) for fila in cursor.fetchall()]
+    if not facturas:
+        return 0
+    webhooks = _webhooks_suscritos(cursor, tenant_id, EVENTO_CONCILIACION)
+    if not webhooks:
+        return 0
+    empresa = _empresa_de(cursor, tenant_id, empresa_nombre)
+    mov = movimiento if isinstance(movimiento, dict) else {}
+    mov_id = str(mov.get("id") or "")
+    creadas = 0
+    ocurrido = datetime.now(timezone.utc).isoformat()
+    for factura_uuid in facturas:
+        for webhook in webhooks:
+            cursor.execute(
+                """
+                SELECT payload->'datos'->>'movimiento_id' AS movimiento_id,
+                       payload->'datos'->>'tipo_objetivo' AS tipo_objetivo,
+                       payload->'datos'->>'objetivo_uuid' AS objetivo_uuid
+                  FROM webhook_entregas
+                 WHERE webhook_id = %s AND evento = %s AND recurso_id = %s
+                 ORDER BY creado_en DESC
+                 LIMIT 1
+                """,
+                (str(webhook["id"]), EVENTO_CONCILIACION, factura_uuid),
+            )
+            ultimo = cursor.fetchone()
+            if ultimo:
+                previo = ultimo if isinstance(ultimo, dict) else {"movimiento_id": ultimo[0], "tipo_objetivo": ultimo[1], "objetivo_uuid": ultimo[2]}
+                if (
+                    str(previo.get("movimiento_id") or "") == mov_id
+                    and str(previo.get("tipo_objetivo") or "") == tipo
+                    and str(previo.get("objetivo_uuid") or "") == objetivo
+                ):
+                    continue
+            entrega_id = str(uuid.uuid4())
+            dedupe = hashlib.sha256(
+                f"{EVENTO_CONCILIACION}|{factura_uuid}|{mov_id}|{tipo}|{objetivo}".encode("utf-8")
+            ).hexdigest()
+            payload = payload_conciliacion(
+                entrega_id,
+                factura_uuid=factura_uuid,
+                movimiento=mov,
+                tipo_objetivo=tipo,
+                objetivo_uuid=objetivo,
+                origen=origen,
+                empresa=empresa,
+                ocurrido_en=ocurrido,
+            )
+            if _insertar_entrega(cursor, tenant_id, webhook["id"], EVENTO_CONCILIACION, factura_uuid, dedupe, payload):
+                creadas += 1
+    return creadas
+
+
+def payload_complemento(entrega_id: str, *, rep, empresa: dict, ocurrido_en: str) -> dict:
+    doctos = []
+    for docto in getattr(rep, "doctos", None) or []:
+        doctos.append(
+            {
+                "uuid_factura": getattr(docto, "uuid", None),
+                "imp_pagado": _iso_campo(getattr(docto, "imp_pagado", None)),
+                "num_parcialidad": getattr(docto, "num_parcialidad", None),
+                "moneda_dr": getattr(docto, "moneda_dr", None),
+                "saldo_insoluto": _iso_campo(getattr(docto, "saldo_insoluto", None)),
+            }
+        )
+    return {
+        "entrega_id": str(entrega_id),
+        "evento": EVENTO_REP,
+        "ocurrido_en": ocurrido_en,
+        "empresa": {"rfc": empresa.get("rfc"), "nombre": empresa.get("nombre")},
+        "datos": {
+            "uuid_rep": str(getattr(rep, "uuid", "") or ""),
+            "rfc_emisor": getattr(rep, "rfc_emisor", None),
+            "rfc_receptor": getattr(rep, "rfc_receptor", None),
+            "fecha_pago": _iso_campo(getattr(rep, "fecha_pago", None)),
+            "forma_pago": getattr(rep, "forma_pago", None),
+            "moneda": getattr(rep, "moneda", None),
+            "tipo_cambio": _iso_campo(getattr(rep, "tipo_cambio", None)),
+            "monto_total_pagos": _iso_campo(getattr(rep, "monto_total_pagos", None)),
+            "doctos": doctos,
+        },
+    }
+
+
+def encolar_complemento(cursor, tenant_id: str, rep, empresa_nombre: str | None = None) -> int:
+    """Encola ``complemento_pago.registrado`` una vez por UUID de REP.
+
+    Se llama dentro de la transacción que guarda el complemento. Si el mismo
+    REP se reimporta con el mismo monto y fecha de pago no se repite el aviso.
+    """
+    if es_contabilidad():
+        return 0
+    uuid_rep = str(getattr(rep, "uuid", "") or "")
+    if not uuid_rep:
+        return 0
+    webhooks = _webhooks_suscritos(cursor, tenant_id, EVENTO_REP)
+    if not webhooks:
+        return 0
+    empresa = _empresa_de(cursor, tenant_id, empresa_nombre)
+    monto = _iso_campo(getattr(rep, "monto_total_pagos", None))
+    fecha_pago = _iso_campo(getattr(rep, "fecha_pago", None))
+    creadas = 0
+    ocurrido = datetime.now(timezone.utc).isoformat()
+    for webhook in webhooks:
+        cursor.execute(
+            """
+            SELECT payload->'datos'->>'monto_total_pagos' AS monto,
+                   payload->'datos'->>'fecha_pago' AS fecha_pago
+              FROM webhook_entregas
+             WHERE webhook_id = %s AND evento = %s AND recurso_id = %s
+             ORDER BY creado_en DESC
+             LIMIT 1
+            """,
+            (str(webhook["id"]), EVENTO_REP, uuid_rep),
+        )
+        ultimo = cursor.fetchone()
+        if ultimo:
+            previo = ultimo if isinstance(ultimo, dict) else {"monto": ultimo[0], "fecha_pago": ultimo[1]}
+            if str(previo.get("monto") or "") == str(monto or "") and str(previo.get("fecha_pago") or "") == str(fecha_pago or ""):
+                continue
+        entrega_id = str(uuid.uuid4())
+        dedupe = hashlib.sha256(f"{EVENTO_REP}|{uuid_rep}|{monto}|{fecha_pago}".encode("utf-8")).hexdigest()
+        payload = payload_complemento(entrega_id, rep=rep, empresa=empresa, ocurrido_en=ocurrido)
+        if _insertar_entrega(cursor, tenant_id, webhook["id"], EVENTO_REP, uuid_rep, dedupe, payload):
             creadas += 1
     return creadas
 

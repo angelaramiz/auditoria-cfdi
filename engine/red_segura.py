@@ -164,12 +164,16 @@ def validar_url_publica(
     *,
     permitir_local: bool | None = None,
     exigir_https: bool = True,
+    permitir_http_publico: bool = False,
 ) -> dict:
     """Valida una URL de salida y devuelve sus partes y las IP permitidas.
 
     Con ``exigir_https`` (por omisión) solo se acepta https. Si se permite el
     sandbox local, http solo se acepta cuando resuelve exclusivamente a
-    loopback. Nunca se aceptan credenciales embebidas en la URL.
+    loopback. ``permitir_http_publico`` habilita http a IPs públicas para casos
+    concretos como OCSP (respuestas firmadas por la CA, sin secretos en la
+    petición); nunca permite IPs privadas. Nunca se aceptan credenciales
+    embebidas en la URL.
     """
     if permitir_local is None:
         permitir_local = permitir_red_local()
@@ -195,7 +199,7 @@ def validar_url_publica(
     except ValueError as error:
         raise ErrorRed("El puerto de la URL remota no es válido.") from error
     ips = resolver_direcciones(host, puerto, permitir_local=permitir_local)
-    if esquema == "http" and not all(es_ip_loopback(ip) for ip in ips):
+    if esquema == "http" and not permitir_http_publico and not all(es_ip_loopback(ip) for ip in ips):
         raise ErrorRed("El servicio remoto debe usar https://; http:// solo se permite en loopback local.")
     return {"url": valor, "esquema": esquema, "host": host, "puerto": puerto, "ips": ips, "partes": partes}
 
@@ -240,10 +244,13 @@ def pedir_http_publica(
     timeout: float = 30.0,
     permitir_local: bool | None = None,
     exigir_https: bool = True,
+    permitir_http_publico: bool = False,
     maximo_bytes: int = 20 * 1024 * 1024,
 ) -> tuple[int, dict[str, str], bytes]:
     """Hace una petición HTTP(S) a una URL pública, sin seguir redirecciones."""
-    datos = validar_url_publica(url, permitir_local=permitir_local, exigir_https=exigir_https)
+    datos = validar_url_publica(
+        url, permitir_local=permitir_local, exigir_https=exigir_https, permitir_http_publico=permitir_http_publico
+    )
     partes = datos["partes"]
     ruta = partes.path or "/"
     if partes.query:

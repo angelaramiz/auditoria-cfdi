@@ -172,8 +172,8 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 
 | Producto | Instalador | Portable | URL por omisión (empaquetado) | Servidor local en desarrollo |
 |---|---|---|---|---|
-| Auditoría | `release/auditoria/Auditoria-CFDI-Setup-0.6.0.exe` | `Auditoria-CFDI-Portable-0.6.0.exe` | `https://auditoria-cfdi.onrender.com` | `http://127.0.0.1:8000` |
-| Contabilidad | `release/contabilidad/Contabilidad-CFDI-Setup-0.6.0.exe` | `Contabilidad-CFDI-Portable-0.6.0.exe` | `https://contabilidad-cfdi.onrender.com` | `http://127.0.0.1:8081` |
+| Auditoría | `release/auditoria/Auditoria-CFDI-Setup-0.6.1.exe` | `Auditoria-CFDI-Portable-0.6.1.exe` | `https://auditoria-cfdi.onrender.com` | `http://127.0.0.1:8000` |
+| Contabilidad | `release/contabilidad/Contabilidad-CFDI-Setup-0.6.1.exe` | `Contabilidad-CFDI-Portable-0.6.1.exe` | `https://contabilidad-cfdi.onrender.com` | `http://127.0.0.1:8081` |
 
 - Cada escritorio tiene su propio `name` de paquete, por lo que guarda su
   configuración y sus tarjetas de empresa en carpetas distintas.
@@ -228,9 +228,34 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 
 | Servicio | URL | Versión / servicio en `/salud` | Base |
 |---|---|---|---|
-| Auditoría | https://auditoria-cfdi.onrender.com | `0.30.0` · `auditoria` | `auditoria_hutk` + `identidad` en la instancia gestionada `auditoria-db` |
-| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.30.0` · `contabilidad` | `contabilidad` + `identidad` (bases lógicas separadas en la misma instancia `auditoria-db`; `identidad` es compartida) |
+| Auditoría | https://auditoria-cfdi.onrender.com | `0.31.0` · `auditoria` | `auditoria_hutk` + `identidad` en la instancia gestionada `auditoria-db` |
+| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.31.0` · `contabilidad` | `contabilidad` + `identidad` (bases lógicas separadas en la misma instancia `auditoria-db`; `identidad` es compartida) |
 
+- **21 dic 2026, versión 0.31.0 (escritorio 0.6.1):** dos eventos de negocio
+  más para webhooks y revocación OCSP opcional. La migración
+  `036_webhooks_eventos_negocio.sql` amplía los eventos válidos a
+  `factura.auditada`, `factura.estatus_cambio`, `factura.conciliada` y
+  `complemento_pago.registrado`; los webhooks nuevos nacen suscritos a los
+  cuatro y los existentes conservan su lista. `webhooks.encolar_conciliacion`
+  avisa cuando `banco.py` enlaza un movimiento bancario a una factura PUE o a
+  un REP (automática, manual o reparto; una entrega por factura implicada, sin
+  duplicar el mismo movimiento) y `webhooks.encolar_complemento` avisa al
+  guardar un REP en la ingesta (una vez por UUID de REP; reimportar con el
+  mismo monto y fecha no repite). La pantalla **Webhooks** del escritorio
+  `0.6.1` agrega las dos casillas, muestra los eventos suscritos y en las
+  entregas el movimiento/importe o el pago/monto del REP. `engine/ocsp.py`
+  implementa la revocación del certificado del emisor por OCSP: consulta el
+  respondedor AIA con `red_segura` (IP fijada, sin redirecciones; http público
+  solo para OCSP con `permitir_http_publico`), verifica la firma de la
+  respuesta (CA emisora o respondedor delegado con EKU OCSPSigning), su
+  vigencia y número de serie, y cachea el resultado. Con `AUDITORIA_OCSP=1` la
+  fuente de verdad agrega el hecho `revocacion_certificado` (autoridad `ocsp`):
+  vigente confirma, revocado contradice con causante emisor y cualquier fallo
+  queda `no_verificable`. Pruebas nuevas `engine/pruebas_ocsp.py` (sin red ni
+  base) y ampliaciones en `engine/pruebas_webhooks.py` (conciliación automática
+  real y REP con worker) y E2E de Auditoría (4 pruebas). Verificado con
+  `scripts/verificar.py` (40 pasos). Desplegado en Render y publicado por OTA
+  como `escritorio-v0.6.1`.
 - **21 dic 2026, versión 0.30.0 (escritorio 0.6.0):** eventos de webhook por
   suscripción. La migración `035_webhooks_eventos.sql` agrega
   `webhooks_salida.eventos text[] NOT NULL DEFAULT ARRAY['factura.auditada']`

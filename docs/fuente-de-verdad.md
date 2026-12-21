@@ -72,6 +72,7 @@ no cubre el total) y `dato_faltante` (falta fuente; se usa en
 | `respaldo_bancario` | Banco | PUE: lo respaldado por conciliaciones de factura es igual al total al centavo. PPD: todos los REP que abonan a la factura tienen movimiento conciliado con diferencia cero | PUE: lo respaldado cubre menos o más que el total (`interno`). PPD: algún REP tiene movimiento conciliado con diferencia (`interno`) | PUE sin conciliación bancaria (no se afirma impago). PPD sin REP o con REP sin conciliar |
 | `orden_compra` | Orden de compra | Solo si hay fila en `cotizaciones`: existe una OC aprobada con el mismo total al centavo | Ninguna OC aprobada coincide o la OC no está aprobada (`interno`) | La factura es en moneda extranjera (la OC no guarda moneda) |
 | `certificado_emisor` | Criptografía | El `Certificado` es X.509, su número coincide con `NoCertificado`, el RFC del titular coincide con el del emisor y estaba vigente a la fecha de emisión | Número, RFC o vigencia no corresponden (`emisor`) | El certificado no viene o no se puede leer como X.509 (XML de ejemplo o incompleto) |
+| `revocacion_certificado` | OCSP (opcional, `AUDITORIA_OCSP=1`) | El respondedor OCSP del certificado confirma que no está revocado (respuesta firmada por la CA emisora o por un respondedor delegado con EKU OCSPSigning, vigente y con el número de serie correcto) | El respondedor OCSP informa que el certificado del emisor fue revocado (`emisor`) | No se activó `AUDITORIA_OCSP`, el certificado no trae URL OCSP (AIA), la CA emisora no está entre las raíces/AC cargadas, el respondedor no responde, la respuesta está vencida o su firma no es válida (`dato_faltante`) |
 | `sello_emisor` | Criptografía | La firma RSA-SHA256 del `Sello` verifica sobre la cadena original oficial del CFDI (hoja XSLT del SAT de su versión 4.0 o 3.3) con el certificado del emisor | La firma no corresponde a la cadena original: el XML pudo alterarse después de sellarse (`emisor`) | Falta sello o certificado legible, la versión no es 4.0 ni 3.3, o el XML trae un complemento que las hojas locales de su versión no reconocen |
 | `sello_sat` | Criptografía | El `SelloSAT` verifica con el certificado de timbrado del `NoCertificadoSAT` sobre la cadena original oficial del timbre 1.1; `SelloCFD` es igual al `Sello` del comprobante y el certificado estaba vigente al timbrado | `SelloCFD` distinto del sello del comprobante, firma inválida, certificado de timbrado vencido al timbrado (`emisor`) | Falta timbre o sello, o no está cargado el certificado público de timbrado de ese PAC/SAT |
 | `cadena_confianza` | Criptografía | El certificado del emisor fue emitido por una autoridad certificadora del SAT de los certificados raíz de producción cargados | La firma de la autoridad emisora sobre el certificado no es válida (`emisor`) | La autoridad emisora no está entre las raíces cargadas o no hay certificado legible |
@@ -287,6 +288,9 @@ hecho deja de aplicar (por ejemplo, falta el XML original), se borra de
 | `AUDITORIA_VERDAD_DIAS_ESTATUS` | entero, por omisión `30` | Días máximos de antigüedad de la última consulta al SAT para considerarla vigente; una consulta más vieja deja el estatus como `no_verificable` |
 | `AUDITORIA_CERTIFICADOS_SAT` | rutas separadas por `;` (o el separador del sistema), opcional | Directorios adicionales con certificados públicos de timbrado (`.crt`, `.cer`, `.pem`) para verificar el `SelloSAT` de otros PAC/SAT |
 | `AUDITORIA_CERTIFICADOS_SAT_RAICES` | rutas separadas por `;`, opcional | Directorios adicionales con autoridades certificadoras del SAT para la cadena de confianza |
+| `AUDITORIA_OCSP` | `1` para activar, apagado por omisión | Agrega el hecho `revocacion_certificado` consultando el respondedor OCSP del certificado del emisor |
+| `AUDITORIA_OCSP_TIMEOUT_SEG` | entero 1..30, por omisión `6` | Tiempo máximo de espera del respondedor OCSP |
+| `AUDITORIA_OCSP_CACHE_SEG` | entero 60..86400, por omisión `21600` (6 h) | Vigencia en memoria de la última respuesta OCSP por certificado |
 
 ## Limitaciones de esta rebanada
 
@@ -303,9 +307,19 @@ hecho deja de aplicar (por ejemplo, falta el XML original), se borra de
   `no_verificable` con el número faltante; hay que agregar su `.cer`/`.crt`
   público a `engine/certificados_sat/timbrado/` o a un directorio de
   `AUDITORIA_CERTIFICADOS_SAT`.
-- **Sin revocación ni vigencia actual.** No se consulta OCSP ni listas de
-  revocación: se valida la firma y la vigencia del certificado a la fecha de
-  emisión o timbrado, no si sigue activo hoy.
+- **Revocación OCSP opcional.** Con `AUDITORIA_OCSP=1` se consulta el
+  respondedor OCSP que indica el certificado del emisor (extensión AIA) y se
+  agrega el hecho `revocacion_certificado` con autoridad `ocsp`; la respuesta se
+  verifica criptográficamente (CA emisora o respondedor delegado con EKU
+  OCSPSigning), su vigencia (`nextUpdate`) y que el número de serie coincida, y
+  se cachea en memoria por `AUDITORIA_OCSP_CACHE_SEG` (6 h por omisión). Para
+  OCSP se permite `http://` a IPs públicas con IP fijada y sin redirecciones
+  (`red_segura.pedir_http_publica(..., permitir_http_publico=True)`), porque la
+  petición no lleva secretos y la respuesta va firmada; nunca se permiten IPs
+  privadas. Sin la bandera no se agrega el hecho. Si el respondedor no
+  responde, no hay CA cargada o la respuesta no es válida, el hecho queda
+  `no_verificable`, nunca `contradicho`. No se consultan listas CRL ni la
+  vigencia actual del certificado (solo a la fecha de emisión o timbrado).
 - **Complementos no reconocidos.** Si el XML trae un complemento cuya
   namespace no está en la hoja oficial local, el sello del emisor queda
   `no_verificable` para no generar una cadena incompleta y acusar en falso. La
@@ -362,6 +376,15 @@ criptográfica:
   oficial 3.3 reproduce la cadena original (300 caracteres), los 4 hechos
   confirman, alterar el total contradice el sello del emisor y un complemento
   que la hoja 3.3 no reconoce deja el sello `no_verificable`.
+
+`python engine/pruebas_ocsp.py` (sin base ni red) genera una CA, certificados y
+respuestas OCSP firmadas por la CA o por un respondedor delegado: valida
+respuestas GOOD, REVOKED y UNKNOWN, rechaza respondedores sin EKU OCSPSigning,
+firmas ajenas, otro número de serie, respuestas vencidas, no exitosas o
+ilegibles, prueba la caché, el certificado sin AIA y la caída del respondedor,
+la excepción de `red_segura` para http público solo en OCSP y el mapeo del hecho
+`revocacion_certificado` de la fuente de verdad (confirmado, contradicho por
+revocado y no verificable).
 
 `python engine/pruebas_verdad.py` (con PostgreSQL y `DATABASE_URL` o `.env`
 con `POSTGRES_PASSWORD`; recordar detener API y worker de Compose para no

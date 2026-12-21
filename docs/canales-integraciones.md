@@ -271,7 +271,7 @@ en el cuerpo (se auditan en la bandeja), remitente con SPF/DKIM fallido que va a
 cuarentena aunque el cuerpo traiga XML, tabla con encabezados personalizados
 usando la plantilla del buzón y tope compartido de archivos.
 
-### Webhooks de salida (implementados en `0.29.0`; eventos por webhook en `0.30.0`)
+### Webhooks de salida (implementados en `0.29.0`; eventos por webhook en `0.30.0` y eventos de negocio en `0.31.0`)
 
 Auditoría avisa al ERP de la empresa cuando una factura queda auditada, con un
 POST HTTPS firmado. La configuración es por empresa y se administra por API
@@ -282,7 +282,7 @@ POST HTTPS firmado. La configuración es por empresa y se administra por API
 | Método y ruta | Qué hace |
 |---|---|
 | `GET /api/v1/webhooks` | Lista los webhooks de la empresa con su estado, último envío, último código HTTP, último error y conteo de entregas (pendientes, enviadas, fallidas). Nunca devuelve el secreto. |
-| `POST /api/v1/webhooks` `{url, descripcion?, eventos?}` | Registra un webhook (máximo 10 por empresa). La URL debe ser `https://` pública; `http://` en loopback solo con `AUDITORIA_PERMITIR_RED_LOCAL=1`. `eventos` es una lista no vacía con `factura.auditada` y/o `factura.estatus_cambio`; si se omite, el webhook nuevo se suscribe a ambos. Devuelve `secreto` (`whsec_…`) una sola vez. |
+| `POST /api/v1/webhooks` `{url, descripcion?, eventos?}` | Registra un webhook (máximo 10 por empresa). La URL debe ser `https://` pública; `http://` en loopback solo con `AUDITORIA_PERMITIR_RED_LOCAL=1`. `eventos` es una lista no vacía con `factura.auditada`, `factura.estatus_cambio`, `factura.conciliada` y/o `complemento_pago.registrado`; si se omite, el webhook nuevo se suscribe a los cuatro. Devuelve `secreto` (`whsec_…`) una sola vez. |
 | `PATCH /api/v1/webhooks/{id}` `{url?, descripcion?, activo?, eventos?}` | Edita el webhook, incluida su lista de eventos (al menos uno). Si cambia la URL se genera y devuelve un secreto nuevo (una sola vez) y las entregas pendientes pasan a `omitido`. |
 | `DELETE /api/v1/webhooks/{id}` | Borra el webhook y sus entregas en cascada. |
 | `POST /api/v1/webhooks/{id}/probar` | Envía un `webhook.prueba` firmado y devuelve `{ok, codigo_http, error}`. Limitado a `AUDITORIA_WEBHOOK_PRUEBAS_MAX` (10) por hora y webhook. |
@@ -344,11 +344,56 @@ encolar. El payload es:
 }
 ```
 
-Cada webhook elige sus eventos (`webhooks_salida.eventos`, lista no vacía). Los
-webhooks que ya existían antes de la migración `035` conservan solo
-`factura.auditada`; los nuevos nacen con ambos eventos salvo que se indique la
-lista. El evento `webhook.prueba` de `/probar` se envía siempre y no queda en la
-tabla de entregas.
+**Evento `factura.conciliada`**: se encola cuando un movimiento bancario se
+enlaza a una factura PUE o a un REP (conciliación automática, manual o reparto;
+en el REP se avisa por cada factura de sus documentos). Solo va a los webhooks
+suscritos y no repite el aviso si ese mismo movimiento ya se notificó para la
+factura. Payload:
+
+```json
+{
+  "entrega_id": "uuid",
+  "evento": "factura.conciliada",
+  "ocurrido_en": "2026-12-21T10:00:00+00:00",
+  "empresa": {"rfc": "GHA180912Q34", "nombre": "Mi Empresa"},
+  "datos": {
+    "uuid_cfdi": "33333333-3333-3333-3333-333333333333",
+    "movimiento_id": "uuid-del-movimiento",
+    "cuenta_id": "uuid-de-la-cuenta",
+    "fecha": "2026-11-20", "tipo": "cargo", "importe": "1000.00", "moneda": "MXN",
+    "descripcion": "PAGO PROVEEDOR EXENTO", "referencia": "SPEI 001",
+    "tipo_objetivo": "factura", "objetivo_uuid": "33333333-3333-3333-3333-333333333333",
+    "origen": "automatica"
+  }
+}
+```
+
+**Evento `complemento_pago.registrado`**: se encola al guardar un complemento de
+pago (REP) por cualquier canal (escritorio, API, correo o SAT). Se avisa una vez
+por UUID de REP; si se reimporta con el mismo monto y fecha de pago no se
+repite. Payload:
+
+```json
+{
+  "entrega_id": "uuid",
+  "evento": "complemento_pago.registrado",
+  "ocurrido_en": "2026-12-21T10:05:00+00:00",
+  "empresa": {"rfc": "GHA180912Q34", "nombre": "Mi Empresa"},
+  "datos": {
+    "uuid_rep": "88888888-8888-8888-8888-888888888888",
+    "rfc_emisor": "NDI150203K21", "rfc_receptor": "GHA180912Q34",
+    "fecha_pago": "2026-11-25", "forma_pago": "03", "moneda": "MXN", "tipo_cambio": "1",
+    "monto_total_pagos": "5000.00",
+    "doctos": [{"uuid_factura": "uuid-factura", "imp_pagado": "5000.00", "num_parcialidad": 1, "moneda_dr": "MXN", "saldo_insoluto": "5000.00"}]
+  }
+}
+```
+
+Cada webhook elige sus eventos (`webhooks_salida.eventos`, lista no vacía de los
+cuatro eventos válidos). Los webhooks que ya existían antes de la migración
+`035` conservan solo `factura.auditada`; los nuevos nacen con los cuatro eventos
+salvo que se indique la lista. El evento `webhook.prueba` de `/probar` se envía
+siempre y no queda en la tabla de entregas.
 
 **Firma y cabeceras**: cada POST lleva `Content-Type: application/json;
 charset=utf-8`, `User-Agent: Auditoria-CFDI-Webhooks/1.0`,
@@ -377,20 +422,23 @@ y `webhook_entregas` con RLS por empresa (`ENABLE` sin `FORCE` en las tablas que
 recorre el despachador, igual que `flujo_avisos`).
 `db/migraciones/035_webhooks_eventos.sql` agrega `webhooks_salida.eventos`
 (`text[] NOT NULL DEFAULT ARRAY['factura.auditada']`) con una restricción que
-exige al menos un evento y solo permite `factura.auditada` y
-`factura.estatus_cambio`.
+exige al menos un evento y solo permite eventos válidos;
+`db/migraciones/036_webhooks_eventos_negocio.sql` amplía la lista a
+`factura.auditada`, `factura.estatus_cambio`, `factura.conciliada` y
+`complemento_pago.registrado`.
 
-**Pantalla Webhooks (escritorio `0.5.9`; eventos por webhook desde `0.6.0`)**:
-sección **Webhooks** en el menú Conexiones del escritorio de Auditoría, solo
-para administrador y fiscalista:
+**Pantalla Webhooks (escritorio `0.5.9`; eventos por webhook desde `0.6.0`,
+cuatro eventos desde `0.6.1`)**: sección **Webhooks** en el menú Conexiones del
+escritorio de Auditoría, solo para administrador y fiscalista:
 
 - Lista los webhooks de la empresa con descripción, URL, estado
   Activo/Inactivo, eventos suscritos, último envío, último código HTTP, último
   error y conteo de entregas (enviadas, pendientes, fallidas).
 - **Nuevo webhook** pide URL, descripción y los eventos a los que se suscribe
-  (casillas **Factura auditada (factura.auditada)** y **Cambio de estatus en el
-  SAT (factura.estatus_cambio)**, ambas marcadas por omisión; se exige al menos
-  una). Al guardar muestra el secreto `whsec_…` en un panel destacado una sola
+  (casillas **Factura auditada (factura.auditada)**, **Cambio de estatus en el
+  SAT (factura.estatus_cambio)**, **Factura conciliada (factura.conciliada)** y
+  **Complemento de pago recibido (complemento_pago.registrado)**, todas marcadas
+  por omisión; se exige al menos una). Al guardar muestra el secreto `whsec_…` en un panel destacado una sola
   vez, con botón **Copiar secreto** y **Ya lo guardé**. El secreto no aparece en
   la tarjeta del webhook.
 - **Editar** permite cambiar descripción, URL, eventos y estado; si la URL
@@ -420,7 +468,10 @@ deduplicación, los fallos transitorios con `Retry-After`, el fallo permanente
 manual, la recuperación de una entrega atascada, el evento
 `factura.estatus_cambio` con el PAC simulado (encolado solo en webhooks
 suscritos, payload, firma, sin repetir el mismo estatus y sí avisar un cambio
-posterior) y el aislamiento entre dos empresas.
+posterior), `factura.conciliada` (conciliación automática real de un movimiento
+bancario, payload y firma), `complemento_pago.registrado` (REP procesado por el
+worker, payload con doctos, firma y sin duplicar al reimportar) y el
+aislamiento entre dos empresas.
 
 ### Pendiente de M4
 
@@ -429,8 +480,8 @@ posterior) y el aislamiento entre dos empresas.
   reales de Gmail, Microsoft 365 y un IMAP con contraseña de aplicación; aquí
   se validó la secuencia IMAP con un servidor simulado y la renovación OAuth2
   con transporte simulado.
-- Más eventos además de `factura.auditada` y `factura.estatus_cambio` (por
-  ejemplo conciliación bancaria o complementos de pago).
+- Más eventos además de los cuatro actuales (por ejemplo estatus de
+  conciliación, cancelaciones o pagos individuales).
 - Carpetas compartidas, Drive y WhatsApp.
 
 Pruebas: `engine/pruebas_canales.py`, `engine/pruebas_mapeo.py`,

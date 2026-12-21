@@ -49,6 +49,7 @@ import sellos
 # mismo hecho. La copia local es solo una afirmación derivada, nunca autoridad.
 AUTORIDADES: dict[str, dict[str, Any]] = {
     "sat_estatus": {"nombre": "SAT, consulta de estatus", "rango": 100},
+    "ocsp": {"nombre": "OCSP, revocación del certificado emisor", "rango": 85},
     "criptografia": {"nombre": "Verificación criptográfica de sellos (RSA-SHA256)", "rango": 95},
     "xml_original": {"nombre": "XML original timbrado", "rango": 90},
     "recalculo": {"nombre": "Recálculo aritmético desde conceptos", "rango": 80},
@@ -532,6 +533,64 @@ def _hechos_xml(factura, datos: bytes, origen: dict[str, Any], empresa_rfc: str 
             )
         )
     return hechos
+
+
+def _ocsp_habilitado() -> bool:
+    return os.environ.get("AUDITORIA_OCSP", "").strip().lower() in ("1", "true", "si", "sí", "yes", "on")
+
+
+def _hecho_revocacion(factura, datos: bytes, ahora: datetime) -> dict[str, Any] | None:
+    """Revocación del certificado del emisor por OCSP (solo si AUDITORIA_OCSP está activo)."""
+    if not _ocsp_habilitado():
+        return None
+    import ocsp
+    from lxml import etree
+
+    clave = "revocacion_certificado"
+    etiqueta = "Revocación del certificado del emisor (OCSP)"
+    evidencia_local = [
+        {"fuente": "copia_local", "valor": str(factura.get("uuid_cfdi") or ""), "referencia": "facturas.uuid_cfdi"}
+    ]
+    try:
+        raiz = etree.fromstring(datos, parser=etree.XMLParser(resolve_entities=False, no_network=True))
+        cert = sellos.cargar_certificado_base64(str(raiz.get("Certificado") or ""))
+    except Exception:  # noqa: BLE001
+        cert = None
+    if cert is None:
+        return _hecho(
+            clave, etiqueta, "Certificado del emisor", "Sin certificado legible", "no_verificable", "ocsp", "dato_faltante",
+            "El comprobante no trae un certificado del emisor legible; no se puede consultar su revocación por OCSP.",
+            evidencia_local,
+        )
+    resultado = ocsp.consultar_revocacion(cert, ahora=ahora)
+    evidencia = [{"fuente": "ocsp", "valor": resultado, "referencia": "Respuesta OCSP del certificado del emisor"}]
+    estado = resultado.get("estado")
+    if estado == "vigente":
+        return _hecho(
+            clave, etiqueta, "Certificado del emisor",
+            f"Vigente según OCSP (consultado {resultado.get('producido_en') or 'sin fecha'})",
+            "confirmado", "ocsp", None,
+            "El respondedor OCSP confirma que el certificado del emisor no está revocado a la fecha de la consulta.",
+            evidencia,
+        )
+    if estado == "revocado":
+        return _hecho(
+            clave, etiqueta, "Certificado del emisor",
+            f"Revocado según OCSP ({resultado.get('revocado_en') or 'sin fecha'})",
+            "contradicho", "ocsp", "emisor",
+            f"El respondedor OCSP informa que el certificado del emisor fue revocado "
+            f"({resultado.get('motivo_revocacion') or 'sin motivo'}, {resultado.get('revocado_en') or 'sin fecha'}).",
+            evidencia,
+        )
+    motivo = resultado.get("motivo") or (
+        "El respondedor OCSP no conoce el estado de este certificado."
+        if estado == "desconocido"
+        else "No se pudo verificar la revocación del certificado por OCSP."
+    )
+    return _hecho(
+        clave, etiqueta, "Certificado del emisor", "Sin confirmación OCSP", "no_verificable", "ocsp", "dato_faltante",
+        motivo, evidencia,
+    )
 
 
 def _hecho_estatus_sat(con, factura, ahora: datetime) -> dict[str, Any]:
@@ -1398,6 +1457,9 @@ def construir_hechos(
         )
     else:
         hechos.extend(_hechos_xml(factura, datos, origen or {}, empresa_rfc))
+        revocacion = _hecho_revocacion(factura, datos, momento)
+        if revocacion is not None:
+            hechos.append(revocacion)
         try:
             leido = parser_cfdi.parsear(
                 datos, nombre=(origen or {}).get("archivo") or "cfdi.xml", tenant_rfc=empresa_rfc, validar_esquema=False

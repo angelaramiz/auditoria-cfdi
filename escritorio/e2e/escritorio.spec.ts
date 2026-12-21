@@ -570,9 +570,15 @@ test("administrador: webhooks de salida se crean, muestran el secreto una vez y 
     await expect(dialogo.getByRole("heading", { name: "Nuevo webhook" })).toBeVisible();
     const checkAuditada = dialogo.getByLabel(/Factura auditada \(factura\.auditada\)/);
     const checkEstatus = dialogo.getByLabel(/Cambio de estatus en el SAT \(factura\.estatus_cambio\)/);
+    const checkConciliacion = dialogo.getByLabel(/Factura conciliada \(factura\.conciliada\)/);
+    const checkRep = dialogo.getByLabel(/Complemento de pago recibido \(complemento_pago\.registrado\)/);
     await expect(checkAuditada).toBeChecked();
     await expect(checkEstatus).toBeChecked();
+    await expect(checkConciliacion).toBeChecked();
+    await expect(checkRep).toBeChecked();
     await checkEstatus.uncheck();
+    await checkConciliacion.uncheck();
+    await checkRep.uncheck();
     await dialogo.getByLabel("URL del webhook").fill("https://example.com/webhook");
     await dialogo.getByLabel("Descripción").fill("ERP de pruebas E2E");
     await dialogo.getByRole("button", { name: "Guardar webhook" }).click();
@@ -590,6 +596,8 @@ test("administrador: webhooks de salida se crean, muestran el secreto una vez y 
     await expect(tarjeta).toContainText("Activo");
     await expect(tarjeta).toContainText("Factura auditada");
     await expect(tarjeta).not.toContainText("Cambio de estatus SAT");
+    await expect(tarjeta).not.toContainText("Factura conciliada");
+    await expect(tarjeta).not.toContainText("Complemento de pago");
     await page.getByRole("button", { name: "Ya lo guardé" }).click();
     await expect(page.locator(".webhook-secreto")).toHaveCount(0);
 
@@ -599,8 +607,12 @@ test("administrador: webhooks de salida se crean, muestran el secreto una vez y 
     await expect(edicion.getByLabel("URL del webhook")).toHaveValue("https://example.com/webhook");
     const editarAuditada = edicion.getByLabel(/Factura auditada \(factura\.auditada\)/);
     const editarEstatus = edicion.getByLabel(/Cambio de estatus en el SAT \(factura\.estatus_cambio\)/);
+    const editarConciliacion = edicion.getByLabel(/Factura conciliada \(factura\.conciliada\)/);
+    const editarRep = edicion.getByLabel(/Complemento de pago recibido \(complemento_pago\.registrado\)/);
     await expect(editarAuditada).toBeChecked();
     await expect(editarEstatus).not.toBeChecked();
+    await expect(editarConciliacion).not.toBeChecked();
+    await expect(editarRep).not.toBeChecked();
     await editarAuditada.uncheck();
     await edicion.getByLabel("Descripción").fill("ERP producción");
     await edicion.getByRole("button", { name: "Guardar cambios" }).click();

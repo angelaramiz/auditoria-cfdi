@@ -65,8 +65,9 @@ permite descartar falsos positivos con motivo (venciendo el descarte si cambia
 la evidencia) y tiene pantalla de escritorio para expedientes, evidencias y
 descartes. Faltan el cierre de M6 (prueba real con RFC y e.firma), el piloto con
 cliente real (M9), la prueba en un VPS real (Render ya está desplegado), y cargar los certificados
-públicos de timbrado de los PAC que se usen además del incluido; tampoco hay
-revocación OCSP (la cadena original local ya cubre CFDI 4.0 y 3.3). El escritorio tiene un
+públicos de timbrado de los PAC que se usen además del incluido; la cadena
+original local cubre CFDI 4.0 y 3.3 y la revocación OCSP es opcional con
+`AUDITORIA_OCSP=1`. El escritorio tiene un
 tema inspirado en Odoo con paleta corporativa (ciruela profunda, petróleo y
 champagne) y pruebas de extremo a extremo en Electron con Playwright
 (`npm run e2e` en `escritorio/`).

@@ -63,6 +63,8 @@ function estadoLegible(estado: string): string {
 function etiquetaEvento(evento: string): string {
   if (evento === "factura.auditada") return "Factura auditada";
   if (evento === "factura.estatus_cambio") return "Cambio de estatus SAT";
+  if (evento === "factura.conciliada") return "Factura conciliada";
+  if (evento === "complemento_pago.registrado") return "Complemento de pago (REP)";
   return evento;
 }
 
@@ -71,9 +73,23 @@ function datosFactura(entrega: Entrega): { uuid: string; detalle: string } {
   const datos = payload && payload.datos && typeof payload.datos === "object" ? (payload.datos as Record<string, unknown>) : null;
   const anterior = datos && datos.estatus_anterior ? String(datos.estatus_anterior) : "";
   const nuevo = datos && datos.estatus_nuevo ? String(datos.estatus_nuevo) : "";
+  let detalle = String((datos && datos.estado_auditoria) || "");
+  if (nuevo) {
+    detalle = `${anterior || "—"} → ${nuevo}`;
+  } else if (entrega.evento === "factura.conciliada") {
+    const movimiento = String((datos && datos.movimiento_id) || "");
+    const importe = String((datos && datos.importe) || "");
+    const moneda = String((datos && datos.moneda) || "");
+    detalle = `${movimiento ? `Movimiento ${movimiento.slice(0, 8)}…` : "Movimiento"}${importe ? ` · ${importe} ${moneda}` : ""}`;
+  } else if (entrega.evento === "complemento_pago.registrado") {
+    const fecha = String((datos && datos.fecha_pago) || "");
+    const monto = String((datos && datos.monto_total_pagos) || "");
+    const moneda = String((datos && datos.moneda) || "");
+    detalle = `Pago ${fecha || "sin fecha"}${monto ? ` · ${monto} ${moneda}` : ""}`;
+  }
   return {
-    uuid: String((datos && datos.uuid_cfdi) || entrega.recurso_id || "—"),
-    detalle: nuevo ? `${anterior || "—"} → ${nuevo}` : String((datos && datos.estado_auditoria) || ""),
+    uuid: String((datos && datos.uuid_cfdi) || (datos && datos.uuid_rep) || entrega.recurso_id || "—"),
+    detalle,
   };
 }
 
@@ -88,7 +104,15 @@ export default function WebhooksVista({ servidor, token, rol, recarga }: Props) 
   const [secretoNuevo, setSecretoNuevo] = useState<SecretoNuevo | null>(null);
   const [modal, setModal] = useState(false);
   const [editando, setEditando] = useState<Webhook | null>(null);
-  const [form, setForm] = useState({ url: "", descripcion: "", activo: true, eventoAuditoria: true, eventoEstatus: true });
+  const [form, setForm] = useState({
+    url: "",
+    descripcion: "",
+    activo: true,
+    eventoAuditoria: true,
+    eventoEstatus: true,
+    eventoConciliacion: true,
+    eventoRep: true,
+  });
   const [guardando, setGuardando] = useState(false);
   const [errorForm, setErrorForm] = useState("");
   const [entregasModal, setEntregasModal] = useState<ModalEntregas | null>(null);
@@ -117,7 +141,15 @@ export default function WebhooksVista({ servidor, token, rol, recarga }: Props) 
 
   function abrirNuevo() {
     setEditando(null);
-    setForm({ url: "", descripcion: "", activo: true, eventoAuditoria: true, eventoEstatus: true });
+    setForm({
+      url: "",
+      descripcion: "",
+      activo: true,
+      eventoAuditoria: true,
+      eventoEstatus: true,
+      eventoConciliacion: true,
+      eventoRep: true,
+    });
     setErrorForm("");
     setModal(true);
   }
@@ -131,6 +163,8 @@ export default function WebhooksVista({ servidor, token, rol, recarga }: Props) 
       activo: webhook.activo,
       eventoAuditoria: eventos.includes("factura.auditada"),
       eventoEstatus: eventos.includes("factura.estatus_cambio"),
+      eventoConciliacion: eventos.includes("factura.conciliada"),
+      eventoRep: eventos.includes("complemento_pago.registrado"),
     });
     setErrorForm("");
     setModal(true);
@@ -157,6 +191,8 @@ export default function WebhooksVista({ servidor, token, rol, recarga }: Props) 
     const eventos = [
       ...(form.eventoAuditoria ? ["factura.auditada"] : []),
       ...(form.eventoEstatus ? ["factura.estatus_cambio"] : []),
+      ...(form.eventoConciliacion ? ["factura.conciliada"] : []),
+      ...(form.eventoRep ? ["complemento_pago.registrado"] : []),
     ];
     if (eventos.length === 0) {
       setErrorForm("Selecciona al menos un evento para el webhook.");
@@ -315,13 +351,13 @@ export default function WebhooksVista({ servidor, token, rol, recarga }: Props) 
     <>
       <section className="panel">
         <p className="nota sin-margen">
-          Los <strong>webhooks de salida</strong> avisan a tu ERP cuando una factura queda auditada
-          (<span className="mono">factura.auditada</span>, con resultado <strong>LISTO</strong> o <strong>EXCEPCION</strong>, UUID,
-          emisor, total y hallazgos) y cuando cambia el estatus de la factura en el SAT (
-          <span className="mono">factura.estatus_cambio</span>, por ejemplo a <strong>cancelada</strong>). Cada webhook elige a
-          qué eventos suscribirse. Cada aviso es un <strong>POST HTTPS</strong> firmado con HMAC-SHA256 en la cabecera{" "}
-          <span className="mono">X-Auditoria-Firma</span> sobre <span className="mono">timestamp.cuerpo</span>; usa el secreto
-          del webhook para verificarlo.
+          Los <strong>webhooks de salida</strong> avisan a tu ERP con un <strong>POST HTTPS</strong> firmado. Eventos
+          disponibles: <span className="mono">factura.auditada</span> (factura LISTA o con EXCEPCIONES, con UUID, emisor, total
+          y hallazgos), <span className="mono">factura.estatus_cambio</span> (por ejemplo a <strong>cancelada</strong>),{" "}
+          <span className="mono">factura.conciliada</span> (un movimiento bancario enlazado a la factura) y{" "}
+          <span className="mono">complemento_pago.registrado</span> (entra un REP con sus documentos). Cada webhook elige a
+          qué eventos suscribirse. La firma va en <span className="mono">X-Auditoria-Firma</span> (HMAC-SHA256 sobre{" "}
+          <span className="mono">timestamp.cuerpo</span>); usa el secreto del webhook para verificarla.
         </p>
         <p className="nota">
           La URL debe ser pública y con <span className="mono">https://</span>; el servidor no sigue redirecciones. Los fallos
@@ -557,6 +593,24 @@ export default function WebhooksVista({ servidor, token, rol, recarga }: Props) 
                     disabled={guardando}
                   />
                   Cambio de estatus en el SAT (factura.estatus_cambio): vigente, cancelada o no encontrada
+                </label>
+                <label className="flujo-check">
+                  <input
+                    type="checkbox"
+                    checked={form.eventoConciliacion}
+                    onChange={(evento) => setForm({ ...form, eventoConciliacion: evento.target.checked })}
+                    disabled={guardando}
+                  />
+                  Factura conciliada (factura.conciliada): un movimiento bancario enlazado a la factura o a su REP
+                </label>
+                <label className="flujo-check">
+                  <input
+                    type="checkbox"
+                    checked={form.eventoRep}
+                    onChange={(evento) => setForm({ ...form, eventoRep: evento.target.checked })}
+                    disabled={guardando}
+                  />
+                  Complemento de pago recibido (complemento_pago.registrado): entra un REP con sus documentos
                 </label>
               </div>
               <label className="flujo-check">

@@ -33,11 +33,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from datetime import date, timedelta
 from itertools import combinations
 
 import psycopg
 from tabular import normalizar
+
+import webhooks
 
 from estado_bancario import (  # noqa: F401 - se reexportan para api_banco y pruebas
     ALIAS_BANCO, DIAS_PARA_PARECIDOS, VENTANA_FACTURA_PUE, VENTANA_REP,
@@ -325,6 +328,23 @@ def _en_ventana(objetivo: dict, fecha_mov: date) -> bool:
     return fecha_mov - timedelta(days=antes) <= objetivo["fecha"] <= fecha_mov + timedelta(days=despues)
 
 
+def _encolar_conciliacion(con, tenant_id, mov, tipo_objetivo: str, objetivo_uuid: str, origen: str) -> None:
+    """Avisa a los webhooks suscritos; un fallo aquí no tumba la conciliación."""
+    try:
+        with con.transaction():
+            with con.cursor() as cursor:
+                webhooks.encolar_conciliacion(
+                    cursor,
+                    str(tenant_id),
+                    tipo_objetivo=tipo_objetivo,
+                    objetivo_uuid=str(objetivo_uuid),
+                    movimiento=dict(mov) if not isinstance(mov, dict) else mov,
+                    origen=origen,
+                )
+    except Exception as error:  # noqa: BLE001
+        print(f"webhooks: no se pudo encolar la conciliación bancaria: {error}", file=sys.stderr, flush=True)
+
+
 def conciliar_automatico(con, tenant_id) -> dict:
     """Enlaza movimientos sin conciliar cuando hay un único candidato exacto.
 
@@ -369,6 +389,7 @@ def conciliar_automatico(con, tenant_id) -> dict:
                 (str(tenant_id), str(mov["id"]), objetivo["tipo"], objetivo["id"], _fmt(objetivo["importe_c"])),
             )
             vinculados.add((objetivo["tipo"], objetivo["id"]))
+            _encolar_conciliacion(con, tenant_id, mov, objetivo["tipo"], objetivo["uuid"], "automatica")
             conciliados += 1
             if len(detalle) < 100:
                 detalle.append({
@@ -667,6 +688,7 @@ def conciliar_manual(con, tenant_id, usuario_id, movimiento_id, tipo_objetivo: s
             _fmt(importe_objetivo), _fmt(diferencia), usuario_id,
         ),
     ).fetchone()
+    _encolar_conciliacion(con, tenant_id, mov, tipo_objetivo, uuid, "manual")
     return {
         "id": str(fila["id"]),
         "movimiento_id": str(mov["id"]),
@@ -747,6 +769,7 @@ def repartir_manual(con, tenant_id, usuario_id, movimiento_id, objetivos: list[d
             "fecha_objetivo": o["fecha"].isoformat(),
             "conciliado_en": fila["conciliado_en"].isoformat(),
         })
+        _encolar_conciliacion(con, tenant_id, mov, o["tipo_objetivo"], o["objetivo_uuid"], "manual")
     return {
         "movimiento_id": str(mov["id"]),
         "importe_movimiento": _fmt(importe_mov),
