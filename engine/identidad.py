@@ -1226,6 +1226,77 @@ def crear_solicitud_recordado(con, token: str, metodo: str, servicio: str, base_
     }
 
 
+def crear_solicitud_movil_login(
+    con,
+    cuenta_id: str,
+    *,
+    nombre_equipo: str,
+    plataforma: str | None,
+    servicio: str,
+    base_url: str | None = None,
+) -> dict:
+    """Pide autorizar el login del escritorio con la passkey de un dispositivo de confianza.
+
+    Sirve para una sesión de cuenta de alta (solo contraseña, sin MFA activo):
+    crea la sesión recordada de este equipo y devuelve el enlace y el QR para
+    abrirlos en el móvil o dispositivo que ya tiene la passkey. Al aprobar, el
+    escritorio recibe una sesión de cuenta completa y guarda la sesión recordada.
+    """
+    cuenta = obtener_cuenta(con, cuenta_id)
+    if not cuenta["activo"]:
+        raise ErrorIdentidad("La cuenta no está activa.", 401)
+    if not _passkeys_movil_confiable(con, cuenta_id, servicio):
+        raise ErrorIdentidad(
+            "No hay un móvil de confianza con passkey para este servicio. "
+            "Vincula tu teléfono como dispositivo de confianza desde Mi cuenta CFDI o activa MFA con una app autenticadora.",
+            400,
+        )
+    base = _url_base_recordar(base_url, servicio)
+    recordado = crear_recordado(
+        con, cuenta_id, nombre_equipo=nombre_equipo, plataforma=plataforma, servicio=servicio
+    )
+    codigo = secrets.token_urlsafe(32)
+    secreto = secrets.token_urlsafe(32)
+    desafio = nuevo_desafio_webauthn()
+    solicitud = con.execute(
+        """
+        INSERT INTO cuentas_recordar_solicitudes
+            (recordado_id, cuenta_id, servicio, metodo, codigo_hash, secreto_hash, challenge, nombre_equipo, expira_en)
+        VALUES (%s, %s, %s, 'movil', %s, %s, %s, %s, now() + interval '5 minutes')
+        RETURNING id, expira_en
+        """,
+        (
+            recordado["id"], cuenta_id, servicio,
+            huella_token(codigo), huella_token(secreto), desafio, recordado["nombre_equipo"],
+        ),
+    ).fetchone()
+    url_movil = f"{base}/aprobaciones/?escritorio={quote(codigo)}"
+    registrar_evento(
+        con, "recordado_acceso_solicitado", cuenta_id=cuenta_id, servicio=servicio,
+        detalle={"recordado_id": recordado["id"], "solicitud_id": str(solicitud["id"]), "metodo": "movil", "origen": "login"},
+    )
+    return {
+        "solicitud_id": str(solicitud["id"]),
+        "codigo": codigo,
+        "secreto": secreto,
+        "metodo": "movil",
+        "expira_en": solicitud["expira_en"].isoformat(),
+        "url_pc": None,
+        "url_movil": url_movil,
+        "qr_svg": qr_svg(url_movil),
+        "nombre_equipo": recordado["nombre_equipo"],
+        "servicio": servicio,
+        "cuenta": {"nombre": cuenta["nombre"], "email": cuenta["email"]},
+        "recordado": {
+            "id": recordado["id"],
+            "token": recordado["token"],
+            "nombre_equipo": recordado["nombre_equipo"],
+            "servicio": servicio,
+            "expira_en": recordado["expira_en"],
+        },
+    }
+
+
 def crear_ticket_registro(con, cuenta_id: str, recordado_id: str, servicio: str, base_url: str | None = None) -> dict:
     fila = con.execute(
         """

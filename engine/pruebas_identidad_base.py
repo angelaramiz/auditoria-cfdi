@@ -133,6 +133,10 @@ def main() -> int:
     revisar(cliente.get("/api/v1/cuenta/yo").status_code == 401, "sin sesión base no se ve la cuenta")
     r = cliente.post("/api/v1/cuenta/sesiones", json={"email": CUENTA_EMAIL, "password": PWD})
     revisar(r.status_code == 201 and r.json()["token"], "inicio de sesión base con correo y contraseña")
+    revisar(
+        r.json().get("requiere_configurar_segundo_factor") is True,
+        "el login solo con contraseña avisa que la sesión sirve para configurar el segundo factor",
+    )
     revisar(cliente.post("/api/v1/cuenta/sesiones", json={"email": CUENTA_EMAIL, "password": "incorrecta"}).status_code == 401, "contraseña incorrecta da 401")
     revisar(cliente.post("/api/v1/cuenta/sesiones", json={"email": "nadie@prueba.mx", "password": PWD}).status_code == 401, "correo inexistente da el mismo 401 genérico")
 
@@ -149,6 +153,10 @@ def main() -> int:
     revisar(cliente.post("/api/v1/cuenta/sesiones", json={"email": CUENTA_EMAIL, "password": PWD, "codigo": "000000"}).status_code == 401, "código incorrecto da 401")
     r = cliente.post("/api/v1/cuenta/sesiones", json={"email": CUENTA_EMAIL, "password": PWD, "codigo": S.codigo_totp(secreto_ana)})
     revisar(r.status_code == 201 and r.json()["token"], "con MFA activo se entra con correo, contraseña y TOTP")
+    revisar(
+        r.json().get("requiere_configurar_segundo_factor") is False,
+        "el login con TOTP entrega una sesión completa",
+    )
     r = cliente.post("/api/v1/cuenta/mfa/desactivar", json={"codigo": S.codigo_totp(secreto_ana)}, headers=cabecera(token_ana))
     revisar(r.status_code == 409, "no se puede desactivar MFA sin tener otra passkey como segundo factor")
 
@@ -166,6 +174,10 @@ def main() -> int:
     revisar(des.status_code == 200 and des.json()["publicKey"]["allowCredentials"], "se emite desafío de acceso con passkey")
     r = cliente.post("/api/v1/cuenta/sesiones/passkey", json={"email": CUENTA_EMAIL, "credential": auth_browser.afirmacion(des.json()["desafio"])})
     revisar(r.status_code == 201 and r.json()["token"], "se entra con passkey (biometría) sin escribir código")
+    revisar(
+        r.json().get("requiere_configurar_segundo_factor") is False,
+        "el login con passkey entrega una sesión completa",
+    )
     revisar(cliente.post("/api/v1/cuenta/sesiones/passkey/desafio", json={"email": "nadie@prueba.mx"}).status_code == 401, "passkey para correo inexistente da 401 genérico")
 
     print("3. Dispositivo de confianza antes de instalar servicios")
@@ -224,6 +236,10 @@ def main() -> int:
     # Autenticación de Luis: MFA en su cuenta base
     r = cliente.post("/api/v1/cuenta/sesiones", json={"email": OTRA_EMAIL, "password": PWD})
     revisar(r.status_code == 201, "Luis inicia sesión en su cuenta base")
+    revisar(
+        r.json().get("requiere_configurar_segundo_factor") is True,
+        "la respuesta de login de Luis indica que la sesión es solo de alta del segundo factor",
+    )
     token_luis = r.json()["token"]
     r_restringida = cliente.get("/api/v1/cuenta/accesos", headers=cabecera(token_luis))
     revisar(r_restringida.status_code == 403 and "MFA" in r_restringida.json().get("detail", ""), "una cuenta base sin segundo factor solo obtiene una sesión para configurar MFA o passkey")

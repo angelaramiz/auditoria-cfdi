@@ -106,6 +106,15 @@ def main() -> int:
         cliente.post("/api/v1/cuenta/escritorio/recordar", json={"nombre_equipo": "X"}, headers=cabecera(token_cuenta)).status_code == 403,
         "una sesión recién registrada solo con contraseña no puede crear equipos recordados hasta tener segundo factor",
     )
+    r_sin_movil = cliente.post(
+        "/api/v1/cuenta/escritorio/autorizar-movil",
+        json={"nombre_equipo": "PC de prueba", "base_url": BASE},
+        headers=cabecera(token_cuenta),
+    )
+    revisar(
+        r_sin_movil.status_code == 400 and "móvil de confianza" in r_sin_movil.json().get("detail", ""),
+        "sin móvil de confianza la autorización móvil del login se rechaza con indicación clara",
+    )
     inicio_mfa = cliente.post("/api/v1/cuenta/mfa/iniciar", headers=cabecera(token_cuenta))
     revisar(inicio_mfa.status_code == 200, "la sesión de alta permite iniciar MFA")
     secreto_cuenta = inicio_mfa.json()["secreto"]
@@ -332,6 +341,70 @@ def main() -> int:
     )
     token_movil = r.json()["token"]
     revisar(cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_movil)).status_code == 200, "la sesión aprobada por el móvil también sirve para la cuenta")
+
+    print("5a. Autorizar el login desde una sesión de alta con la passkey del móvil")
+    # Simula el reinicio de MFA de Soporte: la cuenta queda sin TOTP y con su móvil de confianza.
+    with identidad.conexion() as con:
+        con.execute(
+            "UPDATE cuentas SET mfa_activo = false, mfa_secreto = NULL, mfa_ultimo_paso = NULL WHERE email = %s",
+            (EMAIL,),
+        )
+    r = cliente.post("/api/v1/cuenta/sesiones", json={"email": EMAIL, "password": PWD})
+    revisar(
+        r.status_code == 201 and r.json().get("requiere_configurar_segundo_factor") is True,
+        "tras el reinicio de MFA, la contraseña sola abre una sesión de alta",
+    )
+    token_alta = r.json()["token"]
+    revisar(
+        cliente.get("/api/v1/cuenta/accesos", headers=cabecera(token_alta)).status_code == 403,
+        "la sesión de alta no sirve para entrar todavía",
+    )
+    r = cliente.post(
+        "/api/v1/cuenta/escritorio/autorizar-movil",
+        json={"nombre_equipo": "PC login móvil", "plataforma": "Windows", "base_url": BASE},
+        headers=cabecera(token_alta),
+    )
+    revisar(
+        r.status_code == 201 and r.json()["metodo"] == "movil"
+        and r.json()["url_movil"].startswith(BASE + "/aprobaciones/?escritorio=")
+        and str(r.json()["qr_svg"]).startswith("<svg")
+        and bool(r.json().get("recordado", {}).get("token")),
+        "la sesión de alta pide autorizar el login con la passkey del móvil y recibe enlace, QR y sesión recordada",
+    )
+    sol_login = r.json()
+    r_info = cliente.get(f"/api/v1/cuenta/escritorio/solicitudes/{sol_login['codigo']}")
+    revisar(
+        r_info.status_code == 200 and r_info.json()["metodo"] == "movil"
+        and r_info.json()["nombre_equipo"] == "PC login móvil",
+        "la PWA muestra el equipo que pide autorizar el login",
+    )
+    des_login = cliente.post(f"/api/v1/cuenta/escritorio/solicitudes/{sol_login['codigo']}/passkey/desafio")
+    r = cliente.post(
+        f"/api/v1/cuenta/escritorio/solicitudes/{sol_login['codigo']}/passkey",
+        json={"credential": auth_movil.afirmacion(des_login.json()["desafio"])},
+    )
+    revisar(r.status_code == 200 and r.json()["metodo"] == "movil", "el móvil de confianza autoriza el login desde la sesión de alta")
+    r = cliente.post(
+        f"/api/v1/cuenta/escritorio/solicitudes/{sol_login['codigo']}/resultado",
+        json={"secreto": sol_login["secreto"]},
+    )
+    revisar(
+        r.status_code == 200 and r.json()["estado"] == "aprobado" and r.json()["token"],
+        "el escritorio recibe la sesión completa cuando el móvil aprueba el login",
+    )
+    token_aprobado = r.json()["token"]
+    revisar(cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_aprobado)).status_code == 200, "la sesión aprobada por el móvil para el login es completa")
+    r_estado = cliente.post("/api/v1/cuenta/escritorio/recordar/estado", json={"token": sol_login["recordado"]["token"]})
+    revisar(
+        r_estado.status_code == 200 and r_estado.json()["tiene_movil"] is True,
+        "la sesión recordada creada en el login móvil queda lista para pedir la passkey al móvil",
+    )
+    # Restaura el MFA original para el resto de la prueba.
+    with identidad.conexion() as con:
+        con.execute(
+            "UPDATE cuentas SET mfa_activo = true, mfa_secreto = %s, mfa_ultimo_paso = NULL WHERE email = %s",
+            (identidad.cifrar_secreto(secreto_cuenta), EMAIL),
+        )
 
     print("5b. En produccion solo se acepta la URL publica del servicio")
     entorno_previo = os.environ.get("AUDITORIA_ENTORNO")

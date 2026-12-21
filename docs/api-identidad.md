@@ -46,6 +46,9 @@ Documentación interactiva en `http://127.0.0.1:8000/docs`.
 | `POST /api/v1/autorizaciones/{id}/confirmar` | Solicitante | Confirma con código TOTP o aserción de passkey |
 | `POST /api/v1/autorizaciones/{id}/aprobar` | Otro administrador | Segundo factor (TOTP o passkey) para acciones de cuatro ojos |
 | `POST /api/v1/autorizaciones/{id}/token` | Solicitante | Emite el token temporal de un solo uso |
+| `GET /api/v1/cuenta/escritorio/*` | Público según ruta | Solicitudes de la PWA y de la ventana de passkey: info, desafío, confirmación y resultado |
+| `POST /api/v1/cuenta/sesiones` | Público | Login de cuenta base; la respuesta trae `requiere_configurar_segundo_factor` cuando la sesión solo sirve para activar MFA o registrar/confirmar una passkey |
+| `POST /api/v1/cuenta/escritorio/autorizar-movil` | Sesión de cuenta (también la de alta) | Crea la sesión recordada del equipo y una solicitud de acceso con la passkey de un móvil/dispositivo de confianza; devuelve enlace `/aprobaciones/?escritorio=...`, QR y token recordado |
 | `GET /api/v1/acciones-sensibles` | Sesión | Catálogo de acciones, vigencia y si exigen aprobador |
 | `GET /api/v1/usuarios` | Administrador | Lista usuarios de su empresa |
 | `PATCH /api/v1/usuarios/{id}/rol` | Administrador con token | Operación sensible de ejemplo: exige `X-Autorizacion` |

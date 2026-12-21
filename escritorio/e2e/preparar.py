@@ -31,8 +31,10 @@ FIXTURE_BASE = MOTOR / "fixtures_cfdi" / "01_pue_correcta.xml"
 RFC_FIXTURE = "GHA180912Q34"
 PASSWORD = "Prueba-E2E-2026!"
 USUARIOS = (
-    ("administrador", "admin@e2e.mx", "Admin E2E"),
-    ("capturista", "capturista@e2e.mx", "Capturista E2E"),
+    ("administrador", "admin@e2e.mx", "Admin E2E", "administrador"),
+    ("capturista", "capturista@e2e.mx", "Capturista E2E", "capturista"),
+    # Sin MFA a propósito: la E2E activa el segundo factor desde el login.
+    ("sinmfa", "sinmfa@e2e.mx", "Sin MFA E2E", "capturista"),
 )
 TECNICO_E2E = {"email": "e2e@local", "id": None}
 
@@ -102,7 +104,7 @@ def _borrar_cuentas() -> None:
     import identidad
 
     with identidad.conexion() as ic:
-        for _, email, _ in USUARIOS:
+        for _, email, _, _ in USUARIOS:
             ic.execute("DELETE FROM cuentas WHERE email = %s", (email,))
 
 
@@ -147,13 +149,14 @@ def preparar(args: argparse.Namespace) -> dict:
 
     correos: dict[str, str] = {}
     mfa: dict[str, str] = {}
-    for rol, email, nombre_usuario in USUARIOS:
+    for rol, email, nombre_usuario, rol_local in USUARIOS:
         with identidad.conexion() as ic:
             cuenta = identidad.crear_cuenta(ic, email, nombre_usuario, PASSWORD)
             cid = str(cuenta["id"])
-            inicio_mfa = identidad.iniciar_mfa(ic, cid)
-            identidad.activar_mfa(ic, cid, seguridad.codigo_totp(inicio_mfa["secreto"]))
-            mfa[rol] = inicio_mfa["secreto"]
+            if rol != "sinmfa":
+                inicio_mfa = identidad.iniciar_mfa(ic, cid)
+                identidad.activar_mfa(ic, cid, seguridad.codigo_totp(inicio_mfa["secreto"]))
+                mfa[rol] = inicio_mfa["secreto"]
             identidad.instalar_servicio(ic, cid, srv, TECNICO_E2E, None)
         with _conectar() as con:
             con.execute("SET ROLE rol_app")
@@ -164,11 +167,11 @@ def preparar(args: argparse.Namespace) -> dict:
                 VALUES (%s, %s, %s, %s, %s, %s)
                 RETURNING id
                 """,
-                (tenant_id, email, nombre_usuario, rol, cuenta["password_hash"], cid),
+                (tenant_id, email, nombre_usuario, rol_local, cuenta["password_hash"], cid),
             ).fetchone()
             usuario_local_id = str(fila["id"])
         with identidad.conexion() as ic:
-            identidad.crear_membresia(ic, cid, srv, tenant_id, usuario_local_id, rol, TECNICO_E2E["email"])
+            identidad.crear_membresia(ic, cid, srv, tenant_id, usuario_local_id, rol_local, TECNICO_E2E["email"])
             identidad.activar_servicio(ic, cid, srv, TECNICO_E2E)
         correos[rol] = email
 

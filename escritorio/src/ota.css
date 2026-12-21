@@ -163,15 +163,18 @@
   inset: 0;
   z-index: 120;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   place-items: center;
-  padding: 24px;
+  padding: clamp(12px, 3vw, 24px);
   background: rgba(22, 31, 34, 0.52);
   backdrop-filter: blur(3px);
 }
 
 .ota-modal {
-  width: min(620px, 96vw);
-  max-height: 92vh;
+  width: min(620px, 100%);
+  max-width: 100%;
+  min-width: 0;
+  max-height: 100%;
   overflow: auto;
   padding: 22px 24px;
   border-radius: 18px;
@@ -192,6 +195,10 @@
   display: flex;
   align-items: flex-start;
   gap: 12px;
+  min-width: 0;
+}
+
+.ota-modal-marca > div {
   min-width: 0;
 }
 
@@ -315,6 +322,10 @@
   border: 1px solid #e4d5bc;
   border-radius: 13px;
   background: linear-gradient(135deg, #fbf4e7, #f8efe0);
+}
+
+.ota-nueva > div {
+  min-width: 0;
 }
 
 .ota-nueva h3 {

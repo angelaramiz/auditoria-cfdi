@@ -152,6 +152,12 @@ class RecordadoRegistroEntrada(BaseModel):
     base_url: str | None = Field(default=None, max_length=500)
 
 
+class AutorizarMovilEntrada(BaseModel):
+    nombre_equipo: str = Field(default="Este equipo", max_length=120)
+    plataforma: str | None = Field(default=None, max_length=120)
+    base_url: str | None = Field(default=None, max_length=500)
+
+
 class SolicitudResultadoEntrada(BaseModel):
     secreto: str = Field(min_length=1, max_length=256)
 
@@ -185,6 +191,7 @@ def crear_router() -> APIRouter:
         ("POST", "/api/v1/cuenta/mfa/activar"),
         ("POST", "/api/v1/cuenta/yo/passkeys/registro"),
         ("POST", "/api/v1/cuenta/yo/passkeys/registro/confirmar"),
+        ("POST", "/api/v1/cuenta/escritorio/autorizar-movil"),
         ("DELETE", "/api/v1/cuenta/sesiones/actual"),
     }
 
@@ -202,11 +209,12 @@ def crear_router() -> APIRouter:
                 )
         return {**fila, "token": token}
 
-    def _respuesta_sesion(cuenta: dict, sesion: dict) -> dict:
+    def _respuesta_sesion(cuenta: dict, sesion: dict, *, segundo_factor: bool) -> dict:
         return {
             "token": sesion["token"],
             "expira_en": sesion["expira_en"],
             "cuenta": identidad.cuenta_publica(cuenta),
+            "requiere_configurar_segundo_factor": not segundo_factor,
         }
 
     def _resumen(cuenta_id: str) -> dict:
@@ -247,7 +255,13 @@ def crear_router() -> APIRouter:
             raise HTTPException(status_code=error.status, detail=error.mensaje) from error
         except psycopg.errors.UniqueViolation as error:
             raise HTTPException(status_code=409, detail="Ya existe una cuenta con ese correo.") from error
-        return {"token": sesion["token"], "expira_en": sesion["expira_en"], "cuenta": identidad.cuenta_publica(cuenta), "servicio": rfc_servicio}
+        return {
+            "token": sesion["token"],
+            "expira_en": sesion["expira_en"],
+            "cuenta": identidad.cuenta_publica(cuenta),
+            "servicio": rfc_servicio,
+            "requiere_configurar_segundo_factor": True,
+        }
 
     @router.post("/sesiones", status_code=201)
     def iniciar_sesion(entrada: SesionEntrada) -> dict:
@@ -257,12 +271,11 @@ def crear_router() -> APIRouter:
                 cuenta = identidad.autenticar_cuenta(
                     con, entrada.email, entrada.password, codigo=entrada.codigo, passkey=entrada.passkey, servicio=srv
                 )
-                sesion = identidad.crear_sesion_cuenta(
-                    con, str(cuenta["id"]), segundo_factor=cuenta.get("metodo") in ("totp", "passkey")
-                )
+                completa = cuenta.get("metodo") in ("totp", "passkey")
+                sesion = identidad.crear_sesion_cuenta(con, str(cuenta["id"]), segundo_factor=completa)
         except identidad.ErrorIdentidad as error:
             raise HTTPException(status_code=error.status, detail=error.mensaje) from error
-        return _respuesta_sesion(cuenta, sesion)
+        return _respuesta_sesion(cuenta, sesion, segundo_factor=completa)
 
     @router.post("/sesiones/passkey/desafio")
     def desafio_acceso_passkey(entrada: EmailEntrada) -> dict:
@@ -281,7 +294,7 @@ def crear_router() -> APIRouter:
                 sesion = identidad.crear_sesion_cuenta(con, str(cuenta["id"]), segundo_factor=True)
         except identidad.ErrorIdentidad as error:
             raise HTTPException(status_code=error.status, detail=error.mensaje) from error
-        return _respuesta_sesion(cuenta, sesion)
+        return _respuesta_sesion(cuenta, sesion, segundo_factor=True)
 
     @router.delete("/sesiones/actual")
     def cerrar_sesion(sesion: dict = Depends(sesion_cuenta)) -> dict:
@@ -460,6 +473,7 @@ def crear_router() -> APIRouter:
             "cuenta": identidad.cuenta_publica(datos["cuenta"]),
             "dispositivo_id": datos["dispositivo_id"],
             "servicio": servicio(),
+            "requiere_configurar_segundo_factor": False,
         }
 
     # --- servicios y empresas habilitadas ------------------------------------
@@ -570,6 +584,22 @@ def crear_router() -> APIRouter:
             with identidad.conexion() as con:
                 return identidad.crear_solicitud_recordado(
                     con, entrada.token, entrada.metodo, servicio(), base_url=entrada.base_url
+                )
+        except identidad.ErrorIdentidad as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+
+    @router.post("/escritorio/autorizar-movil", status_code=201)
+    def autorizar_login_movil(entrada: AutorizarMovilEntrada, sesion: dict = Depends(sesion_cuenta)) -> dict:
+        """Autoriza el login desde la sesión de alta con la passkey de un dispositivo de confianza."""
+        try:
+            with identidad.conexion() as con:
+                return identidad.crear_solicitud_movil_login(
+                    con,
+                    str(sesion["id"]),
+                    nombre_equipo=entrada.nombre_equipo,
+                    plataforma=entrada.plataforma,
+                    servicio=servicio(),
+                    base_url=entrada.base_url,
                 )
         except identidad.ErrorIdentidad as error:
             raise HTTPException(status_code=error.status, detail=error.mensaje) from error

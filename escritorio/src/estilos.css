@@ -1534,6 +1534,51 @@ summary {
   color: var(--tinta-suave);
 }
 
+.segundo-factor {
+  margin-top: 20px;
+}
+
+.segundo-factor .recordado-solicitud {
+  display: grid;
+  gap: 10px;
+  justify-items: stretch;
+}
+
+.mfa-alta {
+  display: grid;
+  gap: 12px;
+}
+
+.mfa-qr {
+  width: 208px;
+  max-width: 100%;
+  margin: 2px auto;
+  padding: 10px;
+  background: #fff;
+  border: 1px solid #bcd3cf;
+  border-radius: 12px;
+}
+
+.mfa-qr svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.mfa-secreto {
+  display: block;
+  margin-top: 6px;
+  padding: 8px 10px;
+  background: #faf8f5;
+  border: 1px dashed #cdb995;
+  border-radius: 8px;
+  font-family: "Cascadia Code", Consolas, monospace;
+  font-size: 12.5px;
+  letter-spacing: 0.06em;
+  word-break: break-all;
+  color: var(--tinta);
+}
+
 .conexion {
   border-color: var(--linea);
   border-radius: 9px;

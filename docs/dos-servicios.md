@@ -250,6 +250,7 @@ npm run empaquetar         # release/auditoria y release/contabilidad
   o justificación, filtros y totales). Sin cambios de backend ni migraciones.
   E2E de Auditoría 4/4 y Contabilidad 2/2 en verde; publicado por OTA como
   `escritorio-v0.6.3`.
+- **21 dic 2026, escritorio 0.6.4 (backend 0.32.0):** el modal **Actualización OTA** se dibuja sobre toda la ventana (portal al cuerpo de la página), así que en la pantalla de login ya no queda recortado por la tarjeta de inicio de sesión y sus botones se ven completos. En el login, una cuenta sin segundo factor activo ofrece autorizar con la passkey del móvil de confianza (QR y enlace a la PWA de aprobaciones, guardando la sesión recordada) o activar MFA con app autenticadora (QR y código de 6 dígitos) sin quedarse en el mensaje de error. La API 0.32.0 agrega `requiere_configurar_segundo_factor` a la respuesta de login y `POST /api/v1/cuenta/escritorio/autorizar-movil`. E2E OTA 2/2, Auditoría 5/5 y Contabilidad 2/2 en verde; publicado por OTA como `escritorio-v0.6.4`.
 - **21 dic 2026, versión 0.31.0 (escritorio 0.6.1):** dos eventos de negocio
   más para webhooks y revocación OCSP opcional. La migración
   `036_webhooks_eventos_negocio.sql` amplía los eventos válidos a

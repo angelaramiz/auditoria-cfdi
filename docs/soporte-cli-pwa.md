@@ -287,6 +287,18 @@ sesión normal sin la casilla no se guarda entre aperturas. Los instaladores
 `0.4.0` incluyen este flujo; el servidor conserva el login viejo solo para
 usuarios locales de legado.
 
+Desde la versión `0.6.4`, si el correo y la contraseña son correctos pero la
+cuenta no tiene un segundo factor activo (MFA apagado o reiniciado por
+Soporte), el escritorio no se queda en el aviso de sesión restringida:
+muestra **Protege tu cuenta para continuar** con dos salidas. **Autorizar con
+la passkey de mi móvil** crea la sesión recordada de este equipo y muestra el
+QR y el enlace `/aprobaciones/?escritorio=<código>` (el mismo flujo de
+aprobación con la passkey del dispositivo de confianza); al aprobar, la
+sesión queda completa y recordada en este equipo. **Activar MFA con app
+autenticadora** muestra el QR y la clave, pide el código de 6 dígitos y activa
+MFA en el mismo paso. Si la cuenta no tiene un dispositivo de confianza con
+passkey en ese servicio, la opción del móvil lo explica y se usa MFA.
+
 ## 7. CLI de agentes: `cli/agente.py`
 
 Solo usa la biblioteca estándar de Python. La URL y la clave se toman de

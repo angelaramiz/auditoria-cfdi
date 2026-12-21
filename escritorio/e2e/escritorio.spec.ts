@@ -724,6 +724,44 @@ test("administrador: webhooks de salida se crean, muestran el secreto una vez y 
   }
 });
 
+test("cuenta sin MFA: el login pide activar el segundo factor, activa MFA con QR y entra", async () => {
+  const erroresPagina: string[] = [];
+  const { app, page } = await abrirApp("sin-mfa");
+  paginaActual = page;
+  page.on("pageerror", (error) => erroresPagina.push(String(error)));
+  try {
+    await expect(page.getByRole("button", { name: "Entrar" })).toBeVisible({ timeout: 20_000 });
+    const campoServidor = page.getByLabel("Servidor");
+    if (!(await campoServidor.isVisible())) {
+      await page.locator("summary", { hasText: "Soporte técnico" }).click();
+    }
+    await campoServidor.fill(SERVIDOR);
+    await page.getByLabel("Correo de tu cuenta base").fill(datos.usuarios.sinmfa);
+    await page.getByLabel("Contraseña").fill(datos.password);
+    // Aunque escriba un código, la cuenta no tiene MFA activo: debe ofrecer activarlo.
+    await page.getByLabel("Código MFA").fill("123456");
+    await page.getByRole("button", { name: "Entrar" }).click();
+    await expect(page.getByText("Protege tu cuenta para continuar")).toBeVisible({ timeout: 20_000 });
+    await expect(page.locator(".aviso-error")).toHaveCount(0);
+
+    // Sin móvil de confianza, la opción móvil explica el motivo y deja continuar con MFA.
+    await page.getByRole("button", { name: "Autorizar con la passkey de mi móvil" }).click();
+    await expect(page.locator(".aviso-error")).toContainText("móvil de confianza", { timeout: 15_000 });
+    await page.getByRole("button", { name: "Activar MFA con app autenticadora" }).click();
+    await expect(page.locator(".mfa-qr svg")).toBeVisible({ timeout: 15_000 });
+    const secreto = (await page.locator(".mfa-secreto").innerText()).trim();
+    expect(secreto.length).toBeGreaterThan(10);
+    await page.getByLabel("Código de 6 dígitos de tu app").fill(codigoTotp(secreto));
+    await page.getByRole("button", { name: "Activar MFA y entrar" }).click();
+    await expect(page.locator(".principal header h1")).toHaveText("Bandeja de facturas", { timeout: 20_000 });
+    await expect(page.locator(".lateral-pie .cuenta-tarjeta")).toContainText("capturista");
+    expect(erroresPagina, "sin errores no capturados en la interfaz").toEqual([]);
+  } finally {
+    await app.close().catch(() => undefined);
+    paginaActual = null;
+  }
+});
+
 test("capturista: consulta la fuente de verdad en solo lectura", async () => {
   const erroresPagina: string[] = [];
   const { app, page } = await abrirApp("capturista");

@@ -145,6 +145,27 @@ test("OTA: el botón detecta la versión nueva, descarga, verifica el SHA-256 y 
   await expect(modal).toContainText("Incluye el botón OTA");
   await expect(modal).toContainText("Instalador · 1.4 MB");
 
+  // El aviso debe cubrir toda la ventana y caber en ella, no quedar recortado
+  // dentro de la tarjeta de inicio de sesión.
+  const medidas = await vista.evaluate(() => ({ ancho: window.innerWidth, alto: window.innerHeight }));
+  const fondo = await vista.locator(".ota-modal-fondo").boundingBox();
+  expect(fondo).not.toBeNull();
+  expect(fondo!.x).toBeLessThanOrEqual(1);
+  expect(fondo!.y).toBeLessThanOrEqual(1);
+  expect(fondo!.width).toBeGreaterThanOrEqual(medidas.ancho - 1);
+  expect(fondo!.height).toBeGreaterThanOrEqual(medidas.alto - 1);
+  const cajaModal = await modal.boundingBox();
+  expect(cajaModal).not.toBeNull();
+  expect(cajaModal!.x).toBeGreaterThanOrEqual(0);
+  expect(cajaModal!.y).toBeGreaterThanOrEqual(0);
+  expect(cajaModal!.x + cajaModal!.width).toBeLessThanOrEqual(medidas.ancho + 1);
+  expect(cajaModal!.y + cajaModal!.height).toBeLessThanOrEqual(medidas.alto + 1);
+  expect(await modal.evaluate((elemento) => elemento.scrollWidth <= elemento.clientWidth + 1)).toBe(true);
+  const botonInstalar = modal.getByRole("button", { name: "Instalar y reiniciar" });
+  const cajaInstalar = await botonInstalar.boundingBox();
+  expect(cajaInstalar).not.toBeNull();
+  expect(cajaInstalar!.x + cajaInstalar!.width).toBeLessThanOrEqual(medidas.ancho + 1);
+
   await modal.getByRole("button", { name: "Instalar y reiniciar" }).click();
   await expect(modal).toContainText("Actualización lista", { timeout: 20_000 });
   await expect(modal).toContainText("se descargó y verificó correctamente");

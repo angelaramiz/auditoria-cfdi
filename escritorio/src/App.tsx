@@ -3,6 +3,7 @@ import {
   Config,
   DetalleFactura,
   Empresa,
+  ErrorApi,
   Excepcion,
   Factura,
   Recordado,
@@ -183,6 +184,24 @@ type SolicitudRecordado = {
 
 type AccesoEmpresa = { empresa: Empresa; rol: string; servicio: string };
 
+type MfaAlta = { secreto: string; otpauth: string; qr_svg: string };
+
+type SolicitudMovilLogin = {
+  codigo: string;
+  secreto: string;
+  url_movil: string;
+  qr_svg: string | null;
+  expira_en: string;
+};
+
+type SegundoFactorPendiente = {
+  limpio: string;
+  token: string;
+  nombre: string;
+  email: string;
+  mfa?: MfaAlta;
+};
+
 type PasoRegistro = {
   recordado: Recordado;
   limpio: string;
@@ -230,6 +249,10 @@ function Login({
   const [cuentaNombre, setCuentaNombre] = useState("");
   const [recordadoDestino, setRecordadoDestino] = useState<Recordado | null>(null);
   const [pasoRegistro, setPasoRegistro] = useState<PasoRegistro | null>(null);
+  const [segundoFactor, setSegundoFactor] = useState<SegundoFactorPendiente | null>(null);
+  const [movilSolicitud, setMovilSolicitud] = useState<SolicitudMovilLogin | null>(null);
+  const [movilEsperando, setMovilEsperando] = useState(false);
+  const [movilRecordado, setMovilRecordado] = useState<Recordado | null>(null);
   const [error, setError] = useState("");
   const [cargando, setCargando] = useState(false);
   const [recEstado, setRecEstado] = useState<EstadoRecordado | null>(null);
@@ -376,6 +399,75 @@ function Login({
     };
   }, [pasoRegistro?.codigo, pasoRegistro?.secreto, pasoRegistro?.passkeyLista]);
 
+  useEffect(() => {
+    if (!movilSolicitud || !segundoFactor) return;
+    let activo = true;
+    let timer = 0;
+    const p = segundoFactor;
+    const sol = movilSolicitud;
+    const rec = movilRecordado;
+    async function consultar() {
+      try {
+        const r = await pedir<{ estado: string; token?: string; cuenta?: { nombre: string; email: string } }>(
+          p.limpio,
+          null,
+          `/api/v1/cuenta/escritorio/solicitudes/${encodeURIComponent(sol.codigo)}/resultado`,
+          { method: "POST", body: JSON.stringify({ secreto: sol.secreto }) },
+        );
+        if (!activo) return;
+        if (r.estado === "aprobado" && r.token) {
+          setCargando(true);
+          try {
+            const acc = await pedir<{ accesos: AccesoEmpresa[] }>(p.limpio, r.token, "/api/v1/cuenta/accesos");
+            if (!activo) return;
+            setMovilSolicitud(null);
+            setMovilEsperando(false);
+            setMovilRecordado(null);
+            setSegundoFactor(null);
+            if (!acc.accesos.length) {
+              setError(
+                "Tu cuenta base existe, pero este servicio todavía no tiene una empresa con la operación activa. Soporte técnico debe instalar el servicio (rol Dev), registrar tu empresa y subir tus datos fiscales.",
+              );
+              return;
+            }
+            // Autorizar con el móvil siempre deja recordada la sesión: es lo que
+            // permite volver a pedir la passkey del dispositivo en la próxima apertura.
+            await continuarConAccesos(p.limpio, r.token, r.cuenta?.nombre || p.nombre, acc.accesos, rec);
+          } catch (e) {
+            if (activo) {
+              setMovilSolicitud(null);
+              setMovilEsperando(false);
+              setMovilRecordado(null);
+              setError(mensajeDe(e));
+            }
+          } finally {
+            if (activo) setCargando(false);
+          }
+          return;
+        }
+        if (r.estado === "expirado") {
+          setMovilSolicitud(null);
+          setMovilEsperando(false);
+          setMovilRecordado(null);
+          setError("La solicitud venció. Genera una nueva.");
+          return;
+        }
+        timer = window.setTimeout(consultar, 1500);
+      } catch (e) {
+        if (!activo) return;
+        setMovilSolicitud(null);
+        setMovilEsperando(false);
+        setMovilRecordado(null);
+        setError(mensajeDe(e));
+      }
+    }
+    timer = window.setTimeout(consultar, 1200);
+    return () => {
+      activo = false;
+      window.clearTimeout(timer);
+    };
+  }, [movilSolicitud?.codigo, movilSolicitud?.secreto, segundoFactor?.token, segundoFactor?.limpio, movilRecordado]);
+
   async function abrirVentanaPasskey(url: string) {
     if (window.escritorio?.abrirPasskey) {
       const r = await window.escritorio.abrirPasskey(url);
@@ -433,6 +525,189 @@ function Login({
     setPasoRegistro(null);
   }
 
+  async function completarInicioCuenta(limpio: string, token: string, nombre: string, quiereRecordar: boolean) {
+    setCuentaNombre(nombre);
+    let respuestaAccesos: { accesos: AccesoEmpresa[] };
+    try {
+      respuestaAccesos = await pedir<{ accesos: AccesoEmpresa[] }>(limpio, token, "/api/v1/cuenta/accesos");
+    } catch (e) {
+      if (e instanceof ErrorApi && e.status === 403 && /segundo factor|Activa MFA/i.test(e.message)) {
+        setSegundoFactor({ limpio, token, nombre, email: email.trim().toLowerCase() });
+        setMovilSolicitud(null);
+        setMovilEsperando(false);
+        setMovilRecordado(null);
+        setPassword("");
+        setCodigo("");
+        setError("");
+        return;
+      }
+      throw e;
+    }
+    const accesosCuenta = respuestaAccesos.accesos;
+    if (!accesosCuenta.length) {
+      setError(
+        "Tu cuenta base existe, pero este servicio todavía no tiene una empresa con la operación activa. Soporte técnico debe instalar el servicio (rol Dev), registrar tu empresa y subir tus datos fiscales.",
+      );
+      return;
+    }
+    if (quiereRecordar) {
+      const recData = await pedir<{
+        id: string;
+        token: string;
+        nombre_equipo: string;
+        servicio: string;
+        expira_en: string;
+        cuenta: { nombre: string; email: string };
+        tiene_pc: boolean;
+        tiene_movil: boolean;
+      }>(limpio, token, "/api/v1/cuenta/escritorio/recordar", {
+        method: "POST",
+        body: JSON.stringify({ nombre_equipo: nombreDeEsteEquipo(), plataforma: navigator.platform || null }),
+      });
+      const rec: Recordado = {
+        id: recData.id,
+        token: recData.token,
+        nombre_equipo: recData.nombre_equipo,
+        servicio: recData.servicio,
+        email: recData.cuenta.email,
+        nombre: recData.cuenta.nombre,
+        servidor: limpio,
+        expira_en: recData.expira_en,
+      };
+      setPasoRegistro({
+        recordado: rec,
+        limpio,
+        tokenBase: token,
+        accesos: accesosCuenta,
+        tiene_pc: recData.tiene_pc,
+        tiene_movil: recData.tiene_movil,
+      });
+      setPassword("");
+      setCodigo("");
+      return;
+    }
+    await continuarConAccesos(limpio, token, nombre, accesosCuenta, null);
+  }
+
+  async function iniciarMfaPendiente() {
+    const p = segundoFactor;
+    if (!p) return;
+    setError("");
+    setMovilSolicitud(null);
+    setMovilEsperando(false);
+    setMovilRecordado(null);
+    setCargando(true);
+    try {
+      const mfa = await pedir<MfaAlta>(p.limpio, p.token, "/api/v1/cuenta/mfa/iniciar", { method: "POST" });
+      setSegundoFactor({ ...p, mfa });
+      setCodigo("");
+    } catch (e) {
+      setError(mensajeDe(e));
+    } finally {
+      setCargando(false);
+    }
+  }
+
+  async function iniciarAutorizacionMovil() {
+    const p = segundoFactor;
+    if (!p) return;
+    setError("");
+    setCargando(true);
+    try {
+      const r = await pedir<{
+        codigo: string;
+        secreto: string;
+        url_movil: string;
+        qr_svg: string | null;
+        expira_en: string;
+        recordado?: { id: string; token: string; nombre_equipo: string; servicio: string; expira_en: string } | null;
+      }>(p.limpio, p.token, "/api/v1/cuenta/escritorio/autorizar-movil", {
+        method: "POST",
+        body: JSON.stringify({
+          nombre_equipo: nombreDeEsteEquipo(),
+          plataforma: navigator.platform || null,
+          base_url: p.limpio,
+        }),
+      });
+      const rec: Recordado | null = r.recordado
+        ? {
+            id: r.recordado.id,
+            token: r.recordado.token,
+            nombre_equipo: r.recordado.nombre_equipo,
+            servicio: r.recordado.servicio,
+            email: p.email,
+            nombre: p.nombre,
+            servidor: p.limpio,
+            expira_en: r.recordado.expira_en,
+          }
+        : null;
+      setMovilRecordado(rec);
+      setSegundoFactor({ ...p, mfa: undefined });
+      setMovilSolicitud({
+        codigo: r.codigo,
+        secreto: r.secreto,
+        url_movil: r.url_movil,
+        qr_svg: r.qr_svg,
+        expira_en: r.expira_en,
+      });
+      setMovilEsperando(true);
+    } catch (e) {
+      setError(mensajeDe(e));
+    } finally {
+      setCargando(false);
+    }
+  }
+
+  function cancelarAutorizacionMovil() {
+    setMovilSolicitud(null);
+    setMovilEsperando(false);
+    setMovilRecordado(null);
+    setError("");
+  }
+
+  async function activarMfaPendiente(evento: FormEvent) {
+    evento.preventDefault();
+    const p = segundoFactor;
+    if (!p || !p.mfa) return;
+    if (codigo.length !== 6) {
+      setError("Escribe el código de 6 dígitos que muestra tu app autenticadora.");
+      return;
+    }
+    setError("");
+    setCargando(true);
+    try {
+      await pedir(p.limpio, p.token, "/api/v1/cuenta/mfa/activar", {
+        method: "POST",
+        body: JSON.stringify({ codigo }),
+      });
+      setSegundoFactor(null);
+      setMovilSolicitud(null);
+      setMovilEsperando(false);
+      setMovilRecordado(null);
+      setCodigo("");
+      setPassword("");
+      await completarInicioCuenta(p.limpio, p.token, p.nombre, recordar);
+    } catch (e) {
+      setError(mensajeDe(e));
+    } finally {
+      setCargando(false);
+    }
+  }
+
+  function volverAlLogin() {
+    const p = segundoFactor;
+    setSegundoFactor(null);
+    setMovilSolicitud(null);
+    setMovilEsperando(false);
+    setMovilRecordado(null);
+    setError("");
+    setCodigo("");
+    setPassword("");
+    if (p) {
+      void pedir(p.limpio, p.token, "/api/v1/cuenta/sesiones/actual", { method: "DELETE" }).catch(() => undefined);
+    }
+  }
+
   async function enviar(evento: FormEvent) {
     evento.preventDefault();
     setError("");
@@ -453,57 +728,28 @@ function Login({
     try {
       const cuerpo: Record<string, string> = { email: email.trim().toLowerCase(), password };
       if (codigo.trim()) cuerpo.codigo = codigo.trim();
-      const r = await pedir<{ token: string; cuenta: { nombre: string; email: string; mfa_activo: boolean } }>(
-        limpio,
-        null,
-        "/api/v1/cuenta/sesiones",
-        { method: "POST", body: JSON.stringify(cuerpo) },
-      );
+      const r = await pedir<{
+        token: string;
+        cuenta: { nombre: string; email: string; mfa_activo: boolean };
+        requiere_configurar_segundo_factor?: boolean;
+      }>(limpio, null, "/api/v1/cuenta/sesiones", { method: "POST", body: JSON.stringify(cuerpo) });
       setCuentaNombre(r.cuenta.nombre);
-      const acc = await pedir<{ accesos: AccesoEmpresa[] }>(limpio, r.token, "/api/v1/cuenta/accesos");
-      if (!acc.accesos.length) {
-        setError(
-          "Tu cuenta base existe, pero este servicio todavía no tiene una empresa con la operación activa. Soporte técnico debe instalar el servicio (rol Dev), registrar tu empresa y subir tus datos fiscales.",
-        );
-        return;
-      }
-      if (recordar) {
-        const recData = await pedir<{
-          id: string;
-          token: string;
-          nombre_equipo: string;
-          servicio: string;
-          expira_en: string;
-          cuenta: { nombre: string; email: string };
-          tiene_pc: boolean;
-          tiene_movil: boolean;
-        }>(limpio, r.token, "/api/v1/cuenta/escritorio/recordar", {
-          method: "POST",
-          body: JSON.stringify({ nombre_equipo: nombreDeEsteEquipo(), plataforma: navigator.platform || null }),
-        });
-        const rec: Recordado = {
-          id: recData.id,
-          token: recData.token,
-          nombre_equipo: recData.nombre_equipo,
-          servicio: recData.servicio,
-          email: recData.cuenta.email,
-          nombre: recData.cuenta.nombre,
-          servidor: limpio,
-          expira_en: recData.expira_en,
-        };
-        setPasoRegistro({
-          recordado: rec,
+      const requiereSegundo = r.requiere_configurar_segundo_factor ?? !r.cuenta.mfa_activo;
+      if (requiereSegundo) {
+        setSegundoFactor({
           limpio,
-          tokenBase: r.token,
-          accesos: acc.accesos,
-          tiene_pc: recData.tiene_pc,
-          tiene_movil: recData.tiene_movil,
+          token: r.token,
+          nombre: r.cuenta.nombre,
+          email: r.cuenta.email || email.trim().toLowerCase(),
         });
+        setMovilSolicitud(null);
+        setMovilEsperando(false);
+        setMovilRecordado(null);
         setPassword("");
         setCodigo("");
         return;
       }
-      await continuarConAccesos(limpio, r.token, r.cuenta.nombre, acc.accesos, null);
+      await completarInicioCuenta(limpio, r.token, r.cuenta.nombre, recordar);
     } catch (e) {
       setError(mensajeDe(e));
     } finally {
@@ -754,6 +1000,114 @@ function Login({
         <div className="login-panel">
           {marca}
           <p className="login-registro-nota">Comprobando tu sesión recordada…</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (segundoFactor) {
+    const p = segundoFactor;
+    return (
+      <div className="login-fondo">
+        <div className="login-panel">
+          {marca}
+          <div className="formulario segundo-factor">
+            <div className="etiqueta-seccion">Protege tu cuenta para continuar</div>
+            <p className="login-registro-nota">
+              Hola, {p.nombre}. Tu contraseña es correcta, pero esta cuenta aún no tiene activo un segundo factor para entrar desde este equipo. Autoriza el acceso con la passkey de tu móvil de confianza o activa la app autenticadora.
+            </p>
+            {movilSolicitud ? (
+              <div className="recordado-solicitud">
+                <div className="etiqueta-seccion">Autoriza el acceso desde tu móvil de confianza</div>
+                {movilSolicitud.qr_svg && (
+                  <img
+                    className="recordado-qr"
+                    alt="Código QR para autorizar el acceso desde tu móvil de confianza"
+                    src={"data:image/svg+xml;charset=utf-8," + encodeURIComponent(movilSolicitud.qr_svg)}
+                  />
+                )}
+                <p className="login-registro-nota">
+                  Escanea el QR con tu teléfono o abre este enlace en el dispositivo donde tienes tu passkey:
+                </p>
+                <code className="recordado-url">{movilSolicitud.url_movil}</code>
+                <p className="login-registro-nota">
+                  En el teléfono verás «Aprobar acceso en el escritorio»; confirma con tu biometría o passkey. El escritorio entra solo al aprobar.
+                </p>
+                {movilEsperando && <p className="login-registro-nota">Esperando tu autorización…</p>}
+                <button type="button" className="boton boton-borde boton-ancho" onClick={cancelarAutorizacionMovil}>
+                  Cancelar solicitud
+                </button>
+              </div>
+            ) : p.mfa ? (
+              <form className="mfa-alta" onSubmit={activarMfaPendiente}>
+                <p className="login-registro-nota">
+                  Escanea este código QR con Google Authenticator, Microsoft Authenticator, 1Password o tu app de códigos.
+                </p>
+                <div
+                  className="mfa-qr"
+                  role="img"
+                  aria-label="Código QR para agregar la cuenta a tu app autenticadora"
+                  dangerouslySetInnerHTML={{ __html: p.mfa.qr_svg }}
+                />
+                <p className="login-registro-nota">
+                  ¿No puedes escanear? Escribe esta clave en la app: <code className="mfa-secreto">{p.mfa.secreto}</code>
+                </p>
+                <label>
+                  Código de 6 dígitos de tu app
+                  <input
+                    value={codigo}
+                    onChange={(e) => setCodigo(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                    placeholder="123456"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    maxLength={6}
+                    autoFocus
+                  />
+                </label>
+                <button className="boton boton-primario boton-ancho" type="submit" disabled={cargando || codigo.length !== 6}>
+                  {cargando ? "Activando…" : "Activar MFA y entrar"}
+                </button>
+                <button
+                  type="button"
+                  className="boton-enlace"
+                  onClick={() => setSegundoFactor({ ...p, mfa: undefined })}
+                  disabled={cargando}
+                >
+                  Elegir otra forma de entrar
+                </button>
+              </form>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="boton boton-primario boton-ancho"
+                  onClick={iniciarAutorizacionMovil}
+                  disabled={cargando}
+                >
+                  {cargando ? "Preparando solicitud…" : "Autorizar con la passkey de mi móvil"}
+                </button>
+                <button
+                  type="button"
+                  className="boton boton-borde boton-ancho"
+                  onClick={iniciarMfaPendiente}
+                  disabled={cargando}
+                >
+                  {cargando ? "Preparando código QR…" : "Activar MFA con app autenticadora"}
+                </button>
+                <p className="login-registro-nota">
+                  La opción del móvil pide tu passkey de confianza y recuerda este equipo. La app autenticadora te da un código de 6 dígitos; escanea el QR y actívala en el mismo paso.
+                </p>
+              </>
+            )}
+            {error && <div className="aviso aviso-error">{error}</div>}
+            {!movilSolicitud && (
+              <button type="button" className="boton-enlace" onClick={volverAlLogin} disabled={cargando}>
+                Volver al inicio de sesión
+              </button>
+            )}
+          </div>
+          <OtaActualizacion servidor={p.limpio || servidor} variante="login" />
+          <p className="nota-pie">{MARCA.pieLogin}</p>
         </div>
       </div>
     );

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import { fechaHora, OTA_INICIAL, type OtaEstado } from "./api";
 import "./ota.css";
 
@@ -237,15 +238,16 @@ export default function OtaActualizacion({ servidor, variante = "lateral" }: Pro
         {variante !== "lateral" && <em>v{versionVisible}</em>}
       </button>
 
-      {modal && (
-        <div className="ota-modal-fondo" role="presentation" onClick={cerrar}>
-          <section
-            className="ota-modal"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="ota-modal-titulo"
-            onClick={(evento) => evento.stopPropagation()}
-          >
+      {modal &&
+        createPortal(
+          <div className="ota-modal-fondo" role="presentation" onClick={cerrar}>
+            <section
+              className="ota-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="ota-modal-titulo"
+              onClick={(evento) => evento.stopPropagation()}
+            >
             <header className="ota-modal-cab">
               <div className="ota-modal-marca">
                 <span className="ota-modal-icono">
@@ -392,9 +394,10 @@ export default function OtaActualizacion({ servidor, variante = "lateral" }: Pro
                 </div>
               </div>
             )}
-          </section>
-        </div>
-      )}
+            </section>
+          </div>,
+          document.body,
+        )}
     </>
   );
 }
