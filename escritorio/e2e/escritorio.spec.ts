@@ -862,3 +862,61 @@ test("capturista: consulta la fuente de verdad en solo lectura", async () => {
     paginaActual = null;
   }
 });
+
+test("retenciones de honorarios: un CFDI con ISR retenido al 5% se bloquea en G3 y muestra la evidencia", async () => {
+  const erroresPagina: string[] = [];
+  const { app, page } = await abrirApp("admin-retenciones");
+  paginaActual = page;
+  page.on("pageerror", (error) => erroresPagina.push(String(error)));
+  const carpeta = fs.mkdtempSync(path.join(os.tmpdir(), "e2e-retenciones-"));
+  try {
+    await entrar(page, datos.usuarios.administrador, datos.password);
+
+    // Copia del CFDI de honorarios (PF 612 -> PM) a nombre de la empresa E2E:
+    // base $10,000.00, IVA $1,600.00, ISR retenido $500.00 (5% en vez de 10%),
+    // IVA retenido $1,066.67 y total ajustado $10,033.33.
+    const original = fs.readFileSync(
+      path.join(REPO, "engine", "fixtures_retenciones", "02_isr_cinco_porciento.xml"),
+      "utf8",
+    );
+    const xml = original.replaceAll("GHA180912Q34", datos.rfc);
+    expect(xml).not.toContain("GHA180912Q34");
+    const ruta = path.join(carpeta, "honorarios_isr_5_porciento.xml");
+    fs.writeFileSync(ruta, xml, "utf8");
+
+    await irASeccion(page, "Cargar archivo", "Cargar archivos");
+    await page.locator('input[type="file"]').setInputFiles(ruta);
+    await expect(page.locator(".aviso-info").filter({ hasText: "1 archivo(s) en cola" })).toBeVisible({ timeout: 15_000 });
+    const tarjeta = page.locator(".trabajo-card").filter({ hasText: "honorarios_isr_5_porciento.xml" });
+    await expect(tarjeta).toBeVisible({ timeout: 15_000 });
+    await expect(tarjeta.getByText("terminado", { exact: true })).toBeVisible({ timeout: 90_000 });
+    await expect(tarjeta).toContainText("1 factura(s)");
+    await tarjeta.getByRole("button", { name: /Ver en bandeja/ }).click();
+
+    await expect(page.locator(".principal header h1")).toHaveText("Bandeja de facturas");
+    const fila = page.locator("tr.fila-click").filter({ hasText: "RAMIREZ LOPEZ ANGEL" });
+    await expect(fila).toBeVisible({ timeout: 20_000 });
+    await expect(fila).toContainText(/excepci/i);
+    await fila.click();
+
+    const drawer = page.locator(".drawer");
+    await expect(drawer).toBeVisible();
+    await expect(drawer).toContainText("77777777-7777-4777-8777-777777777702");
+    await expect(drawer).toContainText("Puertas de auditoría");
+    const puertaG3 = drawer.locator(".puerta").filter({ hasText: "G3" });
+    await expect(puertaG3).toContainText("FALLA");
+    const hallazgoTasa = puertaG3.locator(".hallazgo").filter({ hasText: "FISCAL_RET_ISR_TASA" });
+    await expect(hallazgoTasa).toContainText("Esperado");
+    await expect(hallazgoTasa).toContainText("10%");
+    await expect(hallazgoTasa).toContainText("Encontrado");
+    await expect(hallazgoTasa).toContainText("5%");
+    const hallazgoImporte = puertaG3.locator(".hallazgo").filter({ hasText: "FISCAL_RET_ISR_IMPORTE" });
+    await expect(hallazgoImporte).toContainText("$1,000.00");
+    await expect(hallazgoImporte).toContainText("$500.00");
+    expect(erroresPagina, "sin errores no capturados en la interfaz").toEqual([]);
+  } finally {
+    await app.close().catch(() => undefined);
+    paginaActual = null;
+    fs.rmSync(carpeta, { recursive: true, force: true });
+  }
+});

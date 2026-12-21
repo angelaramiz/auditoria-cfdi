@@ -113,6 +113,7 @@ alerta de retención.
   validando activamente 10% y 2/3) y `test_retenciones_honorarios_fixtures` con
   los XML de `engine/fixtures_retenciones/` (10 archivos).
 - `engine/simulador.py` conserva sus 43 casos sin cambios y en verde.
+- `escritorio/e2e/escritorio.spec.ts`: prueba E2E «retenciones de honorarios: un CFDI con ISR retenido al 5% se bloquea en G3 y muestra la evidencia». Inicia sesión como administrador en la app real, carga por la interfaz un XML de honorarios 612 a nombre de la empresa E2E (ISR retenido al 5%, $500.00 en vez de $1,000.00), espera a que el worker lo audite y comprueba que la bandeja lo marca como excepción y que el detalle muestra la puerta G3 en FALLA con `FISCAL_RET_ISR_TASA` (esperado 10% contra encontrado 5%) y `FISCAL_RET_ISR_IMPORTE` ($1,000.00 contra $500.00). E2E Auditoría 7/7, Contabilidad 2/2 y OTA 2/2 en verde.
 
 ## Límites conocidos
 
