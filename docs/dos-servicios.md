@@ -188,8 +188,9 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 - El botón **Actualización OTA** consulta `/api/v1/escritorio/actualizacion` en
   el servidor de cada producto, descarga su instalador o portable desde GitHub
   Releases y verifica el SHA-256 antes de instalar. Al cambiar la versión en
-  `escritorio/package.json`, el workflow publica la release para ambos
-  productos; ver [ota-escritorio.md](ota-escritorio.md).
+  `escritorio/package.json`, el script local `escritorio/scripts/publicar_ota_escritorio.ps1`
+  (con `gh` y `ota.config.json`) publica la release para ambos productos sin
+  GitHub Actions ni funciones pagadas; ver [ota-escritorio.md](ota-escritorio.md).
 - En desarrollo, para abrir el escritorio contable con `npm run dev` o con
   Electron directo: `AUDITORIA_PRODUCTO=contabilidad`.
 
@@ -225,10 +226,12 @@ npm run empaquetar         # release/auditoria y release/contabilidad
   URLs HTTPS, tamaños y SHA-256. En el escritorio `0.5.2`, botón
   **Actualización OTA** en login y barra lateral, detección automática al abrir,
   enfocar y cada 60 segundos, descarga con progreso, verificación SHA-256 e
-  instalación silenciosa con relanzamiento (o reemplazo del portable). El
-  workflow `.github/workflows/ota-escritorio.yml` empaqueta y publica la release
-  `escritorio-v0.5.2` al cambiar la versión. Verificado con `pruebas_ota.py` y
-  seis E2E en Electron (cuatro de escritorios y dos de OTA).
+  instalación silenciosa con relanzamiento (o reemplazo del portable). La
+  release se publica desde el equipo con `escritorio/scripts/publicar_ota_escritorio.ps1`
+  y `gh` sobre el repositorio público, sin GitHub Actions ni funciones pagadas
+  (el workflow anterior se retiró porque Actions estaba bloqueado por
+  facturación). Verificado con `pruebas_ota.py` y seis E2E en Electron (cuatro
+  de escritorios y dos de OTA).
 
 - **20 dic 2026, versión 0.23.1:** revisión de seguridad y robustez del flujo:
   la contraseña SMTP no se reutiliza si cambia el destino, no se permite envío

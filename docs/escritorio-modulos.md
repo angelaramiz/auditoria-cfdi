@@ -96,8 +96,9 @@ Reglas del ejecutable:
   lateral consulta `/api/v1/escritorio/actualizacion`, detecta una release nueva
   al arrancar, al enfocar la ventana y cada 60 segundos, descarga el instalador
   o portable desde GitHub Releases, verifica tamaño y SHA-256, y lo aplica tras
-  confirmar. El workflow `.github/workflows/ota-escritorio.yml` empaqueta y
-  publica la release cuando cambia la versión; el detalle está en
+  confirmar. La publicación se hace desde el equipo con
+  `escritorio/scripts/publicar_ota_escritorio.ps1` y `gh` sobre el repositorio
+  público (sin GitHub Actions ni funciones pagadas); el detalle está en
   [ota-escritorio.md](ota-escritorio.md).
 - **Pendientes del empaquetado:** no hay icono propio (usa el de Electron) ni
   firma de código (Windows puede mostrar advertencia de editor desconocido). La

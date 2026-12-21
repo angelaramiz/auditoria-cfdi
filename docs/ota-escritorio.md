@@ -7,7 +7,7 @@ Releases, verifica su SHA-256 y aplica la actualización sin reinstalar a mano.
 
 ```mermaid
 flowchart LR
-  W[GitHub Actions<br/>al cambiar la versión] -->|empaqueta y publica| R[GitHub Release<br/>ota-escritorio.json + 4 .exe]
+  W[Publicación local<br/>npm run empaquetar + script] -->|publica con gh| R[GitHub Release<br/>ota-escritorio.json + 4 .exe]
   A[Backend /api/v1/escritorio/actualizacion] -->|lee y cachea 60 s| R
   D[Escritorio · botón OTA] -->|consulta al arrancar, al enfocar y cada 60 s| A
   D -->|descarga HTTPS| R
@@ -96,13 +96,19 @@ hay versión nueva:
   `hay_actualizacion: false` y no devuelve instaladores.
 - El backend lee el manifiesto de
   `https://github.com/angelaramiz/auditoria-cfdi/releases/download/canal-ota/ota-escritorio.json`,
-  una release estable `canal-ota` que el workflow actualiza con la versión más
-  reciente, con caché de 60 segundos. Se puede cambiar con la variable
-  `AUDITORIA_OTA_MANIFEST_URL` (útil para pruebas o para un canal propio).
+  una release estable `canal-ota` que el script de publicación actualiza al
+  final con la versión más reciente, con caché de 60 segundos. Se puede cambiar
+  con la variable `AUDITORIA_OTA_MANIFEST_URL` (útil para pruebas o para un
+  canal propio).
 - Producto desconocido o plataforma distinta de Windows responde `404`; si
   GitHub falla, `503` con un mensaje claro.
 
 ## Cómo se publica una versión nueva
+
+La publicación es local, con el CLI gratuito `gh` (`gh auth login`) y el
+repositorio público; no usa GitHub Actions, minutos de CI, runners ni funciones
+de pago de GitHub. La release `escritorio-v0.5.2` se publicó a mano porque
+Actions estaba bloqueado por facturación; el workflow se retiró.
 
 1. Sube la versión del escritorio en `escritorio/package.json` y
    `package-lock.json`:
@@ -110,42 +116,50 @@ hay versión nueva:
    cd escritorio
    npm version 0.5.3 --no-git-tag-version
    ```
-2. Haz commit y push a `master`. El workflow
-   `.github/workflows/ota-escritorio.yml` se dispara cuando cambia
-   `escritorio/package.json`: instala dependencias, ejecuta
-   `npm run empaquetar`, genera `ota-escritorio.json` con tamaños y SHA-256,
-   publica la release `escritorio-v<versión>` con los cuatro ejecutables y el
-   manifiesto, y actualiza el canal estable `canal-ota` con el manifiesto
-   vigente.
-3. Render despliega el backend de la misma rama. Cuando la release y el canal ya
-   están actualizados y Render está en `0.23.2` o superior, los escritorios
-   abiertos muestran la versión nueva en menos de un minuto (o al volver a
-   enfocar la ventana).
+2. Haz commit y push a `master`. Render despliega el backend de la misma rama;
+   no hay Actions que empaqueten ni publiquen.
+3. En el equipo que publica, ejecuta las pruebas y empaqueta:
+   ```powershell
+   cd escritorio
+   npm ci
+   npm run typecheck
+   npm run test:ota
+   npm run empaquetar
+   ```
+4. Genera el manifiesto con los tamaños y SHA-256 reales:
+   ```powershell
+   $env:OTA_BASE_URL = "https://github.com/angelaramiz/auditoria-cfdi/releases/download/escritorio-v0.5.3"
+   $env:OTA_NOTAS = "Resumen de la actualización"
+   node scripts/generar_ota_manifest.cjs
+   ```
+5. Revisa el plan sin crear ni subir nada:
+   ```powershell
+   pwsh -File scripts/publicar_ota_escritorio.ps1 -Config ota.config.json -Simular
+   ```
+6. Publica:
+   ```powershell
+   pwsh -File scripts/publicar_ota_escritorio.ps1 -Config ota.config.json
+   ```
+   El script valida el manifiesto contra los cuatro ejecutables (nombre, URL,
+   tamaño y SHA-256), crea la release `escritorio-v<versión>` con los
+   ejecutables y el manifiesto, comprueba los tamaños publicados, actualiza
+   `canal-ota` al final y descarga el manifiesto del canal para comparar su
+   SHA-256. Si la verificación de la release falla, intenta borrar la release
+   incompleta y no toca el canal. Se niega a usar un repositorio privado o una
+   release que ya exista.
+7. Verifica Render (`/salud` en `0.23.2` o superior) y que el endpoint OTA
+   devuelva `hay_actualizacion: true` para la versión anterior y `false` para
+   la nueva. Los escritorios abiertos muestran la versión nueva en menos de un
+   minuto (o al volver a enfocar la ventana).
 
-- Si la release de esa versión ya existe, el workflow no la reemplaza. Para
-  publicar otro cambio del escritorio hay que subir la versión; si solo se
-  cambia código sin cambiar la versión, no se publica release OTA.
-- Para publicar manualmente:
-  ```powershell
-  cd escritorio
-  npm run empaquetar
-  $env:OTA_BASE_URL = "https://github.com/angelaramiz/auditoria-cfdi/releases/download/escritorio-v0.5.2"
-  $env:OTA_NOTAS = "Resumen de la actualización"
-  node scripts/generar_ota_manifest.cjs
-  gh release create escritorio-v0.5.2 `
-    release/auditoria/Auditoria-CFDI-Setup-0.5.2.exe `
-    release/auditoria/Auditoria-CFDI-Portable-0.5.2.exe `
-    release/contabilidad/Contabilidad-CFDI-Setup-0.5.2.exe `
-    release/contabilidad/Contabilidad-CFDI-Portable-0.5.2.exe `
-    release/ota-escritorio.json `
-    --title "Escritorio 0.5.2" --notes "Resumen de la actualización"
-  gh release view canal-ota *> $null
-  if ($LASTEXITCODE -ne 0) {
-    gh release create canal-ota --latest=false --title "Canal OTA del escritorio" --notes "Manifiesto OTA vigente."
-  }
-  gh release delete-asset canal-ota ota-escritorio.json --yes *> $null
-  gh release upload canal-ota release/ota-escritorio.json --clobber
-  ```
+- Si la release de esa versión ya existe, el script aborta: las releases son
+  inmutables. Para publicar otro cambio del escritorio hay que subir la versión;
+  si solo se cambia código sin cambiar la versión, no se publica release OTA.
+- La configuración de publicación vive en `escritorio/ota.config.json`
+  (repositorio, patrones de los cuatro ejecutables y manifiesto). El repo debe
+  seguir público para que las apps descarguen sin token y las Releases sigan
+  siendo gratuitas; si se vuelve privado, hay que publicar los artefactos en un
+  hosting HTTPS propio.
 
 ## Pruebas
 
@@ -176,3 +190,7 @@ hay versión nueva:
   aplica la próxima vez que se abra.
 - La app no fuerza la instalación sin confirmación del usuario para no cerrar
   una carga de archivos o una edición a medias.
+- La publicación es local con `gh` autenticado; no hay Actions que empaqueten o
+  publiquen solos. El repositorio debe seguir público para descargar Releases
+  sin token y sin costo; si se vuelve privado, hay que publicar los artefactos
+  en un hosting HTTPS propio.

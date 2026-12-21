@@ -1,0 +1,16 @@
+{
+  "repo": "angelaramiz/auditoria-cfdi",
+  "paquete": "package.json",
+  "base_url": "https://github.com/angelaramiz/auditoria-cfdi/releases/download/escritorio-v{{version}}",
+  "salida": "release/ota-escritorio.json",
+  "productos": {
+    "auditoria": {
+      "instalador": "release/auditoria/Auditoria-CFDI-Setup-{{version}}.exe",
+      "portable": "release/auditoria/Auditoria-CFDI-Portable-{{version}}.exe"
+    },
+    "contabilidad": {
+      "instalador": "release/contabilidad/Contabilidad-CFDI-Setup-{{version}}.exe",
+      "portable": "release/contabilidad/Contabilidad-CFDI-Portable-{{version}}.exe"
+    }
+  }
+}
