@@ -14,11 +14,13 @@ Requieren PostgreSQL local (mismo .env del proyecto). Cubren:
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import pathlib
 import subprocess
 import sys
+import urllib.error
 
 sys.stdout.reconfigure(encoding="utf-8")
 RAIZ = pathlib.Path(__file__).resolve().parent.parent
@@ -63,6 +65,8 @@ RFC_A = "FLU260220AA1"
 RFC_B = "FLU260220BB2"
 PWD = "Clave-Flujo-2026"
 PWD_SMTP = "Secreto-SMTP-Flujo-2026!"
+PWD_API_RESEND = "re_SecretoResendFlujo2026_abcdef"
+PWD_API_BREVO = "xkeysib-SecretoBrevoFlujo2026-abcdef"
 FIX = pathlib.Path(__file__).resolve().parent / "fixtures_cfdi"
 UUID_01 = "11111111-1111-1111-1111-111111111111"
 EMAILS_EJEMPLO = {
@@ -116,6 +120,49 @@ class FakeSMTP:
         pass
 
 
+class FakeRespuestaHTTPS:
+    def __init__(self, cuerpo: dict, status: int = 200):
+        self.status = status
+        self._cuerpo = json.dumps(cuerpo).encode("utf-8")
+
+    def read(self):
+        return self._cuerpo
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+class FakeHTTPS:
+    peticiones: list[dict] = []
+    respuestas: list[tuple[int, dict]] = []
+
+    @staticmethod
+    def abrir(solicitud, timeout=None, context=None):
+        datos = json.loads(solicitud.data.decode("utf-8")) if solicitud.data else None
+        FakeHTTPS.peticiones.append(
+            {
+                "url": solicitud.full_url,
+                "metodo": solicitud.get_method(),
+                "cabeceras": {clave.lower(): valor for clave, valor in solicitud.header_items()},
+                "cuerpo": datos,
+                "timeout": timeout,
+            }
+        )
+        estado, cuerpo = FakeHTTPS.respuestas.pop(0) if FakeHTTPS.respuestas else (200, {"id": "re_fake_000", "messageId": "brevo-fake-000"})
+        if estado >= 400:
+            raise urllib.error.HTTPError(
+                solicitud.full_url,
+                estado,
+                "Error",
+                hdrs=None,
+                fp=io.BytesIO(json.dumps(cuerpo).encode("utf-8")),
+            )
+        return FakeRespuestaHTTPS(cuerpo, estado)
+
+
 def cabecera(token: str) -> dict:
     return {"Authorization": f"Bearer {token}"}
 
@@ -158,8 +205,10 @@ def main() -> int:
     aplicar_migraciones()
     limpiar()
     originales = {nombre: getattr(flujo.smtplib, nombre) for nombre in ("SMTP", "SMTP_SSL")}
+    original_abrir_https = flujo._abrir_https
     flujo.smtplib.SMTP = FakeSMTP
     flujo.smtplib.SMTP_SSL = FakeSMTP
+    flujo._abrir_https = FakeHTTPS.abrir
     print("Preparación")
     empresa_a = str(api_cli.crear_empresa("Empacadora de Prueba Flujo", RFC_A))
     api_cli.crear_empresa("Otra Empresa Flujo", RFC_B)
@@ -414,6 +463,238 @@ def main() -> int:
         mensaje_error = flujo.mensaje_error_smtp(flujo.smtplib.SMTPAuthenticationError(535, b"bad"))
         revisar("credenciales" in mensaje_error and "535" in mensaje_error, "el error de autenticación menciona credenciales y el código 535")
 
+        print("Correo saliente por API HTTPS (Resend y Brevo)")
+        resend = {
+            "proveedor": "resend",
+            "password": PWD_API_RESEND,
+            "remitente_nombre": "Auditoría CFDI",
+            "remitente_email": "auditoria@empresa-prueba.mx",
+            "activo": True,
+        }
+        r = cliente.put("/api/v1/flujo/correo", headers=cabecera(token_admin), json={**resend, "password": None})
+        revisar(r.status_code == 400, "cambiar de SMTP a Resend sin escribir la clave API se rechaza")
+        r = cliente.put(
+            "/api/v1/flujo/correo",
+            headers=cabecera(token_admin),
+            json={**resend, "remitente_email": "auditoria@empresa.example.mx"},
+        )
+        revisar(r.status_code == 400, "Resend rechaza un remitente de ejemplo")
+        r = cliente.put("/api/v1/flujo/correo", headers=cabecera(token_admin), json=resend)
+        revisar(
+            r.status_code == 200
+            and r.json()["correo"]["proveedor"] == "resend"
+            and r.json()["correo"]["host"] == "api.resend.com"
+            and r.json()["correo"]["puerto"] == 443
+            and r.json()["correo"]["configurado"] is True
+            and r.json()["correo"]["password_configurada"] is True,
+            "el administrador guarda Resend con clave API y queda listo por HTTPS",
+        )
+        revisar(
+            PWD_API_RESEND not in r.text and "password" not in r.json()["correo"],
+            "la API no devuelve la clave API de Resend",
+        )
+        with psycopg.connect(DSN) as con:
+            cifrado_resend, proveedor_db = con.execute(
+                "SELECT password_cifrado, proveedor FROM flujo_correo_config WHERE tenant_id = %s",
+                (empresa_a,),
+            ).fetchone()
+        revisar(
+            proveedor_db == "resend" and bool(cifrado_resend) and PWD_API_RESEND not in cifrado_resend,
+            "la clave API de Resend se guarda cifrada y no en texto plano",
+        )
+        r = cliente.put("/api/v1/flujo/correo", headers=cabecera(token_admin), json={**resend, "password": None})
+        revisar(
+            r.status_code == 200 and r.json()["correo"]["password_configurada"] is True,
+            "dejar vacía la clave con el mismo proveedor conserva la guardada",
+        )
+        brevo = {
+            "proveedor": "brevo",
+            "password": PWD_API_BREVO,
+            "remitente_nombre": "Auditoría CFDI",
+            "remitente_email": "auditoria@empresa-prueba.mx",
+            "activo": True,
+        }
+        r = cliente.put("/api/v1/flujo/correo", headers=cabecera(token_admin), json={**brevo, "password": None})
+        revisar(r.status_code == 400, "cambiar de Resend a Brevo sin nueva clave API se rechaza")
+        r = cliente.put("/api/v1/flujo/correo", headers=cabecera(token_admin), json=brevo)
+        revisar(
+            r.status_code == 200
+            and r.json()["correo"]["proveedor"] == "brevo"
+            and r.json()["correo"]["host"] == "api.brevo.com"
+            and r.json()["correo"]["configurado"] is True,
+            "el administrador guarda Brevo con su clave API y queda listo por HTTPS",
+        )
+        estado = cliente.get("/api/v1/flujo", headers=cabecera(token_admin)).json()
+        revisar(
+            estado["correo"]["proveedor"] == "brevo" and estado["correo"]["configurado"] is True,
+            "el snapshot muestra el proveedor HTTPS activo",
+        )
+        texto_estado = json.dumps(estado, ensure_ascii=False, default=str)
+        revisar(
+            PWD_API_BREVO not in texto_estado and PWD_API_RESEND not in texto_estado,
+            "el snapshot nunca incluye las claves API",
+        )
+        with psycopg.connect(DSN, autocommit=True) as con:
+            cifrado_brevo = con.execute(
+                "SELECT password_cifrado FROM flujo_correo_config WHERE tenant_id = %s", (empresa_a,)
+            ).fetchone()[0]
+        revisar(bool(cifrado_brevo) and PWD_API_BREVO not in cifrado_brevo, "la clave API de Brevo se guarda cifrada")
+
+        with psycopg.connect(DSN, autocommit=True) as con:
+            aviso_https = con.execute(
+                """
+                SELECT id, rol, destinatario FROM flujo_avisos
+                 WHERE tenant_id = %s AND destinatario LIKE '%%@empresa-prueba.mx'
+                 ORDER BY id LIMIT 1
+                """,
+                (empresa_a,),
+            ).fetchone()
+            con.execute(
+                """
+                UPDATE flujo_avisos
+                   SET estado = 'pendiente', intentos = 0, ultimo_error = NULL,
+                       proximo_intento_en = now(), reclamado_en = NULL, enviado_en = NULL
+                 WHERE id = %s
+                """,
+                (aviso_https[0],),
+            )
+        FakeHTTPS.respuestas.append((201, {"messageId": "brevo-aviso-1@brevo"}))
+        despacho = flujo.despachar_avisos(DSN, limite=100)
+        revisar(
+            despacho["enviados"] == 1 and despacho["fallidos"] == 0 and despacho["omitidos"] == 0,
+            "el despachador envía un aviso por la API HTTPS de Brevo",
+        )
+        peticion = FakeHTTPS.peticiones[-1]
+        revisar(
+            peticion["url"] == "https://api.brevo.com/v3/smtp/email"
+            and peticion["metodo"] == "POST"
+            and peticion["cabeceras"].get("api-key") == PWD_API_BREVO
+            and peticion["cabeceras"].get("content-type") == "application/json",
+            "Brevo recibe POST HTTPS con la clave en el encabezado api-key",
+        )
+        revisar(
+            peticion["cuerpo"]["sender"] == {"name": "Auditoría CFDI", "email": "auditoria@empresa-prueba.mx"}
+            and [item["email"] for item in peticion["cuerpo"]["to"]] == [aviso_https[2]]
+            and peticion["cuerpo"]["subject"].startswith("[Auditoría CFDI]")
+            and "Hola, equipo de" in peticion["cuerpo"]["textContent"],
+            "el cuerpo de Brevo lleva remitente, destinatario real, asunto firmado y texto del aviso",
+        )
+        with psycopg.connect(DSN, autocommit=True) as con:
+            estado_aviso = con.execute(
+                "SELECT estado, remitente, ultimo_error, enviado_en FROM flujo_avisos WHERE id = %s",
+                (aviso_https[0],),
+            ).fetchone()
+        revisar(
+            estado_aviso[0] == "enviado"
+            and estado_aviso[1] == "auditoria@empresa-prueba.mx"
+            and estado_aviso[2] is None
+            and estado_aviso[3] is not None,
+            "el aviso enviado por HTTPS queda marcado como enviado con su remitente y fecha",
+        )
+        bloqueo_https = None
+        try:
+            flujo.enviar_correo(
+                {**resend, "password": PWD_API_RESEND},
+                "proveedor@frigorificobajio.example.mx",
+                "Asunto",
+                "Cuerpo",
+            )
+        except flujo.ErrorFlujo as error:
+            bloqueo_https = error.mensaje
+        revisar(
+            bool(bloqueo_https) and "ejemplo" in (bloqueo_https or "").lower(),
+            "la API HTTPS también bloquea destinatarios de ejemplo",
+        )
+
+        FakeHTTPS.respuestas.append((201, {"messageId": "brevo-prueba-1"}))
+        r = cliente.post("/api/v1/flujo/correo/probar", headers=cabecera(token_admin), json={})
+        revisar(
+            r.status_code == 200 and r.json()["message_id"] == "brevo-prueba-1",
+            "el correo de prueba sale por la API HTTPS de Brevo",
+        )
+        peticion = FakeHTTPS.peticiones[-1]
+        revisar(
+            peticion["url"] == "https://api.brevo.com/v3/smtp/email"
+            and peticion["cuerpo"]["to"] == [{"email": "admin.flujo@prueba.mx"}]
+            and "Correo de prueba" in peticion["cuerpo"]["subject"]
+            and "configuración del correo saliente funciona" in peticion["cuerpo"]["textContent"]
+            and PWD_API_BREVO not in r.text,
+            "la prueba de Brevo llega al usuario con asunto claro y sin exponer la clave",
+        )
+
+        r = cliente.put("/api/v1/flujo/correo", headers=cabecera(token_admin), json=resend)
+        revisar(
+            r.status_code == 200 and r.json()["correo"]["proveedor"] == "resend",
+            "se puede volver a Resend escribiendo su clave API",
+        )
+        FakeHTTPS.respuestas.append((200, {"id": "re_prueba_1"}))
+        r = cliente.post("/api/v1/flujo/correo/probar", headers=cabecera(token_admin), json={})
+        revisar(
+            r.status_code == 200 and r.json()["message_id"] == "re_prueba_1",
+            "el correo de prueba sale por la API HTTPS de Resend",
+        )
+        peticion = FakeHTTPS.peticiones[-1]
+        revisar(
+            peticion["url"] == "https://api.resend.com/emails"
+            and peticion["metodo"] == "POST"
+            and peticion["cabeceras"].get("authorization") == f"Bearer {PWD_API_RESEND}"
+            and peticion["cuerpo"]["to"] == ["admin.flujo@prueba.mx"]
+            and peticion["cuerpo"]["from"] == "Auditoría CFDI <auditoria@empresa-prueba.mx>"
+            and "Correo de prueba" in peticion["cuerpo"]["subject"]
+            and "configuración del correo saliente funciona" in peticion["cuerpo"]["text"]
+            and PWD_API_RESEND not in r.text,
+            "Resend recibe POST HTTPS con Bearer, remitente, destinatario, asunto y texto sin exponer la clave",
+        )
+
+        FakeHTTPS.respuestas.append((401, {"message": "API key is invalid"}))
+        r = cliente.post("/api/v1/flujo/correo/probar", headers=cabecera(token_admin), json={})
+        revisar(
+            r.status_code == 502
+            and "clave API" in r.json()["detail"]
+            and "401" in r.json()["detail"]
+            and PWD_API_RESEND not in r.text,
+            "una clave API rechazada (401) se explica con claridad y sin exponer la clave",
+        )
+        mensaje_429 = flujo.mensaje_error_correo(flujo.ErrorCorreoHTTPS(429, "rate limit", "brevo"))
+        revisar("limitó" in mensaje_429 and "429" in mensaje_429, "el límite de envíos del proveedor (429) se explica para reintentar")
+        revisar(
+            "No se pudo conectar" in flujo.mensaje_error_correo(urllib.error.URLError("timed out")),
+            "un fallo de conexión con el proveedor se explica sin credenciales",
+        )
+        with psycopg.connect(DSN) as con:
+            eventos_correo = con.execute(
+                "SELECT detalle::text FROM bitacora WHERE tenant_id = %s AND evento = 'flujo_correo_configurado'",
+                (empresa_a,),
+            ).fetchall()
+        revisar(
+            all(PWD_API_RESEND not in (fila[0] or "") and PWD_API_BREVO not in (fila[0] or "") for fila in eventos_correo)
+            and any('"proveedor": "resend"' in (fila[0] or "") for fila in eventos_correo),
+            "la bitácora registra el proveedor HTTPS sin guardar las claves API",
+        )
+
+        entorno_previo = {
+            clave: os.environ.get(clave)
+            for clave in ("AUDITORIA_CORREO_PROVEEDOR", "AUDITORIA_RESEND_API_KEY", "AUDITORIA_CORREO_REMITENTE")
+        }
+        try:
+            os.environ["AUDITORIA_CORREO_PROVEEDOR"] = "resend"
+            os.environ["AUDITORIA_RESEND_API_KEY"] = "re_env_prueba"
+            os.environ["AUDITORIA_CORREO_REMITENTE"] = "auditoria@empresa-prueba.mx"
+            cfg_entorno = flujo._config_entorno()
+            revisar(
+                cfg_entorno is not None
+                and cfg_entorno["proveedor"] == "resend"
+                and cfg_entorno["password"] == "re_env_prueba"
+                and cfg_entorno["host"] == "api.resend.com",
+                "las variables de entorno también configuran Resend por HTTPS",
+            )
+        finally:
+            for clave, valor in entorno_previo.items():
+                if valor is None:
+                    os.environ.pop(clave, None)
+                else:
+                    os.environ[clave] = valor
+
         print("Reimportación sin avisos duplicados y fallo de preparación")
         with psycopg.connect(DSN, autocommit=True) as con:
             avisos_antes = con.execute("SELECT count(*) FROM flujo_avisos WHERE tenant_id = %s", (empresa_a,)).fetchone()[0]
@@ -455,6 +736,7 @@ def main() -> int:
     finally:
         flujo.smtplib.SMTP = originales["SMTP"]
         flujo.smtplib.SMTP_SSL = originales["SMTP_SSL"]
+        flujo._abrir_https = original_abrir_https
         limpiar()
 
     if FALLOS:

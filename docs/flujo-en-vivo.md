@@ -1,7 +1,7 @@
 # Flujo en vivo, responsables y avisos por correo
 
-Panel de la app de escritorio de **Auditoría CFDI** (versión `0.5.3`, backend
-`0.23.2`) que muestra cada factura recorriendo sus etapas reales y a qué área
+Panel de la app de escritorio de **Auditoría CFDI** (versión `0.5.4`, backend
+`0.23.3`) que muestra cada factura recorriendo sus etapas reales y a qué área
 responsable se avisa por correo cuando encuentra hallazgos. Auditoría opera el
 sistema y firma los avisos; los destinatarios son las siete áreas de la
 empresa.
@@ -11,9 +11,9 @@ flowchart LR
   W[Worker de Auditoría] -->|eventos reales por factura| E[(flujo_eventos)]
   W -->|al guardar la auditoría| A[(flujo_avisos)]
   E -->|GET /api/v1/flujo cada segundo| D[Escritorio · Flujo en vivo]
-  A -->|despachador SMTP con reintentos| S[Correo saliente]
+  A -->|despachador con reintentos| S[Correo saliente<br/>SMTP o API HTTPS]
   A -->|estado de entrega| D
-  D -->|editar directorio o configurar SMTP| R[(flujo_responsables y flujo_correo_config)]
+  D -->|editar directorio o configurar correo| R[(flujo_responsables y flujo_correo_config)]
 ```
 
 ## Qué muestra el escritorio
@@ -37,11 +37,14 @@ La sección **Flujo en vivo** del menú *Día a día* se agregó en
   activar o desactivar el área, filtrar sus avisos y reintentar los fallidos u
   omitidos. Solo administrador y fiscalista pueden editar; los demás roles
   consultan en solo lectura.
-- **Correo saliente:** barra de estado y modal para guardar el servidor SMTP
-  (host, puerto, SSL/TLS, STARTTLS o sin cifrado para un relay local), usuario,
-  contraseña, remitente y si está activo. La contraseña se guarda cifrada y
-  nunca se devuelve por la API ni aparece en la bitácora. El botón **Enviar
-  prueba** manda un correo a la cuenta de quien tiene la sesión.
+- **Correo saliente:** barra de estado y modal para elegir el proveedor de
+  envío: **SMTP** (host, puerto, SSL/TLS, STARTTLS o sin cifrado para un relay
+  local, usuario y contraseña) o **API HTTPS** de **Resend** o **Brevo** (solo
+  clave API; el envío sale por HTTPS al puerto 443 y funciona en el plan
+  gratuito de Render, que bloquea los puertos SMTP). La contraseña o clave API
+  se guarda cifrada y nunca se devuelve por la API ni aparece en la bitácora.
+  El botón **Enviar prueba** manda un correo a la cuenta de quien tiene la
+  sesión.
 - **Facturas recientes y avisos:** lista de facturas con su último estado y
   detalle al hacer clic, y bandeja de avisos con el área destinataria, los
   códigos de hallazgo que lo originan, el asunto firmado por Auditoría y el
@@ -57,13 +60,19 @@ aislamiento por empresa mediante RLS:
 | `flujo_eventos` | Una fila por factura y etapa real del procesamiento; alimenta el mapa y los contadores. |
 | `flujo_responsables` | Directorio por empresa de las siete áreas; si falta una fila se usan los correos iniciales de ejemplo. |
 | `flujo_avisos` | Bandeja de salida de avisos agrupados por factura auditada y rol responsable, con estado, intentos, error y fecha de envío. |
-| `flujo_correo_config` | Configuración SMTP de la empresa con contraseña cifrada y remitente. |
+| `flujo_correo_config` | Configuración del correo saliente por empresa: proveedor (`smtp`, `resend` o `brevo`), remitente y credencial cifrada. |
 
 `flujo_avisos` deja `ENABLE ROW LEVEL SECURITY` sin `FORCE`, igual que la cola
 de trabajos: el despachador del worker necesita reclamar avisos de todas las
 empresas con la conexión de su dueño. `rol_app`, con el que atiende la API cada
 petición, sigue aislado por `app.tenant_id`. Las demás tablas nuevas conservan
 `FORCE`.
+
+La migración `db/migraciones/029_flujo_correo_https.sql` agrega la columna
+`proveedor` (`smtp` por omisión, `resend` o `brevo`) a `flujo_correo_config`.
+Las filas existentes siguen siendo SMTP; para los proveedores HTTPS, `host` y
+`puerto` guardan el endpoint fijo del proveedor (`api.resend.com:443` o
+`api.brevo.com:443`) y la clave API viaja cifrada en `password_cifrado`.
 
 La migración `db/migraciones/028_flujo_avisos_dedupe.sql` agrega el índice único
 parcial `flujo_avisos_factura_rol_vigente_idx` sobre `(tenant_id, uuid_cfdi,
@@ -106,10 +115,10 @@ sugerida, e incluye UUID, emisor, fecha, total y cuenta contable.
 | RH | Prefijos `NOM_`, `NOMINA_`, `RH_`. |
 | Logística / Almacén | Prefijos `ALM_`, `LOG_`, `CARTA_`, `CP_`. |
 
-## Envío SMTP, reintentos y sandbox local
+## Envío por SMTP o API HTTPS, reintentos y sandbox local
 
 El worker de Auditoría lanza `flujo.despachar_avisos` en un hilo demonio
-aparte cada dos segundos, sin solaparse con un despacho anterior. Así un SMTP
+aparte cada dos segundos, sin solaparse con un despacho anterior. Así un envío
 lento o caído no detiene la cola de importación ni el latido del worker. El
 despachador:
 
@@ -118,33 +127,57 @@ despachador:
    ya llegaron al máximo. Reclama hasta 20 pendientes cuyo
    `proximo_intento_en` ya venció, con `FOR UPDATE SKIP LOCKED`.
 2. Si el responsable está inactivo, marca el aviso como `omitido` con el motivo.
-3. Si falta configuración SMTP o está inactiva, deja el aviso `pendiente` y lo
-   reintenta más tarde; al guardar y activar el correo se adelanta el siguiente
-   intento.
+3. Si falta configuración del correo saliente (SMTP o API HTTPS) o está
+   inactiva, deja el aviso `pendiente` y lo reintenta más tarde; al guardar y
+   activar el correo se adelanta el siguiente intento.
 4. Envía el correo fuera de la transacción para no retener la fila mientras
-   responde el servidor. Cada fallo de envío o de preparación (por ejemplo, una
-   contraseña que no se puede descifrar) incrementa `intentos` y programa una
-   espera exponencial (60 s, 120 s, y así hasta una hora) con un máximo
-   configurable (`AUDITORIA_FLUJO_MAX_INTENTOS`, por omisión 5) antes de pasar a
-   `fallido`.
-5. Guarda el `Message-ID` en la bitácora al enviar una prueba y registra en
-   `flujo_avisos` remitente, destinatario, fecha de envío y último error.
+   responde el servidor o el proveedor. Cada fallo de envío o de preparación
+   (por ejemplo, una contraseña o clave API que no se puede descifrar)
+   incrementa `intentos` y programa una espera exponencial (60 s, 120 s, y así
+   hasta una hora) con un máximo configurable (`AUDITORIA_FLUJO_MAX_INTENTOS`,
+   por omisión 5) antes de pasar a `fallido`.
+5. Guarda el identificador del mensaje en la bitácora al enviar una prueba y
+   registra en `flujo_avisos` remitente, destinatario, fecha de envío y último
+   error.
 
 La contraseña SMTP guardada solo se conserva cuando el administrador o
 fiscalista deja el campo vacío y no cambia el servidor, el puerto, la seguridad
 ni el usuario. Si cambia el destino, la API rechaza el guardado y pide escribir
 la contraseña de nuevo, para no descifrar la anterior y enviarla a otro host.
-La opción `ninguna` (sin cifrado) solo se acepta con un host SMTP local.
+La opción `ninguna` (sin cifrado) solo se acepta con un host SMTP local. En los
+proveedores HTTPS la clave API se conserva solo si no cambia el proveedor; al
+pasar de Resend a Brevo, o de uno de ellos a SMTP, la API exige escribir la
+credencial nueva y no reutiliza la anterior.
+
+### API HTTPS (Resend y Brevo)
+
+Render bloquea las salidas SMTP (puertos 25, 465 y 587) en su plan gratuito;
+HTTPS al puerto 443 sí sale. Por eso el correo saliente admite tres
+proveedores:
+
+- **smtp:** el comportamiento clásico con `smtplib` (útil en local o en un
+  servidor que permita SMTP).
+- **resend:** `POST https://api.resend.com/emails` con `Authorization: Bearer`
+  y cuerpo `from`, `to`, `subject` y `text`.
+- **brevo:** `POST https://api.brevo.com/v3/smtp/email` con el encabezado
+  `api-key` y cuerpo `sender`, `to`, `subject` y `textContent`.
+
+El correo remitente debe estar verificado en el proveedor: con un dominio
+propio se puede usar cualquier dirección de ese dominio; en Resend sin dominio
+verificado solo se envía desde `onboarding@resend.dev` a la cuenta dueña, y en
+Brevo hay que verificar el remitente. Un rechazo de credenciales (401/403), el
+límite de envíos (429) o un remitente o mensaje rechazado (400/422) se traducen
+a un motivo claro en el aviso y siguen la misma espera exponencial que SMTP.
 
 ### Direcciones de ejemplo y sandbox
 
 Los correos iniciales del directorio usan el dominio reservado
-`frigorificobajio.example.mx`. El despachador **nunca** los manda a un servidor
-SMTP real: los marca `omitido` con un motivo visible y el botón **Reintentar**
-exige corregir la dirección antes de volver a encolarlos. El remitente tampoco
-puede ser de ejemplo en un servidor real.
+`frigorificobajio.example.mx`. El despachador **nunca** los manda por un
+transporte real (SMTP o API HTTPS): los marca `omitido` con un motivo visible y
+el botón **Reintentar** exige corregir la dirección antes de volver a
+encolarlos. El remitente tampoco puede ser de ejemplo en un envío real.
 
-La única excepción es un **sandbox local**: si el host SMTP configurado es de
+La única excepción es un **sandbox local** con SMTP: si el host configurado es de
 loopback (`127.0.0.1`, `::1` o `localhost`), el panel permite usar remitente y
 destinatarios de ejemplo porque el correo no sale de la máquina. El snapshot
 expone `correo.sandbox_local: true`, la interfaz marca las tarjetas con
@@ -157,9 +190,13 @@ puede capturar por empresa desde la app):
 
 | Variable | Uso |
 |---|---|
-| `AUDITORIA_SMTP_HOST`, `AUDITORIA_SMTP_PUERTO`, `AUDITORIA_SMTP_SEGURIDAD` | Servidor, puerto (`465` por omisión) y modo (`ssl`, `starttls`, `ninguna`). |
-| `AUDITORIA_SMTP_USUARIO`, `AUDITORIA_SMTP_PASSWORD` | Credenciales de autenticación. |
-| `AUDITORIA_SMTP_REMITENTE`, `AUDITORIA_SMTP_REMITENTE_NOMBRE` | Cuenta y nombre visible de Auditoría. |
+| `AUDITORIA_CORREO_PROVEEDOR` | `smtp` (por omisión), `resend` o `brevo`. |
+| `AUDITORIA_RESEND_API_KEY`, `AUDITORIA_BREVO_API_KEY` | Clave API del proveedor HTTPS elegido. |
+| `AUDITORIA_CORREO_REMITENTE`, `AUDITORIA_CORREO_REMITENTE_NOMBRE` | Cuenta y nombre visible de Auditoría para cualquier proveedor. |
+| `AUDITORIA_CORREO_TIMEOUT` | Tiempo máximo de conexión del proveedor HTTPS en segundos (20 por omisión). |
+| `AUDITORIA_SMTP_HOST`, `AUDITORIA_SMTP_PUERTO`, `AUDITORIA_SMTP_SEGURIDAD` | Servidor, puerto (`465` por omisión) y modo (`ssl`, `starttls`, `ninguna`) cuando el proveedor es `smtp`. |
+| `AUDITORIA_SMTP_USUARIO`, `AUDITORIA_SMTP_PASSWORD` | Credenciales de autenticación SMTP. |
+| `AUDITORIA_SMTP_REMITENTE`, `AUDITORIA_SMTP_REMITENTE_NOMBRE` | Cuenta y nombre visibles para SMTP. |
 | `AUDITORIA_SMTP_TIMEOUT` | Tiempo máximo de conexión SMTP en segundos (20 por omisión). |
 | `AUDITORIA_FLUJO_MAX_INTENTOS` | Número máximo de intentos antes de marcar un aviso como fallido (5 por omisión). |
 
@@ -175,8 +212,8 @@ Solo se montan en el servicio Auditoría:
 | `GET /api/v1/flujo` | Cualquiera con sesión | Snapshot con eventos, facturas recientes, contadores, avisos, responsables, configuración pública de correo y trabajos activos. Acepta `limite_eventos`, `limite_facturas` y `limite_avisos`. |
 | `PATCH /api/v1/flujo/responsables/{rol}` | Administrador o fiscalista | Actualiza correo y si el área está activa. Los avisos pendientes pasan al correo nuevo. |
 | `POST /api/v1/flujo/responsables/{rol}/reintentar` | Administrador o fiscalista | Devuelve a la cola los avisos fallidos u omitidos del área. |
-| `PUT /api/v1/flujo/correo` | Administrador o fiscalista | Guarda la configuración SMTP; si la contraseña va vacía conserva la anterior. |
-| `POST /api/v1/flujo/correo/probar` | Administrador o fiscalista | Envía un correo de prueba a la cuenta indicada o a la del usuario. |
+| `PUT /api/v1/flujo/correo` | Administrador o fiscalista | Guarda la configuración SMTP o API HTTPS (`proveedor`, remitente y credencial); si la contraseña o clave API va vacía conserva la anterior del mismo destino o proveedor. |
+| `POST /api/v1/flujo/correo/probar` | Administrador o fiscalista | Envía un correo de prueba por el transporte configurado a la cuenta indicada o a la del usuario. |
 
 ## Pruebas y verificación
 
@@ -187,13 +224,20 @@ Solo se montan en el servicio Auditoría:
   servidor remoto, no reutilizar la contraseña en otro destino, modo sandbox
   local, reintento, fallo de preparación con máximo de intentos, envío con un
   SMTP falso en memoria, contraseña cifrada, bitácora y correo de prueba.
+  También cubre el correo por API HTTPS con transporte falso en memoria:
+  guardado de Resend y Brevo sin host ni puerto, clave API cifrada que nunca
+  sale por la API ni la bitácora, bloqueo de remitentes y destinatarios de
+  ejemplo, despacho de avisos y correo de prueba por Brevo y Resend, rechazo de
+  credenciales (401), límite de envíos (429), cambio de proveedor sin reutilizar
+  la clave y configuración por variables de entorno.
 - `python engine/pruebas_worker_hilo.py`, `pruebas_api.py` y `pruebas_m2.py`:
   regresión del worker en hilo, API e ingesta.
 - `npm run e2e:auditoria` en `escritorio/`: Electron real con Playwright;
   incluye abrir **Flujo en vivo**, verificar los nueve nodos, la factura en
   dictamen, los siete responsables, un aviso firmado, el modal de correo, la
   edición de un responsable, abrir el detalle de la factura y el modo de solo
-  lectura del capturista. Verificado con el escritorio `0.5.3`.
+  lectura del capturista. El paso del modal ahora verifica el selector de
+  proveedor SMTP/Resend/Brevo agregado en el escritorio `0.5.4`.
 - Verificación local con el buzón sandbox del sistema auditor: se configuró
   SMTP `127.0.0.1:2525` sin TLS desde el panel/API, se envió el correo de prueba
   y los avisos pendientes, y se confirmó por IMAP en `127.0.0.1:1143` que los
@@ -204,10 +248,14 @@ Solo se montan en el servicio Auditoría:
 
 ## Pendientes y alcance
 
-- Para avisos externos reales hay que configurar un SMTP y un remitente
-  verdaderos y reemplazar las direcciones `.example.mx` del directorio de cada
+- Para avisos externos reales hay que configurar el proveedor (Resend o Brevo
+  con clave API y remitente verificado; en producción sobre Render plan
+  gratuito solo sirven estos por HTTPS, porque los puertos SMTP están
+  bloqueados) y reemplazar las direcciones `.example.mx` del directorio de cada
   empresa. Hasta entonces los avisos a esas direcciones quedan `omitido` en
-  cualquier servidor que no sea el sandbox local.
+  cualquier envío real.
+- El envío HTTPS ya está probado contra un transporte falso en memoria; falta
+  una prueba de entrega con una clave real de Resend o Brevo en producción.
 - Los avisos son texto agrupado por factura y rol responsable; no adjuntan XML
   ni PDF.
 - El informe de auditoría recibido para `master @ 42d1ce19` señala A1 (cola del

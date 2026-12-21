@@ -3,8 +3,8 @@
 El worker registra cada etapa real de una factura en ``flujo_eventos`` para que
 el escritorio dibuje su recorrido por los nodos. Cuando la auditoría encuentra
 hallazgos, aquí se decide qué área responsable debe atenderlos, se redacta el
-aviso y se guarda en ``flujo_avisos``. El despachador del worker lo envía por
-SMTP y deja rastro de intentos, entregas y errores.
+aviso y se guarda en ``flujo_avisos``. El despachador del worker lo envía por SMTP o por la API HTTPS de Resend o
+Brevo y deja rastro de intentos, entregas y errores.
 
 Auditoría es quien opera el sistema y firma los avisos; los destinatarios son
 las siete áreas responsables configuradas por empresa.
@@ -19,6 +19,8 @@ import re
 import smtplib
 import ssl
 import sys
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from email.utils import formataddr, make_msgid
@@ -30,6 +32,23 @@ from psycopg.rows import dict_row
 from boveda import cifrar_secreto, descifrar_secreto
 
 DSN_POR_OMISION = "postgresql://auditoria:auditoria@127.0.0.1:5433/auditoria"
+PROVEEDORES_CORREO = ("smtp", "resend", "brevo")
+PROVEEDORES_HTTPS: dict[str, dict[str, object]] = {
+    "resend": {
+        "nombre": "Resend",
+        "host": "api.resend.com",
+        "puerto": 443,
+        "url": "https://api.resend.com/emails",
+        "variable_clave": "AUDITORIA_RESEND_API_KEY",
+    },
+    "brevo": {
+        "nombre": "Brevo",
+        "host": "api.brevo.com",
+        "puerto": 443,
+        "url": "https://api.brevo.com/v3/smtp/email",
+        "variable_clave": "AUDITORIA_BREVO_API_KEY",
+    },
+}
 ETAPAS = ("recepcion", "lectura", "g1", "g2", "g3", "g4", "g5", "g6", "dictamen")
 NOMBRES_GATE = {
     "g1": "G1 · Integridad",
@@ -92,6 +111,16 @@ class ErrorFlujo(Exception):
         super().__init__(mensaje)
         self.mensaje = mensaje
         self.status = status
+
+
+class ErrorCorreoHTTPS(Exception):
+    """Falla devuelta por la API HTTPS del proveedor de correo."""
+
+    def __init__(self, status: int, detalle: str, proveedor: str):
+        super().__init__(detalle)
+        self.status = status
+        self.detalle = detalle
+        self.proveedor = proveedor
 
 
 # ---------------------------------------------------------------------------
@@ -501,11 +530,19 @@ def _env_int(nombre: str, por_omision: int, minimo: int, maximo: int) -> int:
     return max(minimo, min(maximo, valor))
 
 
+def _proveedor_correo(valor: str | None) -> str:
+    proveedor = (valor or "smtp").strip().lower()
+    if proveedor not in PROVEEDORES_CORREO:
+        raise ErrorFlujo("El proveedor de correo debe ser smtp, resend o brevo.")
+    return proveedor
+
+
 def _publico_correo(fila: dict | None, origen: str | None) -> dict:
     if not fila:
         return {
             "configurado": False,
             "origen": None,
+            "proveedor": "smtp",
             "host": "",
             "puerto": 465,
             "usuario": "",
@@ -517,25 +554,35 @@ def _publico_correo(fila: dict | None, origen: str | None) -> dict:
             "sandbox_local": False,
             "actualizado_en": None,
         }
+    proveedor = (fila.get("proveedor") or "smtp").strip().lower()
+    if proveedor not in PROVEEDORES_CORREO:
+        proveedor = "smtp"
     activo = bool(fila.get("activo"))
     host = (fila.get("host") or "").strip()
-    sandbox_local = es_host_local(host)
+    sandbox_local = proveedor == "smtp" and es_host_local(host)
     remitente = (fila.get("remitente_email") or "").strip()
+    credencial = bool(
+        fila.get("password_cifrado") or fila.get("password") or fila.get("password_configurada")
+    )
     listo = (
         activo
-        and bool(host)
         and bool(remitente)
         and "@" in remitente
         and (sandbox_local or not es_email_de_ejemplo(remitente))
+        and (
+            (proveedor in PROVEEDORES_HTTPS and credencial)
+            or (proveedor == "smtp" and bool(host))
+        )
     )
     actualizado = fila.get("actualizado_en")
     return {
         "configurado": listo,
         "origen": origen,
+        "proveedor": proveedor,
         "host": host,
         "puerto": int(fila.get("puerto") or 465),
         "usuario": fila.get("usuario") or "",
-        "password_configurada": bool(fila.get("password_cifrado") or fila.get("password")),
+        "password_configurada": credencial,
         "remitente_nombre": fila.get("remitente_nombre") or "Auditoría CFDI",
         "remitente_email": remitente,
         "seguridad": fila.get("seguridad") or "ssl",
@@ -546,6 +593,38 @@ def _publico_correo(fila: dict | None, origen: str | None) -> dict:
 
 
 def _config_entorno() -> dict | None:
+    proveedor = (os.environ.get("AUDITORIA_CORREO_PROVEEDOR") or "smtp").strip().lower()
+    if proveedor not in PROVEEDORES_CORREO:
+        proveedor = "smtp"
+    remitente_nombre = (
+        os.environ.get("AUDITORIA_CORREO_REMITENTE_NOMBRE")
+        or os.environ.get("AUDITORIA_SMTP_REMITENTE_NOMBRE")
+        or "Auditoría CFDI"
+    ).strip()
+    if proveedor in PROVEEDORES_HTTPS:
+        datos = PROVEEDORES_HTTPS[proveedor]
+        clave = os.environ.get(str(datos["variable_clave"])) or ""
+        remitente_email = (
+            os.environ.get("AUDITORIA_CORREO_REMITENTE")
+            or os.environ.get("AUDITORIA_SMTP_REMITENTE")
+            or ""
+        ).strip()
+        if not clave and not remitente_email:
+            return None
+        return {
+            "proveedor": proveedor,
+            "host": str(datos["host"]),
+            "puerto": int(datos["puerto"]),
+            "usuario": "",
+            "password": clave,
+            "password_configurada": bool(clave),
+            "remitente_nombre": remitente_nombre,
+            "remitente_email": remitente_email,
+            "seguridad": "ssl",
+            "activo": True,
+            "actualizado_en": None,
+            "origen": "entorno",
+        }
     host = (os.environ.get("AUDITORIA_SMTP_HOST") or "").strip()
     if not host:
         return None
@@ -553,13 +632,20 @@ def _config_entorno() -> dict | None:
         puerto = int(os.environ.get("AUDITORIA_SMTP_PUERTO") or os.environ.get("AUDITORIA_SMTP_PORT") or "465")
     except ValueError:
         puerto = 465
+    clave_smtp = os.environ.get("AUDITORIA_SMTP_PASSWORD") or ""
     return {
+        "proveedor": "smtp",
         "host": host,
         "puerto": puerto,
         "usuario": (os.environ.get("AUDITORIA_SMTP_USUARIO") or "").strip(),
-        "password": os.environ.get("AUDITORIA_SMTP_PASSWORD") or "",
-        "remitente_nombre": (os.environ.get("AUDITORIA_SMTP_REMITENTE_NOMBRE") or "Auditoría CFDI").strip(),
-        "remitente_email": (os.environ.get("AUDITORIA_SMTP_REMITENTE") or os.environ.get("AUDITORIA_SMTP_USUARIO") or "").strip(),
+        "password": clave_smtp,
+        "password_configurada": bool(clave_smtp),
+        "remitente_nombre": remitente_nombre,
+        "remitente_email": (
+            os.environ.get("AUDITORIA_SMTP_REMITENTE")
+            or os.environ.get("AUDITORIA_SMTP_USUARIO")
+            or ""
+        ).strip(),
         "seguridad": (os.environ.get("AUDITORIA_SMTP_SEGURIDAD") or "ssl").strip().lower(),
         "activo": True,
         "actualizado_en": None,
@@ -572,7 +658,7 @@ def leer_config_correo(con, tenant_id: str, *, con_password: bool = False) -> di
     with con.cursor() as cursor:
         cursor.execute(
             """
-            SELECT host, puerto, usuario, password_cifrado, remitente_nombre, remitente_email,
+            SELECT proveedor, host, puerto, usuario, password_cifrado, remitente_nombre, remitente_email,
                    seguridad, activo, actualizado_en
               FROM flujo_correo_config WHERE tenant_id = %s
             """,
@@ -614,28 +700,37 @@ def guardar_config_correo(
     con,
     tenant_id: str,
     *,
-    host: str,
-    puerto: int,
-    usuario: str | None,
-    password: str | None,
+    proveedor: str = "smtp",
+    host: str | None = None,
+    puerto: int | None = None,
+    usuario: str | None = None,
+    password: str | None = None,
     remitente_nombre: str,
     remitente_email: str,
-    seguridad: str,
+    seguridad: str = "ssl",
     activo: bool,
     usuario_id: str | None,
 ) -> dict:
-    host = (host or "").strip()
-    if not host or any(c in host for c in " \t\r\n/\\") or len(host) > 255:
-        raise ErrorFlujo("El servidor SMTP no es válido. Escribe solo el nombre, por ejemplo smtp.gmail.com.")
-    if not isinstance(puerto, int) or not (1 <= puerto <= 65535):
-        raise ErrorFlujo("El puerto SMTP debe estar entre 1 y 65535.")
-    seguridad = (seguridad or "ssl").strip().lower()
-    if seguridad not in {"ssl", "starttls", "ninguna"}:
-        raise ErrorFlujo("La seguridad SMTP debe ser ssl, starttls o ninguna.")
-    if seguridad == "ninguna" and not es_host_local(host):
-        raise ErrorFlujo(
-            "El envío sin cifrado solo se permite con un servidor SMTP local de pruebas (127.0.0.1 o localhost)."
-        )
+    proveedor = _proveedor_correo(proveedor)
+    if proveedor in PROVEEDORES_HTTPS:
+        datos = PROVEEDORES_HTTPS[proveedor]
+        host = str(datos["host"])
+        puerto = int(datos["puerto"])
+        usuario = None
+        seguridad = "ssl"
+    else:
+        host = (host or "").strip()
+        if not host or any(c in host for c in " \t\r\n/\\") or len(host) > 255:
+            raise ErrorFlujo("El servidor SMTP no es válido. Escribe solo el nombre, por ejemplo smtp.gmail.com.")
+        if not isinstance(puerto, int) or not (1 <= puerto <= 65535):
+            raise ErrorFlujo("El puerto SMTP debe estar entre 1 y 65535.")
+        seguridad = (seguridad or "ssl").strip().lower()
+        if seguridad not in {"ssl", "starttls", "ninguna"}:
+            raise ErrorFlujo("La seguridad SMTP debe ser ssl, starttls o ninguna.")
+        if seguridad == "ninguna" and not es_host_local(host):
+            raise ErrorFlujo(
+                "El envío sin cifrado solo se permite con un servidor SMTP local de pruebas (127.0.0.1 o localhost)."
+            )
     remitente_email = validar_email(remitente_email)
     if es_email_de_ejemplo(remitente_email) and not es_host_local(host):
         raise ErrorFlujo(
@@ -647,34 +742,48 @@ def guardar_config_correo(
     with con.cursor() as cursor:
         cursor.execute(
             """
-            SELECT host, puerto, usuario, seguridad, password_cifrado
+            SELECT proveedor, host, puerto, usuario, seguridad, password_cifrado
               FROM flujo_correo_config WHERE tenant_id = %s
             """,
             (str(tenant_id),),
         )
         fila = _fila_dict(cursor)
         cifrado = fila.get("password_cifrado") if fila else None
+        proveedor_guardado = (fila.get("proveedor") or "smtp") if fila else None
         if password:
             cifrado = cifrar_secreto(password)
-        elif cifrado and fila:
-            mismo_destino = (
-                (fila.get("host") or "").strip() == host
-                and int(fila.get("puerto") or 0) == puerto
-                and ((fila.get("usuario") or "").strip() or None) == usuario
-                and (fila.get("seguridad") or "ssl") == seguridad
+        elif proveedor in PROVEEDORES_HTTPS and not cifrado:
+            raise ErrorFlujo(
+                f"Escribe la clave API de {PROVEEDORES_HTTPS[proveedor]['nombre']} para activar el envío por HTTPS."
             )
-            if not mismo_destino:
-                raise ErrorFlujo(
-                    "Si cambias el servidor, puerto, seguridad o usuario del correo, "
-                    "vuelve a escribir la contraseña SMTP. No se reutiliza la contraseña guardada en otro destino."
+        elif cifrado and fila:
+            if proveedor in PROVEEDORES_HTTPS:
+                if proveedor_guardado != proveedor:
+                    raise ErrorFlujo(
+                        "Si cambias de proveedor de correo, vuelve a escribir la clave API. "
+                        "No se reutiliza la credencial guardada con otro proveedor."
+                    )
+            else:
+                mismo_destino = (
+                    proveedor_guardado == "smtp"
+                    and (fila.get("host") or "").strip() == host
+                    and int(fila.get("puerto") or 0) == puerto
+                    and ((fila.get("usuario") or "").strip() or None) == usuario
+                    and (fila.get("seguridad") or "ssl") == seguridad
                 )
+                if not mismo_destino:
+                    raise ErrorFlujo(
+                        "Si cambias el servidor, puerto, seguridad o usuario del correo, "
+                        "vuelve a escribir la contraseña SMTP. No se reutiliza la contraseña guardada en otro destino."
+                    )
         cursor.execute(
             """
             INSERT INTO flujo_correo_config (
-                tenant_id, host, puerto, usuario, password_cifrado, remitente_nombre,
+                tenant_id, proveedor, host, puerto, usuario, password_cifrado, remitente_nombre,
                 remitente_email, seguridad, activo, actualizado_por, actualizado_en
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
             ON CONFLICT (tenant_id) DO UPDATE SET
+                proveedor = EXCLUDED.proveedor,
                 host = EXCLUDED.host,
                 puerto = EXCLUDED.puerto,
                 usuario = EXCLUDED.usuario,
@@ -688,6 +797,7 @@ def guardar_config_correo(
             """,
             (
                 str(tenant_id),
+                proveedor,
                 host,
                 puerto,
                 usuario,
@@ -785,6 +895,135 @@ def enviar_correo_smtp(config: dict, destinatario: str, asunto: str, cuerpo: str
     return str(mensaje["Message-ID"])
 
 
+def _abrir_https(solicitud: urllib.request.Request, timeout: int, contexto: ssl.SSLContext):
+    """Abre la petición HTTPS del proveedor (separado para pruebas)."""
+    return urllib.request.urlopen(solicitud, timeout=timeout, context=contexto)
+
+
+def mensaje_error_correo(error: Exception) -> str:
+    """Traduce una falla de SMTP o de la API HTTPS a un mensaje claro, sin credenciales."""
+    if isinstance(error, ErrorCorreoHTTPS):
+        nombre = str(PROVEEDORES_HTTPS.get(error.proveedor, {}).get("nombre", "proveedor"))
+        detalle = (error.detalle or "").strip()[:240]
+        if error.status in (401, 403):
+            return (
+                f"{nombre} rechazó la clave API (código {error.status}). "
+                "Revisa la clave y que la cuenta esté activa."
+            )
+        if error.status == 429:
+            return f"{nombre} limitó los envíos por ahora (código 429). El aviso se reintentará más adelante."
+        if error.status in (400, 404, 422):
+            sufijo = f": {detalle}" if detalle else ""
+            return (
+                f"{nombre} rechazó el mensaje (código {error.status}){sufijo}. "
+                "Revisa que el correo remitente esté verificado en el proveedor."
+            )
+        sufijo = f": {detalle}" if detalle else ""
+        return f"{nombre} respondió con error (código {error.status}){sufijo}"
+    if isinstance(error, (urllib.error.URLError, TimeoutError, OSError)) and not isinstance(
+        error, smtplib.SMTPException
+    ):
+        motivo = getattr(error, "reason", None) or str(error)
+        return f"No se pudo conectar con el proveedor de correo: {str(motivo)[:240]}"
+    return mensaje_error_smtp(error)
+
+
+def enviar_correo_https(config: dict, destinatario: str, asunto: str, cuerpo: str) -> str:
+    """Envía un correo de texto por la API HTTPS de Resend o Brevo. Devuelve el id del mensaje."""
+    proveedor = _proveedor_correo(config.get("proveedor") or "smtp")
+    if proveedor not in PROVEEDORES_HTTPS:
+        raise ErrorFlujo("El proveedor de correo HTTPS debe ser Resend o Brevo.")
+    datos = PROVEEDORES_HTTPS[proveedor]
+    nombre = str(datos["nombre"])
+    clave = (config.get("password") or "").strip()
+    if not clave:
+        raise ErrorFlujo(f"Falta la clave API de {nombre} en la configuración de correo saliente.")
+    destinatario = validar_email(destinatario)
+    if es_email_de_ejemplo(destinatario):
+        raise ErrorFlujo("La dirección del destinatario es de ejemplo y no puede recibir correo real.")
+    remitente = validar_email(config.get("remitente_email") or "")
+    if es_email_de_ejemplo(remitente):
+        raise ErrorFlujo("El correo remitente es de ejemplo; cambia a una cuenta real antes de enviar.")
+    remitente_nombre = (config.get("remitente_nombre") or "Auditoría CFDI").strip()[:120] or "Auditoría CFDI"
+    timeout = _env_int("AUDITORIA_CORREO_TIMEOUT", _env_int("AUDITORIA_SMTP_TIMEOUT", 20, 3, 120), 3, 120)
+    if proveedor == "resend":
+        cabeceras = {
+            "Authorization": f"Bearer {clave}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "AuditoriaCFDI/1.0",
+        }
+        carga = {
+            "from": f"{remitente_nombre} <{remitente}>",
+            "to": [destinatario],
+            "subject": asunto,
+            "text": cuerpo,
+        }
+    else:
+        cabeceras = {
+            "api-key": clave,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "AuditoriaCFDI/1.0",
+        }
+        carga = {
+            "sender": {"name": remitente_nombre, "email": remitente},
+            "to": [{"email": destinatario}],
+            "subject": asunto,
+            "textContent": cuerpo,
+        }
+    solicitud = urllib.request.Request(
+        str(datos["url"]),
+        data=json.dumps(carga, ensure_ascii=False).encode("utf-8"),
+        headers=cabeceras,
+        method="POST",
+    )
+    try:
+        with _abrir_https(solicitud, timeout, ssl.create_default_context()) as respuesta:
+            estado = int(getattr(respuesta, "status", 200) or 200)
+            crudo = respuesta.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as error:
+        detalle = ""
+        try:
+            crudo_error = error.read().decode("utf-8", errors="replace")
+        except Exception:  # noqa: BLE001
+            crudo_error = ""
+        if crudo_error:
+            try:
+                cuerpo_error = json.loads(crudo_error)
+                if isinstance(cuerpo_error, dict):
+                    detalle = str(
+                        cuerpo_error.get("message")
+                        or cuerpo_error.get("error")
+                        or cuerpo_error.get("code")
+                        or ""
+                    )
+                else:
+                    detalle = str(cuerpo_error)
+            except (TypeError, ValueError):
+                detalle = crudo_error
+        raise ErrorCorreoHTTPS(int(error.code or 0), detalle or str(error.reason or ""), proveedor) from error
+    if estado < 200 or estado >= 300:
+        raise ErrorCorreoHTTPS(estado, crudo[:240], proveedor)
+    try:
+        respuesta_json = json.loads(crudo) if crudo else {}
+    except (TypeError, ValueError):
+        respuesta_json = {}
+    if proveedor == "resend":
+        identificador = respuesta_json.get("id") if isinstance(respuesta_json, dict) else None
+    else:
+        identificador = respuesta_json.get("messageId") if isinstance(respuesta_json, dict) else None
+    return str(identificador or make_msgid(domain=remitente.rsplit("@", 1)[-1]))
+
+
+def enviar_correo(config: dict, destinatario: str, asunto: str, cuerpo: str) -> str:
+    """Envía por el transporte configurado: SMTP o API HTTPS (Resend/Brevo)."""
+    proveedor = _proveedor_correo(config.get("proveedor") or "smtp")
+    if proveedor == "smtp":
+        return enviar_correo_smtp(config, destinatario, asunto, cuerpo)
+    return enviar_correo_https(config, destinatario, asunto, cuerpo)
+
+
 def _con_tenant(dsn: str, tenant_id: str):
     con = psycopg.connect(dsn, row_factory=dict_row)
     con.execute("SET ROLE rol_app")
@@ -871,7 +1110,11 @@ def despachar_avisos(dsn: str | None = None, limite: int = 20) -> dict:
                     resumen["omitidos"] += 1
                     continue
                 config = config_correo_para_envio(con, tenant_id)
-                sandbox_local = bool(config and es_host_local(config.get("host")))
+                sandbox_local = bool(
+                    config
+                    and (config.get("proveedor") or "smtp") == "smtp"
+                    and es_host_local(config.get("host"))
+                )
                 if es_email_de_ejemplo(destinatario) and not sandbox_local:
                     _marcar_omitido(
                         con,
@@ -896,7 +1139,7 @@ def despachar_avisos(dsn: str | None = None, limite: int = 20) -> dict:
                         """,
                         (
                             destinatario,
-                            "Falta configurar el correo saliente (SMTP). El aviso se enviará cuando lo actives.",
+                            "Falta configurar el correo saliente (SMTP o API HTTPS). El aviso se enviará cuando lo actives.",
                             aviso_id,
                         ),
                     )
@@ -905,12 +1148,12 @@ def despachar_avisos(dsn: str | None = None, limite: int = 20) -> dict:
                     continue
                 con.commit()
             # El envío ocurre fuera de la transacción para no retener la fila
-            # mientras el servidor SMTP responde.
+            # mientras responde el servidor SMTP o la API del proveedor.
             error_texto: str | None = None
             try:
-                enviar_correo_smtp(config, destinatario, aviso["asunto"], aviso["cuerpo"])
+                enviar_correo(config, destinatario, aviso["asunto"], aviso["cuerpo"])
             except Exception as error:  # noqa: BLE001
-                error_texto = mensaje_error_smtp(error)
+                error_texto = mensaje_error_correo(error)
             with _con_tenant(dsn, tenant_id) as con:
                 if error_texto is None:
                     con.execute(

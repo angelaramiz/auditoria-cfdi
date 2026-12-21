@@ -3,7 +3,8 @@
 Solo se monta en Auditoría CFDI. El escritorio consulta ``GET /api/v1/flujo``
 cada segundo para mover las fichas por los nodos, ver los avisos generados y
 el estado de entrega a cada responsable. Quien puede editar el directorio o la
-configuración SMTP son administrador y fiscalista.
+configuración del correo saliente (SMTP o API HTTPS de Resend o Brevo) son
+administrador y fiscalista.
 """
 
 from __future__ import annotations
@@ -22,8 +23,9 @@ class ResponsableCambio(BaseModel):
 
 
 class CorreoEntrada(BaseModel):
-    host: str = Field(min_length=1, max_length=255)
-    puerto: int = Field(ge=1, le=65535)
+    proveedor: str = Field(default="smtp", pattern="^(smtp|resend|brevo)$")
+    host: str | None = Field(default=None, max_length=255)
+    puerto: int | None = Field(default=None, ge=1, le=65535)
     usuario: str | None = Field(default=None, max_length=254)
     password: str | None = Field(default=None, max_length=500)
     remitente_nombre: str = Field(default="Auditoría CFDI", max_length=120)
@@ -380,7 +382,11 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             if not destino or not destino["activo"]:
                 raise HTTPException(status_code=409, detail="Activa primero el área responsable en el directorio.")
             config = flujo.leer_config_correo(con, tenant_id)
-            sandbox_local = bool(config and flujo.es_host_local(config.get("host")))
+            sandbox_local = bool(
+                config
+                and (config.get("proveedor") or "smtp") == "smtp"
+                and flujo.es_host_local(config.get("host"))
+            )
             if not destino["email"] or (flujo.es_email_de_ejemplo(destino["email"]) and not sandbox_local):
                 raise HTTPException(
                     status_code=409,
@@ -424,6 +430,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                 correo = flujo.guardar_config_correo(
                     con,
                     tenant_id,
+                    proveedor=entrada.proveedor,
                     host=entrada.host,
                     puerto=entrada.puerto,
                     usuario=entrada.usuario,
@@ -442,12 +449,13 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                 sesion["usuario_id"],
                 "flujo_correo_configurado",
                 {
-                    "host": entrada.host.strip(),
-                    "puerto": entrada.puerto,
-                    "usuario": (entrada.usuario or "").strip() or None,
-                    "remitente_email": entrada.remitente_email.strip().lower(),
-                    "seguridad": entrada.seguridad,
-                    "activo": bool(entrada.activo),
+                    "proveedor": correo["proveedor"],
+                    "host": correo["host"],
+                    "puerto": correo["puerto"],
+                    "usuario": correo.get("usuario") or None,
+                    "remitente_email": correo["remitente_email"],
+                    "seguridad": correo["seguridad"],
+                    "activo": bool(correo["activo"]),
                     "password_actualizada": bool(entrada.password),
                 },
             )
@@ -462,28 +470,35 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             config = flujo.config_correo_para_envio(con, tenant_id)
             if not config or not config.get("activo"):
                 raise HTTPException(status_code=409, detail="Primero guarda y activa el correo saliente.")
-            if flujo.es_email_de_ejemplo(destinatario) and not flujo.es_host_local(config.get("host")):
+            proveedor_config = (config.get("proveedor") or "smtp")
+            sandbox_local = proveedor_config == "smtp" and flujo.es_host_local(config.get("host"))
+            if flujo.es_email_de_ejemplo(destinatario) and not sandbox_local:
                 raise HTTPException(
                     status_code=400,
                     detail="La dirección de prueba es de ejemplo y no puede recibir correo real. Escribe un correo verdadero.",
                 )
             correo_publico = flujo.config_correo_publica(con, tenant_id)
         asunto = f"[Auditoría CFDI] Correo de prueba · {sesion.get('empresa_nombre') or sesion['empresa_rfc']}"
+        proveedor_publico = (correo_publico.get("proveedor") or "smtp")
+        if proveedor_publico in flujo.PROVEEDORES_HTTPS:
+            detalle_envio = f"Proveedor: {flujo.PROVEEDORES_HTTPS[proveedor_publico]['nombre']} (API HTTPS)\n"
+        else:
+            detalle_envio = f"Servidor: {correo_publico.get('host')}:{correo_publico.get('puerto')}\n"
         cuerpo = (
             "Hola:\n\n"
             "Este es un correo de prueba enviado por el sistema de auditoría de facturas.\n"
             "Si lo recibiste, la configuración del correo saliente funciona y los avisos a los "
             "responsables podrán enviarse.\n\n"
             f"Remitente configurado: {correo_publico.get('remitente_email')}\n"
-            f"Servidor: {correo_publico.get('host')}:{correo_publico.get('puerto')}\n"
+            f"{detalle_envio}"
             "Auditoría\n"
         )
         try:
-            message_id = flujo.enviar_correo_smtp(config, destinatario, asunto, cuerpo)
+            message_id = flujo.enviar_correo(config, destinatario, asunto, cuerpo)
         except flujo.ErrorFlujo as error:
             raise HTTPException(status_code=400, detail=error.mensaje) from error
         except Exception as error:  # noqa: BLE001
-            raise HTTPException(status_code=502, detail=flujo.mensaje_error_smtp(error)) from error
+            raise HTTPException(status_code=502, detail=flujo.mensaje_error_correo(error)) from error
         with conexion(tenant_id) as con:
             bitacora(
                 con,

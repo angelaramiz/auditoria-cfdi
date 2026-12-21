@@ -70,9 +70,12 @@ type Responsable = {
   ultimo_aviso_en: string | null;
 };
 
+type ProveedorCorreo = "smtp" | "resend" | "brevo";
+
 type CorreoConfig = {
   configurado: boolean;
   origen: string | null;
+  proveedor: ProveedorCorreo;
   host: string;
   puerto: number;
   usuario: string;
@@ -122,6 +125,7 @@ type TokenInterno = TokenMapa & { clave: string; terminal: boolean; expiraEn: nu
 type Tono = "ok" | "alerta" | "peligro" | "teal" | "muted";
 
 type FormCorreo = {
+  proveedor: ProveedorCorreo;
   host: string;
   puerto: string;
   seguridad: "ssl" | "starttls" | "ninguna";
@@ -133,6 +137,7 @@ type FormCorreo = {
 };
 
 const CORREO_VACIO: FormCorreo = {
+  proveedor: "smtp",
   host: "",
   puerto: "465",
   seguridad: "ssl",
@@ -223,6 +228,12 @@ function seguridadLegible(valor: string): string {
   if (valor === "starttls") return "STARTTLS";
   if (valor === "ninguna") return "sin cifrado";
   return "SSL/TLS";
+}
+
+function nombreProveedor(valor: ProveedorCorreo): string {
+  if (valor === "resend") return "Resend";
+  if (valor === "brevo") return "Brevo";
+  return "SMTP";
 }
 
 export default function FlujoVista({
@@ -429,6 +440,7 @@ export default function FlujoVista({
     const correo = snapshot?.correo;
     setMensajeCorreo(null);
     setFormCorreo({
+      proveedor: correo?.proveedor || "smtp",
       host: correo?.host || "",
       puerto: String(correo?.puerto || (correo?.seguridad === "starttls" ? 587 : 465)),
       seguridad: correo?.seguridad || "ssl",
@@ -446,18 +458,29 @@ export default function FlujoVista({
     setGuardandoCorreo(true);
     setMensajeCorreo(null);
     try {
+      const cuerpoCorreo =
+        formCorreo.proveedor === "smtp"
+          ? {
+              proveedor: "smtp",
+              host: formCorreo.host.trim(),
+              puerto: Number(formCorreo.puerto),
+              seguridad: formCorreo.seguridad,
+              usuario: formCorreo.usuario.trim() || null,
+              password: formCorreo.password ? formCorreo.password : null,
+              remitente_nombre: formCorreo.remitente_nombre.trim() || "Auditoría CFDI",
+              remitente_email: formCorreo.remitente_email.trim(),
+              activo: formCorreo.activo,
+            }
+          : {
+              proveedor: formCorreo.proveedor,
+              password: formCorreo.password ? formCorreo.password : null,
+              remitente_nombre: formCorreo.remitente_nombre.trim() || "Auditoría CFDI",
+              remitente_email: formCorreo.remitente_email.trim(),
+              activo: formCorreo.activo,
+            };
       const datos = await pedir<{ ok: boolean; correo: CorreoConfig }>(servidor, token, "/api/v1/flujo/correo", {
         method: "PUT",
-        body: JSON.stringify({
-          host: formCorreo.host.trim(),
-          puerto: Number(formCorreo.puerto),
-          seguridad: formCorreo.seguridad,
-          usuario: formCorreo.usuario.trim() || null,
-          password: formCorreo.password ? formCorreo.password : null,
-          remitente_nombre: formCorreo.remitente_nombre.trim() || "Auditoría CFDI",
-          remitente_email: formCorreo.remitente_email.trim(),
-          activo: formCorreo.activo,
-        }),
+        body: JSON.stringify(cuerpoCorreo),
       });
       setSnapshot((previo) => (previo ? { ...previo, correo: datos.correo } : previo));
       setFormCorreo((previo) => ({ ...previo, password: "" }));
@@ -520,6 +543,10 @@ export default function FlujoVista({
 
   const { resumen, correo } = snapshot;
   const sandboxLocal = Boolean(correo.sandbox_local);
+  const proveedorCorreo: ProveedorCorreo = correo.proveedor || "smtp";
+  const esCorreoHttps = formCorreo.proveedor !== "smtp";
+  const claveGuardada =
+    Boolean(correo.password_configurada) && (correo.proveedor || "smtp") === formCorreo.proveedor;
   const enMarcha = snapshot.trabajos_activos.length > 0 || tokens.some((tk) => !tk.terminal) || resumen.en_proceso > 0;
   const responsablesPorRol = new Map(snapshot.responsables.map((resp) => [resp.rol, resp]));
   const avisosFiltrados = rolFiltro ? snapshot.avisos.filter((aviso) => aviso.rol === rolFiltro) : snapshot.avisos;
@@ -635,10 +662,12 @@ export default function FlujoVista({
             </strong>
             <span>
               {correo.configurado
-                ? `${correo.remitente_nombre} <${correo.remitente_email}> · ${correo.host}:${correo.puerto} · ${seguridadLegible(correo.seguridad)}${sandboxLocal ? " · sandbox local" : ""}`
+                ? proveedorCorreo !== "smtp"
+                  ? `${correo.remitente_nombre} <${correo.remitente_email}> · ${nombreProveedor(proveedorCorreo)} (API HTTPS)`
+                  : `${correo.remitente_nombre} <${correo.remitente_email}> · ${correo.host}:${correo.puerto} · ${seguridadLegible(correo.seguridad)}${sandboxLocal ? " · sandbox local" : ""}`
                 : correo.origen === "configuracion"
                   ? "El correo saliente está desactivado. Los avisos quedan en espera hasta que lo actives."
-                  : "El directorio ya está listo, pero los avisos no saldrán hasta configurar y activar un buzón SMTP."}
+                  : "El directorio ya está listo, pero los avisos no saldrán hasta configurar y activar un envío SMTP o por API HTTPS (Resend o Brevo)."}
             </span>
           </div>
           <div className="flujo-correo-acciones">
@@ -882,7 +911,7 @@ export default function FlujoVista({
             <div className="flujo-modal-cab">
               <div>
                 <h2 id="flujo-correo-titulo">Correo saliente</h2>
-                <p>Cuenta SMTP desde la que Auditoría enviará los avisos a los responsables.</p>
+                <p>Cuenta SMTP o proveedor con API HTTPS (Resend o Brevo) desde la que Auditoría enviará los avisos a los responsables.</p>
               </div>
               <button type="button" className="flujo-modal-cerrar" onClick={() => setModalCorreo(false)} aria-label="Cerrar configuración de correo" disabled={guardandoCorreo}>
                 ×
@@ -890,59 +919,96 @@ export default function FlujoVista({
             </div>
             <form className="flujo-correo-form" onSubmit={(evento) => void guardarCorreo(evento)}>
               <div className="flujo-form-grid">
-                <label>
-                  Servidor SMTP
-                  <input
-                    value={formCorreo.host}
-                    onChange={(evento) => setFormCorreo({ ...formCorreo, host: evento.target.value })}
-                    placeholder="smtp.gmail.com"
-                    maxLength={255}
-                    required
-                  />
-                </label>
-                <label>
-                  Puerto
-                  <input
-                    type="number"
-                    min={1}
-                    max={65535}
-                    value={formCorreo.puerto}
-                    onChange={(evento) => setFormCorreo({ ...formCorreo, puerto: evento.target.value })}
-                    required
-                  />
-                </label>
-                <label>
-                  Seguridad
+                <label className="flujo-ancho">
+                  Proveedor de envío
                   <select
-                    value={formCorreo.seguridad}
-                    onChange={(evento) => setFormCorreo({ ...formCorreo, seguridad: evento.target.value as FormCorreo["seguridad"] })}
+                    value={formCorreo.proveedor}
+                    onChange={(evento) => {
+                      const proveedor = evento.target.value as ProveedorCorreo;
+                      setFormCorreo({ ...formCorreo, proveedor, password: "" });
+                    }}
                   >
-                    <option value="ssl">SSL/TLS (normalmente puerto 465)</option>
-                    <option value="starttls">STARTTLS (normalmente puerto 587)</option>
-                    <option value="ninguna">Sin cifrado (solo local)</option>
+                    <option value="smtp">SMTP (servidor de correo)</option>
+                    <option value="resend">Resend (API HTTPS · funciona en Render gratis)</option>
+                    <option value="brevo">Brevo (API HTTPS · funciona en Render gratis)</option>
                   </select>
                 </label>
-                <label>
-                  Usuario
-                  <input
-                    value={formCorreo.usuario}
-                    onChange={(evento) => setFormCorreo({ ...formCorreo, usuario: evento.target.value })}
-                    placeholder="auditoria@tuempresa.mx"
-                    maxLength={254}
-                    autoComplete="off"
-                  />
-                </label>
-                <label>
-                  Contraseña
-                  <input
-                    type="password"
-                    value={formCorreo.password}
-                    onChange={(evento) => setFormCorreo({ ...formCorreo, password: evento.target.value })}
-                    placeholder={correo.password_configurada ? "Guardada · deja vacío para conservar" : "Contraseña o contraseña de aplicación"}
-                    maxLength={500}
-                    autoComplete="new-password"
-                  />
-                </label>
+                {esCorreoHttps ? (
+                  <label className="flujo-ancho">
+                    {`Clave API de ${nombreProveedor(formCorreo.proveedor)}`}
+                    <input
+                      type="password"
+                      value={formCorreo.password}
+                      onChange={(evento) => setFormCorreo({ ...formCorreo, password: evento.target.value })}
+                      placeholder={
+                        claveGuardada
+                          ? "Guardada · deja vacío para conservar"
+                          : formCorreo.proveedor === "resend"
+                            ? "re_..."
+                            : "xkeysib-..."
+                      }
+                      maxLength={500}
+                      autoComplete="new-password"
+                      required={!claveGuardada}
+                    />
+                  </label>
+                ) : (
+                  <>
+                    <label>
+                      Servidor SMTP
+                      <input
+                        value={formCorreo.host}
+                        onChange={(evento) => setFormCorreo({ ...formCorreo, host: evento.target.value })}
+                        placeholder="smtp.gmail.com"
+                        maxLength={255}
+                        required
+                      />
+                    </label>
+                    <label>
+                      Puerto
+                      <input
+                        type="number"
+                        min={1}
+                        max={65535}
+                        value={formCorreo.puerto}
+                        onChange={(evento) => setFormCorreo({ ...formCorreo, puerto: evento.target.value })}
+                        required
+                      />
+                    </label>
+                    <label>
+                      Seguridad
+                      <select
+                        value={formCorreo.seguridad}
+                        onChange={(evento) => setFormCorreo({ ...formCorreo, seguridad: evento.target.value as FormCorreo["seguridad"] })}
+                      >
+                        <option value="ssl">SSL/TLS (normalmente puerto 465)</option>
+                        <option value="starttls">STARTTLS (normalmente puerto 587)</option>
+                        <option value="ninguna">Sin cifrado (solo local)</option>
+                      </select>
+                    </label>
+                    <label>
+                      Usuario
+                      <input
+                        value={formCorreo.usuario}
+                        onChange={(evento) => setFormCorreo({ ...formCorreo, usuario: evento.target.value })}
+                        placeholder="auditoria@tuempresa.mx"
+                        maxLength={254}
+                        autoComplete="off"
+                      />
+                    </label>
+                    <label>
+                      Contraseña
+                      <input
+                        type="password"
+                        value={formCorreo.password}
+                        onChange={(evento) => setFormCorreo({ ...formCorreo, password: evento.target.value })}
+                        placeholder={correo.password_configurada ? "Guardada · deja vacío para conservar" : "Contraseña o contraseña de aplicación"}
+                        maxLength={500}
+                        autoComplete="new-password"
+                      />
+                    </label>
+                  </>
+                )}
                 <label>
                   Nombre del remitente
                   <input
@@ -969,9 +1035,22 @@ export default function FlujoVista({
                 Activo: enviar avisos con esta cuenta
               </label>
               <p className="flujo-modal-nota">
-                La contraseña se guarda cifrada en el servidor y nunca se muestra. Con Gmail usa una contraseña de aplicación, no tu contraseña normal.
-                {" "}Si el servidor es local (127.0.0.1 o localhost), puedes usar las direcciones de ejemplo del sandbox sin salir a internet.
-                {correo.password_configurada ? " Ya hay una contraseña guardada: si dejas el campo vacío, se conserva." : ""}
+                {esCorreoHttps ? (
+                  <>
+                    La clave API se guarda cifrada en el servidor y nunca se muestra. El envío sale por HTTPS al puerto 443,
+                    así que funciona en Render plan gratuito. El correo remitente debe estar verificado en{" "}
+                    {nombreProveedor(formCorreo.proveedor)}: con dominio propio puedes usar cualquier dirección de ese dominio;
+                    en Resend sin dominio verificado solo se envía desde onboarding@resend.dev a la cuenta dueña, y en Brevo
+                    debes verificar el remitente.
+                    {claveGuardada ? " Ya hay una clave guardada para este proveedor: si dejas el campo vacío, se conserva." : ""}
+                  </>
+                ) : (
+                  <>
+                    La contraseña se guarda cifrada en el servidor y nunca se muestra. Con Gmail usa una contraseña de aplicación, no tu contraseña normal.
+                    {" "}Si el servidor es local (127.0.0.1 o localhost), puedes usar las direcciones de ejemplo del sandbox sin salir a internet.
+                    {correo.password_configurada ? " Ya hay una contraseña guardada: si dejas el campo vacío, se conserva." : ""}
+                  </>
+                )}
               </p>
               {mensajeCorreo && (
                 <div className={mensajeCorreo.tipo === "ok" ? "aviso aviso-info" : "aviso aviso-error"} role="status">

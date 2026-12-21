@@ -172,8 +172,8 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 
 | Producto | Instalador | Portable | URL por omisión (empaquetado) | Servidor local en desarrollo |
 |---|---|---|---|---|
-| Auditoría | `release/auditoria/Auditoria-CFDI-Setup-0.5.3.exe` | `Auditoria-CFDI-Portable-0.5.3.exe` | `https://auditoria-cfdi.onrender.com` | `http://127.0.0.1:8000` |
-| Contabilidad | `release/contabilidad/Contabilidad-CFDI-Setup-0.5.3.exe` | `Contabilidad-CFDI-Portable-0.5.3.exe` | `https://contabilidad-cfdi.onrender.com` | `http://127.0.0.1:8081` |
+| Auditoría | `release/auditoria/Auditoria-CFDI-Setup-0.5.4.exe` | `Auditoria-CFDI-Portable-0.5.4.exe` | `https://auditoria-cfdi.onrender.com` | `http://127.0.0.1:8000` |
+| Contabilidad | `release/contabilidad/Contabilidad-CFDI-Setup-0.5.4.exe` | `Contabilidad-CFDI-Portable-0.5.4.exe` | `https://contabilidad-cfdi.onrender.com` | `http://127.0.0.1:8081` |
 
 - Cada escritorio tiene su propio `name` de paquete, por lo que guarda su
   configuración y sus tarjetas de empresa en carpetas distintas.
@@ -204,7 +204,7 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 - `escritorio/e2e/escritorio.spec.ts`, `escritorio/e2e/contabilidad.spec.ts` y
   `escritorio/e2e/ota.spec.ts`: recorren cada escritorio real de punta a punta
   (login, menú propio, carga, procesamiento con el worker, Flujo en vivo con sus
-  responsables y modal SMTP, verdad o clasificación, Puente y tarjeta de empresa
+  responsables y modal de correo (SMTP o API HTTPS), verdad o clasificación, Puente y tarjeta de empresa
   en modo solo lectura) y prueban la descarga y verificación OTA con un servidor
   simulado.
 - Las E2E de escritorio necesitan los cuatro contenedores levantados:
@@ -217,9 +217,15 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 
 | Servicio | URL | Versión / servicio en `/salud` | Base |
 |---|---|---|---|
-| Auditoría | https://auditoria-cfdi.onrender.com | `0.23.2` · `auditoria` | `auditoria_hutk` + `identidad` en la instancia gestionada `auditoria-db` |
-| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.23.2` · `contabilidad` | `contabilidad` + `identidad` (bases lógicas separadas en la misma instancia `auditoria-db`; `identidad` es compartida) |
+| Auditoría | https://auditoria-cfdi.onrender.com | `0.23.3` · `auditoria` | `auditoria_hutk` + `identidad` en la instancia gestionada `auditoria-db` |
+| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.23.3` · `contabilidad` | `contabilidad` + `identidad` (bases lógicas separadas en la misma instancia `auditoria-db`; `identidad` es compartida) |
 
+- **20 dic 2026, versión 0.23.3:** correo saliente por API HTTPS (Resend y
+  Brevo) además de SMTP, para salir desde Render plan gratuito sin depender de
+  los puertos SMTP bloqueados. La migración `029_flujo_correo_https.sql` agrega
+  `proveedor` a `flujo_correo_config`; la clave API se guarda cifrada y nunca
+  sale por la API ni la bitácora. En el escritorio `0.5.4`, el modal de correo
+  permite elegir SMTP, Resend o Brevo y la barra muestra el proveedor activo.
 - **20 dic 2026, versión 0.23.2:** canal OTA público en
   `GET /api/v1/escritorio/actualizacion` (producto, versión y plataforma), que
   lee con caché el manifiesto `ota-escritorio.json` de GitHub Releases y valida
