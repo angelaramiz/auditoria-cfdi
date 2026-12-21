@@ -172,8 +172,8 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 
 | Producto | Instalador | Portable | URL por omisión (empaquetado) | Servidor local en desarrollo |
 |---|---|---|---|---|
-| Auditoría | `release/auditoria/Auditoria-CFDI-Setup-0.5.8.exe` | `Auditoria-CFDI-Portable-0.5.8.exe` | `https://auditoria-cfdi.onrender.com` | `http://127.0.0.1:8000` |
-| Contabilidad | `release/contabilidad/Contabilidad-CFDI-Setup-0.5.8.exe` | `Contabilidad-CFDI-Portable-0.5.8.exe` | `https://contabilidad-cfdi.onrender.com` | `http://127.0.0.1:8081` |
+| Auditoría | `release/auditoria/Auditoria-CFDI-Setup-0.5.9.exe` | `Auditoria-CFDI-Portable-0.5.9.exe` | `https://auditoria-cfdi.onrender.com` | `http://127.0.0.1:8000` |
+| Contabilidad | `release/contabilidad/Contabilidad-CFDI-Setup-0.5.9.exe` | `Contabilidad-CFDI-Portable-0.5.9.exe` | `https://contabilidad-cfdi.onrender.com` | `http://127.0.0.1:8081` |
 
 - Cada escritorio tiene su propio `name` de paquete, por lo que guarda su
   configuración y sus tarjetas de empresa en carpetas distintas.
@@ -231,6 +231,20 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 | Auditoría | https://auditoria-cfdi.onrender.com | `0.29.0` · `auditoria` | `auditoria_hutk` + `identidad` en la instancia gestionada `auditoria-db` |
 | Contabilidad | https://contabilidad-cfdi.onrender.com | `0.29.0` · `contabilidad` | `contabilidad` + `identidad` (bases lógicas separadas en la misma instancia `auditoria-db`; `identidad` es compartida) |
 
+- **21 dic 2026, escritorio 0.5.9 (backend 0.29.0):** sección **Webhooks** en el
+  escritorio de Auditoría (menú Conexiones, solo administrador y fiscalista):
+  lista los webhooks de la empresa con estado, último envío, último código
+  HTTP, último error y conteo de entregas; **Nuevo webhook** pide URL y
+  descripción y muestra el secreto `whsec_…` una sola vez en un panel
+  destacado con botón para copiarlo y **Ya lo guardé**; **Editar** cambia
+  descripción, URL y estado (si cambia la URL se muestra el secreto nuevo y se
+  avisa que las entregas pendientes se omitieron); **Probar** envía
+  `webhook.prueba` y reporta el código HTTP; **Ver entregas** abre una tabla con
+  fecha, evento y UUID de la factura, estado, intentos, código y error, con
+  **Reintentar** en entregas fallidas u omitidas; **Activar/Desactivar** y
+  **Eliminar** con confirmación. E2E de Auditoría en verde (4 pruebas:
+  administrador, correo entrante, webhooks y capturista). Backend sin cambios
+  (`0.29.0`); publicado por OTA como `escritorio-v0.5.9`.
 - **21 dic 2026, versión 0.29.0:** webhooks de salida (M4). La migración
   `034_webhooks_salida.sql` crea `webhooks_salida` (URL, secreto de firma
   cifrado con la bóveda, activo, último envío/código/error) y

@@ -2534,3 +2534,40 @@ select:focus {
   color: var(--tinta);
   font-weight: 700;
 }
+
+/* ---------- Webhooks de salida ---------- */
+.webhook-url {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.webhook-secreto {
+  border-color: #d9b65a;
+  background: #fffaf0;
+}
+
+.webhook-secreto-cab {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.webhook-secreto-fila {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.webhook-secreto-codigo {
+  flex: 1 1 320px;
+  padding: 9px 12px;
+  border: 1px solid #e3d3a8;
+  border-radius: 9px;
+  background: #fff;
+  font-size: 12.5px;
+  word-break: break-all;
+  user-select: all;
+}

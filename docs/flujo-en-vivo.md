@@ -356,8 +356,8 @@ Solo se montan en el servicio Auditoría:
   o tablas de datos en HTML, CSV/TSV o bloques `Campo: valor`, con la plantilla
   de mapeo del buzón si los encabezados son personalizados. En `0.29.0` se
   agregaron los webhooks de salida (`factura.auditada`, firmados con
-  HMAC-SHA256, con reintentos y API `/api/v1/webhooks`; falta su pantalla de
-  escritorio). Siguen fuera:
+  HMAC-SHA256, con reintentos y API `/api/v1/webhooks`; su pantalla en el
+  escritorio de Auditoría está desde `0.5.9`). Siguen fuera:
   firma de código OTA (N4), decisión de plan pagado de
   Render con disco persistente (M9) y la lista de verificación de SPF/DKIM
   cuando el servidor IMAP no agrega `Authentication-Results`.

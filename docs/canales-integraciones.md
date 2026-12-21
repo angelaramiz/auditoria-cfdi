@@ -343,6 +343,31 @@ se desactiva o borra antes del envío, la entrega pasa a `omitido`.
 `webhook_entregas` con RLS por empresa (`ENABLE` sin `FORCE` en las tablas que
 recorre el despachador, igual que `flujo_avisos`).
 
+**Pantalla Webhooks (escritorio `0.5.9`)**: sección **Webhooks** en el menú
+Conexiones del escritorio de Auditoría, solo para administrador y fiscalista:
+
+- Lista los webhooks de la empresa con descripción, URL, estado
+  Activo/Inactivo, último envío, último código HTTP, último error y conteo de
+  entregas (enviadas, pendientes, fallidas).
+- **Nuevo webhook** pide URL y descripción; al guardar muestra el secreto
+  `whsec_…` en un panel destacado una sola vez, con botón **Copiar secreto** y
+  **Ya lo guardé**. El secreto no aparece en la tarjeta del webhook.
+- **Editar** permite cambiar descripción, URL y estado; si la URL cambia, el
+  panel muestra el secreto nuevo y avisa que las entregas pendientes se
+  omitieron.
+- **Probar** envía un `webhook.prueba` y reporta el código HTTP del destino o el
+  motivo del fallo.
+- **Ver entregas** abre una tabla con fecha, evento y UUID de la factura (con su
+  resultado), estado, intentos, código HTTP y error; las entregas en `fallido`
+  u `omitido` tienen botón **Reintentar**.
+- **Activar/Desactivar** y **Eliminar** con confirmación en línea.
+
+La prueba E2E `administrador: webhooks de salida se crean, muestran el secreto
+una vez y se eliminan` (en `escritorio/e2e/escritorio.spec.ts`) recorre alta,
+secreto visible una sola vez, edición de descripción, activar/desactivar,
+consulta de entregas vacías, eliminación con confirmación y que el capturista no
+ve la sección.
+
 **Pruebas**: `engine/pruebas_webhooks.py` cubre la firma HMAC-SHA256, la
 validación anti-SSRF de URLs, el alta/edición/borrado por API con secreto
 cifrado y mostrado una sola vez, la entrega firmada al auditar una factura con
@@ -358,8 +383,8 @@ atascada y el aislamiento entre dos empresas.
   reales de Gmail, Microsoft 365 y un IMAP con contraseña de aplicación; aquí
   se validó la secuencia IMAP con un servidor simulado y la renovación OAuth2
   con transporte simulado.
-- Pantalla de escritorio para administrar los webhooks de salida (hoy se
-  configuran por API) y más eventos además de `factura.auditada`.
+- Más eventos además de `factura.auditada` (por ejemplo cambios de estatus SAT
+  o conciliación bancaria).
 - Carpetas compartidas, Drive y WhatsApp.
 
 Pruebas: `engine/pruebas_canales.py`, `engine/pruebas_mapeo.py`,

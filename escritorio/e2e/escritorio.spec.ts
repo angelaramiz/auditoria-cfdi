@@ -555,6 +555,71 @@ test("administrador: correo entrante IMAP se crea, se edita conservando la contr
   }
 });
 
+test("administrador: webhooks de salida se crean, muestran el secreto una vez y se eliminan", async () => {
+  const erroresPagina: string[] = [];
+  const { app, page } = await abrirApp("admin-webhooks");
+  paginaActual = page;
+  page.on("pageerror", (error) => erroresPagina.push(String(error)));
+  try {
+    await entrar(page, datos.usuarios.administrador, datos.password);
+    await irASeccion(page, "Webhooks", "Webhooks de salida");
+    await expect(page.locator(".principal")).toContainText("Sin webhooks configurados");
+
+    await page.getByRole("button", { name: "Nuevo webhook" }).click();
+    const dialogo = page.getByRole("dialog");
+    await expect(dialogo.getByRole("heading", { name: "Nuevo webhook" })).toBeVisible();
+    await dialogo.getByLabel("URL del webhook").fill("https://example.com/webhook");
+    await dialogo.getByLabel("Descripción").fill("ERP de pruebas E2E");
+    await dialogo.getByRole("button", { name: "Guardar webhook" }).click();
+    await expect(dialogo).toHaveCount(0);
+    await expect(page.locator(".aviso-info")).toContainText("Webhook guardado");
+    const panelSecreto = page.locator(".webhook-secreto");
+    await expect(panelSecreto).toBeVisible();
+    await expect(panelSecreto).toContainText("whsec_");
+    const secreto = (await panelSecreto.locator(".webhook-secreto-codigo").innerText()).trim();
+    expect(secreto.startsWith("whsec_")).toBe(true);
+
+    const tarjeta = page.locator("section.panel").filter({ hasText: "ERP de pruebas E2E" });
+    await expect(tarjeta).toContainText("example.com/webhook");
+    await expect(tarjeta).not.toContainText("whsec_");
+    await expect(tarjeta).toContainText("Activo");
+    await page.getByRole("button", { name: "Ya lo guardé" }).click();
+    await expect(page.locator(".webhook-secreto")).toHaveCount(0);
+
+    await tarjeta.getByRole("button", { name: "Editar" }).click();
+    const edicion = page.getByRole("dialog");
+    await expect(edicion.getByRole("heading", { name: "Editar webhook" })).toBeVisible();
+    await expect(edicion.getByLabel("URL del webhook")).toHaveValue("https://example.com/webhook");
+    await edicion.getByLabel("Descripción").fill("ERP producción");
+    await edicion.getByRole("button", { name: "Guardar cambios" }).click();
+    await expect(edicion).toHaveCount(0);
+    const tarjeta2 = page.locator("section.panel").filter({ hasText: "ERP producción" });
+    await expect(tarjeta2).toBeVisible();
+    await expect(tarjeta2).toContainText("example.com/webhook");
+
+    await tarjeta2.getByRole("button", { name: "Desactivar" }).click();
+    await expect(tarjeta2).toContainText("Inactivo");
+    await tarjeta2.getByRole("button", { name: "Activar" }).click();
+    await expect(tarjeta2).toContainText("Activo");
+
+    await tarjeta2.getByRole("button", { name: "Ver entregas" }).click();
+    const modalEntregas = page.getByRole("dialog");
+    await expect(modalEntregas.getByRole("heading", { name: "Entregas del webhook" })).toBeVisible();
+    await expect(modalEntregas).toContainText("Todavía no hay entregas");
+    await modalEntregas.getByRole("button", { name: "Cerrar", exact: true }).click();
+    await expect(modalEntregas).toHaveCount(0);
+
+    await tarjeta2.getByRole("button", { name: "Eliminar" }).click();
+    await tarjeta2.getByRole("button", { name: "Confirmar eliminación" }).click();
+    await expect(page.locator(".aviso-info")).toContainText("Webhook eliminado");
+    await expect(page.locator(".principal")).toContainText("Sin webhooks configurados");
+    expect(erroresPagina, "sin errores no capturados en la interfaz").toEqual([]);
+  } finally {
+    await app.close().catch(() => undefined);
+    paginaActual = null;
+  }
+});
+
 test("capturista: consulta la fuente de verdad en solo lectura", async () => {
   const erroresPagina: string[] = [];
   const { app, page } = await abrirApp("capturista");
@@ -564,6 +629,7 @@ test("capturista: consulta la fuente de verdad en solo lectura", async () => {
     await entrar(page, datos.usuarios.capturista, datos.password);
     await expect(page.locator(".usuario-chip")).toContainText("capturista");
     await expect(page.locator("nav.nav button.nav-item", { hasText: "Correo entrante" })).toHaveCount(0);
+    await expect(page.locator("nav.nav button.nav-item", { hasText: "Webhooks" })).toHaveCount(0);
 
     await irASeccion(page, "Flujo en vivo", "Flujo en vivo");
     await expect(page.locator(".flujo-mapa-svg")).toBeVisible();

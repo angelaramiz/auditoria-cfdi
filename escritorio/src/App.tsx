@@ -23,10 +23,11 @@ import VerdadVista from "./VerdadVista";
 import PuenteVista from "./PuenteVista";
 import FlujoVista from "./FlujoVista";
 import CorreoEntranteVista from "./CorreoEntranteVista";
+import WebhooksVista from "./WebhooksVista";
 import OtaActualizacion from "./OtaActualizacion";
 import { ES_AUDITORIA, MARCA } from "./producto";
 
-type Vista = "facturas" | "flujo" | "excepciones" | "carga" | "sat" | "iva" | "banco" | "contabilidad" | "verdad" | "puente" | "correo";
+type Vista = "facturas" | "flujo" | "excepciones" | "carga" | "sat" | "iva" | "banco" | "contabilidad" | "verdad" | "puente" | "correo" | "webhooks";
 
 const VISTA_INICIAL: Vista = ES_AUDITORIA ? "facturas" : "contabilidad";
 const SERVIDOR_INICIAL = MARCA.servidorLocal;
@@ -101,6 +102,13 @@ const ICONOS_NAV: Record<Vista, ReactElement> = {
     <>
       <path d="M4 6h16v12H4z" />
       <path d="M4 7l8 6 8-6" />
+    </>
+  ),
+  webhooks: (
+    <>
+      <circle cx="12" cy="12" r="2" />
+      <path d="M8.2 8.2a5.4 5.4 0 0 0 0 7.6M15.8 8.2a5.4 5.4 0 0 1 0 7.6" />
+      <path d="M5.3 5.3a9.5 9.5 0 0 0 0 13.4M18.7 5.3a9.5 9.5 0 0 1 0 13.4" />
     </>
   ),
   puente: (
@@ -1346,6 +1354,7 @@ export default function App() {
     verdad: { titulo: "Fuente de verdad", sub: "Expediente por factura: sello, XML, SAT, pagos, banco, IVA y contabilidad; descarta falsos positivos con motivo." },
     puente: { titulo: "Puente entre servicios", sub: "Enlace con el servicio par: comparte facturas verificadas y la base contable del mes." },
     correo: { titulo: "Correo entrante", sub: "Buzones IMAP que reciben CFDI: configurar, revisar el estado y probar la conexión." },
+    webhooks: { titulo: "Webhooks de salida", sub: "Avisa a tu ERP cuando una factura queda auditada: URLs, firma HMAC, prueba y entregas." },
   };
   const navegacionAuditoria: Array<{ grupo: string; clave: Vista; etiqueta: string; descripcion: string; contador: string | number }> = [
     { grupo: "Día a día", clave: "facturas", etiqueta: "Facturas", descripcion: "Bandeja de facturas recibidas y su resultado", contador: vista === "facturas" ? totalFacturas : "→" },
@@ -1358,7 +1367,10 @@ export default function App() {
     { grupo: "SAT", clave: "sat", etiqueta: "SAT / PAC", descripcion: "Descargas con e.firma, programación mensual y estatus", contador: "" },
     { grupo: "Conexiones", clave: "puente", etiqueta: "Puente", descripcion: "Enlace con el servicio de Contabilidad", contador: "" },
     ...(puedeEditar
-      ? [{ grupo: "Conexiones", clave: "correo" as Vista, etiqueta: "Correo entrante", descripcion: "Buzones IMAP, estado de la revisión y prueba de conexión", contador: "" }]
+      ? [
+          { grupo: "Conexiones", clave: "correo" as Vista, etiqueta: "Correo entrante", descripcion: "Buzones IMAP, estado de la revisión y prueba de conexión", contador: "" },
+          { grupo: "Conexiones", clave: "webhooks" as Vista, etiqueta: "Webhooks", descripcion: "Avisos firmados al ERP, prueba y entregas", contador: "" },
+        ]
       : []),
   ];
   const navegacionContabilidad: Array<{ grupo: string; clave: Vista; etiqueta: string; descripcion: string; contador: string | number }> = [
@@ -1692,6 +1704,9 @@ export default function App() {
         {vista === "puente" && <PuenteVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />}
         {vista === "correo" && ES_AUDITORIA && (
           <CorreoEntranteVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />
+        )}
+        {vista === "webhooks" && ES_AUDITORIA && (
+          <WebhooksVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />
         )}
       </main>
 
