@@ -1,4 +1,4 @@
-"""Verificación criptográfica de los sellos de un CFDI 4.0.
+"""Verificación criptográfica de los sellos de un CFDI 4.0 o 3.3.
 
 La fuente de verdad no puede dar por bueno un XML solo porque sus números
 cuadran: cualquiera puede fabricar uno. Este módulo comprueba que el
@@ -12,7 +12,8 @@ Qué se verifica:
   coincida con ``NoCertificado``, que el RFC del titular coincida con el del
   emisor y que estuviera vigente a la fecha de emisión.
 - **Sello del emisor**: firma RSA (PKCS#1 v1.5, SHA-256) sobre la cadena
-  original del CFDI 4.0, generada con la hoja XSLT oficial del SAT.
+  original del CFDI 4.0 o 3.3, generada con la hoja XSLT oficial del SAT que
+  corresponde a su versión.
 - **Sello del SAT/PAC**: firma RSA (PKCS#1 v1.5, SHA-256) sobre la cadena
   original del TimbreFiscalDigital 1.1, con el certificado de timbrado cuyo
   número coincide con ``NoCertificadoSAT``. También que ``SelloCFD`` sea el
@@ -22,9 +23,10 @@ Qué se verifica:
 
 Límites honestos (se reportan como ``no_verificable``, nunca como acusación):
 
-- solo CFDI 4.0 (la versión 3.3 se sigue validando por estructura y datos);
-- si el XML usa un complemento que las hojas locales del SAT no reconocen, no
-  se genera la cadena para no acusar en falso;
+- solo CFDI 4.0 y 3.3 (otras versiones se siguen validando por estructura y
+  datos);
+- si el XML usa un complemento que las hojas locales del SAT de su versión no
+  reconocen, no se genera la cadena para no acusar en falso;
 - si el certificado de timbrado del PAC no está en la carpeta de certificados
   públicos, el sello del timbre queda pendiente de verificar;
 - no se consulta revocación de certificados (OCSP) ni se valida el estado de
@@ -52,7 +54,9 @@ RAIZ = pathlib.Path(__file__).resolve().parent
 DIR_XSLT = RAIZ / "xslt"
 DIR_CERTIFICADOS = RAIZ / "certificados_sat"
 XSLT_CFDI = "cadenaoriginal_4_0.xslt"
+XSLT_CFDI33 = "cadenaoriginal_3_3.xslt"
 XSLT_TFD = "cadenaoriginal_TFD_1_1.xslt"
+XSLT_POR_VERSION = {"4.0": XSLT_CFDI, "3.3": XSLT_CFDI33}
 
 NS_CFDI4 = "http://www.sat.gob.mx/cfd/4"
 NS_CFDI33 = "http://www.sat.gob.mx/cfd/3"
@@ -62,7 +66,7 @@ NS_XSI = "http://www.w3.org/2001/XMLSchema-instance"
 RFC_RE = re.compile(r"[A-ZÑ&]{3,4}\d{6}[A-Z0-9]{3}")
 OID_RFC_SAT = "2.5.4.45"  # x500UniqueIdentifier: el SAT guarda aquí "RFC / CURP"
 
-VERSIONES_SOPORTADAS = ("4.0",)
+VERSIONES_SOPORTADAS = ("4.0", "3.3")
 
 
 def _b64_resumen(valor: str | None, largo: int = 28) -> str:
@@ -96,14 +100,22 @@ def _transformador(nombre: str):
     return etree.XSLT(etree.parse(str(ruta)))
 
 
-def cadena_original_cfdi(datos: bytes) -> str:
-    """Cadena original del CFDI 4.0 según la secuencia oficial del SAT."""
+def cadena_original_cfdi(datos: bytes, version: str | None = None) -> str:
+    """Cadena original del CFDI 4.0 o 3.3 según la secuencia oficial del SAT.
+
+    La versión se toma de ``Comprobante@Version`` salvo que el llamador la
+    indique (útil al firmar un borrador que todavía no la trae o al probar).
+    """
     try:
         arbol = etree.fromstring(datos, parser=etree.XMLParser(resolve_entities=False, no_network=True))
     except (etree.XMLSyntaxError, ValueError) as error:
         raise ValueError(f"El XML no se pudo leer para generar la cadena original: {error}") from error
+    version = str(version or arbol.get("Version") or "").strip()
+    hoja = XSLT_POR_VERSION.get(version)
+    if not hoja:
+        raise ValueError(f"No hay cadena original local para CFDI versión {version or 'desconocida'}.")
     try:
-        salida = str(_transformador(XSLT_CFDI)(arbol))
+        salida = str(_transformador(hoja)(arbol))
     except Exception as error:  # noqa: BLE001 - errores variados de libxslt
         raise ValueError(f"La hoja oficial del SAT falló al transformar el CFDI: {error}") from error
     cadena = salida.strip()
@@ -208,9 +220,9 @@ def certificados_raiz() -> list[tuple[str, x509.Certificate]]:
     return tienda
 
 
-@lru_cache(maxsize=1)
-def _namespaces_conocidos() -> frozenset[str]:
-    ruta = DIR_XSLT / XSLT_CFDI
+@lru_cache(maxsize=4)
+def _namespaces_conocidos(version: str = "4.0") -> frozenset[str]:
+    ruta = DIR_XSLT / XSLT_POR_VERSION.get(version, XSLT_CFDI)
     try:
         texto = ruta.read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -218,8 +230,8 @@ def _namespaces_conocidos() -> frozenset[str]:
     return frozenset(re.findall(r'xmlns:[A-Za-z0-9_.-]+="([^"]+)"', texto))
 
 
-def _complementos_desconocidos(raiz) -> list[str]:
-    conocidos = _namespaces_conocidos()
+def _complementos_desconocidos(raiz, version: str = "4.0") -> list[str]:
+    conocidos = _namespaces_conocidos(version)
     desconocidos: list[str] = []
     for complemento in raiz.findall(f"{{{etree.QName(raiz).namespace}}}Complemento"):
         for hijo in complemento:
@@ -503,7 +515,7 @@ def verificar_sellos(datos: bytes) -> list[dict[str, Any]]:
             )
         )
     else:
-        desconocidos = _complementos_desconocidos(raiz)
+        desconocidos = _complementos_desconocidos(raiz, version)
         if desconocidos:
             hechos.append(
                 _hecho(
@@ -517,7 +529,7 @@ def verificar_sellos(datos: bytes) -> list[dict[str, Any]]:
             )
         else:
             try:
-                cadena = cadena_original_cfdi(datos)
+                cadena = cadena_original_cfdi(datos, version)
             except ValueError as error:
                 hechos.append(
                     _hecho(
@@ -543,7 +555,7 @@ def verificar_sellos(datos: bytes) -> list[dict[str, Any]]:
                             f"Firma válida sobre la cadena original ({len(cadena)} caracteres, SHA-256 {_sha256(cadena)[:16]}…)",
                             "confirmado",
                             "El sello del emisor corresponde a la cadena original del comprobante con el certificado del emisor.",
-                            [{"fuente": "criptografia", "valor": evidencia_cadena, "referencia": "Cadena original oficial del CFDI 4.0"}],
+                            [{"fuente": "criptografia", "valor": evidencia_cadena, "referencia": f"Cadena original oficial del CFDI {version}"}],
                         )
                     )
                 else:
@@ -552,7 +564,7 @@ def verificar_sellos(datos: bytes) -> list[dict[str, Any]]:
                             "sello_emisor", "Sello digital del emisor (RSA-SHA256)",
                             f"Sello {_b64_resumen(sello_emisor)}", "Firma inválida", "contradicho",
                             f"El sello del emisor no corresponde a la cadena original del comprobante con su certificado: {detalle} El XML pudo ser alterado después de sellarse.",
-                            [{"fuente": "criptografia", "valor": evidencia_cadena, "referencia": "Cadena original oficial del CFDI 4.0"}],
+                            [{"fuente": "criptografia", "valor": evidencia_cadena, "referencia": f"Cadena original oficial del CFDI {version}"}],
                             causante="emisor",
                         )
                     )
@@ -753,6 +765,7 @@ def estado_certificados() -> dict[str, Any]:
     raices = certificados_raiz()
     return {
         "xslt_cfdi_disponible": (DIR_XSLT / XSLT_CFDI).exists(),
+        "xslt_cfdi_33_disponible": (DIR_XSLT / XSLT_CFDI33).exists(),
         "xslt_tfd_disponible": (DIR_XSLT / XSLT_TFD).exists(),
         "certificados_timbrado": {
             numero: [_datos_certificado(c) for c in certs] for numero, certs in timbrado.items()

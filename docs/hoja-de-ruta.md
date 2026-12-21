@@ -57,7 +57,7 @@ validarla con un RFC y una e.firma reales. El PAC simulado sigue disponible para
 pruebas. Además hay una capa de fuente de verdad y evidencia por factura
 (`engine/verdad.py`, `/api/v1/verdad`): verifica criptográficamente el
 certificado y el sello del emisor y el sello del timbre con las hojas oficiales
-del SAT (CFDI 4.0 y timbre 1.1) y certificados públicos, contrasta el XML
+del SAT (CFDI 4.0 y 3.3, y timbre 1.1) y certificados públicos, contrasta el XML
 original con la copia local, el recálculo, el XSD, el estatus SAT (con vigencia
 de 30 días), los REP, la conciliación bancaria, la orden de compra, el libro de
 IVA y la contabilidad del mes; distingue contradicción real de dato faltante,
@@ -66,7 +66,7 @@ la evidencia) y tiene pantalla de escritorio para expedientes, evidencias y
 descartes. Faltan el cierre de M6 (prueba real con RFC y e.firma), el piloto con
 cliente real (M9), la prueba en un VPS real (Render ya está desplegado), y cargar los certificados
 públicos de timbrado de los PAC que se usen además del incluido; tampoco hay
-revocación OCSP ni cadena original local para CFDI 3.3. El escritorio tiene un
+revocación OCSP (la cadena original local ya cubre CFDI 4.0 y 3.3). El escritorio tiene un
 tema inspirado en Odoo con paleta corporativa (ciruela profunda, petróleo y
 champagne) y pruebas de extremo a extremo en Electron con Playwright
 (`npm run e2e` en `escritorio/`).

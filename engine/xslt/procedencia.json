@@ -1,5 +1,5 @@
 {
-  "descripcion": "Hojas XSLT oficiales del SAT para generar la cadena original del CFDI 4.0 y del TimbreFiscalDigital 1.1. Se descargaron el 2026-12-18 y solo se reescribieron los href de xsl:include a archivos locales.",
+  "descripcion": "Hojas XSLT oficiales del SAT para generar la cadena original del CFDI 4.0, del CFDI 3.3 y del TimbreFiscalDigital 1.1. Se descargaron el 2026-12-18 (4.0 y TFD) y el 2026-12-21 (3.3) y solo se reescribieron los href de xsl:include a archivos locales.",
   "principal_cfdi": {
     "archivo": "cadenaoriginal_4_0.xslt",
     "url": "http://sat.gob.mx/sitio_internet/cfd/4/cadenaoriginal_4_0/cadenaoriginal_4_0.xslt",
@@ -220,6 +220,41 @@
       "url": "http://www.sat.gob.mx/sitio_internet/cfd/ventavehiculos/ventavehiculos11.xslt",
       "sha256": "77a103915ea66d6ade5a23e5db7e3c66467abf744acef5f9ac8cafdc16362c7d",
       "bytes": 1864
+    },
+    {
+      "archivo": "c6cb33abbf_ecc11.xslt",
+      "url": "http://www.sat.gob.mx/sitio_internet/cfd/EstadoDeCuentaCombustible/ecc11.xslt",
+      "sha256": "c6cb33abbf90eca69aa7d40bd8dabd193fb6b78ad5c0e32047dbc136a14dc239",
+      "bytes": 4243
+    },
+    {
+      "archivo": "1f7f204c23_consumodecombustibles.xslt",
+      "url": "http://www.sat.gob.mx/sitio_internet/cfd/consumodecombustibles/consumodecombustibles.xslt",
+      "sha256": "1f7f204c2328765fb66daa6c0c322c47607eb607a2cad84452d132b3629b2c9b",
+      "bytes": 4353
+    },
+    {
+      "archivo": "aa4ef4ae18_terceros11.xslt",
+      "url": "http://www.sat.gob.mx/sitio_internet/cfd/terceros/terceros11.xslt",
+      "sha256": "aa4ef4ae1851b4715785ad6440fc44f7bd5a58791d90ea3d0fdce1541dfe8e87",
+      "bytes": 4816
+    },
+    {
+      "archivo": "473be05a20_Pagos10.xslt",
+      "url": "http://www.sat.gob.mx/sitio_internet/cfd/Pagos/Pagos10.xslt",
+      "sha256": "473be05a204f8621666b2b670e2c53052b257dd0e61466d1d56cf96a4cddf927",
+      "bytes": 6119
+    },
+    {
+      "archivo": "00d9a350ac_CartaPorte.xslt",
+      "url": "http://www.sat.gob.mx/sitio_internet/cfd/CartaPorte/CartaPorte.xslt",
+      "sha256": "00d9a350ace278012bfe9ed98721c6388696e6506f2e19bf6e4cd4fdfef580e7",
+      "bytes": 34076
     }
-  ]
+  ],
+  "principal_cfdi_33": {
+    "archivo": "cadenaoriginal_3_3.xslt",
+    "url": "http://sat.gob.mx/sitio_internet/cfd/3/cadenaoriginal_3_3/cadenaoriginal_3_3.xslt",
+    "sha256": "2cfd68ff167c88c9a0ce449c32b6fe1110e18c846d03812ca302d9defe672745"
+  }
 }

@@ -72,7 +72,7 @@ no cubre el total) y `dato_faltante` (falta fuente; se usa en
 | `respaldo_bancario` | Banco | PUE: lo respaldado por conciliaciones de factura es igual al total al centavo. PPD: todos los REP que abonan a la factura tienen movimiento conciliado con diferencia cero | PUE: lo respaldado cubre menos o más que el total (`interno`). PPD: algún REP tiene movimiento conciliado con diferencia (`interno`) | PUE sin conciliación bancaria (no se afirma impago). PPD sin REP o con REP sin conciliar |
 | `orden_compra` | Orden de compra | Solo si hay fila en `cotizaciones`: existe una OC aprobada con el mismo total al centavo | Ninguna OC aprobada coincide o la OC no está aprobada (`interno`) | La factura es en moneda extranjera (la OC no guarda moneda) |
 | `certificado_emisor` | Criptografía | El `Certificado` es X.509, su número coincide con `NoCertificado`, el RFC del titular coincide con el del emisor y estaba vigente a la fecha de emisión | Número, RFC o vigencia no corresponden (`emisor`) | El certificado no viene o no se puede leer como X.509 (XML de ejemplo o incompleto) |
-| `sello_emisor` | Criptografía | La firma RSA-SHA256 del `Sello` verifica sobre la cadena original oficial del CFDI 4.0 con el certificado del emisor | La firma no corresponde a la cadena original: el XML pudo alterarse después de sellarse (`emisor`) | Falta sello o certificado legible, es CFDI 3.3, o el XML trae un complemento que las hojas locales no reconocen |
+| `sello_emisor` | Criptografía | La firma RSA-SHA256 del `Sello` verifica sobre la cadena original oficial del CFDI (hoja XSLT del SAT de su versión 4.0 o 3.3) con el certificado del emisor | La firma no corresponde a la cadena original: el XML pudo alterarse después de sellarse (`emisor`) | Falta sello o certificado legible, la versión no es 4.0 ni 3.3, o el XML trae un complemento que las hojas locales de su versión no reconocen |
 | `sello_sat` | Criptografía | El `SelloSAT` verifica con el certificado de timbrado del `NoCertificadoSAT` sobre la cadena original oficial del timbre 1.1; `SelloCFD` es igual al `Sello` del comprobante y el certificado estaba vigente al timbrado | `SelloCFD` distinto del sello del comprobante, firma inválida, certificado de timbrado vencido al timbrado (`emisor`) | Falta timbre o sello, o no está cargado el certificado público de timbrado de ese PAC/SAT |
 | `cadena_confianza` | Criptografía | El certificado del emisor fue emitido por una autoridad certificadora del SAT de los certificados raíz de producción cargados | La firma de la autoridad emisora sobre el certificado no es válida (`emisor`) | La autoridad emisora no está entre las raíces cargadas o no hay certificado legible |
 | `iva_libro` | Libro de IVA / XML | Emitida: el libro causado del mes suma la misma base e IVA firmados que declara el XML. Recibida PUE o nota: el libro acreditable o no acreditable coincide. PPD: el libro registra el IVA total a través de los pagos REP (confirmado) o una parte proporcional a los pagos con el resto pendiente (consistente) | El libro registra otra base u otro IVA, no registra la factura, o el pendiente PPD no cuadra (`sistema`) | Factura cancelada, en moneda extranjera o fuera del alcance del libro; PPD sin pagos (IVA pendiente, consistente); PPD marcada no acreditable |
@@ -169,8 +169,9 @@ acusar al comprobante.
   X.509 legible deja los 4 hechos criptográficos como `no_verificable`. Un
   complemento que las hojas locales del SAT no reconocen deja el sello del
   emisor `no_verificable` en lugar de generar una cadena incompleta y acusar en
-  falso. Un CFDI 3.3 confirma su certificado pero no su sello (la cadena local
-  es 4.0). Un PAC sin certificado cargado deja el sello del timbre
+  falso. Un CFDI 4.0 o 3.3 usa la hoja oficial de su versión; una versión sin
+  hoja local (por ejemplo 3.2) confirma su certificado pero deja el sello
+  `no_verificable`. Un PAC sin certificado cargado deja el sello del timbre
   `no_verificable` con el número faltante.
 - **El libro manda en lo suyo, pero no tapa al XML.** Si el libro de IVA o la
   contabilidad registran otra base u otro IVA que el XML, la contradicción tiene
@@ -289,9 +290,12 @@ hecho deja de aplicar (por ejemplo, falta el XML original), se borra de
 
 ## Limitaciones de esta rebanada
 
-- **Verificación criptográfica solo CFDI 4.0 y timbre 1.1.** Un CFDI 3.3
-  confirma formato, certificado y datos, pero su sello queda `no_verificable`
-  porque la cadena original local es la hoja oficial 4.0.
+- **Verificación criptográfica CFDI 4.0 y 3.3, y timbre 1.1.** Cada versión usa
+  su hoja oficial del SAT (`cadenaoriginal_4_0.xslt` o
+  `cadenaoriginal_3_3.xslt`). Un CFDI 3.3 confirma formato, certificado y
+  sello; una versión distinta de 4.0 o 3.3 deja el sello `no_verificable`. Si
+  el XML trae un complemento que la hoja local de su versión no declara, el
+  sello también queda `no_verificable` para no acusar en falso.
 - **Certificados de timbrado de PAC.** Solo se incluye el certificado público
   `30001000000400002495` (PAC `SPR190613I52`, proveniente de las pruebas de
   CfdiUtils y comprobado contra un `SelloSAT` real de ejemplo público). Cada PAC
@@ -352,7 +356,12 @@ criptográfica:
   del timbre contradice el sello del SAT; un `SelloCFD` distinto, cambiar el
   sello del comprobante, un certificado vencido, un `NoCertificado` o un RFC
   equivocado contradicen; un PAC sin certificado, un complemento desconocido,
-  un sello ausente o un CFDI 3.3 quedan `no_verificable`.
+  un sello ausente o una versión sin cadena local (3.2) quedan
+  `no_verificable`.
+- Un CFDI 3.3 firmado en la prueba con certificados RSA generados: la hoja
+  oficial 3.3 reproduce la cadena original (300 caracteres), los 4 hechos
+  confirman, alterar el total contradice el sello del emisor y un complemento
+  que la hoja 3.3 no reconoce deja el sello `no_verificable`.
 
 `python engine/pruebas_verdad.py` (con PostgreSQL y `DATABASE_URL` o `.env`
 con `POSTGRES_PASSWORD`; recordar detener API y worker de Compose para no

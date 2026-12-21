@@ -228,9 +228,28 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 
 | Servicio | URL | Versión / servicio en `/salud` | Base |
 |---|---|---|---|
-| Auditoría | https://auditoria-cfdi.onrender.com | `0.27.0` · `auditoria` | `auditoria_hutk` + `identidad` en la instancia gestionada `auditoria-db` |
-| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.27.0` · `contabilidad` | `contabilidad` + `identidad` (bases lógicas separadas en la misma instancia `auditoria-db`; `identidad` es compartida) |
+| Auditoría | https://auditoria-cfdi.onrender.com | `0.28.0` · `auditoria` | `auditoria_hutk` + `identidad` en la instancia gestionada `auditoria-db` |
+| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.28.0` · `contabilidad` | `contabilidad` + `identidad` (bases lógicas separadas en la misma instancia `auditoria-db`; `identidad` es compartida) |
 
+- **21 dic 2026, versión 0.28.0:** verificación criptográfica de sellos para
+  CFDI 3.3 además de 4.0. Se agregó la hoja oficial del SAT
+  `cadenaoriginal_3_3.xslt` (descargada el 21 dic 2026 de
+  `sat.gob.mx/sitio_internet/cfd/3/cadenaoriginal_3_3/cadenaoriginal_3_3.xslt`,
+  SHA-256 `2cfd68ff…`), con sus cinco hojas incluidas que faltaban (`ecc11`,
+  `consumodecombustibles`, `terceros11`, `Pagos10` y `CartaPorte`), registradas
+  en `engine/xslt/procedencia.json`. `sellos.cadena_original_cfdi` elige la hoja
+  según `Comprobante@Version` (4.0 o 3.3), `_namespaces_conocidos` y
+  `_complementos_desconocidos` usan la hoja de la versión del comprobante, y la
+  evidencia cita "Cadena original oficial del CFDI 4.0" o "3.3". Un CFDI 3.3
+  ahora confirma certificado, sello del emisor, sello del timbre (TFD 1.1) y
+  cadena de confianza; una versión distinta (p. ej. 3.2) o un complemento que
+  la hoja de su versión no declara siguen en `no_verificable`, sin acusar.
+  `estado_certificados` agrega `xslt_cfdi_33_disponible`. Pruebas nuevas en
+  `engine/pruebas_sellos.py` (cadena oficial 3.3 de 300 caracteres con el
+  borrador de prueba, CFDI 3.3 firmado con RSA, alteración del total,
+  complemento no reconocido y versión 3.2). Sin migraciones ni cambios de
+  escritorio (`0.5.8`). Verificado con `scripts/verificar.py` (38 pasos).
+  Desplegado en Render y `/salud` en `0.28.0`.
 - **21 dic 2026, versión 0.27.0:** el correo entrante interpreta facturas en el
   cuerpo del mensaje cuando no hay adjuntos (o además de ellos). Reconoce XML
   CFDI incrustado en `text/plain` o `text/html` (también escapado como

@@ -11,8 +11,11 @@
   del timbre invalida el sello del SAT; un SelloCFD distinto se detecta; un
   certificado vencido, un número de certificado o RFC equivocados contradicen.
 - Un timbre de un PAC sin certificado cargado queda no verificable; un
-  complemento desconocido no se acusa; un CFDI 3.3 queda no verificable en la
-  cadena local; los XML de ejemplo con sellos falsos quedan no verificables.
+  complemento desconocido no se acusa; los XML de ejemplo con sellos falsos
+  quedan no verificables.
+- Un CFDI 3.3 firmado en la prueba usa la hoja oficial 3.3: su sello y su
+  timbre confirman, alterar el total lo contradice y una versi�n sin cadena
+  local (3.2) queda no verificable.
 """
 
 from __future__ import annotations
@@ -39,6 +42,7 @@ import sellos  # noqa: E402
 FALLOS: list[str] = []
 REAL = RAIZ / "fixtures_sellos" / "real_cfdi40_cfdiutils.xml"
 NS_CFDI = "http://www.sat.gob.mx/cfd/4"
+NS_CFDI33 = "http://www.sat.gob.mx/cfd/3"
 NS_TFD = "http://www.sat.gob.mx/TimbreFiscalDigital"
 NS_XSI = "http://www.w3.org/2001/XMLSchema-instance"
 
@@ -48,6 +52,28 @@ PLANTILLA = """<?xml version="1.0" encoding="UTF-8"?>
   <cfdi:Receptor Rfc="GHA180912Q34" Nombre="GRUPO HALCON SA DE CV" DomicilioFiscalReceptor="64000" RegimenFiscalReceptor="601" UsoCFDI="G03"/>
   <cfdi:Conceptos>
     <cfdi:Concepto ClaveProdServ="81111500" Cantidad="8" ClaveUnidad="E48" Descripcion="Licencia anual de software de nomina" ValorUnitario="125.00" Importe="1000.00" ObjetoImp="02">
+      <cfdi:Impuestos>
+        <cfdi:Traslados>
+          <cfdi:Traslado Base="1000.00" Impuesto="002" TipoFactor="Tasa" TasaOCuota="0.160000" Importe="160.00"/>
+        </cfdi:Traslados>
+      </cfdi:Impuestos>
+    </cfdi:Concepto>
+  </cfdi:Conceptos>
+  <cfdi:Impuestos TotalImpuestosTrasladados="160.00">
+    <cfdi:Traslados>
+      <cfdi:Traslado Base="1000.00" Impuesto="002" TipoFactor="Tasa" TasaOCuota="0.160000" Importe="160.00"/>
+    </cfdi:Traslados>
+  </cfdi:Impuestos>
+  <cfdi:Complemento>{complemento}</cfdi:Complemento>
+</cfdi:Comprobante>
+"""
+
+PLANTILLA_33 = """<?xml version="1.0" encoding="UTF-8"?>
+<cfdi:Comprobante xmlns:cfdi="http://www.sat.gob.mx/cfd/3" xmlns:tfd="http://www.sat.gob.mx/TimbreFiscalDigital" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" Version="3.3" Serie="A" Folio="1001" Fecha="{fecha}" FormaPago="03" NoCertificado="{no_cert_cfdi}" Certificado="{certificado}" SubTotal="1000.00" Moneda="MXN" Total="{total}" TipoDeComprobante="I" MetodoPago="PUE" LugarExpedicion="64000" Sello="{sello}">
+  <cfdi:Emisor Rfc="{rfc_emisor}" Nombre="NUBE DIGITAL SA DE CV" RegimenFiscal="601"/>
+  <cfdi:Receptor Rfc="GHA180912Q34" Nombre="GRUPO HALCON SA DE CV" UsoCFDI="G03"/>
+  <cfdi:Conceptos>
+    <cfdi:Concepto ClaveProdServ="81111500" Cantidad="8" ClaveUnidad="E48" Descripcion="Licencia anual de software de nomina" ValorUnitario="125.00" Importe="1000.00">
       <cfdi:Impuestos>
         <cfdi:Traslados>
           <cfdi:Traslado Base="1000.00" Impuesto="002" TipoFactor="Tasa" TasaOCuota="0.160000" Importe="160.00"/>
@@ -132,6 +158,34 @@ def _fabricar(emisor, pac, *, uuid: str = "abababab-1111-4111-8111-abababababab"
     return etree.tostring(raiz, xml_declaration=True, encoding="UTF-8")
 
 
+def _fabricar_33(emisor, pac, *, uuid: str = "cdcdcdcd-2222-4222-8222-cdcdcdcdcdcd",
+                 fecha: str = "2019-06-15T10:00:00", fecha_timbrado: str = "2019-06-15T10:05:00",
+                 rfc_emisor: str = "NDI150203K21", total: str = "1160.00") -> bytes:
+    llave_emisor, cert_emisor = emisor
+    llave_pac, cert_sat = pac
+    no_cert_cfdi = sellos.numero_certificado(cert_emisor)
+    borrador = PLANTILLA_33.format(
+        fecha=fecha, no_cert_cfdi=no_cert_cfdi, certificado=_b64_cert(cert_emisor), sello="",
+        rfc_emisor=rfc_emisor, total=total, complemento="",
+    )
+    cadena_cfdi = sellos.cadena_original_cfdi(borrador.encode("utf-8"))
+    sello_emisor = _firmar(llave_emisor, cadena_cfdi)
+    sin_timbre = PLANTILLA_33.format(
+        fecha=fecha, no_cert_cfdi=no_cert_cfdi, certificado=_b64_cert(cert_emisor), sello=sello_emisor,
+        rfc_emisor=rfc_emisor, total=total, complemento="__TFD__",
+    )
+    raiz = etree.fromstring(sin_timbre.encode("utf-8"))
+    tfd = etree.SubElement(raiz.find(f"{{{NS_CFDI33}}}Complemento"), f"{{{NS_TFD}}}TimbreFiscalDigital")
+    for clave, valor in (
+        ("Version", "1.1"), ("UUID", uuid), ("FechaTimbrado", fecha_timbrado), ("RfcProvCertif", "SPR190613I52"),
+        ("SelloCFD", sello_emisor), ("NoCertificadoSAT", "30001000000500007777"), ("SelloSAT", ""),
+    ):
+        tfd.set(clave, valor)
+    cadena_tfd = sellos.cadena_original_tfd(tfd)
+    tfd.set("SelloSAT", _firmar(llave_pac, cadena_tfd))
+    return etree.tostring(raiz, xml_declaration=True, encoding="UTF-8")
+
+
 def _hechos(datos: bytes) -> dict[str, dict]:
     return {h["clave"]: h for h in sellos.verificar_sellos(datos)}
 
@@ -139,11 +193,18 @@ def _hechos(datos: bytes) -> dict[str, dict]:
 def probar_recursos() -> None:
     print("Hojas oficiales y certificados públicos")
     estado = sellos.estado_certificados()
-    revisar(estado["xslt_cfdi_disponible"] and estado["xslt_tfd_disponible"], "las hojas XSLT oficiales del CFDI 4.0 y del timbre están empaquetadas")
+    revisar(
+        estado["xslt_cfdi_disponible"] and estado["xslt_cfdi_33_disponible"] and estado["xslt_tfd_disponible"],
+        "las hojas XSLT oficiales del CFDI 4.0, del CFDI 3.3 y del timbre están empaquetadas",
+    )
     revisar("30001000000400002495" in estado["certificados_timbrado"], "el certificado público de timbrado 30001000000400002495 está cargado")
     revisar(estado["raices_sat"] >= 8, f"hay {estado['raices_sat']} certificados raíz/AC del SAT de producción cargados")
     procedencia = sellos.DIR_XSLT / "procedencia.json"
-    revisar(procedencia.exists() and "sat.gob.mx" in procedencia.read_text(encoding="utf-8"), "la procedencia de las hojas del SAT queda documentada")
+    revisar(
+        procedencia.exists() and "sat.gob.mx" in procedencia.read_text(encoding="utf-8")
+        and "cadenaoriginal_3_3.xslt" in procedencia.read_text(encoding="utf-8"),
+        "la procedencia de las hojas del SAT queda documentada (4.0, 3.3 y TFD)",
+    )
     revisar((sellos.DIR_CERTIFICADOS / "procedencia.json").exists(), "la procedencia de los certificados públicos queda documentada")
 
 
@@ -265,12 +326,59 @@ def probar_firmados() -> None:
         h = _hechos(ejemplo)
         revisar(len(h) == 4 and all(v["veredicto"] == "no_verificable" for v in h.values()), "un XML de ejemplo sin certificado legible deja los 4 hechos no verificables, sin contradicciones inventadas")
 
-        # CFDI 3.3: la cadena local es 4.0.
+    finally:
+        if previo is None:
+            os.environ.pop("AUDITORIA_CERTIFICADOS_SAT", None)
+        else:
+            os.environ["AUDITORIA_CERTIFICADOS_SAT"] = previo
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def probar_cfdi_33() -> None:
+    print("CFDI 3.3 firmado en la prueba (hoja oficial 3.3 y certificados RSA generados)")
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="auditoria_sellos_33_"))
+    previo = os.environ.get("AUDITORIA_CERTIFICADOS_SAT")
+    try:
+        desde, hasta = datetime(2018, 1, 1, tzinfo=timezone.utc), datetime(2021, 1, 1, tzinfo=timezone.utc)
+        emisor = _crear_par("NDI150203K21", "NUBE DIGITAL SA DE CV", "30001000000500009999", desde, hasta)
+        sat = _crear_par("SPR190613I52", "SAT PRUEBAS", "30001000000500007777", desde, hasta)
+        (tmp / "pac_prueba.crt").write_bytes(sat[1].public_bytes(serialization.Encoding.PEM))
+        os.environ["AUDITORIA_CERTIFICADOS_SAT"] = str(tmp)
+
+        borrador = PLANTILLA_33.format(
+            fecha="2019-06-15T10:00:00", no_cert_cfdi=sellos.numero_certificado(emisor[1]),
+            certificado=_b64_cert(emisor[1]), sello="", rfc_emisor="NDI150203K21", total="1160.00",
+            complemento="",
+        )
+        cadena = sellos.cadena_original_cfdi(borrador.encode("utf-8"))
+        revisar(
+            cadena.startswith("||3.3|A|1001|2019-06-15T10:00:00|03|")
+            and "|NDI150203K21|NUBE DIGITAL SA DE CV|601|GHA180912Q34|GRUPO HALCON SA DE CV|G03|81111500|8|E48|" in cadena
+            and cadena.endswith("|002|Tasa|0.160000|160.00|160.00||") and len(cadena) == 300,
+            "la hoja oficial del SAT del CFDI 3.3 genera la cadena original con la secuencia 3.3 (300 caracteres)",
+        )
+        datos = _fabricar_33(emisor, sat)
+        h = _hechos(datos)
+        revisar(h["certificado_emisor"]["veredicto"] == "confirmado", "CFDI 3.3: el certificado del emisor confirma número, RFC y vigencia")
+        revisar(h["sello_emisor"]["veredicto"] == "confirmado" and "Firma válida" in h["sello_emisor"]["valor_verdad"], "CFDI 3.3: el sello del emisor verifica con RSA-SHA256 sobre su cadena original")
+        revisar(any("CFDI 3.3" in (e.get("referencia") or "") for e in h["sello_emisor"]["evidencia"]), "CFDI 3.3: la evidencia cita la cadena original oficial del CFDI 3.3")
+        revisar(h["sello_sat"]["veredicto"] == "confirmado" and "30001000000500007777" in h["sello_sat"]["valor_verdad"], "CFDI 3.3: el sello del timbre (TFD 1.1) confirma con el certificado de timbrado cargado")
+
+        alterado = datos.replace(b'Total="1160.00"', b'Total="1161.00"')
+        h = _hechos(alterado)
+        revisar(h["sello_emisor"]["veredicto"] == "contradicho" and h["sello_emisor"]["causante"] == "emisor", "CFDI 3.3: alterar el total después de sellar contradice el sello del emisor")
+        revisar(h["sello_sat"]["veredicto"] == "confirmado", "CFDI 3.3: el sello del timbre sigue válido tras alterar el cuerpo")
+
         raiz = etree.fromstring(datos)
-        raiz.tag = "{http://www.sat.gob.mx/cfd/3}Comprobante"
-        raiz.set("Version", "3.3")
+        complemento = raiz.find(f"{{{NS_CFDI33}}}Complemento")
+        etree.SubElement(complemento, "{http://ejemplo.mx/complemento-nuevo}Novedad", nsmap={"nuevo": "http://ejemplo.mx/complemento-nuevo"}).set("dato", "x")
         h = _hechos(etree.tostring(raiz))
-        revisar(h["certificado_emisor"]["veredicto"] == "confirmado" and h["sello_emisor"]["veredicto"] == "no_verificable" and "3.3" in h["sello_emisor"]["motivo"], "un CFDI 3.3 confirma su certificado pero deja el sello no verificable (la cadena local es 4.0)")
+        revisar(h["sello_emisor"]["veredicto"] == "no_verificable" and "no reconoce" in h["sello_emisor"]["motivo"], "CFDI 3.3: un complemento no reconocido por la hoja 3.3 deja el sello no verificable, sin acusar")
+
+        raiz = etree.fromstring(datos)
+        raiz.set("Version", "3.2")
+        h = _hechos(etree.tostring(raiz))
+        revisar(h["sello_emisor"]["veredicto"] == "no_verificable" and "3.2" in h["sello_emisor"]["motivo"] and "4.0, 3.3" in h["sello_emisor"]["motivo"], "una versión sin cadena local (3.2) deja el sello no verificable y nombra las versiones cubiertas")
     finally:
         if previo is None:
             os.environ.pop("AUDITORIA_CERTIFICADOS_SAT", None)
@@ -283,6 +391,7 @@ def main() -> None:
     probar_recursos()
     probar_cfdi_real()
     probar_firmados()
+    probar_cfdi_33()
     if FALLOS:
         print(f"\n{len(FALLOS)} prueba(s) fallaron")
         for fallo in FALLOS:
