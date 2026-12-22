@@ -228,8 +228,8 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 
 | Servicio | URL | Versión / servicio en `/salud` | Base |
 |---|---|---|---|
-| Auditoría | https://auditoria-cfdi.onrender.com | `0.35.0` · `auditoria` | base lógica `auditoria` + `identidad` en el proyecto Supabase `auditoria-cfdi` (`us-west-2`, session pooler IPv4) |
-| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.35.0` · `contabilidad` | base lógica `contabilidad` + `identidad` (bases lógicas separadas en el mismo proyecto Supabase; `identidad` es compartida) |
+| Auditoría | https://auditoria-cfdi.onrender.com | `0.36.0` · `auditoria` | base lógica `auditoria` + `identidad` en el proyecto Supabase `auditoria-cfdi` (`us-west-2`, session pooler IPv4) |
+| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.36.0` · `contabilidad` | base lógica `contabilidad` + `identidad` (bases lógicas separadas en el mismo proyecto Supabase; `identidad` es compartida) |
 
 - **21 dic 2026, migración de base a Supabase (escritorio 0.6.2):** las tres
   bases lógicas de producción (`auditoria`, `contabilidad` e `identidad`) viven
@@ -250,6 +250,20 @@ npm run empaquetar         # release/auditoria y release/contabilidad
   o justificación, filtros y totales). Sin cambios de backend ni migraciones.
   E2E de Auditoría 4/4 y Contabilidad 2/2 en verde; publicado por OTA como
   `escritorio-v0.6.3`.
+- **22 dic 2026, backend 0.36.0 (escritorio 0.6.7):** la PWA de aprobaciones
+  recibe en tiempo real las solicitudes de acceso al escritorio (login con
+  passkey del móvil, autorizar-movil y sesión recordada móvil) por SSE por
+  cuenta y servicio (`POST /api/v1/cuenta/eventos/pase`,
+  `GET /api/v1/cuenta/eventos/pendientes`, `GET /api/v1/cuenta/eventos?pase=...`;
+  `engine/avisos_pwa.py` en memoria del proceso API), muestra la tarjeta **Te
+  piden entrar con tu passkey**, aprueba con la passkey del dispositivo de
+  confianza y avisa con notificación del sistema si se permiten (service worker
+  `aprobaciones-v5`); el enlace `?escritorio=` del QR sigue como respaldo.
+  Escritorio 0.6.7 con el texto de espera actualizado. E2E Auditoría 7/7,
+  Contabilidad 2/2, PWA 1/1 y OTA 2/2; `scripts/verificar.py` 39/40 (solo la
+  falla de entorno conocida de `pruebas_correo.py`). Desplegado en Render
+  (`/salud` en 0.36.0 con worker vivo) y publicado por OTA como
+  `escritorio-v0.6.7`.
 - **22 dic 2026, backend 0.35.0 (escritorio 0.6.6):** la pantalla
   **Correo entrante** agrega la bandeja **Correos recibidos** con cada correo
   que ya revisó el worker IMAP: remitente, asunto, fecha, tamaño, adjuntos y
