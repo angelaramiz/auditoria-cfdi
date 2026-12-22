@@ -2,6 +2,11 @@ import { FormEvent, useEffect, useState } from "react";
 import { fechaCorta, fechaHora, pedir } from "./api";
 import { claseEstado, dosDigitos, mensajeDe, periodoAnterior } from "./comun";
 import HojaCalculo, { type ColumnaHoja, type FilaHoja } from "./HojaCalculo";
+import ConciliacionManual from "./ConciliacionManual";
+import {
+  aCentavos, enVentanaAutomatica, etiquetaDocumento, etiquetaOrigen, fmtCentavos, fmtDiferencia,
+  textoFechaBanco, textoMotivo, textoVentana, textoVentanaResultado, type Movimiento,
+} from "./bancoComun";
 
 type CuentaBanco = {
   id: string;
@@ -29,21 +34,6 @@ type Extracto = {
   banco?: string;
   cuenta?: string;
   cuenta_nombre?: string;
-};
-
-type Movimiento = {
-  id: string;
-  cuenta_id: string;
-  banco: string;
-  cuenta: string;
-  cuenta_nombre: string;
-  fecha: string;
-  tipo: string;
-  importe: string;
-  moneda: string;
-  descripcion: string;
-  referencia?: string | null;
-  saldo?: string | null;
 };
 
 type Objetivo = null | {
@@ -154,82 +144,6 @@ const MESES = [
   "enero", "febrero", "marzo", "abril", "mayo", "junio",
   "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre",
 ];
-
-// Misma ventana que aplica el servidor en banco.py (_en_ventana): el movimiento
-// bancario puede ser hasta N días posterior al documento o hasta M días anterior.
-const VENTANA_BANCO: Record<string, { bancoDespues: number; bancoAntes: number }> = {
-  factura: { bancoDespues: 15, bancoAntes: 3 },
-  rep: { bancoDespues: 10, bancoAntes: 2 },
-};
-
-function aCentavos(valor: string | null | undefined): number {
-  const texto = String(valor ?? "").trim().replace(/,/g, "");
-  if (!texto) return 0;
-  const negativo = texto.startsWith("-");
-  const limpio = texto.replace(/^[+-]/, "");
-  const [entero = "0", fraccion = ""] = limpio.split(".");
-  const centavos = Number(entero || "0") * 100 + Number((fraccion + "00").slice(0, 2));
-  return negativo ? -centavos : centavos;
-}
-
-function fmtCentavos(centavos: number): string {
-  const signo = centavos < 0 ? "-" : "";
-  const abs = Math.abs(centavos);
-  return `${signo}${Math.floor(abs / 100)}.${String(abs % 100).padStart(2, "0")}`;
-}
-
-function fmtDiferencia(centavos: number): string {
-  return centavos > 0 ? `+${fmtCentavos(centavos)}` : fmtCentavos(centavos);
-}
-
-function diasEntre(desde: string, hasta: string): number {
-  const [a1, m1, d1] = desde.slice(0, 10).split("-").map(Number);
-  const [a2, m2, d2] = hasta.slice(0, 10).split("-").map(Number);
-  return Math.round((Date.UTC(a2, m2 - 1, d2) - Date.UTC(a1, m1 - 1, d1)) / 86_400_000);
-}
-
-function textoFechaBanco(fechaMovimiento: string, fechaDocumento?: string): string {
-  if (!fechaDocumento) return "la fecha del documento no está disponible";
-  const dias = diasEntre(fechaDocumento, fechaMovimiento);
-  if (dias === 0) return "el movimiento es el mismo día del documento";
-  if (dias > 0) return `el movimiento es ${dias} día${dias === 1 ? "" : "s"} después del documento`;
-  const antes = Math.abs(dias);
-  return `el movimiento es ${antes} día${antes === 1 ? "" : "s"} antes del documento`;
-}
-
-function enVentanaAutomatica(tipo: string | undefined, fechaMovimiento: string, fechaDocumento?: string): boolean | null {
-  if (!fechaDocumento) return null;
-  const regla = VENTANA_BANCO[tipo || "factura"] || VENTANA_BANCO.factura;
-  const dias = diasEntre(fechaDocumento, fechaMovimiento);
-  return dias >= -regla.bancoAntes && dias <= regla.bancoDespues;
-}
-
-function textoVentana(tipo: string | undefined): string {
-  const regla = VENTANA_BANCO[tipo || "factura"] || VENTANA_BANCO.factura;
-  return `ventana automática: hasta ${regla.bancoDespues} días después del documento o ${regla.bancoAntes} días antes`;
-}
-
-function etiquetaDocumento(tipo?: string): string {
-  return tipo === "rep" ? "Complemento de pago (REP)" : "Factura PUE";
-}
-
-function etiquetaOrigen(origen: string | undefined): string {
-  if (origen === "automatica") return "Automática";
-  if (origen === "manual") return "Manual";
-  return origen || "Manual";
-}
-
-function textoMotivo(motivo: string): string {
-  if (motivo === "importe_y_fecha") return "mismo importe y fecha dentro de la ventana";
-  if (motivo === "referencia") return "la referencia o el UUID aparece en la descripción del movimiento";
-  return motivo;
-}
-
-function textoVentanaResultado(ventana: boolean | null): string {
-  if (ventana === true) return "dentro de la ventana automática";
-  if (ventana === false) return "fuera de la ventana automática";
-  return "sin fecha del documento";
-}
 
 /** Detalle plano de la conciliación: una fila por enlace movimiento-documento y una por movimiento sin conciliar. */
 function construirFilasConciliacion(reporte: ReporteBanco): FilaHoja[] {
@@ -406,9 +320,8 @@ export default function BancoVista({
   const [mapeoCuentaId, setMapeoCuentaId] = useState("");
   const [mapeoTexto, setMapeoTexto] = useState("");
   const [guardandoMapeo, setGuardandoMapeo] = useState(false);
-  const [manualTipo, setManualTipo] = useState<Record<string, string>>({});
-  const [manualUuid, setManualUuid] = useState<Record<string, string>>({});
   const [repartoTexto, setRepartoTexto] = useState<Record<string, string>>({});
+  const [movimientoParaMesa, setMovimientoParaMesa] = useState<{ movimiento: Movimiento; nonce: number } | null>(null);
 
   function informar(texto: string, tipoMensaje: "info" | "error" = "info") {
     setMensaje(texto);
@@ -470,28 +383,9 @@ export default function BancoVista({
     }
   }
 
-  async function conciliarLibre(movimientoId: string) {
-    const tipoObjetivo = manualTipo[movimientoId] || "factura";
-    const uuid = (manualUuid[movimientoId] || "").trim();
-    if (!uuid) {
-      informar("Escribe el UUID de la factura o del complemento de pago para conciliar.", "error");
-      return;
-    }
-    setAccionando(`${movimientoId}-manual`);
-    setMensaje("");
-    try {
-      await pedir(servidor, token, `/api/v1/banco/movimientos/${movimientoId}/conciliar`, {
-        method: "POST",
-        body: JSON.stringify({ tipo_objetivo: tipoObjetivo, objetivo_uuid: uuid }),
-      });
-      informar("Movimiento conciliado manualmente.");
-      setManualUuid((prev) => ({ ...prev, [movimientoId]: "" }));
-      setVersion((v) => v + 1);
-    } catch (e) {
-      informar(mensajeDe(e), "error");
-    } finally {
-      setAccionando("");
-    }
+  function conciliadoDesdeMesa(texto: string) {
+    informar(texto);
+    setVersion((v) => v + 1);
   }
 
   async function ejecutarReparto(
@@ -905,6 +799,17 @@ export default function BancoVista({
           <p className="nota">
             Cómo se compara: solo se concilia automáticamente cuando hay un único documento candidato con la misma dirección, moneda e importe al centavo y la fecha dentro de la ventana. Con dos o más candidatos, o con un solo indicio, queda como sugerencia para que una persona decida. Esta conciliación enlaza el movimiento bancario con la factura PUE o el REP y muestra la diferencia; no genera pólizas contables. Las pólizas del mes y el estado de resultados se consultan en la app Contabilidad CFDI.
           </p>
+          <ConciliacionManual
+            servidor={servidor}
+            token={token}
+            puedeEditar={puedeEditar}
+            anio={anio}
+            mes={mes}
+            recarga={recarga + version}
+            movimientoInicial={movimientoParaMesa}
+            onConciliado={conciliadoDesdeMesa}
+            onError={(texto) => informar(texto, "error")}
+          />
           {reporte.conciliados.length === 0 && reporte.sin_conciliar.length === 0 && (
             <div className="vacio"><strong>No hay movimientos bancarios en este periodo.</strong><span>Importa un estado de cuenta o cambia el mes.</span></div>
           )}
@@ -939,7 +844,7 @@ export default function BancoVista({
                       </div>
                       <div className="subtexto">{m.descripcion}{m.referencia ? ` · ref. ${m.referencia}` : ""}</div>
                       {item.sugerencias.length === 0 ? (
-                        <div className="nota">Sin sugerencias exactas; revisa importe, fecha o referencia, o concilia a mano con el UUID.</div>
+                        <div className="nota">Sin sugerencias exactas; revisa importe, fecha o referencia, o busca la coincidencia en la mesa de conciliación manual.</div>
                       ) : (
                         <div className="lista-sugerencias">
                           {item.sugerencias.map((s) => {
@@ -1009,28 +914,20 @@ export default function BancoVista({
                           ))}
                         </div>
                       )}
-                      {puedeEditar && (
-                        <div className="acciones-fila conciliacion-manual">
-                          <select
-                            value={manualTipo[m.id] || "factura"}
-                            onChange={(e) => setManualTipo((prev) => ({ ...prev, [m.id]: e.target.value }))}
-                            disabled={accionando !== ""}
-                          >
-                            <option value="factura">Factura PUE</option>
-                            <option value="rep">Complemento REP</option>
-                          </select>
-                          <input
-                            className="mono"
-                            value={manualUuid[m.id] || ""}
-                            onChange={(e) => setManualUuid((prev) => ({ ...prev, [m.id]: e.target.value }))}
-                            placeholder="UUID de la factura o del REP"
-                            disabled={accionando !== ""}
-                          />
-                          <button className="boton boton-primario" type="button" disabled={accionando !== ""} onClick={() => void conciliarLibre(m.id)}>
-                            {accionando === `${m.id}-manual` ? "Conciliando." : "Conciliar manual"}
-                          </button>
-                        </div>
-                      )}
+                      <div className="acciones-fila conciliacion-manual">
+                        <button
+                          className="boton boton-secundario"
+                          type="button"
+                          onClick={() => setMovimientoParaMesa({ movimiento: m, nonce: Date.now() })}
+                        >
+                          Abrir en la mesa manual
+                        </button>
+                        <span className="subtexto">
+                          {puedeEditar
+                            ? "Lleva este movimiento al buscador del estado de cuenta para elegir la factura o REP con sus claves del SAT."
+                            : "Puedes revisar coincidencias en la mesa manual; tu rol es de solo lectura."}
+                        </span>
+                      </div>
                       {puedeEditar && (
                         <details className="reparto-manual">
                           <summary>Repartir entre varios documentos (suma exacta)</summary>

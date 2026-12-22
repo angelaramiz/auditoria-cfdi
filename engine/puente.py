@@ -249,8 +249,9 @@ def paquete_auditoria(con, tenant_id, anio: int, mes: int) -> dict:
     empresa = _empresa(con, tenant_id)
     filas = con.execute(
         """
-        SELECT id, uuid_cfdi, tipo, rfc_emisor, nombre_emisor, rfc_receptor, fecha, fecha_hora,
-               moneda, tipo_cambio, metodo_pago, forma_pago, subtotal, descuento, total,
+        SELECT id, uuid_cfdi, tipo, rfc_emisor, nombre_emisor, rfc_receptor, nombre_receptor,
+               fecha, fecha_hora, moneda, tipo_cambio, metodo_pago, forma_pago, uso_cfdi,
+               exportacion, regimen_emisor, regimen_receptor, subtotal, descuento, total,
                iva_trasladado, iva_retenido, isr_retenido, ieps, estatus_sat,
                uuid_relacionado, xml_hash
           FROM facturas
@@ -264,8 +265,8 @@ def paquete_auditoria(con, tenant_id, anio: int, mes: int) -> dict:
     if ids:
         for c in con.execute(
             """
-            SELECT factura_id, clave_prod_serv, descripcion, cantidad, valor_unitario, descuento,
-                   tasa_iva, iva_exento, tasa_ieps, importe
+            SELECT factura_id, clave_prod_serv, clave_unidad, objeto_imp, descripcion, cantidad,
+                   valor_unitario, descuento, tasa_iva, iva_exento, tasa_ieps, importe
               FROM conceptos
              WHERE factura_id = ANY(%s)
              ORDER BY factura_id, id
@@ -275,6 +276,8 @@ def paquete_auditoria(con, tenant_id, anio: int, mes: int) -> dict:
             conceptos_por.setdefault(c["factura_id"], []).append(
                 {
                     "clave_prod_serv": c["clave_prod_serv"],
+                    "clave_unidad": c.get("clave_unidad") or "",
+                    "objeto_imp": c.get("objeto_imp") or "",
                     "descripcion": c["descripcion"],
                     "cantidad": _num_txt(c["cantidad"], 4),
                     "valor_unitario": _num_txt(c["valor_unitario"], 4),
@@ -310,12 +313,17 @@ def paquete_auditoria(con, tenant_id, anio: int, mes: int) -> dict:
                 "rfc_emisor": f["rfc_emisor"],
                 "nombre_emisor": f["nombre_emisor"],
                 "rfc_receptor": f["rfc_receptor"],
+                "nombre_receptor": f.get("nombre_receptor") or "",
                 "fecha": f["fecha"].isoformat(),
                 "fecha_hora": f["fecha_hora"].isoformat() if f["fecha_hora"] else None,
                 "moneda": (f["moneda"] or "MXN").strip(),
                 "tipo_cambio": _num_txt(f["tipo_cambio"], 6),
                 "metodo_pago": (f["metodo_pago"] or "PUE").strip(),
                 "forma_pago": (f["forma_pago"] or "99").strip(),
+                "uso_cfdi": f.get("uso_cfdi") or "",
+                "exportacion": f.get("exportacion") or "",
+                "regimen_emisor": f.get("regimen_emisor") or "",
+                "regimen_receptor": f.get("regimen_receptor") or "",
                 "subtotal": _num_txt(f["subtotal"], 2),
                 "descuento": _num_txt(f["descuento"], 2),
                 "total": _num_txt(f["total"], 2),
@@ -343,23 +351,30 @@ def paquete_auditoria(con, tenant_id, anio: int, mes: int) -> dict:
 
 _UPSERT_FACTURA = """
 INSERT INTO facturas (
-    tenant_id, uuid_cfdi, tipo, rfc_emisor, nombre_emisor, rfc_receptor, fecha, fecha_hora,
-    moneda, tipo_cambio, metodo_pago, forma_pago, subtotal, descuento, total,
+    tenant_id, uuid_cfdi, tipo, rfc_emisor, nombre_emisor, rfc_receptor, nombre_receptor,
+    fecha, fecha_hora, moneda, tipo_cambio, metodo_pago, forma_pago, uso_cfdi,
+    exportacion, regimen_emisor, regimen_receptor, subtotal, descuento, total,
     iva_trasladado, iva_retenido, isr_retenido, ieps, estatus_sat, uuid_relacionado, xml_hash
 ) VALUES (
-    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
 )
 ON CONFLICT (tenant_id, uuid_cfdi) DO UPDATE SET
     tipo = EXCLUDED.tipo,
     rfc_emisor = EXCLUDED.rfc_emisor,
     nombre_emisor = EXCLUDED.nombre_emisor,
     rfc_receptor = EXCLUDED.rfc_receptor,
+    nombre_receptor = COALESCE(NULLIF(EXCLUDED.nombre_receptor, ''), facturas.nombre_receptor),
     fecha = EXCLUDED.fecha,
     fecha_hora = COALESCE(EXCLUDED.fecha_hora, facturas.fecha_hora),
     moneda = EXCLUDED.moneda,
     tipo_cambio = EXCLUDED.tipo_cambio,
     metodo_pago = EXCLUDED.metodo_pago,
     forma_pago = EXCLUDED.forma_pago,
+    uso_cfdi = COALESCE(NULLIF(EXCLUDED.uso_cfdi, ''), facturas.uso_cfdi),
+    exportacion = COALESCE(NULLIF(EXCLUDED.exportacion, ''), facturas.exportacion),
+    regimen_emisor = COALESCE(NULLIF(EXCLUDED.regimen_emisor, ''), facturas.regimen_emisor),
+    regimen_receptor = COALESCE(NULLIF(EXCLUDED.regimen_receptor, ''), facturas.regimen_receptor),
     subtotal = EXCLUDED.subtotal,
     descuento = EXCLUDED.descuento,
     total = EXCLUDED.total,
@@ -379,9 +394,9 @@ RETURNING id, (xmax = 0) AS creada
 
 _INSERT_CONCEPTO = """
 INSERT INTO conceptos (
-    tenant_id, factura_id, clave_prod_serv, descripcion, cantidad, valor_unitario,
-    descuento, tasa_iva, iva_exento, tasa_ieps, importe
-) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+    tenant_id, factura_id, clave_prod_serv, clave_unidad, objeto_imp, descripcion,
+    cantidad, valor_unitario, descuento, tasa_iva, iva_exento, tasa_ieps, importe
+) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
 """
 
 
@@ -389,6 +404,8 @@ def _concepto_valores(c: dict) -> tuple:
     try:
         return (
             str(c["clave_prod_serv"])[:50],
+            str(c.get("clave_unidad") or "")[:20],
+            str(c.get("objeto_imp") or "")[:2],
             str(c["descripcion"]),
             Decimal(str(c["cantidad"])),
             Decimal(str(c["valor_unitario"])),
@@ -428,12 +445,17 @@ def importar_paquete_auditoria(con, tenant_id, paquete: dict) -> dict:
                     str(f["rfc_emisor"]).strip().upper(),
                     str(f["nombre_emisor"]),
                     str(f["rfc_receptor"]).strip().upper(),
+                    str(f.get("nombre_receptor") or ""),
                     fecha,
                     _fecha_hora(f.get("fecha_hora")),
                     (str(f.get("moneda") or "MXN").strip() or "MXN"),
                     Decimal(str(f.get("tipo_cambio") or "1")),
                     (str(f.get("metodo_pago") or "PUE").strip() or "PUE"),
                     (str(f.get("forma_pago") or "99").strip() or "99"),
+                    str(f.get("uso_cfdi") or "")[:4],
+                    str(f.get("exportacion") or "")[:2],
+                    str(f.get("regimen_emisor") or "")[:3],
+                    str(f.get("regimen_receptor") or "")[:3],
                     Decimal(str(f.get("subtotal") or "0")),
                     Decimal(str(f.get("descuento") or "0")),
                     Decimal(str(f.get("total") or "0")),
@@ -465,9 +487,10 @@ def importar_paquete_auditoria(con, tenant_id, paquete: dict) -> dict:
                 con.execute(
                     """
                     UPDATE conceptos
-                       SET clave_prod_serv = %s, descripcion = %s, cantidad = %s,
-                           valor_unitario = %s, descuento = %s, tasa_iva = %s,
-                           iva_exento = %s, tasa_ieps = %s, importe = %s
+                       SET clave_prod_serv = %s, clave_unidad = %s, objeto_imp = %s,
+                           descripcion = %s, cantidad = %s, valor_unitario = %s,
+                           descuento = %s, tasa_iva = %s, iva_exento = %s,
+                           tasa_ieps = %s, importe = %s
                      WHERE id = %s
                     """,
                     (*valores, actual["id"]),

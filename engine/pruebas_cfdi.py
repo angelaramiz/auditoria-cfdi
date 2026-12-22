@@ -58,6 +58,16 @@ def test_factura_valida() -> None:
     revisar(r.factura.conceptos[0].cantidad == d("8"), "cantidad 8")
     revisar(r.factura.conceptos[0].tasa_iva == d("0.16"), "tasa 16% leída del XML")
     revisar(r.factura.forma_pago == "03", "forma de pago 03")
+    revisar(
+        r.factura.uso_cfdi == "G03" and r.factura.exportacion == "01"
+        and r.factura.regimen_emisor == "601" and r.factura.regimen_receptor == "601"
+        and r.factura.nombre_receptor == "GRUPO HALCON SA DE CV",
+        "lee uso de CFDI, exportación, regímenes y nombre del receptor",
+    )
+    revisar(
+        r.factura.conceptos[0].clave_unidad == "E48" and r.factura.conceptos[0].objeto_imp == "02",
+        "lee clave de unidad y objeto de impuesto del concepto",
+    )
     revisar(r.meta.timbrado and r.meta.fecha_timbrado.startswith("2026-11-20"), "fecha de timbrado registrada")
     revisar(r.factura.hash_xml == r.sha256, "guarda la huella del XML")
 

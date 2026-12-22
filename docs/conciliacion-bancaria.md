@@ -15,7 +15,8 @@ centavos y aislamiento por empresa con RLS de PostgreSQL.
 | `POST /api/v1/banco/estados/analizar` | administrador, fiscalista | Vista previa de un estado de cuenta; no guarda nada |
 | `POST /api/v1/banco/estados` | administrador, fiscalista | Importa el estado, guarda movimientos y corre la conciliación automática |
 | `GET /api/v1/banco/estados` | cualquier sesión de la empresa | Lista los extractos importados, con su cuadre de saldo |
-| `GET /api/v1/banco/movimientos` | cualquier sesión de la empresa | Lista movimientos con filtros `cuenta_id`, `desde`, `hasta`, `estado`, `limite`, `offset` |
+| `GET /api/v1/banco/movimientos` | cualquier sesión de la empresa | Lista movimientos con filtros `cuenta_id`, `desde`, `hasta`, `estado`, `texto`, `limite`, `offset` |
+| `GET /api/v1/banco/documentos` | cualquier sesión de la empresa | Catálogo para la conciliación manual: facturas y REP con todos sus detalles y claves del SAT, filtros `texto`, `tipo`, `direccion`, `moneda`, `disponible`, `limite`, `offset` |
 | `GET /api/v1/banco/conciliacion` | cualquier sesión de la empresa | Reporte del mes: conciliados, sin conciliar, sugerencias y documentos sin respaldo |
 | `POST /api/v1/banco/conciliacion/automatica` | administrador, fiscalista | Vuelve a correr la coincidencia exacta sobre lo que sigue sin conciliar |
 | `POST /api/v1/banco/movimientos/{movimiento_id}/conciliar` | administrador, fiscalista | Enlaza a mano un movimiento con una factura PUE o un REP |
@@ -24,10 +25,12 @@ centavos y aislamiento por empresa con RLS de PostgreSQL.
 
 La app de escritorio incluye una pantalla de banco con cuentas, importación de
 estados Excel/CSV, reporte del mes, conciliación automática, sugerencias,
-reparto 1:N guiado o manual y una hoja de cálculo con el detalle de la
+reparto 1:N guiado o manual, una hoja de cálculo con el detalle de la
 conciliación (una fila por enlace movimiento-documento y una por movimiento sin
-conciliar, con diferencia, coincidencia, ventana de fecha y sugerencias; ver
-[escritorio-modulos.md](escritorio-modulos.md)).
+conciliar, con diferencia, coincidencia, ventana de fecha y sugerencias) y la
+**mesa de conciliación manual**: buscador del estado de cuenta y catálogo de
+facturas/REP lado a lado, con claves del SAT, plantilla de comparación y copia
+en TSV (ver [escritorio-modulos.md](escritorio-modulos.md)).
 
 `POST /api/v1/banco/estados` y `/estados/analizar` reciben `multipart/form-data`
 con `archivo`, `cuenta_id` y, si se quiere sobrescribir el mapeo guardado,
@@ -200,6 +203,52 @@ objetivo sin conciliar que cumple todo:
 - `tipo_objetivo: "factura"` acepta el UUID del CFDI (`uuid_cfdi`);
   `tipo_objetivo: "rep"` acepta el UUID del complemento (`uuid_rep`).
 
+#### Catálogo y plantilla para la conciliación manual
+
+`GET /api/v1/banco/documentos` es el catálogo que alimenta la mesa de
+conciliación manual del escritorio. Devuelve `total`, `limite`, `offset` y
+`documentos`; cada documento trae:
+
+- `tipo_objetivo` (`factura` o `rep`), `objetivo_uuid`, `direccion` (`cobro` o
+  `pago`), `fecha`, `moneda`, `tipo_cambio`, `importe`, `contraparte_rfc`,
+  `contraparte_nombre` (incluye el nombre del receptor guardado al importar el
+  XML para las facturas emitidas), `tipo_comprobante` y su descripción,
+  `estatus_sat`, `elegible` y `motivo_no_elegible`.
+- Claves del SAT con su descripción oficial (catálogos en
+  `engine/catalogos_sat.py`): `metodo_pago` (`PUE`/`PPD`), `forma_pago`
+  (`c_FormaPago`), `uso_cfdi` (`c_UsoCFDI`), `exportacion`, `regimen_emisor` y
+  `regimen_receptor` (`c_RegimenFiscal`), cada una con su campo `*_desc`.
+  Ejemplo: `forma_pago: "03"`, `forma_pago_desc: "Transferencia electrónica de
+  fondos"`. En el REP solo aplica `forma_pago` (el complemento no trae uso de
+  CFDI ni regímenes).
+- Importes de la factura: `subtotal`, `descuento`, `iva_trasladado`,
+  `iva_retenido`, `isr_retenido`, `ieps`; conceptos con `clave_prod_serv`,
+  `clave_unidad`, `objeto_imp` + `objeto_imp_desc`, `descripcion`, `cantidad`,
+  `valor_unitario`, `descuento`, `tasa_iva`, `iva_exento`, `tasa_ieps` e
+  `importe`. En el REP: `doctos` con `uuid_factura`, `num_parcialidad`,
+  `imp_pagado`, `saldo_anterior`, `saldo_insoluto`, `moneda_dr` y
+  `equivalencia`.
+- `conciliado` y `conciliacion` (movimiento con el que ya está enlazado, si
+  existe).
+
+Se listan también las facturas PPD y canceladas con `elegible: false` y el
+motivo (por ejemplo, «La factura es PPD: se concilia a través de su complemento
+de pago (REP).»), para que la búsqueda explique por qué no se pueden enlazar
+directo. `disponible=true` filtra a solo elegibles sin enlace; `tipo`,
+`direccion` y `moneda` filtran por tipo, sentido y moneda; `texto` busca en
+UUID, RFC, nombres, forma/método de pago, importe, descripción o clave de los
+conceptos y UUID de los documentos relacionados del REP. El orden es por fecha
+descendente y el máximo es de 500 documentos por página.
+
+`GET /api/v1/banco/movimientos?texto=…` busca en la descripción, referencia,
+banco, cuenta, importe y fecha del movimiento. La app usa ambos endpoints como
+dos buscadores lado a lado: el del estado de cuenta (paso 1) y el de facturas y
+REP (paso 2, filtrado por defecto al mismo sentido y moneda del movimiento
+elegido). La plantilla compara dirección, moneda, importe al centavo, fecha
+contra la ventana automática y pista de UUID/RFC en la referencia; el enlace se
+confirma con el mismo `POST …/conciliar` (que sigue validando todo en el
+servidor) y se puede copiar la ficha en TSV para Excel o Google Sheets.
+
 ### Reparto 1:N de un movimiento
 
 Un solo movimiento bancario puede pagar o cobrar varias facturas PUE (o
@@ -352,19 +401,32 @@ Las acciones de escritura quedan en la bitácora firmada:
   origen. El cruce bancario no genera pólizas: eso vive en la app Contabilidad
   CFDI. El PDF escaneado sin capa de texto sigue sin soportarse.
 - Un extracto importado no se borra ni se recalcula su cuadre desde la API.
+- Las claves del SAT de la factura (uso de CFDI, exportación, regímenes y
+  nombre del receptor) y de cada concepto (clave de unidad y objeto de impuesto)
+  se guardan desde la migración `038_banco_sat_detalle.sql`; las facturas
+  importadas antes de esa migración las muestran vacías («—») hasta reimportar
+  su XML. Los REP no traen uso de CFDI ni regímenes.
+- El catálogo de la mesa manual pagina de 100 en 100 en la interfaz (máximo 500
+  por solicitud del API); la búsqueda y los filtros se resuelven en el servidor.
 
 ## Pruebas y migración
 
 - Migraciones: `db/migraciones/015_banco.sql` (tablas `cuentas_bancarias`,
   `extractos_bancarios`, `movimientos_bancarios`, `conciliaciones_bancarias`,
-  todas con RLS forzado por empresa) y `db/migraciones/019_banco_reparto.sql`
+  todas con RLS forzado por empresa), `db/migraciones/019_banco_reparto.sql`
   (permite varios enlaces por movimiento con unicidad por movimiento y
-  objetivo, para el reparto 1:N).
+  objetivo, para el reparto 1:N) y `db/migraciones/038_banco_sat_detalle.sql`
+  (nombre del receptor, uso de CFDI, exportación, regímenes y claves de unidad
+  y objeto de impuesto de los conceptos para la conciliación manual).
 - Código: `engine/estado_bancario.py` (lectura y cuadre de saldos, sin base),
   `engine/pdf_bancario.py` (tabla bancaria en PDF con capa de texto),
-  `engine/banco.py` (persistencia, coincidencia, reparto y reporte),
-  `engine/api_banco.py` (endpoints) y el respaldo bancario en `engine/iva.py`.
+  `engine/banco.py` (persistencia, coincidencia, reparto, reporte y catálogo
+  para la mesa manual), `engine/catalogos_sat.py` (claves y descripciones del
+  SAT), `engine/api_banco.py` (endpoints) y el respaldo bancario en
+  `engine/iva.py`.
 - Pruebas: `python engine/pruebas_banco.py` (unitarias y de integración con
   PostgreSQL, API y los XML/REP de ejemplo, incluidos lectura de PDF bancario
   con cuadre, rechazo de PDF sin texto o sin columnas, reparto 1:N con suma
-  exacta, rechazos y desconciliación de todos los enlaces).
+  exacta, rechazos, desconciliación de todos los enlaces, catálogo de
+  documentos con claves del SAT, filtros de disponibles/dirección y buscador
+  del estado de cuenta por descripción, referencia e importe).

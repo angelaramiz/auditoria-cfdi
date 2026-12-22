@@ -35,11 +35,13 @@ import hashlib
 import json
 import sys
 from datetime import date, timedelta
+from decimal import Decimal
 from itertools import combinations
 
 import psycopg
 from tabular import normalizar
 
+import catalogos_sat
 import webhooks
 
 from estado_bancario import (  # noqa: F401 - se reexportan para api_banco y pruebas
@@ -263,7 +265,8 @@ def _objetivos_candidatos(con, rfc: str) -> list[dict]:
     objetivos: list[dict] = []
     for f in con.execute(
         """
-        SELECT id, uuid_cfdi, rfc_emisor, nombre_emisor, rfc_receptor, fecha, moneda, metodo_pago, total
+        SELECT id, uuid_cfdi, rfc_emisor, nombre_emisor, rfc_receptor, nombre_receptor,
+               fecha, moneda, metodo_pago, total
           FROM facturas
          WHERE tipo = 'I' AND estatus_sat <> 'cancelada' AND metodo_pago = 'PUE'
            AND (rfc_emisor = %s OR rfc_receptor = %s)
@@ -273,7 +276,7 @@ def _objetivos_candidatos(con, rfc: str) -> list[dict]:
         if _centavos(f["total"]) <= 0:
             continue
         if f["rfc_emisor"] == rfc:
-            direccion, contraparte, nombre = "cobro", f["rfc_receptor"], None
+            direccion, contraparte, nombre = "cobro", f["rfc_receptor"], f.get("nombre_receptor") or None
         else:
             direccion, contraparte, nombre = "pago", f["rfc_emisor"], f["nombre_emisor"]
         objetivos.append({
@@ -300,20 +303,23 @@ def _objetivos_candidatos(con, rfc: str) -> list[dict]:
     ).fetchall():
         doctos_por_rep.setdefault(d["complemento_id"], []).append(d["uuid_factura"])
     uuids = [u for lista in doctos_por_rep.values() for u in lista]
-    nombres: dict[str, str] = {}
+    nombres_emisor: dict[str, str] = {}
+    nombres_receptor: dict[str, str] = {}
     if uuids:
         for f in con.execute(
-            "SELECT uuid_cfdi, nombre_emisor FROM facturas WHERE uuid_cfdi = ANY(%s)", (uuids,)
+            "SELECT uuid_cfdi, nombre_emisor, nombre_receptor FROM facturas WHERE uuid_cfdi = ANY(%s)", (uuids,)
         ).fetchall():
-            nombres.setdefault(f["uuid_cfdi"], f["nombre_emisor"])
+            nombres_emisor.setdefault(f["uuid_cfdi"], f["nombre_emisor"])
+            nombres_receptor.setdefault(f["uuid_cfdi"], f.get("nombre_receptor") or "")
     for cp in reps:
         # En un REP el emisor es quien cobra (emitió la factura) y el receptor quien paga.
         facturas_rep = doctos_por_rep.get(cp["id"], [])
         if cp["rfc_emisor"] == rfc:
-            direccion, contraparte, nombre = "cobro", cp["rfc_receptor"], None
+            direccion, contraparte = "cobro", cp["rfc_receptor"]
+            nombre = next((nombres_receptor[u] for u in facturas_rep if nombres_receptor.get(u)), None)
         else:
             direccion, contraparte = "pago", cp["rfc_emisor"]
-            nombre = next((nombres[u] for u in facturas_rep if nombres.get(u)), None)
+            nombre = next((nombres_emisor[u] for u in facturas_rep if nombres_emisor.get(u)), None)
         objetivos.append({
             "id": str(cp["id"]), "tipo": "rep", "uuid": cp["uuid_rep"], "direccion": direccion,
             "moneda": (cp["moneda"] or "").strip(), "importe_c": _centavos(cp["monto_total"]),
@@ -430,8 +436,8 @@ def _cargar_objetivos(con, rfc: str, enlaces: list[dict]) -> dict:
     if fact_ids:
         for f in con.execute(
             """
-            SELECT id, uuid_cfdi, rfc_emisor, nombre_emisor, rfc_receptor, fecha, moneda,
-                   metodo_pago, total, estatus_sat
+            SELECT id, uuid_cfdi, rfc_emisor, nombre_emisor, rfc_receptor, nombre_receptor,
+                   fecha, moneda, metodo_pago, total, estatus_sat
               FROM facturas WHERE id = ANY(%s)
             """,
             (fact_ids,),
@@ -441,7 +447,7 @@ def _cargar_objetivos(con, rfc: str, enlaces: list[dict]) -> dict:
                 "tipo": "factura", "uuid": f["uuid_cfdi"],
                 "direccion": "cobro" if cobro else "pago",
                 "contraparte_rfc": f["rfc_receptor"] if cobro else f["rfc_emisor"],
-                "contraparte_nombre": None if cobro else f["nombre_emisor"],
+                "contraparte_nombre": (f.get("nombre_receptor") or None) if cobro else f["nombre_emisor"],
                 "fecha": f["fecha"].isoformat(), "moneda": (f["moneda"] or "").strip(),
                 "importe": _fmt(_centavos(f["total"])), "metodo_pago": f["metodo_pago"],
                 "estado": f["estatus_sat"],
@@ -462,12 +468,14 @@ def _cargar_objetivos(con, rfc: str, enlaces: list[dict]) -> dict:
                 "imp_pagado": _fmt(_centavos(d["imp_pagado"])),
             })
         uuids = [d["factura_uuid"] for lista in doctos.values() for d in lista]
-        nombres: dict[str, str] = {}
+        nombres_emisor: dict[str, str] = {}
+        nombres_receptor: dict[str, str] = {}
         if uuids:
             for f in con.execute(
-                "SELECT uuid_cfdi, nombre_emisor FROM facturas WHERE uuid_cfdi = ANY(%s)", (uuids,)
+                "SELECT uuid_cfdi, nombre_emisor, nombre_receptor FROM facturas WHERE uuid_cfdi = ANY(%s)", (uuids,)
             ).fetchall():
-                nombres.setdefault(f["uuid_cfdi"], f["nombre_emisor"])
+                nombres_emisor.setdefault(f["uuid_cfdi"], f["nombre_emisor"])
+                nombres_receptor.setdefault(f["uuid_cfdi"], f.get("nombre_receptor") or "")
         for cp in con.execute(
             """
             SELECT id, uuid_rep, rfc_emisor, rfc_receptor, fecha_pago, forma_pago, moneda, monto_total
@@ -477,9 +485,10 @@ def _cargar_objetivos(con, rfc: str, enlaces: list[dict]) -> dict:
         ).fetchall():
             cobro = cp["rfc_emisor"] == rfc
             lista = doctos.get(cp["id"], [])
-            nombre = None
-            if not cobro:
-                nombre = next((nombres[d["factura_uuid"]] for d in lista if nombres.get(d["factura_uuid"])), None)
+            if cobro:
+                nombre = next((nombres_receptor[d["factura_uuid"]] for d in lista if nombres_receptor.get(d["factura_uuid"])), None)
+            else:
+                nombre = next((nombres_emisor[d["factura_uuid"]] for d in lista if nombres_emisor.get(d["factura_uuid"])), None)
             reps[str(cp["id"])] = {
                 "tipo": "rep", "uuid": cp["uuid_rep"], "direccion": "cobro" if cobro else "pago",
                 "contraparte_rfc": cp["rfc_receptor"] if cobro else cp["rfc_emisor"],
@@ -527,7 +536,7 @@ def _enlaces_por_movimiento(con, rfc: str, movimiento_ids: list[str]) -> dict[st
 
 def listar_movimientos(
     con, tenant_id, cuenta_id=None, desde: date | None = None, hasta: date | None = None,
-    estado: str | None = None, limite: int = 200, offset: int = 0,
+    estado: str | None = None, texto: str | None = None, limite: int = 200, offset: int = 0,
 ) -> dict:
     limite = max(1, min(int(limite), 1000))
     offset = max(0, int(offset))
@@ -548,15 +557,25 @@ def listar_movimientos(
         condiciones.append("EXISTS (SELECT 1 FROM conciliaciones_bancarias c WHERE c.movimiento_id = m.id)")
     elif estado == "sin_conciliar":
         condiciones.append("NOT EXISTS (SELECT 1 FROM conciliaciones_bancarias c WHERE c.movimiento_id = m.id)")
+    termino = " ".join(str(texto or "").split())
+    if termino:
+        patron = f"%{termino}%"
+        condiciones.append(
+            "(m.descripcion ILIKE %s OR m.referencia ILIKE %s OR cu.banco ILIKE %s "
+            "OR cu.nombre ILIKE %s OR cu.cuenta ILIKE %s OR CAST(m.importe AS text) ILIKE %s "
+            "OR CAST(m.fecha AS text) ILIKE %s)"
+        )
+        valores.extend([patron] * 7)
     where = ("WHERE " + " AND ".join(condiciones)) if condiciones else ""
     total = con.execute(
-        f"SELECT count(*) AS n FROM movimientos_bancarios m {where}",
+        f"SELECT count(*) AS n FROM movimientos_bancarios m LEFT JOIN cuentas_bancarias cu ON cu.id = m.cuenta_id {where}",
         valores,
     ).fetchone()["n"]
     filas = con.execute(
         f"""
         SELECT m.*
           FROM movimientos_bancarios m
+          LEFT JOIN cuentas_bancarias cu ON cu.id = m.cuenta_id
           {where}
          ORDER BY m.fecha DESC, m.creado_en DESC, m.id DESC
          LIMIT %s OFFSET %s
@@ -573,6 +592,352 @@ def listar_movimientos(
         mov["conciliaciones"] = enlaces
         salida.append(mov)
     return {"total": total, "limite": limite, "offset": offset, "movimientos": salida}
+
+
+def _tasa_texto(valor) -> str:
+    """Número decimal sin ceros de relleno, para tasas y cantidades."""
+    if valor is None:
+        return ""
+    return format(Decimal(valor).normalize(), "f")
+
+
+def _documento_factura(f: dict, rfc: str) -> dict:
+    """Documento candidato para la mesa de conciliación manual (factura PUE/PPD)."""
+    cobro = f["rfc_emisor"] == rfc
+    estatus = (f["estatus_sat"] or "").strip()
+    metodo, metodo_desc = catalogos_sat.par(catalogos_sat.METODO_PAGO, f["metodo_pago"])
+    forma, forma_desc = catalogos_sat.par(catalogos_sat.FORMA_PAGO, f["forma_pago"])
+    uso, uso_desc = catalogos_sat.par(catalogos_sat.USO_CFDI, f.get("uso_cfdi"))
+    exportacion, exportacion_desc = catalogos_sat.par(catalogos_sat.EXPORTACION, f.get("exportacion"))
+    regimen_emisor, regimen_emisor_desc = catalogos_sat.par(catalogos_sat.REGIMEN_FISCAL, f.get("regimen_emisor"))
+    regimen_receptor, regimen_receptor_desc = catalogos_sat.par(catalogos_sat.REGIMEN_FISCAL, f.get("regimen_receptor"))
+    elegible = True
+    motivo = ""
+    if estatus.lower().startswith("cancelad"):
+        elegible = False
+        motivo = "La factura está cancelada y no se puede conciliar."
+    elif metodo == "PPD":
+        elegible = False
+        motivo = "La factura es PPD: se concilia a través de su complemento de pago (REP)."
+    elif _centavos(f["total"]) <= 0:
+        elegible = False
+        motivo = "La factura no tiene un importe positivo conciliable."
+    contraparte_nombre = (f.get("nombre_receptor") or "").strip() if cobro else (f["nombre_emisor"] or "").strip()
+    return {
+        "tipo_objetivo": "factura",
+        "_id": str(f["id"]),
+        "objetivo_uuid": f["uuid_cfdi"],
+        "direccion": "cobro" if cobro else "pago",
+        "fecha": f["fecha"].isoformat(),
+        "moneda": (f["moneda"] or "").strip(),
+        "tipo_cambio": _tasa_texto(f.get("tipo_cambio")),
+        "importe": _fmt(_centavos(f["total"])),
+        "contraparte_rfc": f["rfc_receptor"] if cobro else f["rfc_emisor"],
+        "contraparte_nombre": contraparte_nombre or None,
+        "metodo_pago": metodo,
+        "metodo_pago_desc": metodo_desc,
+        "forma_pago": forma,
+        "forma_pago_desc": forma_desc,
+        "uso_cfdi": uso,
+        "uso_cfdi_desc": uso_desc,
+        "exportacion": exportacion,
+        "exportacion_desc": exportacion_desc,
+        "regimen_emisor": regimen_emisor,
+        "regimen_emisor_desc": regimen_emisor_desc,
+        "regimen_receptor": regimen_receptor,
+        "regimen_receptor_desc": regimen_receptor_desc,
+        "tipo_comprobante": "I",
+        "tipo_comprobante_desc": catalogos_sat.descripcion(catalogos_sat.TIPO_COMPROBANTE, "I"),
+        "estatus_sat": estatus,
+        "subtotal": _fmt(_centavos(f.get("subtotal") or 0)),
+        "descuento": _fmt(_centavos(f.get("descuento") or 0)),
+        "iva_trasladado": _fmt(_centavos(f.get("iva_trasladado") or 0)),
+        "iva_retenido": _fmt(_centavos(f.get("iva_retenido") or 0)),
+        "isr_retenido": _fmt(_centavos(f.get("isr_retenido") or 0)),
+        "ieps": _fmt(_centavos(f.get("ieps") or 0)),
+        "elegible": elegible,
+        "motivo_no_elegible": motivo,
+        "descripcion": "",
+        "conceptos": [],
+        "doctos": [],
+    }
+
+
+def _documento_rep(cp: dict, rfc: str) -> dict:
+    """Documento candidato para la mesa de conciliación manual (complemento REP)."""
+    cobro = cp["rfc_emisor"] == rfc
+    forma, forma_desc = catalogos_sat.par(catalogos_sat.FORMA_PAGO, cp["forma_pago"])
+    return {
+        "tipo_objetivo": "rep",
+        "_id": str(cp["id"]),
+        "objetivo_uuid": cp["uuid_rep"],
+        "direccion": "cobro" if cobro else "pago",
+        "fecha": cp["fecha_pago"].isoformat(),
+        "moneda": (cp["moneda"] or "").strip(),
+        "tipo_cambio": _tasa_texto(cp.get("tipo_cambio")),
+        "importe": _fmt(_centavos(cp["monto_total"])),
+        "contraparte_rfc": cp["rfc_receptor"] if cobro else cp["rfc_emisor"],
+        "contraparte_nombre": None,
+        "metodo_pago": "",
+        "metodo_pago_desc": "",
+        "forma_pago": forma,
+        "forma_pago_desc": forma_desc,
+        "uso_cfdi": "",
+        "uso_cfdi_desc": "",
+        "exportacion": "",
+        "exportacion_desc": "",
+        "regimen_emisor": "",
+        "regimen_emisor_desc": "",
+        "regimen_receptor": "",
+        "regimen_receptor_desc": "",
+        "tipo_comprobante": "P",
+        "tipo_comprobante_desc": catalogos_sat.descripcion(catalogos_sat.TIPO_COMPROBANTE, "P"),
+        "estatus_sat": "vigente",
+        "subtotal": None,
+        "descuento": None,
+        "iva_trasladado": None,
+        "iva_retenido": None,
+        "isr_retenido": None,
+        "ieps": None,
+        "elegible": True,
+        "motivo_no_elegible": "",
+        "descripcion": "Complemento de pago (REP)",
+        "conceptos": [],
+        "doctos": [],
+    }
+
+
+def listar_documentos_conciliacion(
+    con, tenant_id, texto=None, tipo=None, direccion=None, moneda=None,
+    disponible=None, limite: int = 100, offset: int = 0,
+) -> dict:
+    """Facturas y complementos de pago con todos sus detalles y claves del SAT.
+
+    Es el catálogo para la conciliación manual: incluye facturas PUE, PPD y
+    canceladas (marcadas como no elegibles con su motivo) y complementos REP,
+    con conceptos, parcialidades, claves del SAT y el enlace bancario si ya
+    están conciliados. Los filtros y la búsqueda se aplican en el servidor.
+    """
+    empresa = con.execute("SELECT rfc FROM tenants WHERE id = %s", (str(tenant_id),)).fetchone()
+    if not empresa:
+        raise NoEncontrado("La empresa no existe.")
+    rfc = empresa["rfc"]
+    termino = " ".join(str(texto or "").split())
+    tipo = (tipo or "").strip().lower() or None
+    direccion = (direccion or "").strip().lower() or None
+    moneda = (moneda or "").strip().upper() or None
+    if tipo not in (None, "factura", "rep"):
+        raise ErrorBanco("tipo debe ser 'factura' o 'rep'.")
+    if direccion not in (None, "cobro", "pago"):
+        raise ErrorBanco("direccion debe ser 'cobro' o 'pago'.")
+    limite = max(1, min(int(limite), 500))
+    offset = max(0, int(offset))
+
+    docs: list[dict] = []
+    if tipo in (None, "factura"):
+        condiciones = ["f.tipo = 'I'", "(f.rfc_emisor = %s OR f.rfc_receptor = %s)"]
+        parametros: list = [rfc, rfc]
+        if direccion == "cobro":
+            condiciones.append("f.rfc_emisor = %s")
+            parametros.append(rfc)
+        elif direccion == "pago":
+            condiciones.append("f.rfc_receptor = %s")
+            parametros.append(rfc)
+        if moneda:
+            condiciones.append("upper(trim(f.moneda)) = %s")
+            parametros.append(moneda)
+        if disponible:
+            condiciones.append("f.metodo_pago = 'PUE'")
+            condiciones.append("f.estatus_sat NOT LIKE 'cancelad%%'")
+            condiciones.append("f.total > 0")
+            condiciones.append(
+                "NOT EXISTS (SELECT 1 FROM conciliaciones_bancarias c "
+                "WHERE c.tipo_objetivo = 'factura' AND c.objetivo_id = f.id)"
+            )
+        if termino:
+            patron = f"%{termino}%"
+            condiciones.append(
+                "(f.uuid_cfdi ILIKE %s OR f.rfc_emisor ILIKE %s OR f.nombre_emisor ILIKE %s "
+                "OR f.rfc_receptor ILIKE %s OR f.nombre_receptor ILIKE %s OR f.forma_pago ILIKE %s "
+                "OR f.metodo_pago ILIKE %s OR CAST(f.total AS text) ILIKE %s "
+                "OR EXISTS (SELECT 1 FROM conceptos c WHERE c.factura_id = f.id AND "
+                "(c.descripcion ILIKE %s OR c.clave_prod_serv ILIKE %s OR c.clave_unidad ILIKE %s)) "
+                "OR EXISTS (SELECT 1 FROM complementos_pago cp JOIN doctos_pago d ON d.complemento_id = cp.id "
+                "WHERE d.uuid_factura = f.uuid_cfdi AND (cp.uuid_rep ILIKE %s OR d.uuid_factura ILIKE %s)))"
+            )
+            parametros.extend([patron] * 13)
+        filas = con.execute(
+            f"""
+            SELECT f.* FROM facturas f
+             WHERE {' AND '.join(condiciones)}
+             ORDER BY f.fecha DESC, f.creado_en DESC, f.id DESC
+            """,
+            parametros,
+        ).fetchall()
+        docs.extend(_documento_factura(f, rfc) for f in filas)
+
+    if tipo in (None, "rep"):
+        condiciones = ["(cp.rfc_emisor = %s OR cp.rfc_receptor = %s)"]
+        parametros = [rfc, rfc]
+        if direccion == "cobro":
+            condiciones.append("cp.rfc_emisor = %s")
+            parametros.append(rfc)
+        elif direccion == "pago":
+            condiciones.append("cp.rfc_receptor = %s")
+            parametros.append(rfc)
+        if moneda:
+            condiciones.append("upper(trim(cp.moneda)) = %s")
+            parametros.append(moneda)
+        if disponible:
+            condiciones.append(
+                "NOT EXISTS (SELECT 1 FROM conciliaciones_bancarias c "
+                "WHERE c.tipo_objetivo = 'rep' AND c.objetivo_id = cp.id)"
+            )
+        if termino:
+            patron = f"%{termino}%"
+            condiciones.append(
+                "(cp.uuid_rep ILIKE %s OR cp.rfc_emisor ILIKE %s OR cp.rfc_receptor ILIKE %s "
+                "OR cp.forma_pago ILIKE %s OR CAST(cp.monto_total AS text) ILIKE %s "
+                "OR EXISTS (SELECT 1 FROM doctos_pago d LEFT JOIN facturas f ON f.uuid_cfdi = d.uuid_factura "
+                "WHERE d.complemento_id = cp.id AND (d.uuid_factura ILIKE %s OR f.nombre_emisor ILIKE %s "
+                "OR f.nombre_receptor ILIKE %s)))"
+            )
+            parametros.extend([patron] * 8)
+        filas = con.execute(
+            f"""
+            SELECT cp.* FROM complementos_pago cp
+             WHERE {' AND '.join(condiciones)}
+             ORDER BY cp.fecha_pago DESC, cp.uuid_rep DESC
+            """,
+            parametros,
+        ).fetchall()
+        docs.extend(_documento_rep(cp, rfc) for cp in filas)
+
+    docs.sort(key=lambda d: d["fecha"], reverse=True)
+    total = len(docs)
+    pagina = docs[offset: offset + limite]
+
+    fact_ids = [d["_id"] for d in pagina if d["tipo_objetivo"] == "factura"]
+    rep_ids = [d["_id"] for d in pagina if d["tipo_objetivo"] == "rep"]
+    conceptos_por: dict[str, list[dict]] = {}
+    if fact_ids:
+        for c in con.execute(
+            """
+            SELECT factura_id, clave_prod_serv, clave_unidad, objeto_imp, descripcion, cantidad,
+                   valor_unitario, descuento, tasa_iva, iva_exento, tasa_ieps, importe
+              FROM conceptos WHERE factura_id = ANY(%s::uuid[])
+             ORDER BY factura_id, id
+            """,
+            (fact_ids,),
+        ).fetchall():
+            objeto_imp = (c.get("objeto_imp") or "").strip()
+            conceptos_por.setdefault(str(c["factura_id"]), []).append({
+                "clave_prod_serv": c["clave_prod_serv"],
+                "clave_unidad": (c.get("clave_unidad") or "").strip(),
+                "objeto_imp": objeto_imp,
+                "objeto_imp_desc": catalogos_sat.descripcion(catalogos_sat.OBJETO_IMP, objeto_imp),
+                "descripcion": c["descripcion"],
+                "cantidad": _tasa_texto(c["cantidad"]),
+                "valor_unitario": _tasa_texto(c["valor_unitario"]),
+                "descuento": _fmt(_centavos(c["descuento"] or 0)),
+                "tasa_iva": _tasa_texto(c["tasa_iva"]),
+                "iva_exento": bool(c["iva_exento"]),
+                "tasa_ieps": _tasa_texto(c["tasa_ieps"]),
+                "importe": _fmt(_centavos(c["importe"])),
+            })
+
+    doctos_por: dict[str, list[dict]] = {}
+    if rep_ids:
+        filas_doctos = con.execute(
+            """
+            SELECT complemento_id, uuid_factura, num_parcialidad, imp_pagado, saldo_anterior,
+                   saldo_insoluto, moneda_dr, equivalencia
+              FROM doctos_pago WHERE complemento_id = ANY(%s::uuid[])
+             ORDER BY complemento_id, num_parcialidad, id
+            """,
+            (rep_ids,),
+        ).fetchall()
+        uuids_dr = list({d["uuid_factura"] for d in filas_doctos})
+        nombres_dr: dict[str, dict] = {}
+        if uuids_dr:
+            for f in con.execute(
+                "SELECT uuid_cfdi, nombre_emisor, nombre_receptor FROM facturas WHERE uuid_cfdi = ANY(%s)",
+                (uuids_dr,),
+            ).fetchall():
+                nombres_dr.setdefault(f["uuid_cfdi"], {
+                    "emisor": f["nombre_emisor"] or "",
+                    "receptor": f.get("nombre_receptor") or "",
+                })
+        for d in filas_doctos:
+            doctos_por.setdefault(str(d["complemento_id"]), []).append({
+                "uuid_factura": d["uuid_factura"],
+                "num_parcialidad": d["num_parcialidad"],
+                "imp_pagado": _fmt(_centavos(d["imp_pagado"])),
+                "saldo_anterior": _fmt(_centavos(d["saldo_anterior"])),
+                "saldo_insoluto": _fmt(_centavos(d["saldo_insoluto"])),
+                "moneda_dr": (d["moneda_dr"] or "").strip(),
+                "equivalencia": _tasa_texto(d["equivalencia"]),
+            })
+
+    enlaces: dict[tuple[str, str], dict] = {}
+    if fact_ids or rep_ids:
+        for e in con.execute(
+            """
+            SELECT c.tipo_objetivo, c.objetivo_id, c.origen, c.importe_objetivo, c.diferencia,
+                   c.conciliado_en, m.id AS movimiento_id, m.fecha AS mov_fecha,
+                   m.tipo AS mov_tipo, m.importe AS mov_importe, m.moneda AS mov_moneda,
+                   m.descripcion AS mov_descripcion, m.referencia AS mov_referencia,
+                   cu.banco, cu.nombre AS cuenta_nombre, cu.cuenta
+              FROM conciliaciones_bancarias c
+              JOIN movimientos_bancarios m ON m.id = c.movimiento_id
+              JOIN cuentas_bancarias cu ON cu.id = m.cuenta_id
+             WHERE (c.tipo_objetivo = 'factura' AND c.objetivo_id = ANY(%s::uuid[]))
+                OR (c.tipo_objetivo = 'rep' AND c.objetivo_id = ANY(%s::uuid[]))
+             ORDER BY c.conciliado_en, c.id
+            """,
+            (fact_ids, rep_ids),
+        ).fetchall():
+            enlaces[(e["tipo_objetivo"], str(e["objetivo_id"]))] = {
+                "movimiento_id": str(e["movimiento_id"]),
+                "fecha": e["mov_fecha"].isoformat(),
+                "tipo": e["mov_tipo"],
+                "importe": _fmt(_centavos(e["mov_importe"])),
+                "moneda": (e["mov_moneda"] or "").strip(),
+                "banco": e["banco"],
+                "cuenta_nombre": e["cuenta_nombre"],
+                "cuenta": e["cuenta"],
+                "descripcion": e["mov_descripcion"],
+                "referencia": e["mov_referencia"],
+                "origen": e["origen"],
+                "diferencia": _fmt(_centavos(e["diferencia"])),
+                "conciliado_en": e["conciliado_en"].isoformat(),
+            }
+
+    for d in pagina:
+        interno = d.pop("_id")
+        if d["tipo_objetivo"] == "factura":
+            conceptos = conceptos_por.get(interno, [])
+            d["conceptos"] = conceptos
+            if conceptos:
+                d["descripcion"] = conceptos[0]["descripcion"]
+        else:
+            doctos = doctos_por.get(interno, [])
+            d["doctos"] = doctos
+            if doctos:
+                d["descripcion"] = f"Pago de {len(doctos)} factura(s)"
+            if not d.get("contraparte_nombre"):
+                nombre = ""
+                for doc in doctos:
+                    nombres = nombres_dr.get(doc["uuid_factura"], {})
+                    nombre = (nombres.get("receptor") if d["direccion"] == "cobro" else nombres.get("emisor")) or ""
+                    if nombre:
+                        break
+                d["contraparte_nombre"] = nombre or None
+        enlace = enlaces.get((d["tipo_objetivo"], interno))
+        d["conciliado"] = enlace is not None
+        d["conciliacion"] = enlace
+
+    return {"total": total, "limite": limite, "offset": offset, "documentos": pagina}
 
 
 def _resolver_objetivo(con, rfc: str, mov: dict, tipo_objetivo: str, objetivo_uuid: str) -> dict:

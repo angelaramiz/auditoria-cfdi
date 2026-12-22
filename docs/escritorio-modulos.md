@@ -191,9 +191,38 @@ Pantalla `Banco` (`escritorio/src/BancoVista.tsx`):
 - **Conciliación del mes:** botón **Conciliar automática**
   (`POST /api/v1/banco/conciliacion/automatica`), movimientos sin conciliar con
   sus sugerencias y botón **Conciliar** por sugerencia
-  (`POST /api/v1/banco/movimientos/{id}/conciliar`), formulario **Conciliar
-  manual** por movimiento (tipo factura PUE o REP y UUID) y **Quitar enlace**
-  (`DELETE`).
+  (`POST /api/v1/banco/movimientos/{id}/conciliar`), botón **Abrir en la mesa
+  manual** por movimiento (lleva el movimiento al buscador del estado de cuenta)
+  y **Quitar enlace** (`DELETE`).
+- **Mesa de conciliación manual** (`escritorio/src/ConciliacionManual.tsx`,
+  dentro de Conciliación del mes): dos buscadores lado a lado. El paso 1
+  (**Estado de cuenta**) consulta `GET /api/v1/banco/movimientos` con búsqueda
+  por descripción, referencia, importe o fecha y filtros **Solo sin conciliar**
+  (activo por omisión), **Todo el historial** (si no, el mes elegido en la
+  pantalla) y selección de un movimiento. El paso 2 (**Facturas y
+  complementos**) consulta `GET /api/v1/banco/documentos` con búsqueda por UUID,
+  RFC, nombre, concepto o importe, filtros de tipo (facturas y REP, solo
+  facturas, solo REP), **Solo disponibles** y **Mismo sentido y moneda** (activo
+  por omisión al elegir un movimiento); cada tarjeta muestra tipo de documento,
+  dirección, fecha, contraparte, importe, claves del SAT (método PUE/PPD, forma
+  de pago, uso de CFDI, régimen) y estado (Disponible, Ya conciliado, PPD: usar
+  REP, No elegible). Debajo, la **Plantilla de conciliación manual** muestra
+  lado a lado todos los detalles del movimiento y del documento: UUID,
+  dirección, fecha, contraparte y RFC, importe, tipo de cambio, tipo de
+  comprobante, estatus SAT, método de pago, forma de pago, uso de CFDI,
+  exportación, regímenes fiscales emisor y receptor con su descripción oficial
+  del SAT, subtotal, descuento, IVA trasladado, IVA retenido, ISR retenido,
+  IEPS, conceptos (clave SAT de producto/servicio, clave de unidad, objeto de
+  impuesto, cantidad, valor unitario, IVA e importe) o, en un REP, los
+  documentos que paga con parcialidad, importe pagado y saldo insoluto. La
+  lista de comprobaciones marca dirección, moneda, importe al centavo o su
+  diferencia, fecha contra la ventana automática y pista de UUID/RFC en la
+  referencia; **Conciliar movimiento con este documento** llama al mismo
+  `POST /api/v1/banco/movimientos/{id}/conciliar` (solo administrador o
+  fiscalista) y **Copiar plantilla** copia la ficha en TSV para Excel o Google
+  Sheets. Las facturas PPD, canceladas o ya conciliadas se muestran con su
+  motivo y no se pueden enlazar; los roles de solo lectura ven la plantilla pero
+  no el botón de conciliar.
 - **Detalle de conciliación (hoja de cálculo):** arriba de las tarjetas, la hoja
   `HojaCalculo` (`escritorio/src/HojaCalculo.tsx`, estilos `hoja.css`) muestra
   todo el mes como cuadrícula tipo Excel: una fila por cada enlace

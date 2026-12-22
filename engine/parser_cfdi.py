@@ -645,6 +645,8 @@ def parsear(
                 iva_exento=exento,
                 tasa_ieps=tasa_ieps,
                 retenciones=retenciones_concepto,
+                clave_unidad=_texto(nodo, "ClaveUnidad"),
+                objeto_imp=objeto_imp,
             )
         )
 
@@ -754,6 +756,9 @@ def parsear(
             tipo=tipo,
             regimen_emisor=meta.regimen_emisor,
             regimen_receptor=meta.regimen_receptor,
+            nombre_receptor=_texto(receptor, "Nombre"),
+            uso_cfdi=meta.uso_cfdi,
+            exportacion=meta.exportacion,
             # El XML no trae el estatus del SAT; se asume vigente solo para
             # facturas nuevas. La ingesta preserva un estatus ya consultado
             # (por ejemplo, cancelada) cuando se reimporta el mismo CFDI.

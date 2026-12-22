@@ -572,6 +572,81 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
     await filaRetiro.locator("td").nth(6).click();
     await expect(panelDetalleBanco.locator(".hoja-barra-estado")).toContainText("Celda G");
     await expect(panelDetalleBanco.locator(".hoja-barra-estado")).toContainText("RETIRO CAJERO");
+
+    // Mesa de conciliación manual: buscador del estado de cuenta junto a las facturas con claves del SAT.
+    const mesa = page.locator(".mesa-manual");
+    await expect(mesa).toBeVisible();
+    await expect(mesa.getByRole("heading", { name: "Mesa de conciliación manual" })).toBeVisible();
+    const buscarMov = mesa.getByLabel("Buscar en el estado de cuenta");
+    const buscarDoc = mesa.getByLabel("Buscar factura o REP");
+    await expect(buscarMov).toBeVisible();
+    await expect(buscarDoc).toBeVisible();
+    const listaMov = mesa.getByRole("listbox", { name: "Movimientos del estado de cuenta" });
+    const listaDocs = mesa.getByRole("listbox", { name: "Facturas y complementos de pago" });
+    const itemFactura = listaDocs.getByRole("option").filter({ hasText: "NUBE DIGITAL" });
+    await expect(itemFactura).toContainText("Factura PUE");
+    await expect(itemFactura).toContainText("1160.00 MXN");
+    await expect(itemFactura).toContainText("PUE · 03 Transferencia electrónica de fondos · Uso G03 · Rég. 601");
+    await expect(itemFactura).toContainText("Ya conciliado");
+
+    await buscarMov.fill("RETIRO CAJERO");
+    await expect(listaMov.getByRole("option")).toHaveCount(1, { timeout: 15_000 });
+    await expect(listaMov).toContainText("RETIRO CAJERO");
+    await buscarMov.fill("");
+    await expect(listaMov.getByRole("option")).toHaveCount(1, { timeout: 15_000 });
+    await expect(listaMov).toContainText("RETIRO CAJERO");
+    await expect(listaMov).not.toContainText("PAGO NUBE DIGITAL");
+
+    // Quitar el enlace automático para probar la conciliación manual completa desde la mesa.
+    await conciliado.getByRole("button", { name: "Quitar enlace" }).click();
+    await expect(page.locator(".aviso-info").filter({ hasText: "Enlace de conciliación eliminado" })).toBeVisible({ timeout: 15_000 });
+    await expect(page.locator("article.conciliado-card")).toHaveCount(0, { timeout: 15_000 });
+    await expect(listaMov.getByRole("option").filter({ hasText: "PAGO NUBE DIGITAL" })).toHaveCount(1, { timeout: 15_000 });
+    await expect(listaMov.getByRole("option").filter({ hasText: "RETIRO CAJERO" })).toHaveCount(1);
+    await expect(itemFactura).toContainText("Disponible", { timeout: 15_000 });
+
+    // La búsqueda de facturas y el filtro de sentido/moneda del movimiento seleccionado.
+    await listaMov.getByRole("option").filter({ hasText: "RETIRO CAJERO" }).click();
+    await expect(itemFactura).toBeVisible();
+    await buscarDoc.fill("sin coincidencias xyz");
+    await expect(listaDocs).toContainText("Ningún documento coincide con la búsqueda.", { timeout: 15_000 });
+    await buscarDoc.fill("NUBE DIGITAL");
+    await expect(listaDocs.getByRole("option")).toHaveCount(1, { timeout: 15_000 });
+    await listaDocs.getByRole("option").first().click();
+
+    // La plantilla muestra todos los detalles y las claves del SAT, y señala la diferencia de importe.
+    const plantilla = mesa.locator(".plantilla-conciliacion");
+    await expect(plantilla).toContainText("Plantilla de conciliación manual");
+    await expect(plantilla).toContainText("Factura PUE");
+    await expect(plantilla).toContainText(datos.fixture.uuid);
+    await expect(plantilla).toContainText("NUBE DIGITAL SA DE CV");
+    await expect(plantilla).toContainText("PUE · Pago en una sola exhibición");
+    await expect(plantilla).toContainText("03 · Transferencia electrónica de fondos");
+    await expect(plantilla).toContainText("G03 · Gastos en general");
+    await expect(plantilla).toContainText("601 · General de Ley Personas Morales");
+    await expect(plantilla).toContainText("01 · No aplica");
+    await expect(plantilla).toContainText("Clave SAT 81111500");
+    await expect(plantilla).toContainText("Unidad E48");
+    await expect(plantilla).toContainText("Objeto 02 · Sí objeto de impuesto");
+    await expect(plantilla).toContainText("diferencia +660.00 MXN");
+    await expect(plantilla).toContainText("Revisa las diferencias");
+
+    // Con el movimiento correcto la plantilla cambia a coincidencia exacta y se concilia.
+    await listaMov.getByRole("option").filter({ hasText: "PAGO NUBE DIGITAL" }).click();
+    await expect(plantilla).toContainText("coincide al centavo", { timeout: 15_000 });
+    await expect(plantilla).toContainText("dentro de la ventana automática");
+    await expect(plantilla).toContainText("el movimiento es el mismo día del documento");
+    await expect(plantilla).toContainText("Coincide: listo para conciliar");
+    await plantilla.getByRole("button", { name: "Copiar plantilla" }).click();
+    await expect(plantilla).toContainText("Plantilla copiada al portapapeles");
+    await plantilla.getByRole("button", { name: "Conciliar movimiento con este documento" }).click();
+    await expect(page.locator(".aviso-info").filter({ hasText: "Movimiento conciliado manualmente con la factura" })).toBeVisible({ timeout: 20_000 });
+    const conciliadoManual = page.locator("article.conciliado-card");
+    await expect(conciliadoManual).toHaveCount(1, { timeout: 15_000 });
+    await expect(conciliadoManual).toContainText("Origen: Manual");
+    await expect(conciliadoManual).toContainText("Coincide al centavo");
+    await expect(conciliadoManual).toContainText("PAGO NUBE DIGITAL");
+    await expect(conciliadoManual).toContainText("NUBE DIGITAL SA DE CV");
   });
 
   await test.step("cerrar sesión regresa al login de la cuenta base (sin RFC) y permite entrar de nuevo", async () => {

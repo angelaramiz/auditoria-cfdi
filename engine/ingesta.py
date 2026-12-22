@@ -31,15 +31,17 @@ def _insertar_factura(cursor, tenant_id, factura: Factura) -> UUID:
         """
         INSERT INTO facturas (
             tenant_id, uuid_cfdi, tipo, rfc_emisor, nombre_emisor, rfc_receptor,
-            fecha, fecha_hora, moneda, tipo_cambio, metodo_pago, forma_pago, subtotal,
-            descuento, total, iva_trasladado, iva_retenido, isr_retenido, ieps,
-            estatus_sat, uuid_relacionado, xml_hash
+            nombre_receptor, fecha, fecha_hora, moneda, tipo_cambio, metodo_pago,
+            forma_pago, subtotal, descuento, total, iva_trasladado, iva_retenido,
+            isr_retenido, ieps, estatus_sat, uuid_relacionado, xml_hash,
+            uso_cfdi, exportacion, regimen_emisor, regimen_receptor
         ) VALUES (
             %(tenant_id)s, %(uuid_cfdi)s, %(tipo)s, %(rfc_emisor)s, %(nombre_emisor)s,
-            %(rfc_receptor)s, %(fecha)s, %(fecha_hora)s, %(moneda)s, %(tipo_cambio)s, %(metodo_pago)s,
-            %(forma_pago)s, %(subtotal)s, %(descuento)s, %(total)s, %(iva_trasladado)s,
-            %(iva_retenido)s, %(isr_retenido)s, %(ieps)s, %(estatus_sat)s,
-            %(uuid_relacionado)s, %(xml_hash)s
+            %(rfc_receptor)s, %(nombre_receptor)s, %(fecha)s, %(fecha_hora)s, %(moneda)s,
+            %(tipo_cambio)s, %(metodo_pago)s, %(forma_pago)s, %(subtotal)s, %(descuento)s,
+            %(total)s, %(iva_trasladado)s, %(iva_retenido)s, %(isr_retenido)s, %(ieps)s,
+            %(estatus_sat)s, %(uuid_relacionado)s, %(xml_hash)s, %(uso_cfdi)s,
+            %(exportacion)s, %(regimen_emisor)s, %(regimen_receptor)s
         )
         ON CONFLICT (tenant_id, uuid_cfdi) DO UPDATE SET
             total           = EXCLUDED.total,
@@ -58,7 +60,13 @@ def _insertar_factura(cursor, tenant_id, factura: Factura) -> UUID:
                 ELSE EXCLUDED.estatus_sat
             END,
             xml_hash        = EXCLUDED.xml_hash,
-            fecha_hora      = COALESCE(EXCLUDED.fecha_hora, facturas.fecha_hora)
+            fecha_hora      = COALESCE(EXCLUDED.fecha_hora, facturas.fecha_hora),
+            -- Un documento sin XML (PDF/Excel) no borra las claves ya guardadas.
+            nombre_receptor = COALESCE(NULLIF(EXCLUDED.nombre_receptor, ''), facturas.nombre_receptor),
+            uso_cfdi        = COALESCE(NULLIF(EXCLUDED.uso_cfdi, ''), facturas.uso_cfdi),
+            exportacion     = COALESCE(NULLIF(EXCLUDED.exportacion, ''), facturas.exportacion),
+            regimen_emisor  = COALESCE(NULLIF(EXCLUDED.regimen_emisor, ''), facturas.regimen_emisor),
+            regimen_receptor = COALESCE(NULLIF(EXCLUDED.regimen_receptor, ''), facturas.regimen_receptor)
         RETURNING id
         """,
         {
@@ -68,6 +76,7 @@ def _insertar_factura(cursor, tenant_id, factura: Factura) -> UUID:
             "rfc_emisor": factura.rfc_emisor,
             "nombre_emisor": factura.nombre_emisor,
             "rfc_receptor": factura.rfc_receptor,
+            "nombre_receptor": factura.nombre_receptor,
             "fecha": factura.fecha,
             "fecha_hora": factura.fecha_hora,
             "moneda": factura.moneda or "MXN",
@@ -84,6 +93,10 @@ def _insertar_factura(cursor, tenant_id, factura: Factura) -> UUID:
             "estatus_sat": factura.estatus_sat,
             "uuid_relacionado": factura.uuid_relacionado,
             "xml_hash": factura.hash_xml or None,
+            "uso_cfdi": factura.uso_cfdi or "",
+            "exportacion": factura.exportacion or "",
+            "regimen_emisor": factura.regimen_emisor or "",
+            "regimen_receptor": factura.regimen_receptor or "",
         },
     )
     return cursor.fetchone()[0]
@@ -96,14 +109,17 @@ def _guardar_conceptos(cursor, tenant_id, factura_id, factura: Factura) -> int:
         cursor.execute(
             """
             INSERT INTO conceptos (
-                tenant_id, factura_id, clave_prod_serv, descripcion, cantidad,
-                valor_unitario, descuento, tasa_iva, iva_exento, tasa_ieps, importe
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                tenant_id, factura_id, clave_prod_serv, clave_unidad, objeto_imp,
+                descripcion, cantidad, valor_unitario, descuento, tasa_iva,
+                iva_exento, tasa_ieps, importe
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
                 str(tenant_id),
                 str(factura_id),
                 concepto.clave_prod_serv,
+                concepto.clave_unidad or "",
+                concepto.objeto_imp or "",
                 concepto.descripcion,
                 concepto.cantidad,
                 concepto.valor_unitario,

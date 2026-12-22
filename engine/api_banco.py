@@ -189,6 +189,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
         desde: date | None = None,
         hasta: date | None = None,
         estado: str | None = None,
+        texto: str | None = Query(None, max_length=200),
         limite: int = Query(200, ge=1, le=1000),
         offset: int = Query(0, ge=0),
         sesion: dict = Depends(sesion_actual),
@@ -198,8 +199,29 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
         with conexion(sesion["tenant_id"]) as con:
             return banco.listar_movimientos(
                 con, sesion["tenant_id"], cuenta_id=cuenta_id, desde=desde, hasta=hasta,
-                estado=estado or None, limite=limite, offset=offset,
+                estado=estado or None, texto=texto, limite=limite, offset=offset,
             )
+
+    @router.get("/documentos")
+    def listar_documentos(
+        texto: str | None = Query(None, max_length=200),
+        tipo: str | None = None,
+        direccion: str | None = None,
+        moneda: str | None = Query(None, max_length=3),
+        disponible: bool | None = None,
+        limite: int = Query(100, ge=1, le=500),
+        offset: int = Query(0, ge=0),
+        sesion: dict = Depends(sesion_actual),
+    ) -> dict:
+        """Facturas y complementos para la conciliación manual, con claves del SAT."""
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                return banco.listar_documentos_conciliacion(
+                    con, sesion["tenant_id"], texto=texto, tipo=tipo, direccion=direccion,
+                    moneda=moneda, disponible=disponible, limite=limite, offset=offset,
+                )
+        except banco.ErrorBanco as error:
+            raise _cortar(error) from error
 
     @router.get("/conciliacion")
     def obtener_conciliacion(

@@ -37,6 +37,9 @@ class Concepto:
     # su base, tasa e importe tal como vienen en el XML. Los XML que solo traen
     # retenciones en la cabecera dejan esta lista vacía.
     retenciones: list[Impuesto] = field(default_factory=list)
+    # Claves del SAT del concepto; se muestran en la conciliación manual.
+    clave_unidad: str = ""
+    objeto_imp: str = ""
 
     @property
     def importe(self) -> Decimal:
@@ -99,6 +102,10 @@ class Factura:
     hash_xml: str = ""
     procedencia: str = "xml"     # xml, excel, csv, pdf: de dónde salieron los datos
     confianza: str = "alta"      # alta, media, baja: qué tanto se pudo verificar
+    # Claves del SAT de la cabecera; se guardan al importar para la conciliación.
+    nombre_receptor: str = ""
+    uso_cfdi: str = ""
+    exportacion: str = ""
 
 
 @dataclass

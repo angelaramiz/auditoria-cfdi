@@ -755,6 +755,95 @@ def probar_con_base() -> None:
         revisar(cliente.get("/api/v1/banco/conciliacion", params={"anio": 2026, "mes": 11}).status_code == 401, "sin sesión, el reporte responde 401")
         revisar(cliente.get("/api/v1/banco/conciliacion", params={"anio": 2026, "mes": 13}, headers=cab(tok_admin)).status_code in (400, 422), "un mes inválido se rechaza")
 
+        print("Documentos para la conciliación manual (claves SAT y buscador)")
+        revisar(cliente.get("/api/v1/banco/documentos").status_code == 401, "sin sesión, el catálogo de documentos responde 401")
+        revisar(cliente.get("/api/v1/banco/documentos", params={"tipo": "otro"}, headers=cab(tok_admin)).status_code == 400, "un tipo de documento inválido se rechaza")
+        revisar(cliente.get("/api/v1/banco/documentos", params={"direccion": "otro"}, headers=cab(tok_admin)).status_code == 400, "una dirección inválida se rechaza")
+        docs_rec = cliente.get("/api/v1/banco/documentos", params={"limite": 500}, headers=cab(tok_admin)).json()
+        revisar(docs_rec["total"] == 11 and len(docs_rec["documentos"]) == 11, "la receptora ve 9 facturas de ingreso y 2 REP en el catálogo")
+        doc01 = next((d for d in docs_rec["documentos"] if d["objetivo_uuid"] == UUID_01 and d["tipo_objetivo"] == "factura"), None)
+        revisar(
+            doc01 is not None and doc01["direccion"] == "pago" and doc01["metodo_pago"] == "PUE"
+            and doc01["metodo_pago_desc"] == "Pago en una sola exhibición" and doc01["forma_pago"] == "03"
+            and doc01["forma_pago_desc"] == "Transferencia electrónica de fondos",
+            "la factura 01 trae método PUE y forma 03 con su descripción del SAT",
+        )
+        revisar(
+            doc01 is not None and doc01.get("uso_cfdi") == "G03" and doc01.get("uso_cfdi_desc") == "Gastos en general"
+            and doc01.get("regimen_emisor") == "601" and doc01.get("regimen_receptor") == "601"
+            and doc01.get("regimen_emisor_desc") == "General de Ley Personas Morales"
+            and doc01.get("exportacion") == "01" and doc01.get("exportacion_desc") == "No aplica",
+            "la factura 01 trae uso de CFDI, regímenes y exportación con su descripción",
+        )
+        revisar(
+            doc01 is not None and doc01.get("contraparte_rfc") == RFC_EMI
+            and doc01.get("contraparte_nombre") == "NUBE DIGITAL SA DE CV"
+            and doc01.get("conciliado") is True and (doc01.get("conciliacion") or {}).get("movimiento_id")
+            and doc01.get("conciliacion", {}).get("importe") == "1160.00",
+            "la factura 01 trae contraparte, aparece conciliada y muestra su movimiento",
+        )
+        c01 = (doc01 or {}).get("conceptos", [{}])[0]
+        revisar(
+            c01.get("clave_prod_serv") == "81111500" and c01.get("clave_unidad") == "E48"
+            and c01.get("objeto_imp") == "02" and c01.get("objeto_imp_desc") == "Sí objeto de impuesto"
+            and "Licencia" in c01.get("descripcion", "") and c01.get("cantidad") == "8" and c01.get("importe") == "1000.00",
+            "el concepto trae clave SAT, unidad, objeto de impuesto, cantidad e importe",
+        )
+        doc_ppd = next((d for d in docs_rec["documentos"] if d["objetivo_uuid"] == UUID_09 and d["tipo_objetivo"] == "factura"), None)
+        revisar(
+            doc_ppd is not None and doc_ppd["elegible"] is False and "PPD" in doc_ppd["motivo_no_elegible"]
+            and doc_ppd["metodo_pago"] == "PPD" and doc_ppd["forma_pago"] == "99"
+            and doc_ppd["forma_pago_desc"] == "Por definir",
+            "una factura PPD se muestra con su motivo para no conciliarse directo",
+        )
+        doc_rep = next((d for d in docs_rec["documentos"] if d["objetivo_uuid"] == UUID_REP_09 and d["tipo_objetivo"] == "rep"), None)
+        revisar(
+            doc_rep is not None and doc_rep["direccion"] == "pago" and doc_rep["tipo_comprobante"] == "P"
+            and doc_rep["tipo_comprobante_desc"] == "Pago" and doc_rep["contraparte_nombre"] == "NUBE DIGITAL SA DE CV"
+            and doc_rep["conciliado"] is True and doc_rep.get("forma_pago") == "03"
+            and doc_rep["forma_pago_desc"] == "Transferencia electrónica de fondos",
+            "el REP trae comprobante Pago, contraparte, forma de pago y enlace",
+        )
+        revisar(
+            len(doc_rep["doctos"]) == 1 and doc_rep["doctos"][0]["uuid_factura"] == UUID_09
+            and doc_rep["doctos"][0]["num_parcialidad"] == 1 and doc_rep["doctos"][0]["imp_pagado"] == "10000.00"
+            and doc_rep["doctos"][0]["saldo_insoluto"] == "13200.00",
+            "el REP abre su documento relacionado con parcialidad, importe pagado y saldo insoluto",
+        )
+        disponibles = cliente.get("/api/v1/banco/documentos", params={"disponible": "true", "tipo": "factura"}, headers=cab(tok_admin)).json()
+        revisar(
+            {d["objetivo_uuid"] for d in disponibles["documentos"]} == {UUID_04, UUID_13, UUID_16}
+            and all(d["elegible"] is True and d["conciliado"] is False for d in disponibles["documentos"]),
+            "disponible=true excluye conciliadas, PPD y canceladas: quedan 04, 13 y 16",
+        )
+        cobrables = cliente.get("/api/v1/banco/documentos", params={"direccion": "cobro", "disponible": "true"}, headers=cab(tok_emi)).json()
+        cobro01 = next((d for d in cobrables["documentos"] if d["objetivo_uuid"] == UUID_01), None)
+        revisar(
+            cobrables["total"] > 0 and all(d["direccion"] == "cobro" and d["elegible"] and not d["conciliado"] for d in cobrables["documentos"])
+            and cobro01 is not None and cobro01["contraparte_rfc"] == RFC_REC and cobro01["contraparte_nombre"] == "GRUPO HALCON SA DE CV",
+            "la emisora ve sus facturas de cobro con el nombre del receptor y solo las disponibles",
+        )
+        busq_concepto = cliente.get("/api/v1/banco/documentos", params={"texto": "licencia anual"}, headers=cab(tok_admin)).json()
+        revisar(
+            any(d["objetivo_uuid"] == UUID_01 for d in busq_concepto["documentos"])
+            and all(d["tipo_objetivo"] == "factura" for d in busq_concepto["documentos"]),
+            "el buscador de documentos encuentra por la descripción del concepto",
+        )
+        busq_uuid = cliente.get("/api/v1/banco/documentos", params={"texto": "eeeeeeee"}, headers=cab(tok_admin)).json()
+        revisar([d["objetivo_uuid"] for d in busq_uuid["documentos"]] == [UUID_16], "el buscador de documentos encuentra por el UUID")
+        docs_b = cliente.get("/api/v1/banco/documentos", headers=cab(tok_b)).json()
+        revisar(docs_b["total"] == 0 and docs_b["documentos"] == [], "otra empresa no ve documentos ajenos")
+        mov_ndi = cliente.get("/api/v1/banco/movimientos", params={"texto": "NDI"}, headers=cab(tok_admin)).json()
+        revisar(
+            mov_ndi["total"] == 5 and {"1150.00", "1160.00"} <= {m["importe"] for m in mov_ndi["movimientos"]}
+            and all("NDI" in m["descripcion"] for m in mov_ndi["movimientos"]),
+            "el buscador del estado de cuenta filtra movimientos por descripción",
+        )
+        mov_ref = cliente.get("/api/v1/banco/movimientos", params={"texto": "ATM-1"}, headers=cab(tok_admin)).json()
+        revisar(mov_ref["total"] == 1 and mov_ref["movimientos"][0]["descripcion"] == "RETIRO CAJERO", "el buscador del estado de cuenta encuentra por referencia")
+        mov_importe = cliente.get("/api/v1/banco/movimientos", params={"texto": "9533.34"}, headers=cab(tok_admin)).json()
+        revisar(mov_importe["total"] == 1 and mov_importe["movimientos"][0]["importe"] == "9533.34", "el buscador del estado de cuenta encuentra por importe")
+
         print("Conciliación manual y desconciliación")
         movs = movimientos(tok_admin)["movimientos"]
         por_clave = {(m["fecha"], m["tipo"], m["importe"]): m for m in movs}
