@@ -234,6 +234,25 @@ Flujo:
    (el enlace del QR que muestra el escritorio), la PWA pide la passkey del
    móvil de confianza para autorizar esa entrada; muestra la cuenta, el equipo y
    el servicio antes de confirmar. La passkey de la PC no sirve en este paso.
+7. **Aviso en tiempo real (sin escanear el QR):** desde el backend `0.36.0`,
+   cuando el escritorio pide la passkey del móvil (`solicitud-movil`, el login
+   de alta con `autorizar-movil` o la sesión recordada con método móvil), el
+   servidor publica la solicitud a las PWAs abiertas de esa cuenta en el
+   servicio. La PWA escucha por Server-Sent Events con un pase temporal
+   (`POST /api/v1/cuenta/eventos/pase` → `GET /api/v1/cuenta/eventos?pase=...`),
+   consulta las abiertas con `GET /api/v1/cuenta/eventos/pendientes` (al abrir,
+   al volver a la pestaña y cada 20 s como respaldo) y muestra arriba la
+   tarjeta **Te piden entrar con tu passkey** con el equipo, el origen y el
+   servicio; **Aprobar con biometría o passkey** firma el desafío y el
+   escritorio recibe su sesión. Si se conceden notificaciones del navegador
+   (**Activar avisos en este teléfono**), la PWA muestra además una
+   notificación del sistema al llegar la solicitud y al tocarla vuelve a la
+   PWA. La aprobación por el enlace `?escritorio=` del QR sigue disponible como
+   respaldo. El canal y los pases viven en memoria del proceso de la API (un
+   proceso por servicio en Render); si la PWA estaba cerrada, al abrirla dentro
+   de los 5 minutos de vigencia ve la solicitud en la lista de pendientes. No
+   hay Web Push con la PWA cerrada (requeriría VAPID y suscripción push del
+   navegador).
 
 Si la cuenta todavía no tiene una empresa con la operación activa, la PWA
 muestra el aviso de servicio no habilitado pero conserva las tarjetas
@@ -299,7 +318,7 @@ autenticadora** muestra el QR y la clave, pide el código de 6 dígitos y activa
 MFA en el mismo paso. Si la cuenta no tiene un dispositivo de confianza con
 passkey en ese servicio, la opción del móvil lo explica y se usa MFA.
 
-Desde el escritorio `0.6.6` (backend `0.35.0`) el formulario de login ofrece
+Desde el escritorio `0.6.7` (backend `0.36.0`) el formulario de login ofrece
 **Entrar con la passkey de mi móvil** directamente: basta escribir el correo y
 la app pide al servidor (`POST /api/v1/cuenta/escritorio/solicitud-movil`) el
 QR y el enlace a la PWA de aprobaciones; no hace falta contraseña, código ni
@@ -395,7 +414,10 @@ $env:PYTHONIOENCODING = "utf-8"
 - La recuperación de contraseña de la cuenta base se hace por Soporte
   (`POST /api/v1/soporte/cuentas/{id}/password`) o desde `Mi cuenta` con la
   contraseña actual; no hay correo de recuperación automático.
-- La PWA no manda notificaciones push: el aprobador abre la app o actualiza.
+- La PWA avisa en tiempo real mientras está abierta (SSE, aviso del sistema si
+  se permiten notificaciones y lista de pendientes al volver); con la PWA
+  cerrada no hay Web Push: el aprobador la abre dentro de los 5 minutos de la
+  solicitud o usa el enlace del QR.
 - La passkey de la sesión recordada necesita un autenticador de plataforma
   disponible en la PC (Windows Hello, Touch ID o PIN) o un móvil de confianza
   vinculado. Electron carga la ventana de passkey desde el origen del servicio

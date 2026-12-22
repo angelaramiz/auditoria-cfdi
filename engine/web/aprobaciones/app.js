@@ -21,6 +21,10 @@
     vinculo: null,
     vinculoCuenta: null,
     accesoSolicitud: null,
+    solicitudesMoviles: [],
+    ignoradas: {},
+    aprobandoMovil: "",
+    errorMovil: null,
     pantalla: "cargando",
     error: "",
     antesDeInstalar: null,
@@ -41,8 +45,167 @@
   }
   function avisoHtml(tipo, texto) { return texto ? `<div class="aviso aviso-${tipo}">${esc(texto)}</div>` : ""; }
 
+  const estadoTiempoReal = { fuente: null, temporizador: null, sondeo: null, activo: false, reintentos: 0 };
+  let generacionTiempoReal = 0;
+
   function biometriaDisponible() {
     return !!(window.PublicKeyCredential && navigator.credentials && navigator.credentials.get && navigator.credentials.create);
+  }
+
+  // ------------------------------------------- avisos en tiempo real (SSE) --
+  function nombreServicioPwa(servicio) {
+    if (servicio === "auditoria") return "Auditoría CFDI";
+    if (servicio === "contabilidad") return "Contabilidad CFDI";
+    return servicio || estado.servicio || "CFDI";
+  }
+
+  function permisoNotificaciones() {
+    if (!("Notification" in window)) return "no-soportado";
+    return Notification.permission || "default";
+  }
+
+  function detenerTiempoReal() {
+    generacionTiempoReal += 1;
+    estadoTiempoReal.activo = false;
+    if (estadoTiempoReal.fuente) { try { estadoTiempoReal.fuente.close(); } catch (_) { /* ya cerrada */ } estadoTiempoReal.fuente = null; }
+    if (estadoTiempoReal.temporizador) { clearTimeout(estadoTiempoReal.temporizador); estadoTiempoReal.temporizador = null; }
+    if (estadoTiempoReal.sondeo) { clearInterval(estadoTiempoReal.sondeo); estadoTiempoReal.sondeo = null; }
+  }
+
+  function aplicarPendientes(lista) {
+    const ahora = Date.now();
+    const vigentes = [];
+    const nuevas = [];
+    for (const s of lista || []) {
+      if (!s || !s.codigo || estado.ignoradas[s.codigo]) continue;
+      if (s.expira_en && new Date(s.expira_en).getTime() <= ahora) continue;
+      vigentes.push(s);
+      if (!estado.solicitudesMoviles.some((x) => x.codigo === s.codigo)) nuevas.push(s);
+    }
+    estado.solicitudesMoviles = vigentes;
+    for (const s of nuevas) notificarSolicitudMovil(s);
+    if (nuevas.length) render();
+  }
+
+  async function refrescarPendientesMovil() {
+    if (!estado.cuentaToken) return;
+    try {
+      const datos = await api("/api/v1/cuenta/eventos/pendientes");
+      aplicarPendientes(datos.solicitudes || []);
+    } catch (_) { /* sesión de alta o sin red: el canal SSE o el siguiente sondeo lo reintenta */ }
+  }
+
+  function agregarSolicitudMovil(s) {
+    if (!s || !s.codigo || estado.ignoradas[s.codigo]) return;
+    if (s.expira_en && new Date(s.expira_en).getTime() <= Date.now()) return;
+    if (!estado.solicitudesMoviles.some((x) => x.codigo === s.codigo)) {
+      estado.solicitudesMoviles.push(s);
+      notificarSolicitudMovil(s);
+      render();
+    }
+  }
+
+  function quitarSolicitudMovil(codigo) {
+    const antes = estado.solicitudesMoviles.length;
+    estado.solicitudesMoviles = estado.solicitudesMoviles.filter((s) => s.codigo !== codigo);
+    if (estado.solicitudesMoviles.length !== antes) render();
+  }
+
+  function notificarSolicitudMovil(s) {
+    if (permisoNotificaciones() !== "granted") return;
+    const titulo = "Solicitud de acceso al escritorio";
+    const opciones = {
+      body: `${s.nombre_equipo || "Un equipo"} quiere entrar a ${nombreServicioPwa(s.servicio)}. Confirma con tu passkey.`,
+      icon: "icon-192.png",
+      badge: "icon-192.png",
+      tag: "acceso-" + s.codigo,
+      data: { url: "./", codigo: s.codigo },
+    };
+    const porPagina = () => {
+      try {
+        const n = new Notification(titulo, opciones);
+        n.onclick = () => { try { window.focus(); } catch (_) { /* sin foco */ } n.close(); };
+      } catch (_) { /* el navegador no permite notificaciones desde la página */ }
+    };
+    if (navigator.serviceWorker && navigator.serviceWorker.ready) {
+      navigator.serviceWorker.ready
+        .then((reg) => (reg && reg.showNotification ? reg.showNotification(titulo, opciones) : Promise.reject(new Error("sin sw"))))
+        .catch(porPagina);
+      return;
+    }
+    porPagina();
+  }
+
+  async function pedirNotificaciones() {
+    if (!("Notification" in window)) { toast("Este navegador no permite notificaciones.", "error"); return; }
+    try {
+      const r = await Notification.requestPermission();
+      toast(r === "granted" ? "Avisos activados en este teléfono." : r === "denied" ? "El navegador bloqueó los avisos; actívalos en los ajustes del sitio." : "No se activaron los avisos.", r === "granted" ? "ok" : "error");
+    } catch (_) {
+      toast("No se pudieron activar los avisos en este navegador.", "error");
+    }
+    render();
+  }
+
+  function programarReconexion(gen) {
+    if (gen !== generacionTiempoReal || !estadoTiempoReal.activo) return;
+    if (estadoTiempoReal.temporizador) clearTimeout(estadoTiempoReal.temporizador);
+    estadoTiempoReal.reintentos = Math.min(estadoTiempoReal.reintentos + 1, 6);
+    const espera = Math.min(30000, 1000 * 2 ** (estadoTiempoReal.reintentos - 1));
+    estadoTiempoReal.temporizador = setTimeout(() => {
+      estadoTiempoReal.temporizador = null;
+      void conectarEventos(gen);
+    }, espera);
+  }
+
+  async function conectarEventos(gen) {
+    if (gen !== generacionTiempoReal || !estadoTiempoReal.activo || !estado.cuentaToken) return;
+    if (estadoTiempoReal.fuente) { try { estadoTiempoReal.fuente.close(); } catch (_) { /* ya cerrada */ } estadoTiempoReal.fuente = null; }
+    if (typeof EventSource === "undefined") return; // queda el sondeo periódico
+    let pase = "";
+    try {
+      const r = await api("/api/v1/cuenta/eventos/pase", { method: "POST" });
+      pase = (r && r.pase) || "";
+    } catch (_) {
+      programarReconexion(gen);
+      return;
+    }
+    if (gen !== generacionTiempoReal || !estadoTiempoReal.activo) return;
+    if (!pase) { programarReconexion(gen); return; }
+    const fuente = new EventSource("/api/v1/cuenta/eventos?pase=" + encodeURIComponent(pase));
+    estadoTiempoReal.fuente = fuente;
+    fuente.onopen = () => { if (gen === generacionTiempoReal) estadoTiempoReal.reintentos = 0; };
+    fuente.addEventListener("pendientes", (ev) => {
+      if (gen !== generacionTiempoReal) return;
+      try { aplicarPendientes((JSON.parse(ev.data) || {}).solicitudes || []); } catch (_) { /* mensaje inválido */ }
+    });
+    fuente.addEventListener("solicitud", (ev) => {
+      if (gen !== generacionTiempoReal) return;
+      try { agregarSolicitudMovil(JSON.parse(ev.data)); } catch (_) { /* mensaje inválido */ }
+    });
+    fuente.addEventListener("resuelta", (ev) => {
+      if (gen !== generacionTiempoReal) return;
+      try { quitarSolicitudMovil((JSON.parse(ev.data) || {}).codigo); } catch (_) { /* mensaje inválido */ }
+    });
+    fuente.onerror = () => {
+      try { fuente.close(); } catch (_) { /* ya cerrada */ }
+      if (estadoTiempoReal.fuente === fuente) estadoTiempoReal.fuente = null;
+      if (gen === generacionTiempoReal && estadoTiempoReal.activo) programarReconexion(gen);
+    };
+  }
+
+  async function iniciarTiempoReal() {
+    detenerTiempoReal();
+    if (!estado.cuentaToken) return;
+    const gen = generacionTiempoReal;
+    estadoTiempoReal.activo = true;
+    estadoTiempoReal.reintentos = 0;
+    await refrescarPendientesMovil();
+    if (gen !== generacionTiempoReal || !estadoTiempoReal.activo) return;
+    estadoTiempoReal.sondeo = setInterval(() => {
+      if (document.visibilityState === "visible") void refrescarPendientesMovil();
+    }, 20000);
+    await conectarEventos(gen);
   }
 
   async function api(ruta, opciones = {}) {
@@ -60,6 +223,8 @@
         if (usaCuenta) {
           estado.cuentaToken = ""; localStorage.removeItem(CLAVE_CUENTA);
           estado.cuenta = null; estado.yo = null; estado.acceso = null; estado.accesos = [];
+          estado.solicitudesMoviles = []; estado.ignoradas = {}; estado.aprobandoMovil = ""; estado.errorMovil = null;
+          if (typeof detenerTiempoReal === "function") detenerTiempoReal();
           estado.pantalla = "login"; estado.error = "Tu sesión expiró. Vuelve a entrar.";
           render();
         } else if (!estado.cuentaToken) {
@@ -260,6 +425,7 @@
       </header>
       <main class="contenido">
         ${avisoHtml("error", estado.error)}
+        ${vistaSolicitudesMoviles()}
         <section class="tarjeta">
           <h2>Este servicio aún no está habilitado para tu cuenta</h2>
           <p class="subtitulo">Tu cuenta base existe, pero todavía no hay una empresa con la operación activa en ${esc(estado.servicio || "este servicio")}. El orden es: cuenta base → autenticación y teléfono de confianza → servicio instalado por un técnico con rol Dev → empresa y datos fiscales → activar operación.</p>
@@ -313,6 +479,60 @@
           <button type="button" class="boton boton-peligro" data-accion="rechazar" data-tipo="usuario" data-id="${esc(a.id)}" data-titulo="${esc(a.descripcion || a.accion)}">Rechazar</button>
         </div>
       </article>`;
+  }
+
+  function origenSolicitudMovil(s) {
+    if (s.origen === "recordar") return "Entrar con la sesión recordada del equipo";
+    if (s.origen === "mfa") return "Activar el segundo factor";
+    return "Iniciar sesión en el escritorio";
+  }
+
+  function tarjetaSolicitudMovil(s) {
+    const servicioNombre = nombreServicioPwa(s.servicio);
+    const ocupada = estado.aprobandoMovil === s.codigo;
+    const error = estado.errorMovil && estado.errorMovil.codigo === s.codigo ? avisoHtml("error", estado.errorMovil.texto) : "";
+    return `
+      <article class="solicitud movil-solicitud" data-codigo="${esc(s.codigo)}">
+        <div class="solicitud-top">
+          <span class="insignia agente">Acceso al escritorio</span>
+          <span class="insignia">Vence ${esc(fmtHora(s.expira_en))}</span>
+        </div>
+        <h3 class="solicitud-titulo">${esc(s.nombre_equipo || "Un equipo")} quiere entrar a ${esc(servicioNombre)}</h3>
+        <div class="solicitud-datos">
+          <div>Origen: <strong>${esc(origenSolicitudMovil(s))}</strong></div>
+          ${s.cuenta && s.cuenta.email ? `<div>Cuenta: ${esc(s.cuenta.email)}</div>` : ""}
+          <div>Servicio: <strong>${esc(servicioNombre)}</strong></div>
+        </div>
+        ${error}
+        <div class="solicitud-acciones">
+          <button type="button" class="boton boton-primario" data-accion="aprobar-movil-realtime" data-codigo="${esc(s.codigo)}" ${ocupada || !biometriaDisponible() ? "disabled" : ""}>${ocupada ? "Esperando tu confirmación…" : "Aprobar con biometría o passkey"}</button>
+          <button type="button" class="boton boton-borde" data-accion="ignorar-movil-realtime" data-codigo="${esc(s.codigo)}" ${ocupada ? "disabled" : ""}>Ignorar</button>
+        </div>
+        ${biometriaDisponible() ? "" : '<p class="biometria-nota">Este dispositivo o dirección no permite passkeys; abre la PWA por HTTPS en tu teléfono de confianza.</p>'}
+      </article>`;
+  }
+
+  function vistaSolicitudesMoviles() {
+    const lista = (estado.solicitudesMoviles || []).filter((s) => s && s.codigo);
+    const permiso = permisoNotificaciones();
+    const botonAvisos = permiso === "default"
+      ? `<p style="margin:0 0 10px"><button type="button" class="boton boton-petroleo boton-pequeno" data-accion="pedir-notificaciones">Activar avisos en este teléfono</button></p>`
+      : "";
+    if (!lista.length) {
+      if (!botonAvisos) return "";
+      return `
+        <section class="tarjeta">
+          ${botonAvisos}
+          <p class="subtitulo" style="margin:0">Con los avisos activos, esta PWA te muestra una notificación al instante cuando un escritorio pida tu passkey (sin escanear el QR).</p>
+        </section>`;
+    }
+    return `
+      <section class="tarjeta tarjeta-movil" aria-live="polite">
+        <h2>Te piden entrar con tu passkey${lista.length > 1 ? ` (${lista.length})` : ""}</h2>
+        ${botonAvisos}
+        <p class="subtitulo">Llegó en tiempo real desde el escritorio; no necesitas escanear el QR. Pulsa aprobar y confirma con tu huella, rostro o PIN.</p>
+        ${lista.map(tarjetaSolicitudMovil).join("")}
+      </section>`;
   }
 
   function usaCuentaBase() { return !!estado.cuentaToken && !!estado.cuenta; }
@@ -469,6 +689,7 @@
       </header>
       <main class="contenido">
         ${avisoHtml("error", estado.error)}
+        ${vistaSolicitudesMoviles()}
         ${esAdmin ? `
           <section class="tarjeta">
             <h2>Por aprobar${total ? ` (${total})` : ""}</h2>
@@ -539,6 +760,7 @@
     await cargarCuentaBase();
     const r = await api("/api/v1/cuenta/accesos");
     estado.accesos = r.accesos || [];
+    void iniciarTiempoReal();
     if (!estado.accesos.length) { estado.yo = null; estado.pantalla = "sin_acceso"; return; }
     const guardada = localStorage.getItem(CLAVE_EMPRESA) || "";
     let elegida = estado.accesos.find((a) => a.empresa.rfc === guardada);
@@ -603,10 +825,12 @@
   }
 
   async function cerrarSesion() {
+    detenerTiempoReal();
     try { if (estado.cuentaToken) await api("/api/v1/cuenta/sesiones/actual", { method: "DELETE" }); } catch (_) { /* vencida */ }
     try { if (estado.token) await api("/api/v1/sesiones/actual", { method: "DELETE" }); } catch (_) { /* vencida */ }
     estado.token = ""; estado.cuentaToken = ""; estado.cuenta = null; estado.yo = null; estado.acceso = null;
     estado.accesos = []; estado.hoja = null; estado.mfa = null; estado.error = ""; estado.vinculo = null; estado.vinculoCuenta = null; estado.accesoSolicitud = null; estado.pantalla = "login";
+    estado.solicitudesMoviles = []; estado.ignoradas = {}; estado.aprobandoMovil = ""; estado.errorMovil = null;
     localStorage.removeItem(CLAVE_TOKEN); localStorage.removeItem(CLAVE_CUENTA); localStorage.removeItem(CLAVE_EMPRESA);
   }
 
@@ -758,6 +982,39 @@
         estado.error = "";
         await iniciarConCuenta(); render(); return;
       }
+      if (accion === "pedir-notificaciones") {
+        await pedirNotificaciones(); return;
+      }
+      if (accion === "aprobar-movil-realtime") {
+        const codigo = boton.dataset.codigo || "";
+        if (!codigo || !estado.solicitudesMoviles.some((s) => s.codigo === codigo)) return;
+        estado.errorMovil = null;
+        estado.aprobandoMovil = codigo;
+        render();
+        try {
+          const des = await api("/api/v1/cuenta/escritorio/solicitudes/" + encodeURIComponent(codigo) + "/passkey/desafio", { method: "POST" });
+          const credential = await firmarPasskey(des.publicKey);
+          await api("/api/v1/cuenta/escritorio/solicitudes/" + encodeURIComponent(codigo) + "/passkey", { method: "POST", body: JSON.stringify({ credential }) });
+          estado.aprobandoMovil = "";
+          estado.solicitudesMoviles = estado.solicitudesMoviles.filter((s) => s.codigo !== codigo);
+          toast("Acceso aprobado. El escritorio ya puede entrar.");
+          render();
+        } catch (e) {
+          estado.aprobandoMovil = "";
+          estado.errorMovil = { codigo, texto: e && e.message ? e.message : String(e) };
+          render();
+        }
+        return;
+      }
+      if (accion === "ignorar-movil-realtime") {
+        const codigo = boton.dataset.codigo || "";
+        if (codigo) {
+          estado.ignoradas[codigo] = true;
+          estado.solicitudesMoviles = estado.solicitudesMoviles.filter((s) => s.codigo !== codigo);
+          if (estado.errorMovil && estado.errorMovil.codigo === codigo) estado.errorMovil = null;
+        }
+        render(); return;
+      }
       if (accion === "cancelar-acceso-escritorio") {
         limpiarUrlEscritorio(); estado.accesoSolicitud = null;
         estado.pantalla = (estado.cuentaToken || estado.token) ? "cargando" : "login";
@@ -774,6 +1031,7 @@
             method: "POST", body: JSON.stringify({ credential }),
           });
           a.listo = true;
+          estado.solicitudesMoviles = estado.solicitudesMoviles.filter((s) => s.codigo !== a.codigo);
         } catch (e) {
           a.error = e && e.message ? e.message : String(e);
         } finally {
@@ -868,6 +1126,11 @@
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("sw.js").catch(() => { /* sin SW: la app sigue funcionando */ });
   }
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible" || !estadoTiempoReal.activo) return;
+    void refrescarPendientesMovil();
+    if (!estadoTiempoReal.fuente && !estadoTiempoReal.temporizador) void conectarEventos(generacionTiempoReal);
+  });
   window.addEventListener("beforeinstallprompt", (evento) => {
     evento.preventDefault();
     estado.antesDeInstalar = evento;
@@ -884,7 +1147,11 @@
       codigoEscritorio = busqueda.get("escritorio") || "";
     } catch (_) { codigo = ""; codigoEscritorio = ""; }
     if (codigo) { await abrirVinculo(codigo); return; }
-    if (codigoEscritorio) { await abrirAccesoEscritorio(codigoEscritorio); return; }
+    if (codigoEscritorio) {
+      if (estado.cuentaToken) void iniciarTiempoReal();
+      await abrirAccesoEscritorio(codigoEscritorio);
+      return;
+    }
     estado.pantalla = "cargando"; render();
     if (estado.cuentaToken) {
       try {

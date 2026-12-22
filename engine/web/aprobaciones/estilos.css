@@ -191,3 +191,17 @@ code { font-family: "Cascadia Code", Consolas, monospace; font-size: 0.86em; }
   border-radius: 12px; font-size: 13.5px; z-index: 60; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.3);
 }
 .toast.error { background: #7f2222; }
+
+/* --- Avisos en tiempo real de acceso al escritorio ----------------------- */
+.tarjeta-movil {
+  border-color: #e2c98f;
+  background: #fffaf0;
+  box-shadow: 0 10px 30px rgba(122, 92, 26, 0.16);
+}
+.tarjeta-movil .solicitud {
+  background: var(--papel);
+  border-color: #e7d8b6;
+}
+.tarjeta-movil .movil-solicitud .boton-primario {
+  background: var(--petroleo);
+}

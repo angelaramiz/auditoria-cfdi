@@ -1,6 +1,6 @@
 /* Service worker de la PWA de aprobaciones: guarda solo el cascarón estático.
    Las llamadas a /api/ siempre van a la red (nunca se cachean). */
-const CACHE = "aprobaciones-v4";
+const CACHE = "aprobaciones-v5";
 const SHELL = [
   "./",
   "./index.html",
@@ -42,6 +42,19 @@ self.addEventListener("fetch", (evento) => {
         })
         .catch(() => guardada || caches.match("./index.html"));
       return guardada || red;
+    })
+  );
+});
+
+// Al tocar una notificación de solicitud de acceso, vuelve a la PWA (o la abre).
+self.addEventListener("notificationclick", (evento) => {
+  evento.notification.close();
+  evento.waitUntil(
+    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clientes) => {
+      for (const cliente of clientes) {
+        if ("focus" in cliente) return cliente.focus();
+      }
+      return self.clients.openWindow("./");
     })
   );
 });

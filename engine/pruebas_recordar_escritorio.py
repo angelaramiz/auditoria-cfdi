@@ -62,6 +62,7 @@ os.environ["AUDITORIA_URL_CONTABILIDAD"] = "http://localhost:8081"
 
 from fastapi.testclient import TestClient  # noqa: E402
 
+import avisos_pwa  # noqa: E402
 import identidad  # noqa: E402
 import seguridad as S  # noqa: E402
 from api import VERSION, aplicacion  # noqa: E402
@@ -81,6 +82,7 @@ def cabecera(token: str) -> dict:
 
 
 def limpiar() -> None:
+    avisos_pwa.limpiar()
     identidad.asegurar()
     with identidad.conexion() as con:
         con.execute("DELETE FROM cuentas WHERE email IN (%s, %s)", (EMAIL, EMAIL_OTRA))
@@ -158,11 +160,16 @@ def main() -> int:
     revisar(r.status_code == 200 and "Passkey del escritorio" in r.text, "/recordar/ sirve la ventana de passkey del escritorio")
     r = cliente.get("/aprobaciones/app.js")
     revisar(
-        r.status_code == 200 and "abrirAccesoEscritorio" in r.text and "aprobar-acceso-escritorio" in r.text,
-        "la PWA incluye la aprobación del acceso al escritorio con passkey",
+        r.status_code == 200 and "abrirAccesoEscritorio" in r.text and "aprobar-acceso-escritorio" in r.text
+        and "aprobar-movil-realtime" in r.text and "EventSource" in r.text and "/api/v1/cuenta/eventos/pase" in r.text
+        and "vistaSolicitudesMoviles" in r.text,
+        "la PWA incluye la aprobación del acceso al escritorio con passkey y los avisos en tiempo real",
     )
     r = cliente.get("/aprobaciones/sw.js")
-    revisar(r.status_code == 200 and "aprobaciones-v4" in r.text, "el service worker de la PWA sube a aprobaciones-v4")
+    revisar(
+        r.status_code == 200 and "aprobaciones-v5" in r.text and "notificationclick" in r.text,
+        "el service worker de la PWA sube a aprobaciones-v5 y atiende el toque de la notificación",
+    )
 
     print("3. Registrar la passkey de esta PC con un ticket de un solo uso")
     for mala in (
@@ -481,6 +488,114 @@ def main() -> int:
         and info.json()["nombre_equipo"] == "PC login sin sesión",
         "la PWA muestra el equipo que pide acceso desde el login",
     )
+
+    print("5c-avisos. La PWA recibe la solicitud en tiempo real, sin escanear el QR")
+    with identidad.conexion() as con:
+        cuenta_id = str(con.execute("SELECT id FROM cuentas WHERE email = %s", (EMAIL,)).fetchone()["id"])
+    revisar(
+        cliente.get("/api/v1/cuenta/eventos/pendientes").status_code == 401
+        and cliente.get("/api/v1/cuenta/eventos/pendientes", headers=cabecera(token_alta)).status_code == 403,
+        "la lista de avisos exige una sesión de cuenta completa",
+    )
+    revisar(
+        cliente.post("/api/v1/cuenta/eventos/pase", headers=cabecera(token_alta)).status_code == 403,
+        "la sesión de alta no obtiene pase para el canal de eventos",
+    )
+    r_pend = cliente.get("/api/v1/cuenta/eventos/pendientes", headers=cabecera(token_cuenta))
+    pendientes = r_pend.json().get("solicitudes", []) if r_pend.status_code == 200 else []
+    evento_pend = next((s for s in pendientes if s.get("codigo") == sol_publica["codigo"]), None)
+    revisar(
+        evento_pend is not None and evento_pend.get("nombre_equipo") == "PC login sin sesión"
+        and evento_pend.get("origen") == "login" and evento_pend.get("servicio") == "auditoria"
+        and evento_pend.get("metodo") == "movil" and evento_pend.get("expira_en")
+        and evento_pend.get("cuenta", {}).get("email") == EMAIL,
+        "la PWA lista la solicitud abierta con equipo, origen, servicio y cuenta",
+    )
+    revisar(
+        all("secreto" not in s and "recordado" not in s and "codigo_hash" not in s for s in pendientes),
+        "el aviso para la PWA no expone el secreto ni la sesión recordada del escritorio",
+    )
+    revisar(
+        avisos_pwa.pendientes("00000000-0000-0000-0000-000000000000", "auditoria") == []
+        and avisos_pwa.pendientes(cuenta_id, "contabilidad") == [],
+        "los avisos están aislados por cuenta y por servicio",
+    )
+    r_pase = cliente.post("/api/v1/cuenta/eventos/pase", headers=cabecera(token_cuenta))
+    revisar(
+        r_pase.status_code == 200 and bool(r_pase.json().get("pase")) and r_pase.json().get("segundos") == 600,
+        "la cuenta obtiene un pase temporal para el canal SSE",
+    )
+    revisar(
+        cliente.get("/api/v1/cuenta/eventos", params={"pase": "inventado"}).status_code == 401,
+        "un pase inventado no abre el canal de eventos",
+    )
+
+    latido_previo = avisos_pwa.LATIDO_SEGUNDOS
+    avisos_pwa.LATIDO_SEGUNDOS = 0.2
+    try:
+        with cliente.stream("GET", "/api/v1/cuenta/eventos", params={"pase": r_pase.json()["pase"]}) as flujo:
+            revisar(
+                flujo.status_code == 200 and flujo.headers.get("content-type", "").startswith("text/event-stream"),
+                "el canal SSE responde text/event-stream",
+            )
+            lineas = flujo.iter_lines()
+            primeras = [next(lineas) for _ in range(4)]
+            revisar(
+                primeras[0] == "retry: 5000" and primeras[2] == "event: pendientes",
+                "el canal SSE saluda con el reintento y la lista de pendientes",
+            )
+            datos_iniciales = json.loads(primeras[3][len("data: "):])
+            revisar(
+                any(s.get("codigo") == sol_publica["codigo"] for s in datos_iniciales.get("solicitudes", [])),
+                "el saludo del canal SSE incluye la solicitud ya abierta",
+            )
+            r_aviso = solicitud_publica(EMAIL, nombre_equipo="PC aviso SSE")
+            revisar(r_aviso.status_code == 201, "mientras la PWA escucha, el escritorio pide otra passkey al móvil")
+            cabecera_evento = ""
+            datos_evento = {}
+            for _ in range(14):
+                linea = next(lineas)
+                if linea.startswith("event: "):
+                    cabecera_evento = linea[len("event: "):]
+                elif linea.startswith("data: ") and cabecera_evento:
+                    datos_evento = json.loads(linea[len("data: "):])
+                    break
+            revisar(
+                cabecera_evento == "solicitud" and datos_evento.get("codigo") == r_aviso.json()["codigo"]
+                and datos_evento.get("nombre_equipo") == "PC aviso SSE"
+                and datos_evento.get("servicio") == "auditoria" and datos_evento.get("origen") == "login"
+                and datos_evento.get("expira_en") and "secreto" not in datos_evento,
+                "el canal SSE entrega la nueva solicitud en tiempo real con su código para la passkey",
+            )
+            r_pend_aviso = cliente.get("/api/v1/cuenta/eventos/pendientes", headers=cabecera(token_cuenta)).json()["solicitudes"]
+            revisar(
+                any(s.get("codigo") == r_aviso.json()["codigo"] for s in r_pend_aviso),
+                "la nueva solicitud también aparece en la lista de pendientes",
+            )
+            avisos_pwa.resolver_solicitud(r_aviso.json()["codigo"], cuenta_id=cuenta_id, servicio="auditoria")
+            cabecera_resuelta = ""
+            datos_resuelta = {}
+            for _ in range(14):
+                linea = next(lineas)
+                if linea.startswith("event: "):
+                    cabecera_resuelta = linea[len("event: "):]
+                elif linea.startswith("data: ") and cabecera_resuelta:
+                    datos_resuelta = json.loads(linea[len("data: "):])
+                    break
+            revisar(
+                cabecera_resuelta == "resuelta" and datos_resuelta.get("codigo") == r_aviso.json()["codigo"],
+                "cuando la solicitud se resuelve el canal SSE avisa a las PWAs",
+            )
+    finally:
+        avisos_pwa.LATIDO_SEGUNDOS = latido_previo
+    avisos_pwa.publicar_solicitud(
+        cuenta_id, "auditoria", codigo="vencida", solicitud_id="vencida", nombre_equipo="PC vieja",
+        expira_en="2020-01-01T00:00:00+00:00",
+    )
+    revisar(
+        all(s.get("codigo") != "vencida" for s in avisos_pwa.pendientes(cuenta_id, "auditoria")),
+        "una solicitud vencida no se ofrece a la PWA",
+    )
     des_pub = cliente.post(f"/api/v1/cuenta/escritorio/solicitudes/{sol_publica['codigo']}/passkey/desafio")
     revisar(
         des_pub.status_code == 200 and len(des_pub.json()["publicKey"]["allowCredentials"]) == 1,
@@ -496,6 +611,11 @@ def main() -> int:
         json={"credential": auth_movil.afirmacion(des_pub.json()["desafio"])},
     )
     revisar(r.status_code == 200, "el móvil de confianza aprueba el login pedido solo con el correo")
+    pendientes_tras = cliente.get("/api/v1/cuenta/eventos/pendientes", headers=cabecera(token_cuenta)).json()["solicitudes"]
+    revisar(
+        all(s.get("codigo") != sol_publica["codigo"] for s in pendientes_tras),
+        "al aprobar con la passkey la solicitud desaparece de la lista de pendientes de la PWA",
+    )
     revisar(
         cliente.post(
             f"/api/v1/cuenta/escritorio/solicitudes/{sol_publica['codigo']}/resultado", json={"secreto": "otro"}

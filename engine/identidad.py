@@ -29,6 +29,7 @@ from urllib.parse import quote, urlsplit, urlunsplit
 import psycopg
 from psycopg.rows import dict_row
 
+import avisos_pwa
 import webauthn as W
 from boveda import cifrar_secreto, descifrar_secreto, es_sobre
 from seguridad import (
@@ -1211,6 +1212,13 @@ def crear_solicitud_recordado(con, token: str, metodo: str, servicio: str, base_
         con, "recordado_acceso_solicitado", cuenta_id=str(fila["cuenta_id"]), servicio=servicio,
         detalle={"recordado_id": str(fila["id"]), "solicitud_id": str(solicitud["id"]), "metodo": metodo},
     )
+    if metodo == "movil":
+        avisos_pwa.publicar_solicitud(
+            str(fila["cuenta_id"]), servicio,
+            codigo=codigo, solicitud_id=str(solicitud["id"]), nombre_equipo=fila["nombre_equipo"],
+            expira_en=solicitud["expira_en"].isoformat(), metodo="movil", origen="recordar",
+            cuenta={"nombre": fila["cuenta_nombre"], "email": fila["email"]},
+        )
     return {
         "solicitud_id": str(solicitud["id"]),
         "codigo": codigo,
@@ -1274,6 +1282,12 @@ def crear_solicitud_movil_login(
     registrar_evento(
         con, "recordado_acceso_solicitado", cuenta_id=cuenta_id, servicio=servicio,
         detalle={"recordado_id": recordado["id"], "solicitud_id": str(solicitud["id"]), "metodo": "movil", "origen": "login"},
+    )
+    avisos_pwa.publicar_solicitud(
+        cuenta_id, servicio,
+        codigo=codigo, solicitud_id=str(solicitud["id"]), nombre_equipo=recordado["nombre_equipo"],
+        expira_en=solicitud["expira_en"].isoformat(), metodo="movil", origen="login",
+        cuenta={"nombre": cuenta["nombre"], "email": cuenta["email"]},
     )
     return {
         "solicitud_id": str(solicitud["id"]),
@@ -1553,6 +1567,7 @@ def confirmar_solicitud_escritorio(con, codigo: str, servicio: str, credential: 
         con, "recordado_acceso_aprobado", cuenta_id=str(fila["cuenta_id"]), servicio=servicio,
         detalle={"solicitud_id": str(fila["id"]), "metodo": fila["metodo"]},
     )
+    avisos_pwa.resolver_solicitud(codigo, cuenta_id=str(fila["cuenta_id"]), servicio=servicio)
     return {"ok": True, "tipo": "acceso", "metodo": fila["metodo"]}
 
 

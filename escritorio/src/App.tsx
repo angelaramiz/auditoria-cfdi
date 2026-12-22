@@ -1030,11 +1030,12 @@ function Login({
           />
         )}
         <p className="login-registro-nota">
-          Escanea el QR con tu teléfono o abre este enlace en el dispositivo donde tienes tu passkey:
+          Si tienes abierta la PWA de Aprobaciones en tu teléfono, la solicitud te llega al instante: pulsa «Aprobar con
+          biometría o passkey». También puedes escanear el QR o abrir este enlace donde tengas tu passkey:
         </p>
         <code className="recordado-url">{movilSolicitud.url_movil}</code>
         <p className="login-registro-nota">
-          En el teléfono verás «Aprobar acceso en el escritorio»; confirma con tu biometría o passkey. El escritorio entra solo al aprobar.
+          En el teléfono confirma con tu biometría o passkey. El escritorio entra solo al aprobar.
         </p>
         {movilEsperando && (
           <p className={movilAviso ? "login-registro-nota aviso-reintento" : "login-registro-nota"} role="status">
@@ -1076,11 +1077,12 @@ function Login({
                     <div className="etiqueta-seccion">Pide la passkey a tu móvil de confianza</div>
                     <img className="recordado-qr" alt="Código QR para aprobar el acceso desde el móvil de confianza" src={qrSrc} />
                     <p className="login-registro-nota">
-                      Escanea el QR con tu teléfono de confianza o abre este enlace en él:
+                      Si tienes abierta la PWA de Aprobaciones en tu teléfono de confianza, la solicitud te llega al
+                      instante. También puedes escanear el QR o abrir este enlace en él:
                     </p>
                     <code className="recordado-url">{recSolicitud.url_movil}</code>
                     <p className="login-registro-nota">
-                      En el teléfono verás «Aprobar acceso en el escritorio»; confirma con tu biometría o passkey. El escritorio entra solo al aprobar.
+                      En el teléfono confirma con tu biometría o passkey. El escritorio entra solo al aprobar.
                     </p>
                   </>
                 ) : (

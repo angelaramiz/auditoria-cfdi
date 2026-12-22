@@ -50,6 +50,9 @@ Documentación interactiva en `http://127.0.0.1:8000/docs`.
 | `POST /api/v1/cuenta/sesiones` | Público | Login de cuenta base; la respuesta trae `requiere_configurar_segundo_factor` cuando la sesión solo sirve para activar MFA o registrar/confirmar una passkey |
 | `POST /api/v1/cuenta/escritorio/solicitud-movil` | Público | Pide la passkey de un móvil de confianza desde el login con solo el correo (sin contraseña); responde igual si la cuenta no existe o no tiene móvil de confianza, no revela el nombre y limita a 10 solicitudes por cuenta y servicio cada 10 minutos |
 | `POST /api/v1/cuenta/escritorio/autorizar-movil` | Sesión de cuenta (también la de alta) | Crea la sesión recordada del equipo y una solicitud de acceso con la passkey de un móvil/dispositivo de confianza; devuelve enlace `/aprobaciones/?escritorio=...`, QR y token recordado |
+| `POST /api/v1/cuenta/eventos/pase` | Sesión de cuenta completa | Pase temporal (10 min, en memoria) para abrir el canal SSE de la cuenta en este servicio |
+| `GET /api/v1/cuenta/eventos/pendientes` | Sesión de cuenta completa | Solicitudes de acceso al escritorio abiertas para la cuenta (equipo, origen, servicio, vencimiento y código; sin secreto ni sesión recordada) |
+| `GET /api/v1/cuenta/eventos?pase=...` | Pase temporal | Canal SSE de la cuenta: saludo `pendientes` y eventos `solicitud` y `resuelta` en tiempo real (latido cada 15 s) |
 | `GET /api/v1/acciones-sensibles` | Sesión | Catálogo de acciones, vigencia y si exigen aprobador |
 | `GET /api/v1/usuarios` | Administrador | Lista usuarios de su empresa |
 | `PATCH /api/v1/usuarios/{id}/rol` | Administrador con token | Operación sensible de ejemplo: exige `X-Autorizacion` |

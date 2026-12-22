@@ -1,7 +1,7 @@
 ﻿# Actualización OTA del escritorio
 
 Botón **Actualización OTA** de las apps de escritorio **Auditoría CFDI** y
-**Contabilidad CFDI** (versión `0.6.6`, backend `0.35.0`). La app consulta el
+**Contabilidad CFDI** (versión `0.6.7`, backend `0.36.0`). La app consulta el
 canal del servidor, descarga el instalador o portable publicado en GitHub
 Releases, verifica su SHA-256 y aplica la actualización sin reinstalar a mano.
 
@@ -19,8 +19,8 @@ flowchart LR
 
 - **Botón OTA en el login y dentro de la tarjeta Cuenta y sesión de la barra
   lateral** (también accesible con el menú contraído). Muestra el estado:
-  `Buscando actualización…`, `Al día · v0.6.6`,
-  `Nueva versión 0.6.6 disponible`, `Descargando…`, `Aplicando…` o
+  `Buscando actualización…`, `Al día · v0.6.7`,
+  `Nueva versión 0.6.7 disponible`, `Descargando…`, `Aplicando…` o
   `No se pudo revisar`.
 - **Detección automática:** al abrir la app, al recuperar foco o volver a la
   pestaña, y cada 60 segundos. Cuando hay una release nueva, el botón se marca
@@ -68,7 +68,7 @@ flowchart LR
 
 ## Canal de actualización
 
-`GET /api/v1/escritorio/actualizacion?producto=auditoria|contabilidad&version=0.6.6&plataforma=win32`
+`GET /api/v1/escritorio/actualizacion?producto=auditoria|contabilidad&version=0.6.7&plataforma=win32`
 
 Es público, de solo lectura y no requiere sesión. Ejemplo de respuesta cuando
 hay versión nueva:
@@ -76,20 +76,20 @@ hay versión nueva:
 ```json
 {
   "producto": "auditoria",
-  "version_actual": "0.6.5",
-  "version_disponible": "0.6.6",
+  "version_actual": "0.6.6",
+  "version_disponible": "0.6.7",
   "hay_actualizacion": true,
   "notas": "Corrige ...",
   "publicado_en": "2026-12-22T06:13:44Z",
   "instalador": {
-    "nombre": "Auditoria-CFDI-Setup-0.6.6.exe",
-    "url": "https://github.com/angelaramiz/auditoria-cfdi/releases/download/escritorio-v0.6.6/Auditoria-CFDI-Setup-0.6.6.exe",
+    "nombre": "Auditoria-CFDI-Setup-0.6.7.exe",
+    "url": "https://github.com/angelaramiz/auditoria-cfdi/releases/download/escritorio-v0.6.7/Auditoria-CFDI-Setup-0.6.7.exe",
     "tamano": 88081737,
     "sha256": "<64 caracteres hexadecimales>"
   },
   "portable": {
-    "nombre": "Auditoria-CFDI-Portable-0.6.6.exe",
-    "url": "https://github.com/angelaramiz/auditoria-cfdi/releases/download/escritorio-v0.6.6/Auditoria-CFDI-Portable-0.6.6.exe",
+    "nombre": "Auditoria-CFDI-Portable-0.6.7.exe",
+    "url": "https://github.com/angelaramiz/auditoria-cfdi/releases/download/escritorio-v0.6.7/Auditoria-CFDI-Portable-0.6.7.exe",
     "tamano": 80481809,
     "sha256": "<64 caracteres hexadecimales>"
   }
@@ -118,7 +118,7 @@ Actions estaba bloqueado por facturación; el workflow se retiró.
    `package-lock.json`:
    ```bash
    cd escritorio
-   npm version 0.6.6 --no-git-tag-version
+   npm version 0.6.7 --no-git-tag-version
    ```
 2. Haz commit y push a `master`. Render despliega el backend de la misma rama;
    no hay Actions que empaqueten ni publiquen.
@@ -133,7 +133,7 @@ Actions estaba bloqueado por facturación; el workflow se retiró.
    ```
 4. Genera el manifiesto con los tamaños y SHA-256 reales:
    ```powershell
-   $env:OTA_BASE_URL = "https://github.com/angelaramiz/auditoria-cfdi/releases/download/escritorio-v0.6.6"
+   $env:OTA_BASE_URL = "https://github.com/angelaramiz/auditoria-cfdi/releases/download/escritorio-v0.6.7"
    $env:OTA_NOTAS = "Resumen de la actualización"
    node scripts/generar_ota_manifest.cjs
    ```
@@ -152,7 +152,7 @@ Actions estaba bloqueado por facturación; el workflow se retiró.
    SHA-256. Si la verificación de la release falla, intenta borrar la release
    incompleta y no toca el canal. Se niega a usar un repositorio privado o una
    release que ya exista.
-7. Verifica Render (`/salud` en `0.35.0` o superior) y que el endpoint OTA
+7. Verifica Render (`/salud` en `0.36.0` o superior) y que el endpoint OTA
    devuelva `hay_actualizacion: true` para la versión anterior y `false` para
    la nueva. Los escritorios abiertos muestran la versión nueva en menos de un
    minuto (o al volver a enfocar la ventana).

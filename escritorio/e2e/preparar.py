@@ -232,6 +232,16 @@ def cambiar_iva(args: argparse.Namespace, valor: str) -> dict:
     return {"ok": True, "rfc": rfc, "uuid": args.uuid, "iva_trasladado": valor}
 
 
+def borrar_cuenta(args: argparse.Namespace) -> dict:
+    """Borra una cuenta base de la base de identidad (limpieza de E2E de la PWA)."""
+    import psycopg
+
+    correo = (args.email or "").strip().lower()
+    with psycopg.connect(_identidad_url()) as con:
+        con.execute("DELETE FROM cuentas WHERE email = %s", (correo,))
+    return {"ok": True, "email": correo}
+
+
 def limpiar(args: argparse.Namespace) -> dict:
     rfc = args.rfc.strip().upper()
     _borrar_empresa(rfc)
@@ -305,6 +315,9 @@ def main(argv: list[str] | None = None) -> int:
     p_limpiar = ordenes.add_parser("limpiar")
     p_limpiar.add_argument("--rfc", required=True)
 
+    p_borrar_cuenta = ordenes.add_parser("borrar-cuenta")
+    p_borrar_cuenta.add_argument("--email", required=True)
+
     p_mensaje = ordenes.add_parser("mensaje")
     p_mensaje.add_argument("--rfc", required=True)
     p_mensaje.add_argument("--buzon", required=True)
@@ -334,6 +347,8 @@ def main(argv: list[str] | None = None) -> int:
             datos = cambiar_iva(args, "160.00")
         elif args.orden == "mensaje":
             datos = sembrar_mensaje(args)
+        elif args.orden == "borrar-cuenta":
+            datos = borrar_cuenta(args)
         else:
             datos = limpiar(args)
     except Exception as error:  # noqa: BLE001

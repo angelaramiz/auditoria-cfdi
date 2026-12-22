@@ -15,6 +15,8 @@ los datos de empresa siguen en la base de cada servicio con RLS.
 
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 from contextlib import contextmanager
 from typing import Any, Iterator
@@ -24,10 +26,12 @@ from psycopg.rows import dict_row
 
 try:
     from fastapi import APIRouter, Depends, Header, HTTPException, Request
+    from fastapi.responses import StreamingResponse
     from pydantic import BaseModel, Field
 except ImportError as error:  # pragma: no cover
     raise SystemExit("Faltan dependencias de la API: pip install fastapi uvicorn") from error
 
+import avisos_pwa
 import identidad
 from bitacora import registrar_evento as bitacora
 from seguridad import huella_token, nuevo_token
@@ -670,5 +674,52 @@ def crear_router() -> APIRouter:
                 return identidad.resultado_solicitud_escritorio(con, codigo, entrada.secreto, servicio())
         except identidad.ErrorIdentidad as error:
             raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+
+    # --- avisos en tiempo real para la PWA de aprobaciones ------------------
+    @router.post("/eventos/pase")
+    def crear_pase_eventos(sesion: dict = Depends(sesion_cuenta)) -> dict:
+        """Pase temporal en memoria para abrir el canal SSE sin exponer la sesión."""
+        return avisos_pwa.crear_pase(str(sesion["id"]), servicio())
+
+    @router.get("/eventos/pendientes")
+    def listar_pendientes_movil(sesion: dict = Depends(sesion_cuenta)) -> dict:
+        """Solicitudes de acceso al escritorio abiertas para la cuenta en este servicio."""
+        return {"solicitudes": avisos_pwa.pendientes(str(sesion["id"]), servicio())}
+
+    @router.get("/eventos")
+    async def flujo_eventos(request: Request, pase: str = "") -> StreamingResponse:
+        """Canal SSE: solicitudes de acceso al escritorio en tiempo real para la PWA."""
+        datos = avisos_pwa.resolver_pase(pase)
+        if not datos:
+            raise HTTPException(status_code=401, detail="El pase de eventos no existe o venció.")
+        if datos["servicio"] != servicio():
+            raise HTTPException(status_code=409, detail="Este pase de eventos es del otro servicio.")
+        cuenta_id, srv = datos["cuenta_id"], datos["servicio"]
+        suscriptor = avisos_pwa.suscribir(cuenta_id, srv, asyncio.get_running_loop())
+
+        async def generar():
+            try:
+                inicial = {"solicitudes": avisos_pwa.pendientes(cuenta_id, srv)}
+                yield "retry: 5000\n\n"
+                yield "event: pendientes\ndata: " + json.dumps(inicial, ensure_ascii=False) + "\n\n"
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        evento = await asyncio.wait_for(suscriptor.cola.get(), timeout=float(avisos_pwa.LATIDO_SEGUNDOS))
+                    except asyncio.TimeoutError:
+                        yield ": latido\n\n"
+                        continue
+                    nombre = str(evento.get("evento") or "mensaje")
+                    cuerpo = json.dumps(evento.get("datos") or {}, ensure_ascii=False)
+                    yield f"event: {nombre}\ndata: {cuerpo}\n\n"
+            finally:
+                avisos_pwa.cancelar(suscriptor)
+
+        return StreamingResponse(
+            generar(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     return router
