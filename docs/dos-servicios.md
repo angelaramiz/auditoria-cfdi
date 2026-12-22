@@ -250,6 +250,14 @@ npm run empaquetar         # release/auditoria y release/contabilidad
   o justificación, filtros y totales). Sin cambios de backend ni migraciones.
   E2E de Auditoría 4/4 y Contabilidad 2/2 en verde; publicado por OTA como
   `escritorio-v0.6.3`.
+- **22 dic 2026, escritorio 0.6.8 (backend 0.36.0, sin cambios de backend):**
+  estado de resultados, detalle por factura y concepto, conciliación bancaria
+  detallada y pólizas del mes como hojas de cálculo (`HojaCalculo.tsx`): letras
+  de columna, números de fila, encabezado y pie fijos, búsqueda, selección de
+  celda con flechas y referencia, **Copiar hoja** en TSV y Ctrl+C. E2E
+  Contabilidad 2/2, Auditoría 7/7 y PWA 1/1; `scripts/verificar.py` 39/40 (solo
+  la falla de entorno conocida de `pruebas_correo.py`). Publicado por OTA como
+  `escritorio-v0.6.8`; Render sigue en 0.36.0.
 - **22 dic 2026, backend 0.36.0 (escritorio 0.6.7):** la PWA de aprobaciones
   recibe en tiempo real las solicitudes de acceso al escritorio (login con
   passkey del móvil, autorizar-movil y sesión recordada móvil) por SSE por

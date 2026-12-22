@@ -80,17 +80,17 @@ hay versión nueva:
   "version_disponible": "0.6.8",
   "hay_actualizacion": true,
   "notas": "Corrige ...",
-  "publicado_en": "2026-12-22T09:21:27Z",
+  "publicado_en": "2026-12-22T09:53:22Z",
   "instalador": {
     "nombre": "Auditoria-CFDI-Setup-0.6.8.exe",
     "url": "https://github.com/angelaramiz/auditoria-cfdi/releases/download/escritorio-v0.6.8/Auditoria-CFDI-Setup-0.6.8.exe",
-    "tamano": 88081640,
+    "tamano": 88088420,
     "sha256": "<64 caracteres hexadecimales>"
   },
   "portable": {
     "nombre": "Auditoria-CFDI-Portable-0.6.8.exe",
     "url": "https://github.com/angelaramiz/auditoria-cfdi/releases/download/escritorio-v0.6.8/Auditoria-CFDI-Portable-0.6.8.exe",
-    "tamano": 80486970,
+    "tamano": 80485937,
     "sha256": "<64 caracteres hexadecimales>"
   }
 }
