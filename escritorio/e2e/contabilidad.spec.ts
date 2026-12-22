@@ -341,6 +341,32 @@ test("contabilidad: login, carga con e.firma/XML, cola de dudas, clasificación,
     await expect(tarjetaResumen(page, "Cola de dudas")).toHaveText("0 pendiente(s)");
     const cuentasMovimiento = page.locator("section.panel").filter({ hasText: "Cuentas con movimiento" });
     await expect(cuentasMovimiento.locator("tr").filter({ hasText: "601-001" })).toContainText("1000.00");
+    // Estado de resultados como hoja de cálculo: encabezado, totales y detalle por factura/concepto.
+    const hojaCuentas = cuentasMovimiento.locator("table.hoja-calculo");
+    await expect(hojaCuentas).toBeVisible();
+    await expect(hojaCuentas.locator("thead tr.hoja-letras")).toContainText("A");
+    await expect(hojaCuentas.locator("thead tr.hoja-etiquetas")).toContainText("Importe");
+    await expect(hojaCuentas.locator("tbody tr").filter({ hasText: "601-001" })).toContainText("Desarrollo de software");
+    await expect(hojaCuentas.locator("tbody tr.hoja-fila-total").filter({ hasText: "Utilidad operativa" })).toContainText("-1000.00");
+    const panelDetalle = page.locator("section.panel").filter({ hasText: "Detalle por factura y concepto" });
+    const hojaDetalle = panelDetalle.locator("table.hoja-calculo");
+    await expect(hojaDetalle).toBeVisible();
+    const filaDetalle = hojaDetalle.locator("tbody tr").filter({ hasText: "601-001" });
+    await expect(filaDetalle).toContainText("NUBE DIGITAL SA DE CV");
+    await expect(filaDetalle).toContainText("1000.00");
+    await expect(filaDetalle).toContainText("Manual");
+    await expect(filaDetalle).toContainText("Prueba E2E: licencia de software de nómina del periodo");
+    await filaDetalle.locator("td").filter({ hasText: "1000.00" }).first().click();
+    await expect(panelDetalle.locator(".hoja-barra-estado")).toContainText("Celda ");
+    await expect(panelDetalle.locator(".hoja-barra-estado")).toContainText("1000.00");
+    const buscarHoja = panelDetalle.getByLabel("Buscar en la hoja");
+    await buscarHoja.fill("sin coincidencias xyz");
+    await expect(panelDetalle.locator(".hoja-dimensiones")).toContainText("0 de 1 fila(s)");
+    await expect(hojaDetalle).toContainText("Ningún renglón coincide con la búsqueda.");
+    await buscarHoja.fill("NUBE DIGITAL");
+    await expect(hojaDetalle.locator("tbody tr")).toHaveCount(1);
+    await buscarHoja.fill("");
+    await expect(panelDetalle.locator(".hoja-dimensiones")).toContainText("1 fila(s) × 13 columna(s)");
     await expect(page.locator("section.panel").filter({ hasText: "Cola de dudas para el fiscalista" })).toContainText("No hay preguntas abiertas en este periodo.");
     await expect(page.locator(".chip").filter({ hasText: "0 pregunta(s) abierta(s)" })).toHaveCount(0);
   });
@@ -364,6 +390,15 @@ test("contabilidad: login, carga con e.firma/XML, cola de dudas, clasificación,
     await expect(tabla.locator("tfoot td").nth(2)).toHaveText("0.00");
     await expect(panel.locator(".chip").filter({ hasText: "1 renglón(es)" })).toBeVisible();
     await expect(panel.locator(".chip").filter({ hasText: "Sin pendientes" })).toBeVisible();
+    // La póliza se ve como hoja de cálculo: letras de columna, selección con referencia y copia en TSV.
+    await expect(tabla).toHaveClass(/hoja-calculo/);
+    await expect(tabla.locator("thead tr.hoja-letras")).toContainText("A");
+    await expect(tabla.locator("thead tr.hoja-etiquetas")).toContainText("Debe");
+    await fila.locator("td").nth(6).click();
+    await expect(panel.locator(".hoja-barra-estado")).toContainText("Celda G1");
+    await expect(panel.locator(".hoja-barra-estado")).toContainText("1000.00");
+    await panel.getByRole("button", { name: "Copiar hoja" }).click();
+    await expect(panel.locator(".hoja-barra-estado")).toContainText("Hoja copiada: 1 fila(s) × 10 columna(s)");
   });
 
   await test.step("el puente de Contabilidad muestra su par Auditoría y genera tokens", async () => {

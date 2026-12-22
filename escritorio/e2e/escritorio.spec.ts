@@ -551,6 +551,27 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
     const sinConciliar = page.locator("article.trabajo-card").filter({ hasText: "RETIRO CAJERO" });
     await expect(sinConciliar).toContainText("Sin sugerencias exactas");
     await expect(sinConciliar).toContainText("sin conciliar");
+
+    // La conciliación detallada se muestra como hoja de cálculo: enlace, documento, importes y diferencia.
+    const panelDetalleBanco = page.locator("section.panel").filter({ hasText: "Detalle de conciliación (hoja de cálculo)" });
+    const hojaBanco = panelDetalleBanco.locator("table.hoja-calculo");
+    await expect(hojaBanco).toBeVisible();
+    await expect(hojaBanco.locator("thead tr.hoja-etiquetas")).toContainText("UUID documento");
+    await expect(hojaBanco.locator("tbody tr")).toHaveCount(2);
+    const filaPago = hojaBanco.locator("tbody tr").filter({ hasText: "PAGO NUBE DIGITAL" });
+    await expect(filaPago).toContainText("Factura PUE");
+    await expect(filaPago).toContainText("NUBE DIGITAL SA DE CV");
+    await expect(filaPago).toContainText(datos.fixture.uuid);
+    await expect(filaPago).toContainText("1160.00");
+    await expect(filaPago).toContainText("Conciliado");
+    await expect(filaPago).toContainText("Sí");
+    await expect(filaPago).toContainText("dentro de la ventana automática");
+    const filaRetiro = hojaBanco.locator("tbody tr").filter({ hasText: "RETIRO CAJERO" });
+    await expect(filaRetiro).toContainText("Sin conciliar");
+    await expect(filaRetiro).toContainText("Sin sugerencias exactas");
+    await filaRetiro.locator("td").nth(6).click();
+    await expect(panelDetalleBanco.locator(".hoja-barra-estado")).toContainText("Celda G");
+    await expect(panelDetalleBanco.locator(".hoja-barra-estado")).toContainText("RETIRO CAJERO");
   });
 
   await test.step("cerrar sesión regresa al login de la cuenta base (sin RFC) y permite entrar de nuevo", async () => {

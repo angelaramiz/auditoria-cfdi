@@ -1,6 +1,7 @@
 import { FormEvent, useEffect, useState } from "react";
 import { fechaCorta, fechaHora, pedir } from "./api";
 import { claseEstado, dosDigitos, mensajeDe, periodoAnterior } from "./comun";
+import HojaCalculo, { type ColumnaHoja, type FilaHoja } from "./HojaCalculo";
 
 type CuentaBanco = {
   id: string;
@@ -229,6 +230,146 @@ function textoVentanaResultado(ventana: boolean | null): string {
   if (ventana === false) return "fuera de la ventana automática";
   return "sin fecha del documento";
 }
+
+/** Detalle plano de la conciliación: una fila por enlace movimiento-documento y una por movimiento sin conciliar. */
+function construirFilasConciliacion(reporte: ReporteBanco): FilaHoja[] {
+  const filas: FilaHoja[] = [];
+  for (const item of reporte.conciliados) {
+    const m = item.movimiento;
+    const enlaces = item.conciliaciones?.length ? item.conciliaciones : item.conciliacion ? [item.conciliacion] : [];
+    const importeMovC = aCentavos(m.importe);
+    const importeDocsC = enlaces.reduce((suma, e) => suma + aCentavos(e.importe_objetivo), 0);
+    const diferenciaC = importeDocsC - importeMovC;
+    const origen = enlaces[0]?.origen || item.conciliacion?.origen || "manual";
+    const conciliadoEn = enlaces.find((e) => e.conciliado_en)?.conciliado_en;
+    const esReparto = enlaces.length > 1 || Boolean(item.reparto);
+    const base = {
+      fecha: m.fecha,
+      tipo: m.tipo === "abono" ? "Abono (cobro)" : "Cargo (pago)",
+      importe_mov: m.importe,
+      moneda: m.moneda,
+      banco: m.banco,
+      cuenta: `${m.cuenta_nombre || ""} ${m.cuenta}`.trim(),
+      descripcion: m.descripcion || "",
+      referencia: m.referencia || "",
+      estado: esReparto ? `Conciliado (reparto 1:${enlaces.length})` : "Conciliado",
+      origen: etiquetaOrigen(origen),
+      diferencia: fmtDiferencia(diferenciaC),
+      coincide: diferenciaC === 0 ? "Sí" : "No",
+      conciliado_en: conciliadoEn ? fechaHora(conciliadoEn) : "",
+      sugerencias: "",
+    };
+    if (enlaces.length === 0) {
+      filas.push({
+        ...base,
+        documento: "Sin enlace visible",
+        uuid_doc: "",
+        contraparte: "",
+        fecha_doc: "",
+        importe_doc: "",
+        ventana: "",
+        metodo: "",
+      });
+      continue;
+    }
+    for (const enlace of enlaces) {
+      const ventana = enVentanaAutomatica(enlace.tipo_objetivo, m.fecha, enlace.objetivo?.fecha);
+      filas.push({
+        ...base,
+        documento: etiquetaDocumento(enlace.tipo_objetivo),
+        uuid_doc: enlace.objetivo?.uuid || "",
+        contraparte: [enlace.objetivo?.contraparte_nombre || "", enlace.objetivo?.contraparte_rfc || ""].filter(Boolean).join(" · "),
+        fecha_doc: enlace.objetivo?.fecha || "",
+        importe_doc: enlace.importe_objetivo,
+        ventana: textoVentanaResultado(ventana),
+        metodo: [
+          enlace.objetivo?.metodo_pago ? `método ${enlace.objetivo.metodo_pago}` : "",
+          enlace.objetivo?.forma_pago ? `forma ${enlace.objetivo.forma_pago}` : "",
+          enlace.objetivo?.estado ? `estado ${enlace.objetivo.estado}` : "",
+        ].filter(Boolean).join(" · "),
+      });
+    }
+  }
+  for (const item of reporte.sin_conciliar) {
+    const m = item.movimiento;
+    const sugerencias: string[] = [];
+    for (const rep of item.repartos_sugeridos ?? []) {
+      sugerencias.push(
+        `Reparto: ${rep.objetivos
+          .map((o) => `${etiquetaDocumento(o.tipo_objetivo)} ${o.objetivo_uuid.slice(0, 8)}. por ${o.importe}`)
+          .join(" + ")} = ${rep.importe_total} ${rep.moneda} · ${rep.contraparte_nombre || rep.contraparte_rfc || "sin contraparte"}`,
+      );
+    }
+    for (const s of item.sugerencias) {
+      sugerencias.push(
+        `${etiquetaDocumento(s.tipo_objetivo)} ${s.importe} ${s.moneda} · ${s.contraparte_nombre || s.contraparte_rfc || "sin contraparte"} · fecha ${s.fecha} · ${s.coincide_importe ? "coincide importe" : "importe distinto"} · ${s.motivos.map(textoMotivo).join("; ")}`,
+      );
+    }
+    filas.push({
+      fecha: m.fecha,
+      tipo: m.tipo === "abono" ? "Abono (cobro)" : "Cargo (pago)",
+      importe_mov: m.importe,
+      moneda: m.moneda,
+      banco: m.banco,
+      cuenta: `${m.cuenta_nombre || ""} ${m.cuenta}`.trim(),
+      descripcion: m.descripcion || "",
+      referencia: m.referencia || "",
+      estado: "Sin conciliar",
+      origen: "-",
+      documento: "",
+      uuid_doc: "",
+      contraparte: "",
+      fecha_doc: "",
+      importe_doc: "",
+      diferencia: "",
+      coincide: "",
+      ventana: "",
+      metodo: "",
+      sugerencias: sugerencias.length ? sugerencias.join(" | ") : "Sin sugerencias exactas",
+      conciliado_en: "",
+    });
+  }
+  filas.sort(
+    (a, b) =>
+      String(a.fecha).localeCompare(String(b.fecha)) ||
+      String(a.banco).localeCompare(String(b.banco)) ||
+      String(a.descripcion).localeCompare(String(b.descripcion)),
+  );
+  return filas;
+}
+
+const COLUMNAS_CONCILIACION: ColumnaHoja[] = [
+  { clave: "fecha", etiqueta: "Fecha mov.", ancho: 96 },
+  { clave: "tipo", etiqueta: "Tipo", ancho: 104 },
+  { clave: "importe_mov", etiqueta: "Importe mov.", ancho: 108, alinear: "der" },
+  { clave: "moneda", etiqueta: "Moneda", ancho: 66, alinear: "centro" },
+  { clave: "banco", etiqueta: "Banco", ancho: 110 },
+  { clave: "cuenta", etiqueta: "Cuenta", ancho: 190, envolver: true },
+  { clave: "descripcion", etiqueta: "Descripción", ancho: 250, envolver: true },
+  { clave: "referencia", etiqueta: "Referencia", ancho: 120 },
+  {
+    clave: "estado", etiqueta: "Estado", ancho: 175,
+    render: (f) => <span className={String(f.estado).startsWith("Conciliado") ? "chip chip-ok" : "chip chip-warn"}>{f.estado}</span>,
+  },
+  { clave: "origen", etiqueta: "Origen", ancho: 96 },
+  { clave: "documento", etiqueta: "Documento", ancho: 112 },
+  {
+    clave: "uuid_doc", etiqueta: "UUID documento", ancho: 270,
+    render: (f) => (f.uuid_doc ? <span className="mono" title={f.uuid_doc}>{f.uuid_doc}</span> : null),
+  },
+  { clave: "contraparte", etiqueta: "Contraparte", ancho: 220, envolver: true },
+  { clave: "fecha_doc", etiqueta: "Fecha doc.", ancho: 94 },
+  { clave: "importe_doc", etiqueta: "Importe doc.", ancho: 108, alinear: "der" },
+  { clave: "diferencia", etiqueta: "Diferencia", ancho: 104, alinear: "der" },
+  {
+    clave: "coincide", etiqueta: "Coincide", ancho: 82, alinear: "centro",
+    render: (f) => (f.coincide ? <span className={f.coincide === "Sí" ? "chip chip-ok" : "chip chip-warn"}>{f.coincide}</span> : null),
+  },
+  { clave: "ventana", etiqueta: "Ventana fecha", ancho: 160, envolver: true },
+  { clave: "metodo", etiqueta: "Método / forma / estado", ancho: 200, envolver: true },
+  { clave: "sugerencias", etiqueta: "Sugerencias (sin conciliar)", ancho: 320, envolver: true },
+  { clave: "conciliado_en", etiqueta: "Conciliado en", ancho: 140 },
+];
 
 export default function BancoVista({
   servidor,
@@ -513,6 +654,7 @@ export default function BancoVista({
 
   const totalSinConciliar = reporte?.sin_conciliar.length ?? 0;
   const docsSinRespaldo = [...(reporte?.facturas_pue_sin_respaldo ?? []), ...(reporte?.rep_sin_respaldo ?? [])];
+  const filasConciliacion = reporte ? construirFilasConciliacion(reporte) : [];
   const cuentaMapeo = cuentas.find((c) => c.id === mapeoCuentaId) || null;
 
   return (
@@ -765,6 +907,20 @@ export default function BancoVista({
           </p>
           {reporte.conciliados.length === 0 && reporte.sin_conciliar.length === 0 && (
             <div className="vacio"><strong>No hay movimientos bancarios en este periodo.</strong><span>Importa un estado de cuenta o cambia el mes.</span></div>
+          )}
+          {filasConciliacion.length > 0 && (
+            <div className="espacio-arriba espacio-abajo">
+              <HojaCalculo
+                titulo="Detalle de conciliación (hoja de cálculo)"
+                descripcion="Una fila por cada enlace entre movimiento bancario y documento (factura PUE o REP), y una fila por movimiento sin conciliar con sus sugerencias. Busca, selecciona celdas o copia la hoja en TSV para Excel."
+                columnas={COLUMNAS_CONCILIACION}
+                filas={filasConciliacion}
+                filaClave={(_f, i) => `conciliacion-${i}`}
+                claseFila={(f) => (String(f.estado).startsWith("Conciliado") ? "" : "hoja-fila-sutil")}
+                alturaMaxima={440}
+                textoVacio="No hay movimientos bancarios en este periodo."
+              />
+            </div>
           )}
           {reporte.sin_conciliar.length > 0 && (
             <>

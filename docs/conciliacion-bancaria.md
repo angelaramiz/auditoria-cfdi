@@ -23,8 +23,11 @@ centavos y aislamiento por empresa con RLS de PostgreSQL.
 | `DELETE /api/v1/banco/movimientos/{movimiento_id}/conciliar` | administrador, fiscalista | Quita el enlace o todos los enlaces del reparto |
 
 La app de escritorio incluye una pantalla de banco con cuentas, importación de
-estados Excel/CSV, reporte del mes, conciliación automática, sugerencias y
-reparto 1:N guiado o manual (ver [escritorio-modulos.md](escritorio-modulos.md)).
+estados Excel/CSV, reporte del mes, conciliación automática, sugerencias,
+reparto 1:N guiado o manual y una hoja de cálculo con el detalle de la
+conciliación (una fila por enlace movimiento-documento y una por movimiento sin
+conciliar, con diferencia, coincidencia, ventana de fecha y sugerencias; ver
+[escritorio-modulos.md](escritorio-modulos.md)).
 
 `POST /api/v1/banco/estados` y `/estados/analizar` reciben `multipart/form-data`
 con `archivo`, `cuenta_id` y, si se quiere sobrescribir el mapeo guardado,

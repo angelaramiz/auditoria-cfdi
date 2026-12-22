@@ -2,6 +2,31 @@ import { FormEvent, useEffect, useState } from "react";
 import { descargarArchivo, pedir } from "./api";
 import { claseEstado, dosDigitos, mensajeDe, periodoAnterior } from "./comun";
 import ContabilidadConfig from "./ContabilidadConfig";
+import HojaCalculo, { type ColumnaHoja, type FilaHoja } from "./HojaCalculo";
+
+type ReglaEstado = { id?: string; tipo?: string; patron?: string; prioridad?: number | null } | null;
+
+type FilaDetalleEstado = {
+  factura_uuid: string;
+  tipo_cfdi: string;
+  fecha: string;
+  ambito: string;
+  rfc_contraparte: string;
+  nombre_contraparte: string;
+  concepto_id?: string | null;
+  item_clave: string;
+  origen_item?: string;
+  clave_prod_serv?: string;
+  descripcion?: string;
+  signo?: number;
+  importe: string;
+  origen_clasificacion?: "regla" | "manual";
+  regla?: ReglaEstado;
+  justificacion?: string | null;
+  pregunta_id?: string | null;
+  motivo?: string;
+  clave_pregunta?: string;
+};
 
 type CuentaEstado = {
   cuenta_id: string;
@@ -14,7 +39,19 @@ type CuentaEstado = {
   importe: string;
   conceptos: number;
   facturas: number;
-  filas: unknown[];
+  filas: FilaDetalleEstado[];
+};
+
+type FilaCuentaHoja = {
+  grupo: string;
+  clave: string;
+  codigo: string;
+  nombre: string;
+  importe: string;
+  conceptos: number | string;
+  facturas: number | string;
+  atributos: string;
+  resumen: boolean;
 };
 
 type BloqueEstado = { cuentas: CuentaEstado[]; total: string };
@@ -30,7 +67,7 @@ type EstadoResultados = {
   utilidad_bruta: string;
   utilidad_operativa: string;
   resultado: string;
-  pendientes: { importe: string; emitidas_importe: string; recibidas_importe: string; filas: unknown[] };
+  pendientes: { importe: string; emitidas_importe: string; recibidas_importe: string; filas: FilaDetalleEstado[] };
   cuadre: {
     base_total: string;
     base_clasificada: string;
@@ -350,6 +387,189 @@ export default function ContabilidadVista({
     ].some((valor) => (valor || "").toLowerCase().includes(q));
   });
 
+  const gruposEstado: Array<[string, BloqueEstado]> = estado
+    ? [["Ingresos", estado.ingresos], ["Costos", estado.costos], ["Gastos", estado.gastos]]
+    : [];
+  const filasEstadoCuentas: FilaCuentaHoja[] = [];
+  const filasDetalleEstado: FilaHoja[] = [];
+  if (estado) {
+    for (const [grupo, bloque] of gruposEstado) {
+      for (const c of bloque.cuentas) {
+        filasEstadoCuentas.push({
+          grupo,
+          clave: `cuenta-${grupo}-${c.cuenta_id}`,
+          codigo: c.codigo,
+          nombre: c.nombre,
+          importe: c.importe,
+          conceptos: c.conceptos,
+          facturas: c.facturas,
+          atributos: [
+            !c.deducible ? "no deducible" : "",
+            c.contexto ? `contexto ${c.contexto}` : "",
+            c.presupuesto_mensual ? `presupuesto ${c.presupuesto_mensual}` : "",
+          ].filter(Boolean).join(" · "),
+          resumen: false,
+        });
+        for (const f of c.filas || []) {
+          filasDetalleEstado.push({
+            seccion: grupo,
+            cuenta_codigo: c.codigo,
+            cuenta_nombre: c.nombre,
+            fecha: f.fecha,
+            tipo_cfdi: f.tipo_cfdi,
+            ambito: f.ambito,
+            factura_uuid: f.factura_uuid,
+            nombre_contraparte: f.nombre_contraparte,
+            rfc_contraparte: f.rfc_contraparte,
+            descripcion: f.descripcion || "",
+            clave_prod_serv: f.clave_prod_serv || "",
+            item_clave: f.item_clave || "",
+            importe: f.importe,
+            origen: f.origen_clasificacion === "manual" ? "Manual" : "Regla",
+            evidencia: f.regla
+              ? `${f.regla.tipo || "regla"}:${f.regla.patron || ""} (prioridad ${f.regla.prioridad ?? "-"})`
+              : "",
+            justificacion: f.justificacion || "",
+          });
+        }
+      }
+      filasEstadoCuentas.push({
+        grupo,
+        clave: `total-${grupo}`,
+        codigo: "",
+        nombre: `Total ${grupo.toLowerCase()}`,
+        importe: bloque.total,
+        conceptos: bloque.cuentas.reduce((s, c) => s + c.conceptos, 0),
+        facturas: bloque.cuentas.reduce((s, c) => s + c.facturas, 0),
+        atributos: "",
+        resumen: true,
+      });
+    }
+    filasEstadoCuentas.push(
+      {
+        grupo: "Resultado",
+        clave: "utilidad-bruta",
+        codigo: "",
+        nombre: "Utilidad bruta",
+        importe: estado.utilidad_bruta,
+        conceptos: "",
+        facturas: "",
+        atributos: "Ingresos − costos",
+        resumen: true,
+      },
+      {
+        grupo: "Resultado",
+        clave: "utilidad-operativa",
+        codigo: "",
+        nombre: "Utilidad operativa (resultado)",
+        importe: estado.resultado,
+        conceptos: "",
+        facturas: "",
+        atributos: "Utilidad bruta − gastos",
+        resumen: true,
+      },
+    );
+    for (const f of estado.pendientes.filas || []) {
+      filasDetalleEstado.push({
+        seccion: "Pendiente",
+        cuenta_codigo: "SIN-CLASIFICAR",
+        cuenta_nombre: "Pendiente de clasificar",
+        fecha: f.fecha,
+        tipo_cfdi: f.tipo_cfdi,
+        ambito: f.ambito,
+        factura_uuid: f.factura_uuid,
+        nombre_contraparte: f.nombre_contraparte,
+        rfc_contraparte: f.rfc_contraparte,
+        descripcion: f.descripcion || "",
+        clave_prod_serv: f.clave_prod_serv || "",
+        item_clave: f.item_clave || "",
+        importe: f.importe,
+        origen: "Pendiente",
+        evidencia: "",
+        justificacion: f.motivo === "regla_ambigua"
+          ? "Regla ambigua: elige la cuenta en la cola de dudas."
+          : "Sin regla que coincida: responde la duda o crea una regla.",
+      });
+    }
+  }
+
+  const columnasEstadoCuentas: ColumnaHoja[] = [
+    { clave: "grupo", etiqueta: "Sección", ancho: 92 },
+    { clave: "codigo", etiqueta: "Código", ancho: 88 },
+    { clave: "nombre", etiqueta: "Cuenta o concepto", ancho: 260, envolver: true },
+    { clave: "importe", etiqueta: "Importe", ancho: 112, alinear: "der" },
+    { clave: "conceptos", etiqueta: "Conceptos", ancho: 86, alinear: "der" },
+    { clave: "facturas", etiqueta: "Facturas", ancho: 80, alinear: "der" },
+    { clave: "atributos", etiqueta: "Atributos", ancho: 190, envolver: true },
+  ];
+
+  const columnasDetalleEstado: ColumnaHoja[] = [
+    { clave: "seccion", etiqueta: "Sección", ancho: 90 },
+    {
+      clave: "cuenta_codigo", etiqueta: "Cuenta", ancho: 220, envolver: true,
+      valor: (f) => `${f.cuenta_codigo} ${f.cuenta_nombre}`,
+      render: (f) => (<><strong className="mono">{f.cuenta_codigo}</strong><span className="subtexto">{f.cuenta_nombre}</span></>),
+    },
+    { clave: "fecha", etiqueta: "Fecha", ancho: 92 },
+    { clave: "tipo_cfdi", etiqueta: "Tipo", ancho: 52, alinear: "centro" },
+    { clave: "ambito", etiqueta: "Ámbito", ancho: 80 },
+    {
+      clave: "factura_uuid", etiqueta: "Factura (UUID)", ancho: 265,
+      render: (f) => <span className="mono" title={f.factura_uuid}>{f.factura_uuid || "-"}</span>,
+    },
+    {
+      clave: "nombre_contraparte", etiqueta: "Contraparte", ancho: 215, envolver: true,
+      valor: (f) => `${f.nombre_contraparte || ""} ${f.rfc_contraparte || ""}`.trim(),
+      render: (f) => (<>{f.nombre_contraparte || "-"}<span className="subtexto mono">{f.rfc_contraparte || "-"}</span></>),
+    },
+    { clave: "descripcion", etiqueta: "Descripción", ancho: 280, envolver: true },
+    { clave: "clave_prod_serv", etiqueta: "Clave SAT", ancho: 86 },
+    { clave: "item_clave", etiqueta: "Renglón", ancho: 120, envolver: true },
+    { clave: "importe", etiqueta: "Importe", ancho: 112, alinear: "der" },
+    {
+      clave: "origen", etiqueta: "Origen", ancho: 92,
+      render: (f) => <span className={f.origen === "Regla" ? "chip chip-ok" : f.origen === "Manual" ? "chip chip-muted" : "chip chip-warn"}>{f.origen}</span>,
+    },
+    {
+      clave: "evidencia", etiqueta: "Regla o justificación", ancho: 300, envolver: true,
+      valor: (f) => `${f.evidencia || ""} ${f.justificacion || ""}`.trim(),
+      render: (f) => (<>{f.evidencia ? <span>{f.evidencia}</span> : null}{f.justificacion ? <span className="subtexto">{f.justificacion}</span> : null}{!f.evidencia && !f.justificacion ? "-" : null}</>),
+    },
+  ];
+
+  const columnasPolizas: ColumnaHoja[] = [
+    { clave: "fecha", etiqueta: "Fecha", ancho: 92 },
+    {
+      clave: "cuenta_codigo", etiqueta: "Cuenta", ancho: 220, envolver: true,
+      valor: (f) => `${f.cuenta_codigo} ${f.cuenta_nombre}`,
+      render: (f) => (<><strong className="mono">{f.cuenta_codigo}</strong><span className="subtexto">{f.cuenta_nombre}</span></>),
+    },
+    { clave: "tipo_cfdi", etiqueta: "Tipo", ancho: 54, alinear: "centro", valor: (f) => f.tipo_cfdi || "-", render: (f) => f.tipo_cfdi || "-" },
+    { clave: "ambito", etiqueta: "Ámbito", ancho: 84 },
+    {
+      clave: "contraparte_nombre", etiqueta: "Contraparte", ancho: 210, envolver: true,
+      valor: (f) => `${f.contraparte_nombre || ""} ${f.contraparte_rfc || ""}`.trim(),
+      render: (f) => (<>{f.contraparte_nombre || "-"}<span className="subtexto mono">{f.contraparte_rfc || "-"}</span></>),
+    },
+    {
+      clave: "factura_uuid", etiqueta: "Factura y concepto", ancho: 280, envolver: true,
+      valor: (f) => `${f.factura_uuid} ${f.descripcion}`.trim(),
+      render: (f) => (<><span className="mono" title={f.factura_uuid}>{f.factura_uuid ? `${f.factura_uuid.slice(0, 8)}.` : "-"}</span><span className="subtexto">{f.descripcion || "-"}</span></>),
+    },
+    { clave: "debe", etiqueta: "Debe", ancho: 104, alinear: "der" },
+    { clave: "haber", etiqueta: "Haber", ancho: 104, alinear: "der" },
+    {
+      clave: "origen_clasificacion", etiqueta: "Origen", ancho: 104,
+      valor: (f) => etiquetaOrigenPoliza(f.origen_clasificacion),
+      render: (f) => <span className={claseOrigenPoliza(f.origen_clasificacion)}>{etiquetaOrigenPoliza(f.origen_clasificacion)}</span>,
+    },
+    {
+      clave: "regla", etiqueta: "Regla o justificación", ancho: 300, envolver: true,
+      valor: (f) => `${f.regla || ""} ${f.justificacion || ""}`.trim(),
+      render: (f) => (<>{f.regla ? <span className="subtexto">{f.regla}</span> : null}{f.justificacion ? <span>{f.justificacion}</span> : null}{!f.regla && !f.justificacion ? <span className="subtexto">-</span> : null}</>),
+    },
+  ];
+
   return (
     <>
       <div className="grupo-chips espacio-abajo">
@@ -418,49 +638,25 @@ export default function ContabilidadVista({
           {cargandoPolizas && !polizas && <div className="vacio"><strong>Cargando pólizas del mes.</strong></div>}
           {polizas && (
             <>
-              <div className="tabla-envoltura espacio-arriba">
-                <table className="tabla tabla-compacta tabla-polizas">
-                  <thead>
-                    <tr>
-                      <th>Fecha</th><th>Cuenta</th><th>Tipo</th><th>Ámbito</th><th>Contraparte</th>
-                      <th>Factura y concepto</th><th className="der">Debe</th><th className="der">Haber</th>
-                      <th>Origen</th><th>Regla o justificación</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {filasPoliza.map((f, i) => (
-                      <tr key={`${f.factura_uuid}-${f.item_clave}-${i}`}>
-                        <td>{f.fecha}</td>
-                        <td><strong className="mono">{f.cuenta_codigo}</strong><div className="subtexto">{f.cuenta_nombre}</div></td>
-                        <td>{f.tipo_cfdi || "-"}</td>
-                        <td>{f.ambito}</td>
-                        <td>{f.contraparte_nombre || "-"}<div className="subtexto mono">{f.contraparte_rfc || "-"}</div></td>
-                        <td>
-                          <span className="mono" title={f.factura_uuid}>{f.factura_uuid ? `${f.factura_uuid.slice(0, 8)}.` : "-"}</span>
-                          <div className="subtexto">{f.descripcion || "-"}</div>
-                        </td>
-                        <td className="der">{f.debe}</td>
-                        <td className="der">{f.haber}</td>
-                        <td><span className={claseOrigenPoliza(f.origen_clasificacion)}>{etiquetaOrigenPoliza(f.origen_clasificacion)}</span></td>
-                        <td>
-                          {f.regla && <div className="subtexto">{f.regla}</div>}
-                          {f.justificacion && <div>{f.justificacion}</div>}
-                          {!f.regla && !f.justificacion && <span className="subtexto">-</span>}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                  {filasPoliza.length > 0 && (
-                    <tfoot>
-                      <tr>
-                        <td colSpan={6}><strong>Totales del periodo ({polizas.totales.filas} renglón(es))</strong></td>
-                        <td className="der"><strong>{polizas.totales.debe}</strong></td>
-                        <td className="der"><strong>{polizas.totales.haber}</strong></td>
-                        <td colSpan={2}></td>
-                      </tr>
-                    </tfoot>
-                  )}
-                </table>
+              <div className="espacio-arriba">
+                {filasPoliza.length > 0 && (
+                  <HojaCalculo
+                    className="tabla-polizas"
+                    titulo="Póliza de resultados del mes"
+                    descripcion="Hoja de cálculo: un renglón por concepto clasificado, con debe/haber, origen y evidencia. Selecciona una celda para ver su referencia o copia la hoja en TSV para Excel."
+                    columnas={columnasPolizas}
+                    filas={filasPoliza as unknown as FilaHoja[]}
+                    filaClave={(f, i) => `${f.factura_uuid}-${f.item_clave}-${i}`}
+                    pie={[
+                      { contenido: <strong>Totales del periodo ({polizas.totales.filas} renglón(es))</strong>, colSpan: 6 },
+                      { contenido: <strong>{polizas.totales.debe}</strong>, alinear: "der" },
+                      { contenido: <strong>{polizas.totales.haber}</strong>, alinear: "der" },
+                      { contenido: "", colSpan: 2 },
+                    ]}
+                    buscador={false}
+                    alturaMaxima={520}
+                  />
+                )}
                 {polizas.filas.length === 0 && (
                   <div className="vacio">
                     <strong>No hay pólizas en este periodo.</strong>
@@ -546,43 +742,58 @@ export default function ContabilidadVista({
 
       {estado && (
         <section className="panel separado">
-          <h3 className="subtitulo">Cuentas con movimiento</h3>
-          <div className="tabla-envoltura">
-            <table className="tabla tabla-compacta">
-              <thead>
-                <tr><th>Tipo</th><th>Código</th><th>Cuenta</th><th className="der">Importe</th><th className="der">Conceptos</th><th className="der">Facturas</th><th>Atributos</th></tr>
-              </thead>
-              <tbody>
-                {([
-                  ["Ingresos", estado.ingresos],
-                  ["Costos", estado.costos],
-                  ["Gastos", estado.gastos],
-                ] as Array<[string, BloqueEstado]>).flatMap(([grupo, bloque]) =>
-                  bloque.cuentas.map((c) => (
-                    <tr key={`${grupo}-${c.cuenta_id}`}>
-                      <td>{grupo}</td>
-                      <td className="mono">{c.codigo}</td>
-                      <td><strong>{c.nombre}</strong></td>
-                      <td className="der">{c.importe}</td>
-                      <td className="der">{c.conceptos}</td>
-                      <td className="der">{c.facturas}</td>
-                      <td>
-                        {!c.deducible && <span className="chip chip-warn">no deducible</span>}{" "}
-                        {c.contexto && <span className="chip chip-muted">contexto {c.contexto}</span>}{" "}
-                        {c.presupuesto_mensual && <span className="chip chip-muted">presupuesto {c.presupuesto_mensual}</span>}
-                      </td>
-                    </tr>
-                  )),
-                )}
-              </tbody>
-            </table>
-            {estado.ingresos.cuentas.length + estado.costos.cuentas.length + estado.gastos.cuentas.length === 0 && (
-              <div className="vacio">
-                <strong>Sin cuentas con movimiento en el mes.</strong>
-                <span>Descarga o carga facturas del periodo y prepara el periodo.</span>
-              </div>
+          <div className="filtros">
+            <h3 className="subtitulo">Cuentas con movimiento</h3>
+            <span className="chip chip-muted">{filasEstadoCuentas.length} renglón(es)</span>
+          </div>
+          {estado.ingresos.cuentas.length + estado.costos.cuentas.length + estado.gastos.cuentas.length === 0 ? (
+            <div className="vacio">
+              <strong>Sin cuentas con movimiento en el mes.</strong>
+              <span>Descarga o carga facturas del periodo y prepara el periodo.</span>
+            </div>
+          ) : (
+            <>
+              <p className="nota">
+                Estado de resultados en hoja de cálculo: cuentas con movimiento por sección, totales y resultado. Cada importe es base contable sin IVA.
+              </p>
+              <HojaCalculo
+                titulo="Estado de resultados por cuenta"
+                descripcion="Haz clic en una celda para ver su referencia; flechas para moverte y Ctrl+C para copiar. «Copiar hoja» lleva las celdas visibles a Excel o Google Sheets."
+                columnas={columnasEstadoCuentas}
+                filas={filasEstadoCuentas as unknown as FilaHoja[]}
+                filaClave={(f) => f.clave}
+                claseFila={(f) => (f.resumen ? "hoja-fila-total" : "")}
+                alturaMaxima={380}
+                textoVacio="Sin cuentas con movimiento en el mes."
+              />
+            </>
+          )}
+        </section>
+      )}
+
+      {estado && estado.ingresos.cuentas.length + estado.costos.cuentas.length + estado.gastos.cuentas.length > 0 && (
+        <section className="panel separado">
+          <div className="filtros">
+            <h3 className="subtitulo">Detalle por factura y concepto</h3>
+            <span className="chip chip-muted">{filasDetalleEstado.length} renglón(es)</span>
+            {estado.pendientes.filas.length > 0 && (
+              <span className="chip chip-warn">
+                {estado.pendientes.filas.length} pendiente(s) · {estado.pendientes.importe}
+              </span>
             )}
           </div>
+          <p className="nota">
+            Un renglón por cada concepto clasificado del periodo, con cuenta, factura, contraparte, importe, regla o justificación; los renglones pendientes de clasificar aparecen al final para ver qué falta.
+          </p>
+          <HojaCalculo
+            titulo="Detalle del estado de resultados"
+            descripcion="Escribe en Buscar para filtrar por cuenta, contraparte, UUID, concepto o regla. Copia la hoja en TSV para pegarla en Excel."
+            columnas={columnasDetalleEstado}
+            filas={filasDetalleEstado}
+            filaClave={(_f, i) => `detalle-${i}`}
+            alturaMaxima={480}
+            textoVacio="Sin renglones clasificados en el periodo."
+          />
         </section>
       )}
 

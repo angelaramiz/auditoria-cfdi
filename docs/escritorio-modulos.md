@@ -194,6 +194,21 @@ Pantalla `Banco` (`escritorio/src/BancoVista.tsx`):
   (`POST /api/v1/banco/movimientos/{id}/conciliar`), formulario **Conciliar
   manual** por movimiento (tipo factura PUE o REP y UUID) y **Quitar enlace**
   (`DELETE`).
+- **Detalle de conciliación (hoja de cálculo):** arriba de las tarjetas, la hoja
+  `HojaCalculo` (`escritorio/src/HojaCalculo.tsx`, estilos `hoja.css`) muestra
+  todo el mes como cuadrícula tipo Excel: una fila por cada enlace
+  movimiento-documento (o una fila si el movimiento no tiene enlace visible) y
+  una fila por movimiento sin conciliar con sus sugerencias. Columnas: fecha del
+  movimiento, tipo (abono/cobro o cargo/pago), importe y moneda, banco, cuenta,
+  descripción, referencia, estado (conciliado, reparto 1:N o sin conciliar),
+  origen, documento (factura PUE o REP), UUID del documento, contraparte, fecha
+  e importe del documento, diferencia, si coincide al centavo, ventana de fecha,
+  método/forma/estado del documento, sugerencias del movimiento sin conciliar y
+  fecha de conciliación. Tiene letras de columna, números de fila, encabezado y
+  pie fijos, búsqueda, selección de celda con flechas y referencia (por ejemplo
+  `Celda G2`), **Copiar hoja** en TSV para pegarla en Excel o Google Sheets y
+  hasta 440 px de alto con desplazamiento; las tarjetas de abajo conservan las
+  acciones de conciliar, repartir y quitar enlace.
 - **Resultado de la comparación:** cada movimiento conciliado se muestra como
   una tarjeta con el movimiento bancario a la izquierda y el documento
   conciliado a la derecha (tipo, contraparte y RFC, fecha, método o forma de
@@ -240,10 +255,14 @@ parámetros**.
   CSV** con el mismo endpoint en `formato=csv`.
 - Filtros por origen (**Todos**, **Por regla**, **Manual**, **Sin clasificar**)
   y búsqueda por cuenta, contraparte, UUID, concepto, regla o justificación.
-- Tabla `tabla-polizas` con fecha, cuenta (código y nombre), tipo de CFDI,
-  ámbito (emitida o recibida), contraparte y RFC, UUID corto y descripción del
-  concepto, columnas Debe y Haber, chip de origen y la regla o justificación
-  que respalda la clasificación. Totales del periodo al pie.
+- La tabla `tabla-polizas` es una hoja de cálculo (`HojaCalculo`): letras de
+  columna, números de fila, encabezado fijo, selección de celda con flechas y
+  referencia en la barra de estado, **Copiar hoja** en TSV para Excel/Google
+  Sheets, desplazamiento horizontal y vertical dentro de la hoja. Columnas:
+  fecha, cuenta (código y nombre), tipo de CFDI, ámbito (emitida o recibida),
+  contraparte y RFC, UUID corto y descripción del concepto, Debe y Haber, chip
+  de origen y la regla o justificación que respalda la clasificación. Totales
+  del periodo fijos al pie.
 - Nota visible: es una póliza de resultados de un renglón por concepto
   clasificado (no una póliza de doble entrada con cuentas de balance como
   bancos, clientes, proveedores o impuestos); el cruce bancario se consulta en
@@ -263,8 +282,20 @@ parámetros**.
 - **Exportar:** botones **Pólizas CSV** y **Balanza CSV** que descargan con el
   token de la sesión desde `GET /api/v1/contabilidad/exportacion` y muestran el
   nombre y tamaño del archivo generado. Cualquier rol puede exportar.
-- Tabla de cuentas con movimiento por grupo (ingresos, costos, gastos) con
-  importe, conceptos, facturas y atributos (no deducible, contexto, presupuesto).
+- **Cuentas con movimiento como hoja de cálculo:** el estado de resultados se
+  muestra en una hoja tipo Excel por sección (ingresos, costos, gastos) con
+  código, cuenta, importe, conceptos, facturas y atributos (no deducible,
+  contexto, presupuesto), más filas de totales y de utilidad bruta, utilidad
+  operativa y resultado.
+- **Detalle por factura y concepto:** segunda hoja con un renglón por cada
+  concepto clasificado del periodo —sección, cuenta, fecha, tipo y ámbito del
+  CFDI, UUID completo de la factura, contraparte y RFC, descripción, clave SAT,
+  renglón, importe, origen (regla o manual) y regla o justificación— y los
+  renglones pendientes de clasificar al final (cuenta `SIN-CLASIFICAR` y motivo).
+  Ambas hojas comparten el componente `HojaCalculo` (letras de columna, números
+  de fila, encabezado fijo, búsqueda en la hoja, selección de celda con flechas
+  y barra de estado con la referencia, **Copiar hoja** en TSV y **Ctrl+C** para
+  copiar la celda seleccionada).
 - **Cola de dudas:** una tarjeta por pregunta abierta. En preguntas de
   clasificación se elige una cuenta compatible con el ámbito, se escribe la
   justificación y se marca si se recuerda la regla; en la pregunta de contexto

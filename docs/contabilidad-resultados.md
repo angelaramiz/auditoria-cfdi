@@ -496,8 +496,11 @@ curl "http://127.0.0.1:8080/api/v1/contabilidad/alertas?anio=2026&mes=11" -H "Au
 La app Electron incluye la pantalla `Contabilidad` con estado de resultados,
 cuentas con movimiento, pólizas del mes visibles en la app, preparación del
 periodo, cola de preguntas para responder (clasificación y contexto de
-vehículo) y alertas con evidencia. Ver
-[escritorio-modulos.md](escritorio-modulos.md).
+vehículo) y alertas con evidencia. El estado de resultados, el detalle por
+factura y concepto y las pólizas se muestran como hojas de cálculo
+(`escritorio/src/HojaCalculo.tsx`): encabezado y numeración de fila fijos,
+búsqueda, selección de celda con flechas, copia de la celda y **Copiar hoja** en
+TSV para Excel. Ver [escritorio-modulos.md](escritorio-modulos.md).
 
 ## Pruebas y migración
 
