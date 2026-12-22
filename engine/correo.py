@@ -37,14 +37,15 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
-from email.utils import parseaddr
+from datetime import datetime, timezone
+from email.utils import parseaddr, parsedate_to_datetime
 from html.parser import HTMLParser
 
 import red_segura
 import almacen
 import tabular
 from boveda import descifrar_secreto
-from contrato_ingesta import recibir_archivo
+from contrato_ingesta import recibir_archivo, uuid_de_cfdi
 from parser_cfdi import RE_RFC, RE_UUID
 
 EXT_PERMITIDAS = {".xml", ".pdf", ".zip", ".xlsx", ".csv", ".tsv"}
@@ -848,6 +849,100 @@ def _cuarentena(con, tenant_id, motivo: str, nombre: str, sha: str | None, taman
         )
 
 
+def _cabecera_mensaje(crudo: bytes) -> dict:
+    """Fecha y Message-ID del correo para mostrarlo en la bandeja."""
+    try:
+        mensaje = email.message_from_bytes(crudo, policy=email.policy.default)
+    except Exception:  # noqa: BLE001
+        return {"fecha": None, "message_id": None}
+    fecha = None
+    bruto_fecha = mensaje.get("Date")
+    if bruto_fecha:
+        try:
+            fecha = parsedate_to_datetime(str(bruto_fecha))
+        except (TypeError, ValueError, IndexError):
+            fecha = None
+        if fecha is not None and fecha.tzinfo is None:
+            fecha = fecha.replace(tzinfo=timezone.utc)
+    message_id = " ".join(str(mensaje.get("Message-ID") or "").split())[:300] or None
+    return {"fecha": fecha, "message_id": message_id}
+
+
+def _registrar_mensaje(
+    con,
+    tenant_id,
+    config_id,
+    carpeta: str,
+    uid: str,
+    *,
+    estado: str,
+    remitente: str | None = None,
+    asunto: str | None = None,
+    fecha_correo: datetime | None = None,
+    message_id: str | None = None,
+    tamano: int | None = None,
+    motivo: str | None = None,
+    detalle: str | None = None,
+    adjuntos: list[str] | None = None,
+    encolados: int = 0,
+    duplicados: int = 0,
+    rechazados: int = 0,
+    facturas: list[dict] | None = None,
+    rechazos: list[dict] | None = None,
+) -> None:
+    """Guarda (o actualiza) el resultado de revisar un mensaje del buzón.
+
+    No se guarda el cuerpo del correo: solo las cabeceras visibles, los nombres
+    de los adjuntos y el resultado de la ingesta o la cuarentena.
+    """
+    con.execute(
+        """
+        INSERT INTO correo_mensajes
+            (tenant_id, config_id, carpeta, uid, message_id, remitente, asunto, fecha_correo,
+             tamano, estado, motivo, detalle, adjuntos, encolados, duplicados, rechazados,
+             facturas, rechazos, revisado_en)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s::jsonb, %s::jsonb, now())
+        ON CONFLICT (config_id, carpeta, uid) DO UPDATE SET
+            tenant_id = EXCLUDED.tenant_id,
+            message_id = EXCLUDED.message_id,
+            remitente = EXCLUDED.remitente,
+            asunto = EXCLUDED.asunto,
+            fecha_correo = EXCLUDED.fecha_correo,
+            tamano = EXCLUDED.tamano,
+            estado = EXCLUDED.estado,
+            motivo = EXCLUDED.motivo,
+            detalle = EXCLUDED.detalle,
+            adjuntos = EXCLUDED.adjuntos,
+            encolados = EXCLUDED.encolados,
+            duplicados = EXCLUDED.duplicados,
+            rechazados = EXCLUDED.rechazados,
+            facturas = EXCLUDED.facturas,
+            rechazos = EXCLUDED.rechazos,
+            revisado_en = now()
+        """,
+        (
+            str(tenant_id),
+            str(config_id),
+            (carpeta or "INBOX")[:200],
+            str(uid)[:200],
+            (message_id or None) and str(message_id)[:300],
+            (remitente or None) and str(remitente)[:320],
+            (asunto or None) and str(asunto)[:300],
+            fecha_correo,
+            int(tamano) if tamano is not None else None,
+            estado,
+            (motivo or None) and str(motivo)[:80],
+            (detalle or None) and str(detalle)[:500],
+            json.dumps([str(n)[:180] for n in (adjuntos or [])][:50], ensure_ascii=False),
+            int(encolados),
+            int(duplicados),
+            int(rechazados),
+            json.dumps((facturas or [])[:50], ensure_ascii=False, default=str),
+            json.dumps((rechazos or [])[:50], ensure_ascii=False, default=str),
+        ),
+    )
+
+
 def revisar_buzon(
     con,
     tenant_id,
@@ -901,6 +996,8 @@ def revisar_buzon(
         con.commit()
         buzon.marcar_leido(uid)
 
+    carpeta = datos_config.get("carpeta") or "INBOX"
+
     with fabricar(datos_config) as buzon:
         uids = buzon.buscar_no_leidos()[: datos_config["max_mensajes"]]
         for uid in uids:
@@ -916,14 +1013,29 @@ def revisar_buzon(
                     bitacora,
                     {"uid": str(uid), "correo_config_id": str(config_id), "bytes": int(tamano)},
                 )
+                _registrar_mensaje(
+                    con, tenant_id, config_id, carpeta, str(uid),
+                    asunto=f"mensaje {uid}", tamano=int(tamano), estado="cuarentena",
+                    motivo="mensaje_grande",
+                    detalle=f"Pesa {int(tamano)} bytes y el máximo por mensaje es {max_bytes} bytes.",
+                )
                 confirmar_y_marcar(buzon, uid)
                 resumen["cuarentena"] += 1
                 continue
             crudo = buzon.leer(uid)
             remitente, asunto, adjuntos, excedido = _extraer_adjuntos(crudo, max_adjuntos=max_adjuntos)
+            cabecera = _cabecera_mensaje(crudo)
             etiqueta = f"{remitente or 'remitente desconocido'} | {asunto or '(sin asunto)'}"[:200]
             sha_mensaje = hashlib.sha256(crudo).hexdigest()
             extra_mensaje = {"remitente": remitente, "asunto": asunto, "uid": str(uid), "correo_config_id": str(config_id)}
+            nombres_adjuntos = [nombre for nombre, _datos in adjuntos]
+            comunes = {
+                "remitente": remitente or None,
+                "asunto": asunto or None,
+                "fecha_correo": cabecera["fecha"],
+                "message_id": cabecera["message_id"],
+                "tamano": len(crudo),
+            }
 
             motivo_auth = autenticacion_fallida(crudo)
             if motivo_auth:
@@ -931,12 +1043,23 @@ def revisar_buzon(
                     con, tenant_id, "remitente_no_autenticado", etiqueta, sha_mensaje, len(crudo), bitacora,
                     {**extra_mensaje, "detalle": motivo_auth},
                 )
+                _registrar_mensaje(
+                    con, tenant_id, config_id, carpeta, str(uid), estado="cuarentena",
+                    motivo="remitente_no_autenticado", detalle=motivo_auth,
+                    adjuntos=nombres_adjuntos, **comunes,
+                )
                 confirmar_y_marcar(buzon, uid)
                 resumen["cuarentena"] += 1
                 continue
 
             if not remitente_permitido(remitente, datos_config["remitentes_permitidos"]):
                 _cuarentena(con, tenant_id, "remitente_desconocido", etiqueta, sha_mensaje, len(crudo), bitacora, extra_mensaje)
+                _registrar_mensaje(
+                    con, tenant_id, config_id, carpeta, str(uid), estado="cuarentena",
+                    motivo="remitente_desconocido",
+                    detalle="El remitente no está en la lista de permitidos del buzón.",
+                    adjuntos=nombres_adjuntos, **comunes,
+                )
                 confirmar_y_marcar(buzon, uid)
                 resumen["cuarentena"] += 1
                 continue
@@ -947,9 +1070,15 @@ def revisar_buzon(
                     crudo, mapeo=plantilla_mapeo, maximo=max(0, max_adjuntos - len(adjuntos))
                 )
             if excedido or excedido_cuerpo:
+                detalle_adjuntos = f"más de {max_adjuntos} archivos entre adjuntos y cuerpo"
                 _cuarentena(
                     con, tenant_id, "demasiados_adjuntos", etiqueta, sha_mensaje, len(crudo), bitacora,
-                    {**extra_mensaje, "detalle": f"más de {max_adjuntos} archivos entre adjuntos y cuerpo"},
+                    {**extra_mensaje, "detalle": detalle_adjuntos},
+                )
+                _registrar_mensaje(
+                    con, tenant_id, config_id, carpeta, str(uid), estado="cuarentena",
+                    motivo="demasiados_adjuntos", detalle=detalle_adjuntos,
+                    adjuntos=nombres_adjuntos, **comunes,
                 )
                 confirmar_y_marcar(buzon, uid)
                 resumen["cuarentena"] += 1
@@ -957,6 +1086,12 @@ def revisar_buzon(
 
             if not adjuntos and not cuerpo:
                 _cuarentena(con, tenant_id, "correo_sin_adjuntos", etiqueta, sha_mensaje, len(crudo), bitacora, extra_mensaje)
+                _registrar_mensaje(
+                    con, tenant_id, config_id, carpeta, str(uid), estado="cuarentena",
+                    motivo="correo_sin_adjuntos",
+                    detalle="No trae XML adjunto ni datos de factura en el cuerpo.",
+                    adjuntos=nombres_adjuntos, **comunes,
+                )
                 confirmar_y_marcar(buzon, uid)
                 resumen["cuarentena"] += 1
                 continue
@@ -964,6 +1099,10 @@ def revisar_buzon(
             candidatos = [(False, nombre, datos) for nombre, datos in adjuntos] + [
                 (True, nombre, datos) for nombre, datos in cuerpo
             ]
+            facturas_mensaje: list[dict] = []
+            rechazos_mensaje: list[dict] = []
+            encolados_mensaje = 0
+            duplicados_mensaje = 0
             for desde_cuerpo, nombre, datos in candidatos:
                 if desde_cuerpo:
                     resumen["cuerpo"] += 1
@@ -974,15 +1113,18 @@ def revisar_buzon(
                 etiqueta_adjunto = f"{remitente}: {nombre}"[:200]
                 if peligro:
                     _cuarentena(con, tenant_id, "adjunto_peligroso", etiqueta_adjunto, sha_adjunto, len(datos), bitacora, {**extra_mensaje, "detalle": peligro})
+                    rechazos_mensaje.append({"nombre": nombre, "motivo": "adjunto_peligroso", "detalle": peligro})
                     resumen["cuarentena"] += 1
                     continue
                 extension = os.path.splitext(nombre)[1].lower()
                 if extension not in EXT_PERMITIDAS:
                     _cuarentena(con, tenant_id, "adjunto_no_soportado", etiqueta_adjunto, sha_adjunto, len(datos), bitacora, {**extra_mensaje, "detalle": extension or "sin extensión"})
+                    rechazos_mensaje.append({"nombre": nombre, "motivo": "adjunto_no_soportado", "detalle": extension or "sin extensión"})
                     resumen["cuarentena"] += 1
                     continue
                 if len(datos) > almacen.maximo_bytes():
                     _cuarentena(con, tenant_id, "adjunto_grande", etiqueta_adjunto, sha_adjunto, len(datos), bitacora, extra_mensaje)
+                    rechazos_mensaje.append({"nombre": nombre, "motivo": "adjunto_grande", "detalle": None})
                     resumen["cuarentena"] += 1
                     continue
                 try:
@@ -1004,13 +1146,36 @@ def revisar_buzon(
                     )
                 except ValueError as error:
                     _cuarentena(con, tenant_id, "adjunto_invalido", etiqueta_adjunto, sha_adjunto, len(datos), bitacora, {**extra_mensaje, "detalle": str(error)[:200]})
+                    rechazos_mensaje.append({"nombre": nombre, "motivo": "adjunto_invalido", "detalle": str(error)[:200]})
                     resumen["cuarentena"] += 1
                     continue
+                uuid_factura = uuid_de_cfdi(datos) if extension == ".xml" else None
                 if resultado.get("duplicado"):
                     resumen["duplicados"] += 1
+                    duplicados_mensaje += 1
+                    facturas_mensaje.append({
+                        "nombre": nombre,
+                        "duplicado": True,
+                        "trabajo_id": resultado.get("trabajo_id"),
+                        "uuid": uuid_factura,
+                        "via": resultado.get("via"),
+                    })
                 else:
                     resumen["encolados"] += 1
+                    encolados_mensaje += 1
+                    facturas_mensaje.append({
+                        "nombre": nombre,
+                        "duplicado": False,
+                        "trabajo_id": (resultado.get("trabajo") or {}).get("id"),
+                        "uuid": uuid_factura,
+                    })
 
+            _registrar_mensaje(
+                con, tenant_id, config_id, carpeta, str(uid), estado="procesado",
+                adjuntos=nombres_adjuntos, encolados=encolados_mensaje,
+                duplicados=duplicados_mensaje, rechazados=len(rechazos_mensaje),
+                facturas=facturas_mensaje, rechazos=rechazos_mensaje, **comunes,
+            )
             confirmar_y_marcar(buzon, uid)
             resumen["mensajes"] += 1
 

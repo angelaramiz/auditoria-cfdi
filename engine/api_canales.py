@@ -513,6 +513,73 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             )
         return {"duplicado": False, "trabajo": _trabajo_correo_publico(fila)}
 
+    @router.get("/correo/{config_id}/mensajes")
+    def listar_mensajes_correo(config_id: str, limite: int = 50, sesion: dict = Depends(sesion_actual)) -> dict:
+        """Correos que el worker ya revisó en el buzón, con su remitente, adjuntos y resultado."""
+        if sesion["rol"] not in ("administrador", "fiscalista"):
+            raise HTTPException(status_code=403, detail="Solo administrador o fiscalista ven los correos del buzón.")
+        limite = max(1, min(int(limite), 200))
+
+        def _lista(valor) -> list:
+            if isinstance(valor, list):
+                return valor
+            if isinstance(valor, str):
+                try:
+                    datos = json.loads(valor)
+                except ValueError:
+                    return []
+                return datos if isinstance(datos, list) else []
+            return []
+
+        with conexion(sesion["tenant_id"]) as con:
+            buzon = con.execute(
+                "SELECT id, nombre FROM canales_config WHERE id = %s AND tipo = 'imap'",
+                (config_id,),
+            ).fetchone()
+            if not buzon:
+                raise HTTPException(status_code=404, detail="Buzón de correo no encontrado.")
+            filas = con.execute(
+                """
+                SELECT id, uid, message_id, remitente, asunto, fecha_correo, tamano, estado, motivo,
+                       detalle, adjuntos, encolados, duplicados, rechazados, facturas, rechazos, revisado_en
+                  FROM correo_mensajes
+                 WHERE config_id = %s
+                 ORDER BY revisado_en DESC, id DESC
+                 LIMIT %s
+                """,
+                (str(buzon["id"]), limite),
+            ).fetchall()
+            total = con.execute(
+                "SELECT count(*) AS n FROM correo_mensajes WHERE config_id = %s",
+                (str(buzon["id"]),),
+            ).fetchone()["n"]
+        return {
+            "buzon": {"id": str(buzon["id"]), "nombre": buzon["nombre"]},
+            "total": int(total or 0),
+            "mensajes": [
+                {
+                    "id": str(f["id"]),
+                    "uid": f["uid"],
+                    "message_id": f["message_id"],
+                    "remitente": f["remitente"],
+                    "asunto": f["asunto"],
+                    "fecha_correo": f["fecha_correo"].isoformat() if f.get("fecha_correo") else None,
+                    "tamano": f["tamano"],
+                    "estado": f["estado"],
+                    "motivo": f["motivo"],
+                    "detalle": f["detalle"],
+                    "adjuntos": _lista(f["adjuntos"]),
+                    "encolados": f["encolados"] or 0,
+                    "duplicados": f["duplicados"] or 0,
+                    "rechazados": f["rechazados"] or 0,
+                    "facturas": _lista(f["facturas"]),
+                    "rechazos": _lista(f["rechazos"]),
+                    "revisado_en": f["revisado_en"].isoformat() if f.get("revisado_en") else None,
+                }
+                for f in filas
+            ],
+        }
+
     async def _ingerir(
         request: Request,
         respuesta: Response,

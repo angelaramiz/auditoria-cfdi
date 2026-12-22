@@ -232,6 +232,43 @@ buzón desde el modal, comprueba que la contraseña y el usuario no se muestran
 en la tarjeta, edita conservando la contraseña, elimina con confirmación y
 verifica que el capturista no ve la sección.
 
+### Bandeja de correos revisados (backend `0.35.0`, escritorio `0.6.6`)
+
+La pantalla **Correo entrante** muestra debajo de los buzones el panel
+**Correos recibidos**: cada correo que el worker ya revisó, con remitente,
+asunto, fecha del correo, tamaño y resultado. Al desplegarlo se ven los
+adjuntos (o archivos tomados del cuerpo) con lo que pasó con cada uno
+(encolado para auditoría con su UUID si es un XML con timbre, duplicado o
+rechazado y por qué) y, si el correo entero quedó en cuarentena, el motivo.
+
+- **Qué se guarda**: la tabla `correo_mensajes` (migración
+  `037_correo_mensajes.sql`, con RLS por empresa y `FORCE ROW LEVEL SECURITY`)
+  guarda por mensaje: buzón, carpeta, UID, `Message-ID`, remitente, asunto,
+  fecha de la cabecera `Date`, tamaño, `estado` (`procesado` o `cuarentena`),
+  motivo y detalle, nombres de los adjuntos, contadores (`encolados`,
+  `duplicados`, `rechazados`), facturas encoladas o duplicadas y rechazos. No
+  guarda el cuerpo del correo ni las credenciales del buzón.
+- **Cuándo se escribe**: dentro de `correo.revisar_buzon`, en la misma
+  transacción que la cuarentena o la encolada del mensaje y antes de marcarlo
+  como leído. Si el mensaje falla antes de confirmarse no aparece en la
+  bandeja; si se vuelve a leer el mismo UID se actualiza su registro. Los
+  mensajes rechazados por tamaño (`RFC822.SIZE`) también se registran, sin
+  descargar el cuerpo.
+- **API**: `GET /api/v1/canales/correo/{id}/mensajes?limite=50` (máximo 200;
+  solo administrador y fiscalista; 404 si el buzón no es de la empresa). Devuelve
+  `buzon`, `total` y `mensajes` ordenados del más reciente al más antiguo.
+- **Escritorio**: botón **Actualizar bandeja** (y **Actualizar estado**
+  recarga buzones y bandeja). Con **Revisar ahora** la bandeja se refresca sola
+  a los pocos segundos. Si hay varios buzones, un selector elige cuál ver.
+- **Pruebas**: `engine/pruebas_correo.py` valida los cinco mensajes del caso
+  con base (procesado con encolados, rechazos y UUID; cuarentena por remitente
+  desconocido y sin adjuntos; duplicado con fecha y `Message-ID`), permisos,
+  aislamiento entre empresas, límite y total, que el cuerpo no se devuelve, y
+  los casos de rollback, tamaño y demasiados adjuntos. La E2E
+  `administrador: correo entrante IMAP se crea, se edita conservando la
+  contraseña y se elimina` siembra dos mensajes con `preparar.py mensaje` y
+  comprueba la bandeja en la interfaz.
+
 ### Facturas en el cuerpo del correo (implementada en `0.27.0`)
 
 `engine/correo.py` (`facturas_en_cuerpo`) reconoce facturas cuando el correo no
@@ -475,6 +512,9 @@ aislamiento entre dos empresas.
 
 ### Pendiente de M4
 
+- La cuarentena general de canales (`GET /api/v1/canales/cuarentena`: firmas
+  inválidas, claves desconocidas, etc.) sigue sin pantalla propia; los correos
+  en cuarentena ya se ven en la bandeja de **Correo entrante**.
 - Falta una prueba de entrega real del correo saliente por Resend o Brevo con
   clave y remitente verificados, además de la prueba de IMAP contra buzones
   reales de Gmail, Microsoft 365 y un IMAP con contraseña de aplicación; aquí

@@ -239,6 +239,52 @@ def limpiar(args: argparse.Namespace) -> dict:
     return {"ok": True, "rfc": rfc}
 
 
+def sembrar_mensaje(args: argparse.Namespace) -> dict:
+    """Inserta un correo ya revisado en la bandeja del buzon indicado (solo E2E)."""
+    from datetime import datetime
+
+    rfc = args.rfc.strip().upper()
+    fecha = datetime.fromisoformat(args.fecha) if args.fecha else None
+    adjuntos = [a.strip() for a in (args.adjuntos or "").split(",") if a.strip()]
+    with _conectar() as con:
+        tenant_id = _tenant_id(con, rfc)
+        buzon = con.execute(
+            "SELECT id FROM canales_config WHERE tenant_id = %s AND tipo = 'imap' AND nombre = %s",
+            (tenant_id, args.buzon),
+        ).fetchone()
+        if not buzon:
+            raise SystemExit(f"No existe el buzon {args.buzon!r} para {rfc}.")
+        fila = con.execute(
+            """
+            INSERT INTO correo_mensajes
+                (tenant_id, config_id, carpeta, uid, message_id, remitente, asunto, fecha_correo, tamano,
+                 estado, motivo, detalle, adjuntos, encolados, duplicados, rechazados, facturas, rechazos)
+            VALUES (%s, %s, 'INBOX', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s::jsonb, %s::jsonb)
+            RETURNING id
+            """,
+            (
+                tenant_id,
+                str(buzon["id"]),
+                args.uid,
+                args.message_id or None,
+                args.remitente or None,
+                args.asunto or None,
+                fecha,
+                args.tamano,
+                args.estado,
+                args.motivo or None,
+                args.detalle or None,
+                json.dumps(adjuntos, ensure_ascii=False),
+                args.encolados,
+                args.duplicados,
+                args.rechazados,
+                args.facturas,
+                args.rechazos,
+            ),
+        ).fetchone()
+    return {"ok": True, "id": str(fila["id"]), "rfc": rfc, "uid": args.uid}
+
+
 def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -259,6 +305,25 @@ def main(argv: list[str] | None = None) -> int:
     p_limpiar = ordenes.add_parser("limpiar")
     p_limpiar.add_argument("--rfc", required=True)
 
+    p_mensaje = ordenes.add_parser("mensaje")
+    p_mensaje.add_argument("--rfc", required=True)
+    p_mensaje.add_argument("--buzon", required=True)
+    p_mensaje.add_argument("--uid", required=True)
+    p_mensaje.add_argument("--estado", choices=("procesado", "cuarentena"), required=True)
+    p_mensaje.add_argument("--remitente", default="")
+    p_mensaje.add_argument("--asunto", default="")
+    p_mensaje.add_argument("--motivo", default="")
+    p_mensaje.add_argument("--detalle", default="")
+    p_mensaje.add_argument("--adjuntos", default="")
+    p_mensaje.add_argument("--facturas", default="[]")
+    p_mensaje.add_argument("--rechazos", default="[]")
+    p_mensaje.add_argument("--encolados", type=int, default=0)
+    p_mensaje.add_argument("--duplicados", type=int, default=0)
+    p_mensaje.add_argument("--rechazados", type=int, default=0)
+    p_mensaje.add_argument("--tamano", type=int, default=2048)
+    p_mensaje.add_argument("--fecha", default="")
+    p_mensaje.add_argument("--message-id", dest="message_id", default="")
+
     args = parser.parse_args(argv)
     try:
         if args.orden == "preparar":
@@ -267,6 +332,8 @@ def main(argv: list[str] | None = None) -> int:
             datos = cambiar_iva(args, "160.01")
         elif args.orden == "restaurar":
             datos = cambiar_iva(args, "160.00")
+        elif args.orden == "mensaje":
+            datos = sembrar_mensaje(args)
         else:
             datos = limpiar(args)
     except Exception as error:  # noqa: BLE001

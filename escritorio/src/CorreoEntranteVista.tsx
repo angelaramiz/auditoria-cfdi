@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, useEffect, useRef, useState } from "react";
 import { pedir } from "./api";
 import { mensajeDe } from "./comun";
 import "./flujo.css";
@@ -55,6 +55,126 @@ type FormBuzon = {
   intervalo: string;
   mapeo: string;
 };
+
+type MensajeCorreo = {
+  id: string;
+  uid: string;
+  message_id: string | null;
+  remitente: string | null;
+  asunto: string | null;
+  fecha_correo: string | null;
+  tamano: number | null;
+  estado: "procesado" | "cuarentena";
+  motivo: string | null;
+  detalle: string | null;
+  adjuntos: string[];
+  encolados: number;
+  duplicados: number;
+  rechazados: number;
+  facturas: Array<{ nombre: string; duplicado: boolean; trabajo_id?: string | null; uuid?: string | null; via?: string | null }>;
+  rechazos: Array<{ nombre: string; motivo: string; detalle?: string | null }>;
+  revisado_en: string;
+};
+
+const MOTIVOS_CORREO: Record<string, string> = {
+  mensaje_grande: "pesa más que el límite permitido",
+  remitente_no_autenticado: "el remitente no pasó la autenticación (SPF/DKIM/DMARC)",
+  remitente_desconocido: "el remitente no está en la lista de permitidos del buzón",
+  demasiados_adjuntos: "trae más archivos que el máximo por correo",
+  correo_sin_adjuntos: "no trae XML adjunto ni datos de factura en el cuerpo",
+  adjunto_peligroso: "adjunto peligroso (macro o ejecutable)",
+  adjunto_no_soportado: "extensión de adjunto no soportada",
+  adjunto_grande: "adjunto más grande que el límite",
+  adjunto_invalido: "adjunto que no se pudo leer como factura",
+};
+
+function motivoLegible(codigo: string | null): string {
+  if (!codigo) return "sin motivo";
+  return MOTIVOS_CORREO[codigo] || codigo;
+}
+
+function plural(n: number, singular: string, plural_: string): string {
+  return `${n} ${n === 1 ? singular : plural_}`;
+}
+
+function resumenMensaje(m: MensajeCorreo): string {
+  if (m.estado === "cuarentena") return `Motivo: ${motivoLegible(m.motivo)}`;
+  const partes: string[] = [];
+  if (m.encolados) partes.push(plural(m.encolados, "factura encolada", "facturas encoladas"));
+  if (m.duplicados) partes.push(plural(m.duplicados, "duplicada", "duplicadas"));
+  if (m.rechazados) partes.push(plural(m.rechazados, "archivo rechazado", "archivos rechazados"));
+  return partes.length ? partes.join(" · ") : "Revisado sin archivos nuevos";
+}
+
+function MensajeCorreoItem({ mensaje: m }: { mensaje: MensajeCorreo }) {
+  const conRechazos = m.estado === "procesado" && m.rechazados > 0;
+  const etiqueta = m.estado === "cuarentena" ? "En cuarentena" : conRechazos && m.encolados + m.duplicados === 0 ? "Con rechazos" : conRechazos ? "Procesado con rechazos" : "Procesado";
+  const tono = m.estado === "cuarentena" ? "chip chip-bad" : conRechazos && m.encolados + m.duplicados === 0 ? "chip chip-warn" : "chip chip-ok";
+  return (
+    <li>
+      <details className="correo-mensaje">
+        <summary className="correo-mensaje-resumen">
+          <span className="correo-mensaje-principal">
+            <span className="correo-mensaje-remitente">{m.remitente || "Remitente desconocido"}</span>
+            <span className={tono}>{etiqueta}</span>
+          </span>
+          <span className="correo-mensaje-asunto">{m.asunto || "(sin asunto)"}</span>
+          <span className="correo-mensaje-meta">
+            {m.fecha_correo ? fechaHoraCorta(m.fecha_correo) : fechaHoraCorta(m.revisado_en)} · {resumenMensaje(m)}
+          </span>
+        </summary>
+        <div className="correo-mensaje-detalle">
+          {m.estado === "cuarentena" ? (
+            <p className="sin-margen">
+              <strong>Motivo:</strong> {m.detalle || motivoLegible(m.motivo)}
+            </p>
+          ) : (
+            <>
+              {m.facturas.length > 0 && (
+                <div>
+                  <strong>Facturas del correo</strong>
+                  <ul>
+                    {m.facturas.map((f, i) => (
+                      <li key={`${f.trabajo_id || f.nombre}-${i}`}>
+                        {f.nombre}: {f.duplicado ? "ya estaba en la bandeja (duplicada)" : "encolada para auditoría"}
+                        {f.uuid ? ` · UUID ${f.uuid}` : ""}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {m.rechazos.length > 0 && (
+                <div>
+                  <strong>Archivos rechazados</strong>
+                  <ul>
+                    {m.rechazos.map((r, i) => (
+                      <li key={`${r.nombre}-${i}`}>
+                        {r.nombre}: {motivoLegible(r.motivo)}
+                        {r.detalle ? ` (${r.detalle})` : ""}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {m.facturas.length === 0 && m.rechazos.length === 0 && (
+                <p className="sin-margen">El correo se revisó pero no produjo archivos nuevos.</p>
+              )}
+            </>
+          )}
+          {m.estado === "cuarentena" && m.adjuntos.length > 0 && (
+            <p className="sin-margen">
+              <strong>Adjuntos:</strong> {m.adjuntos.join(", ")}
+            </p>
+          )}
+          <p className="sin-margen">
+            <strong>Revisado:</strong> {fechaHoraCorta(m.revisado_en)}
+            {m.tamano ? ` · ${Math.max(1, Math.round(m.tamano / 1024))} KB` : ""}
+          </p>
+        </div>
+      </details>
+    </li>
+  );
+}
 
 type Props = { servidor: string; token: string; rol: string; recarga: number };
 
@@ -125,6 +245,12 @@ export default function CorreoEntranteVista({ servidor, token, rol, recarga }: P
   const [form, setForm] = useState<FormBuzon>(formVacio);
   const [guardando, setGuardando] = useState(false);
   const [errorForm, setErrorForm] = useState("");
+  const [mensajes, setMensajes] = useState<MensajeCorreo[]>([]);
+  const [totalMensajes, setTotalMensajes] = useState(0);
+  const [buzonBandeja, setBuzonBandeja] = useState("");
+  const [cargandoMensajes, setCargandoMensajes] = useState(false);
+  const [errorMensajes, setErrorMensajes] = useState("");
+  const seleccionRef = useRef("");
 
   function avisar(texto: string, tipo: "ok" | "error" = "ok") {
     setMensaje({ tipo, texto });
@@ -134,7 +260,17 @@ export default function CorreoEntranteVista({ servidor, token, rol, recarga }: P
     setCargando(true);
     try {
       const datos = await pedir<{ configuraciones: Buzon[] }>(servidor, token, "/api/v1/canales/configuracion");
-      setBuzones((datos.configuraciones || []).filter((c) => c.tipo === "imap"));
+      const imap = (datos.configuraciones || []).filter((c) => c.tipo === "imap");
+      setBuzones(imap);
+      setBuzonBandeja((previo) => {
+        const elegido = imap.some((b) => b.id === previo) ? previo : imap[0]?.id || "";
+        seleccionRef.current = elegido;
+        return elegido;
+      });
+      if (imap.length === 0) {
+        setMensajes([]);
+        setTotalMensajes(0);
+      }
     } catch (e) {
       avisar(mensajeDe(e), "error");
     } finally {
@@ -143,10 +279,50 @@ export default function CorreoEntranteVista({ servidor, token, rol, recarga }: P
     }
   }
 
+  async function cargarMensajes(id: string) {
+    if (!id) {
+      setMensajes([]);
+      setTotalMensajes(0);
+      return;
+    }
+    setCargandoMensajes(true);
+    setErrorMensajes("");
+    try {
+      const datos = await pedir<{ total: number; mensajes: MensajeCorreo[] }>(
+        servidor,
+        token,
+        `/api/v1/canales/correo/${id}/mensajes?limite=50`,
+      );
+      if (seleccionRef.current !== id) return;
+      setMensajes(datos.mensajes || []);
+      setTotalMensajes(datos.total || 0);
+    } catch (e) {
+      if (seleccionRef.current !== id) return;
+      setErrorMensajes(mensajeDe(e));
+    } finally {
+      setCargandoMensajes(false);
+    }
+  }
+
+  function elegirBuzon(id: string) {
+    seleccionRef.current = id;
+    setBuzonBandeja(id);
+  }
+
+  async function actualizarTodo() {
+    await cargar();
+    if (seleccionRef.current) await cargarMensajes(seleccionRef.current);
+  }
+
   useEffect(() => {
     void cargar();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [servidor, token, recarga]);
+
+  useEffect(() => {
+    if (buzonBandeja) void cargarMensajes(buzonBandeja);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [buzonBandeja, servidor, token, recarga]);
 
   function abrirNuevo() {
     setEditando(null);
@@ -277,9 +453,14 @@ export default function CorreoEntranteVista({ servidor, token, rol, recarga }: P
       avisar(
         r.duplicado
           ? `Ya hay una revisión en curso para “${buzon.nombre}”.`
-          : `Revisión de “${buzon.nombre}” encolada. El worker la procesará en breve; pulsa Actualizar para ver el resultado.`,
+          : `Revisión de “${buzon.nombre}” encolada. El worker la procesará en breve; pulsa «Actualizar bandeja» para ver el resultado.`,
       );
       await cargar();
+      if (buzon.id === seleccionRef.current) {
+        window.setTimeout(() => {
+          if (seleccionRef.current === buzon.id) void cargarMensajes(buzon.id);
+        }, 4000);
+      }
     } catch (e) {
       avisar(mensajeDe(e), "error");
     } finally {
@@ -320,7 +501,8 @@ export default function CorreoEntranteVista({ servidor, token, rol, recarga }: P
         <p className="nota sin-margen">
           Los buzones <strong>IMAP</strong> son las cuentas de correo donde la empresa recibe XML y adjuntos de CFDI.
           El worker revisa cada buzón, carga los archivos a la ingesta y manda a cuarentena lo que no cumple las reglas
-          (remitente no permitido, SPF/DKIM/DMARC fallidos, mensaje demasiado grande o con demasiados adjuntos). Si un
+          (remitente no permitido, SPF/DKIM/DMARC fallidos, mensaje demasiado grande o con demasiados adjuntos). Lo que el
+          worker ya revisó se ve abajo, en «Correos recibidos», con su resultado. Si un
           correo no trae adjuntos, busca en el cuerpo un XML incrustado o una tabla con los datos de la factura (UUID y
           RFC emisor con importe); la prosa y las tablas de maquetación se ignoran.
         </p>
@@ -336,7 +518,7 @@ export default function CorreoEntranteVista({ servidor, token, rol, recarga }: P
             <button type="button" className="boton boton-primario" onClick={abrirNuevo} disabled={ocupado !== ""}>
               Nuevo buzón
             </button>
-            <button type="button" className="boton boton-secundario" onClick={() => void cargar()} disabled={cargando || ocupado !== ""}>
+            <button type="button" className="boton boton-secundario" onClick={() => void actualizarTodo()} disabled={cargando || ocupado !== ""}>
               {cargando ? "Actualizando…" : "Actualizar estado"}
             </button>
           </div>
@@ -457,6 +639,73 @@ export default function CorreoEntranteVista({ servidor, token, rol, recarga }: P
             </section>
           );
         })
+      )}
+
+      {buzones.length > 0 && (
+        <section className="panel separado" aria-label="Correos recibidos">
+          <div className="correo-cab">
+            <div>
+              <h3 className="subtitulo sin-margen">Correos recibidos</h3>
+              <p className="nota sin-margen">
+                Lo que el worker ya revisó en el buzón: remitente, asunto, adjuntos y qué pasó con cada uno. Despliega un
+                correo para ver el detalle. El cuerpo del correo no se guarda.
+              </p>
+            </div>
+            <div className="acciones-fila">
+              {buzones.length > 1 && (
+                <select
+                  aria-label="Buzón de la bandeja"
+                  value={buzonBandeja}
+                  onChange={(evento) => elegirBuzon(evento.target.value)}
+                  disabled={cargandoMensajes || ocupado !== ""}
+                >
+                  {buzones.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.nombre}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <button
+                type="button"
+                className="boton boton-secundario"
+                onClick={() => void cargarMensajes(buzonBandeja)}
+                disabled={!buzonBandeja || cargandoMensajes || ocupado !== ""}
+              >
+                {cargandoMensajes ? "Actualizando…" : "Actualizar bandeja"}
+              </button>
+            </div>
+          </div>
+          {errorMensajes && (
+            <div className="aviso aviso-error espacio-arriba" role="alert">
+              {errorMensajes}
+            </div>
+          )}
+          {cargandoMensajes && mensajes.length === 0 ? (
+            <p className="nota espacio-arriba">Cargando correos revisados…</p>
+          ) : mensajes.length === 0 ? (
+            <div className="vacio espacio-arriba">
+              <strong>Todavía no hay correos revisados en este buzón.</strong>
+              <span>
+                Cuando el worker lea un correo nuevo (o pulses «Revisar ahora») aparecerá aquí con su remitente, asunto y
+                resultado.
+              </span>
+            </div>
+          ) : (
+            <>
+              <p className="nota espacio-arriba">
+                {totalMensajes > mensajes.length
+                  ? `Mostrando los ${mensajes.length} correos más recientes de ${totalMensajes}.`
+                  : `${plural(totalMensajes, "correo revisado", "correos revisados")} en la bandeja.`}
+              </p>
+              <ul className="correo-bandeja">
+                {mensajes.map((m) => (
+                  <MensajeCorreoItem key={m.id} mensaje={m} />
+                ))}
+              </ul>
+            </>
+          )}
+        </section>
       )}
 
       {modal && (

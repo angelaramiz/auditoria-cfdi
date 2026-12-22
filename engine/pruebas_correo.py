@@ -563,7 +563,8 @@ def probar_con_base() -> None:
             [("control.xlsx", xlsx, "application", "vnd.openxmlformats-officedocument.spreadsheetml.sheet")],
         ),
         "104": mensaje_mime("facturas@proveedor.mx", "Solo saludo", []),
-        "105": mensaje_mime(
+        "105": b"Date: Tue, 22 Dec 2026 10:00:00 +0000\r\nMessage-ID: <reenvio-105@proveedor.mx>\r\n"
+        + mensaje_mime(
             "facturas@proveedor.mx", "Reenvío de la primera",
             [("01_pue_correcta.xml", xml1, "application", "xml")],
         ),
@@ -642,6 +643,51 @@ def probar_con_base() -> None:
             ).fetchone()
         revisar(pendientes == 3, "quedan tres trabajos de importación encolados por el correo")
         revisar(correo_job[0] == "correo" and correo_job[1].get("config_id") == cfg_id, "el trabajo de correo recuerda su buzón")
+
+        print("Bandeja de correos revisados")
+        r_msgs = cliente.get(f"/api/v1/canales/correo/{cfg_id}/mensajes", headers=cab(tok_admin))
+        revisar(r_msgs.status_code == 200, "el administrador lista los correos revisados del buzón")
+        mensajes = r_msgs.json()["mensajes"]
+        revisar(len(mensajes) == 5 and r_msgs.json()["total"] == 5, "quedan registrados los cinco mensajes revisados")
+        por_asunto = {m["asunto"]: m for m in mensajes}
+        m1 = por_asunto.get("Facturas noviembre") or {}
+        revisar(
+            m1.get("estado") == "procesado" and m1.get("remitente") == "facturas@proveedor.mx"
+            and m1.get("encolados") == 2 and m1.get("duplicados") == 0 and m1.get("rechazados") == 2,
+            "el mensaje procesado guarda remitente, dos adjuntos encolados y dos rechazados",
+        )
+        revisar(
+            sorted(m1.get("adjuntos") or []) == sorted(["01_pue_correcta.xml", "02_iva_tasa_invalida.xml", "macro.xlsm", "logo.png"]),
+            "la bandeja muestra los nombres de los adjuntos del mensaje",
+        )
+        revisar(
+            {r["motivo"] for r in (m1.get("rechazos") or [])} == {"adjunto_peligroso", "adjunto_no_soportado"},
+            "el detalle del mensaje explica por qué se rechazó cada adjunto",
+        )
+        revisar(any((f.get("uuid") or "") == UUID1.lower() for f in (m1.get("facturas") or [])), "la bandeja recuerda el UUID de la factura encolada")
+        m2 = por_asunto.get("XML de regalo") or {}
+        revisar(
+            m2.get("estado") == "cuarentena" and m2.get("motivo") == "remitente_desconocido" and m2.get("remitente") == "spam@ajeno.mx",
+            "el mensaje de remitente desconocido queda en la bandeja como cuarentena con su motivo",
+        )
+        m4 = por_asunto.get("Solo saludo") or {}
+        revisar(m4.get("estado") == "cuarentena" and m4.get("motivo") == "correo_sin_adjuntos", "el correo sin adjuntos queda en la bandeja con su motivo")
+        m5 = por_asunto.get("Reenvío de la primera") or {}
+        revisar(
+            m5.get("estado") == "procesado" and m5.get("duplicados") == 1 and m5.get("encolados") == 0,
+            "el mensaje con un XML repetido queda como duplicado",
+        )
+        revisar(
+            (m5.get("fecha_correo") or "").startswith("2026-12-22T10:00:00") and m5.get("message_id") == "<reenvio-105@proveedor.mx>",
+            "el mensaje guarda la fecha del correo y su Message-ID",
+        )
+        revisar(cliente.get(f"/api/v1/canales/correo/{cfg_id}/mensajes", headers=cab(tok_fiscal)).status_code == 200, "el fiscalista también ve la bandeja")
+        revisar(cliente.get(f"/api/v1/canales/correo/{cfg_id}/mensajes", headers=cab(tok_captura)).status_code == 403, "un capturista no ve la bandeja del buzón")
+        revisar(cliente.get(f"/api/v1/canales/correo/{cfg_id}/mensajes", headers=cab(tok_b)).status_code == 404, "otra empresa no ve la bandeja de un buzón ajeno")
+        revisar(cliente.get("/api/v1/canales/correo/00000000-0000-0000-0000-000000000000/mensajes", headers=cab(tok_admin)).status_code == 404, "un buzón inexistente da 404 al pedir sus correos")
+        revisar("Secreto-IMAP-2026" not in r_msgs.text and "Adjunto factura" not in r_msgs.text, "la bandeja no devuelve el cuerpo ni las credenciales del buzón")
+        r_pagina = cliente.get(f"/api/v1/canales/correo/{cfg_id}/mensajes", params={"limite": 2}, headers=cab(tok_admin))
+        revisar(r_pagina.status_code == 200 and len(r_pagina.json()["mensajes"]) == 2 and r_pagina.json()["total"] == 5, "la bandeja respeta el límite de mensajes y conserva el total")
 
         print("Auditoría de los adjuntos del correo")
         procesados = worker.procesar_todos(tenant_id=str(tenant_a))
@@ -759,6 +805,12 @@ def probar_con_base() -> None:
         revisar(fallo_rb, "el fallo del segundo mensaje se propaga")
         revisar(jobs_despues_rb == jobs_antes_rb + 1 and buzon_rollback.leidos == ["201"], "el primer mensaje quedó confirmado y marcado leído aunque el segundo fallara")
         revisar(buzon_rollback.mensajes["202"][1] is False, "el mensaje que falló sigue sin leer para el reintento")
+        r_rb = cliente.get(f"/api/v1/canales/correo/{cfg_id}/mensajes", headers=cab(tok_admin)).json()["mensajes"]
+        revisar(
+            any(m["asunto"] == "Factura exenta" and m["estado"] == "procesado" for m in r_rb)
+            and not any(m["asunto"] == "No se alcanza a leer" for m in r_rb),
+            "la bandeja muestra el mensaje confirmado y no el que falló antes de confirmarse",
+        )
 
         print("I2: tamaño antes de descargar")
         class BuzonGrande(BuzonFalso):
@@ -781,6 +833,12 @@ def probar_con_base() -> None:
             cq_despues = con.execute("SELECT count(*) FROM cuarentena_canal WHERE tenant_id = %s AND motivo = 'mensaje_grande'", (str(tenant_a),)).fetchone()[0]
         revisar(buzon_grande.leido_llamado == [] and res_grande["cuarentena"] == 1, "si RFC822.SIZE excede el tope se manda a cuarentena sin descargar el cuerpo")
         revisar(cq_despues == cq_antes + 1 and buzon_grande.leidos == ["301"], "el mensaje grande queda en cuarentena visible y marcado leído")
+        r_grande = cliente.get(f"/api/v1/canales/correo/{cfg_id}/mensajes", headers=cab(tok_admin)).json()["mensajes"]
+        m_grande = next((m for m in r_grande if m["uid"] == "301"), None)
+        revisar(
+            m_grande is not None and m_grande["estado"] == "cuarentena" and m_grande["motivo"] == "mensaje_grande",
+            "el mensaje que excede el tamaño también queda en la bandeja como cuarentena",
+        )
 
         print("I3: tope de adjuntos por correo")
         os.environ["AUDITORIA_CORREO_MAX_ADJUNTOS"] = "1"
@@ -794,6 +852,12 @@ def probar_con_base() -> None:
                 jobs_b = con.execute("SELECT count(*) FROM trabajos WHERE tenant_id = %s AND tipo = 'importacion'", (str(tenant_a),)).fetchone()[0]
                 cq_b = con.execute("SELECT count(*) FROM cuarentena_canal WHERE tenant_id = %s AND motivo = 'demasiados_adjuntos'", (str(tenant_a),)).fetchone()[0]
             revisar(res_adj["cuarentena"] == 1 and cq_b == cq_a + 1 and jobs_b == jobs_a and buzon_adjuntos.leidos == ["401"], "un correo con más adjuntos que el tope se rechaza completo y queda en cuarentena")
+            r_adj = cliente.get(f"/api/v1/canales/correo/{cfg_id}/mensajes", headers=cab(tok_admin)).json()["mensajes"]
+            m_adj = next((m for m in r_adj if m["uid"] == "401"), None)
+            revisar(
+                m_adj is not None and m_adj["estado"] == "cuarentena" and m_adj["motivo"] == "demasiados_adjuntos",
+                "el correo con demasiados adjuntos queda en la bandeja con su motivo",
+            )
             buzon_cuerpo_doble = BuzonFalso({"403": mensaje_mime("facturas@proveedor.mx", "Dos XML en el cuerpo", [], cuerpo=xml1.decode("utf-8") + "\n\n" + xml2.decode("utf-8"))})
             with psycopg.connect(dsn) as con:
                 jobs_c = con.execute("SELECT count(*) FROM trabajos WHERE tenant_id = %s AND tipo = 'importacion'", (str(tenant_a),)).fetchone()[0]

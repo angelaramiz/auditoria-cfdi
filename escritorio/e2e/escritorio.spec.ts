@@ -605,6 +605,42 @@ test("administrador: correo entrante IMAP se crea, se edita conservando la contr
     await expect(tarjeta).not.toContainText("Clave-Imap-E2E");
     await expect(tarjeta).not.toContainText("compras@ejemplo.mx");
 
+    python("mensaje", [
+      "--rfc", datos.rfc, "--buzon", "Compras E2E", "--uid", "e2e-1",
+      "--remitente", "facturas@proveedor.mx", "--asunto", "Facturas de noviembre",
+      "--estado", "procesado", "--adjuntos", "factura_01.xml,macro.xlsm",
+      "--encolados", "1", "--rechazados", "1",
+      "--facturas", JSON.stringify([{ nombre: "factura_01.xml", duplicado: false, trabajo_id: "t-e2e-1", uuid: "11111111-1111-1111-1111-111111111111" }]),
+      "--rechazos", JSON.stringify([{ nombre: "macro.xlsm", motivo: "adjunto_peligroso", detalle: "macro" }]),
+      "--fecha", "2026-12-21T10:00:00+00:00", "--message-id", "<facturas-e2e@proveedor.mx>",
+    ]);
+    python("mensaje", [
+      "--rfc", datos.rfc, "--buzon", "Compras E2E", "--uid", "e2e-2",
+      "--remitente", "spam@ajeno.mx", "--asunto", "XML de regalo",
+      "--estado", "cuarentena", "--motivo", "remitente_desconocido",
+      "--detalle", "El remitente no está en la lista de permitidos del buzón.",
+      "--adjuntos", "exento.xml", "--fecha", "2026-12-21T11:30:00+00:00",
+    ]);
+    const bandeja = page.locator('section[aria-label="Correos recibidos"]');
+    await expect(bandeja.getByRole("heading", { name: "Correos recibidos" })).toBeVisible();
+    await expect(bandeja).toContainText("Todavía no hay correos revisados en este buzón");
+    await bandeja.getByRole("button", { name: "Actualizar bandeja" }).click();
+    await expect(bandeja.locator("details.correo-mensaje")).toHaveCount(2);
+    await expect(bandeja).toContainText("2 correos revisados en la bandeja");
+    const mensajeProcesado = bandeja.locator("details.correo-mensaje").filter({ hasText: "Facturas de noviembre" });
+    await expect(mensajeProcesado).toContainText("facturas@proveedor.mx");
+    await expect(mensajeProcesado).toContainText("Procesado con rechazos");
+    await expect(mensajeProcesado).toContainText("1 factura encolada · 1 archivo rechazado");
+    await mensajeProcesado.locator("summary").click();
+    await expect(mensajeProcesado).toContainText("factura_01.xml: encolada para auditoría · UUID 11111111-1111-1111-1111-111111111111");
+    await expect(mensajeProcesado).toContainText("macro.xlsm: adjunto peligroso (macro o ejecutable) (macro)");
+    const mensajeCuarentena = bandeja.locator("details.correo-mensaje").filter({ hasText: "XML de regalo" });
+    await expect(mensajeCuarentena).toContainText("spam@ajeno.mx");
+    await expect(mensajeCuarentena.locator("summary")).toContainText("En cuarentena");
+    await expect(mensajeCuarentena.locator("summary")).toContainText("el remitente no está en la lista de permitidos del buzón");
+    await mensajeCuarentena.locator("summary").click();
+    await expect(mensajeCuarentena).toContainText("Adjuntos: exento.xml");
+
     await tarjeta.getByRole("button", { name: "Editar" }).click();
     const edicion = page.getByRole("dialog");
     await expect(edicion.getByRole("heading", { name: "Editar buzón IMAP" })).toBeVisible();
