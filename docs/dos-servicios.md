@@ -224,12 +224,12 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 - `python pruebas_ota.py` valida el canal OTA, el manifiesto y la API sin base
   de datos.
 
-## Estado del despliegue en Render (actualizado el 21 de diciembre de 2026)
+## Estado del despliegue en Render (actualizado el 22 de diciembre de 2026)
 
 | Servicio | URL | Versión / servicio en `/salud` | Base |
 |---|---|---|---|
-| Auditoría | https://auditoria-cfdi.onrender.com | `0.36.0` · `auditoria` | base lógica `auditoria` + `identidad` en el proyecto Supabase `auditoria-cfdi` (`us-west-2`, session pooler IPv4) |
-| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.36.0` · `contabilidad` | base lógica `contabilidad` + `identidad` (bases lógicas separadas en el mismo proyecto Supabase; `identidad` es compartida) |
+| Auditoría | https://auditoria-cfdi.onrender.com | `0.37.0` · `auditoria` | base lógica `auditoria` + `identidad` en el proyecto Supabase `auditoria-cfdi` (`us-west-2`, session pooler IPv4) |
+| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.37.0` · `contabilidad` | base lógica `contabilidad` + `identidad` (bases lógicas separadas en el mismo proyecto Supabase; `identidad` es compartida) |
 
 - **21 dic 2026, migración de base a Supabase (escritorio 0.6.2):** las tres
   bases lógicas de producción (`auditoria`, `contabilidad` e `identidad`) viven
@@ -250,6 +250,26 @@ npm run empaquetar         # release/auditoria y release/contabilidad
   o justificación, filtros y totales). Sin cambios de backend ni migraciones.
   E2E de Auditoría 4/4 y Contabilidad 2/2 en verde; publicado por OTA como
   `escritorio-v0.6.3`.
+- **22 dic 2026, backend 0.37.0 (escritorio 0.6.9):** conciliación bancaria
+  manual asistida. `GET /api/v1/banco/documentos` devuelve facturas
+  PUE/PPD/canceladas (con `elegible` y su motivo) y REP con todos sus detalles,
+  contraparte, conceptos, parcialidades y claves del SAT con descripción
+  (`engine/catalogos_sat.py`: método PUE/PPD, forma de pago, uso de CFDI,
+  exportación, regímenes, tipo de comprobante y objeto de impuesto), con filtros
+  `texto`, `tipo`, `direccion`, `moneda` y `disponible`; `GET
+  /api/v1/banco/movimientos?texto=` busca en descripción, referencia, banco,
+  cuenta, importe y fecha. La migración `038_banco_sat_detalle.sql` agrega a
+  `facturas` el nombre del receptor, uso de CFDI, exportación y regímenes, y a
+  `conceptos` la clave de unidad y el objeto de impuesto (también se comparten
+  por el puente con Contabilidad); las facturas anteriores muestran — en esas
+  claves hasta reimportar su XML. El escritorio 0.6.9 agrega la **Mesa de
+  conciliación manual** en Banco con buscador del estado de cuenta junto a las
+  facturas/REP, plantilla lado a lado con claves del SAT, comprobaciones de
+  dirección/moneda/importe/fecha/referencia, **Conciliar movimiento con este
+  documento** y **Copiar plantilla** en TSV. E2E Auditoría 7/7, Contabilidad
+  2/2 y PWA 1/1; `scripts/verificar.py` 39/40 (solo la falla de entorno conocida
+  de `pruebas_correo.py`). Desplegado en Render (`/salud` en 0.37.0 con worker
+  vivo) y publicado por OTA como `escritorio-v0.6.9`.
 - **22 dic 2026, escritorio 0.6.8 (backend 0.36.0, sin cambios de backend):**
   estado de resultados, detalle por factura y concepto, conciliación bancaria
   detallada y pólizas del mes como hojas de cálculo (`HojaCalculo.tsx`): letras
