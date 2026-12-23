@@ -116,7 +116,7 @@ export default function IvaContabilidadVista({
   const tasas = activo ? Object.entries(activo.por_tasa) : [];
   const procedencia = libro?.procedencia;
   const contexto = libro?.contexto_contable;
-  const atrasado = procedencia?.estado_datos && procedencia.estado_datos !== "al_dia";
+  const atrasado = procedencia?.estado_datos !== "al_dia" || procedencia?.hash_comparado !== true;
 
   return (
     <>

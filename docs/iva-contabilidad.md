@@ -10,6 +10,7 @@ aplicadas en producción. 1A y 1B quedan congeladas en
 - **Un solo cálculo:** `engine/iva.py` sigue calculando el Libro en Auditoría.
   Contabilidad no recalcula: su backend pide el libro por la ruta de servicio
   del puente y lo devuelve íntegro, con procedencia.
+- **Validación y concurrencia:** antes de guardar, `iva_contabilidad` valida tipos y presencia de periodo, empresa, bloques, totales decimales de 2 decimales, `por_tasa`, `filas`, `pendiente_ppd`, `excluidas`, `avisos` y `cuadre`. Una respuesta remota malformada se rechaza y se sirve la copia atrasada o 503, nunca 500 ni una copia truncada. El guardado usa `INSERT ... ON CONFLICT ... WHERE generado_en <= EXCLUDED.generado_en RETURNING`; si no devuelve fila por una carrera, relee la copia nueva y la sirve atrasada con `hash_comparado: false`.
 - **Ruta de servicio de Auditoría:** `GET /api/v1/puente/iva/libro?anio=&mes=`
   (`api_iva.crear_router_puente`). Exige `Authorization: Bearer` con un token
   de enlace emitido por Auditoría; resuelve el tenant con

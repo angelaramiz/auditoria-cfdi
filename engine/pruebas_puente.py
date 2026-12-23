@@ -259,6 +259,66 @@ def probar_unidad() -> None:
         revisar(False, "un paquete de Auditoría no se importa como si fuera de Contabilidad")
     except puente.ErrorPuente:
         revisar(True, "un paquete de Auditoría no se importa como si fuera de Contabilidad")
+    import copy
+    import iva_contabilidad
+
+    def libro_valido_remoto() -> dict:
+        bloque = {"total_base": "0.00", "total_iva": "0.00", "por_tasa": {}, "filas": []}
+        return {
+            "servicio": "auditoria",
+            "version": 1,
+            "empresa": {"rfc": "GHA180912Q34", "nombre": "Empresa"},
+            "periodo": {"anio": 2026, "mes": 11, "desde": "2026-11-01", "hasta": "2026-11-30"},
+            "procedencia": {
+                "servicio": "auditoria", "motor": "engine/iva.py", "base_fiscal": "9bd48a6",
+                "generado_en": "2026-11-30T12:00:00+00:00", "hash_entradas": "a" * 64,
+            },
+            "libro": {
+                "periodo": {"anio": 2026, "mes": 11, "desde": "2026-11-01", "hasta": "2026-11-30", "empresa_rfc": "GHA180912Q34"},
+                "causado": copy.deepcopy(bloque),
+                "acreditable": copy.deepcopy(bloque),
+                "no_acreditable": copy.deepcopy(bloque),
+                "pendiente_ppd": [], "pendiente_ppd_iva": "0.00", "pendiente_causar_iva": "0.00",
+                "excluidas": [], "avisos": [], "cuadre": {"cuadra": True},
+                "procedencia": {
+                    "servicio": "auditoria", "motor": "engine/iva.py", "base_fiscal": "9bd48a6",
+                    "generado_en": "2026-11-30T12:00:00+00:00", "hash_entradas": "a" * 64,
+                },
+            },
+        }
+
+    base_remoto = libro_valido_remoto()
+    libro_ok, _, _ = iva_contabilidad._validar_remoto(base_remoto, 2026, 11, "GHA180912Q34")
+    revisar(isinstance(libro_ok, dict) and libro_ok["periodo"]["mes"] == 11, "la respuesta remota válida del Libro pasa la validación de tipos")
+
+    casos_invalidos: list[tuple[str, dict]] = []
+    def agregar_caso(nombre: str, cambio) -> None:
+        caso = libro_valido_remoto()
+        cambio(caso)
+        casos_invalidos.append((nombre, caso))
+
+    agregar_caso("periodo como cadena", lambda c: c["libro"].__setitem__("periodo", "2026-11"))
+    agregar_caso("falta causado", lambda c: c["libro"].pop("causado"))
+    agregar_caso("causado como cadena", lambda c: c["libro"].__setitem__("causado", "bloque"))
+    agregar_caso("total_iva null", lambda c: c["libro"]["causado"].__setitem__("total_iva", None))
+    agregar_caso("total_iva flotante", lambda c: c["libro"]["causado"].__setitem__("total_iva", 160.0))
+    agregar_caso("total_base de un decimal", lambda c: c["libro"]["causado"].__setitem__("total_base", "1.0"))
+    agregar_caso("por_tasa lista", lambda c: c["libro"]["acreditable"].__setitem__("por_tasa", []))
+    agregar_caso("filas cadena", lambda c: c["libro"]["no_acreditable"].__setitem__("filas", "filas"))
+    agregar_caso("fila sin importes", lambda c: c["libro"]["causado"]["filas"].append({"factura_uuid": "u", "base": "1.00"}))
+    agregar_caso("pendiente_ppd objeto", lambda c: c["libro"].__setitem__("pendiente_ppd", {}))
+    agregar_caso("pendiente_ppd_iva con un decimal", lambda c: c["libro"].__setitem__("pendiente_ppd_iva", "1.0"))
+    agregar_caso("excluidas objeto", lambda c: c["libro"].__setitem__("excluidas", {}))
+    agregar_caso("avisos objeto", lambda c: c["libro"].__setitem__("avisos", {}))
+    agregar_caso("cuadre lista", lambda c: c["libro"].__setitem__("cuadre", []))
+    agregar_caso("falta empresa", lambda c: c.pop("empresa"))
+    agregar_caso("hash mayúsculas", lambda c: c["procedencia"].__setitem__("hash_entradas", "A" * 64))
+    for nombre, caso in casos_invalidos:
+        try:
+            iva_contabilidad._validar_remoto(caso, 2026, 11, "GHA180912Q34")
+            revisar(False, f"respuesta remota inválida rechazada: {nombre}")
+        except iva_contabilidad.ErrorIvaContabilidad:
+            revisar(True, f"respuesta remota inválida rechazada: {nombre}")
     previo_local = os.environ.get("AUDITORIA_PERMITIR_RED_LOCAL")
     try:
         try:
@@ -1092,8 +1152,9 @@ def probar_integracion() -> None:
                 estado_caido == 200 and sin_meta(libro_caido) == sin_meta(libro_cont_base)
                 and libro_caido.get("procedencia", {}).get("estado_datos") == "atrasado"
                 and libro_caido.get("procedencia", {}).get("hash_comparado") is False
-                and libro_caido.get("procedencia", {}).get("servido_desde") == "copia_local",
-                "sin Auditoría, Contabilidad sirve la copia local marcada atrasada y sin hash comparado",
+                and libro_caido.get("procedencia", {}).get("servido_desde") == "copia_local"
+                and ".." not in (libro_caido.get("procedencia", {}).get("aviso") or ""),
+                "sin Auditoría, Contabilidad sirve la copia local marcada atrasada, sin hash comparado y con aviso sin doble punto",
             )
             estado_sin_copia, _ = _http("GET", url_cont + "/api/v1/contabilidad/iva/libro?anio=2026&mes=12", token=tok_cont_admin)
             revisar(estado_sin_copia == 503, "sin Auditoría y sin copia local, el Libro de Contabilidad responde 503 y no inventa cifras")

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from datetime import datetime, timezone
 from typing import Any
 
@@ -27,11 +28,48 @@ from boveda import descifrar_secreto
 LOGGER = logging.getLogger(__name__)
 SERVICIO_REMOTO = "auditoria"
 HEXADECIMALES = set("0123456789abcdef")
+DECIMAL_2 = re.compile(r"^-?\d+\.\d{2}$")
 
 
 def _hash_valido(valor: Any) -> bool:
-    texto = str(valor or "")
-    return len(texto) == 64 and all(c in HEXADECIMALES for c in texto)
+    if not isinstance(valor, str):
+        return False
+    return len(valor) == 64 and all(c in HEXADECIMALES for c in valor)
+
+
+def _decimal_2(valor: Any) -> bool:
+    return isinstance(valor, str) and bool(DECIMAL_2.match(valor))
+
+
+def _entero(valor: Any) -> bool:
+    return isinstance(valor, int) and not isinstance(valor, bool)
+
+
+def _validar_bloque(nombre: str, bloque: Any) -> None:
+    if not isinstance(bloque, dict):
+        raise ErrorIvaContabilidad(f"Auditoría devolvió el bloque {nombre} inválido.")
+    if not _decimal_2(bloque.get("total_base")) or not _decimal_2(bloque.get("total_iva")):
+        raise ErrorIvaContabilidad(f"Auditoría devolvió totales inválidos en {nombre}.")
+    por_tasa = bloque.get("por_tasa")
+    if not isinstance(por_tasa, dict):
+        raise ErrorIvaContabilidad(f"Auditoría devolvió por_tasa inválido en {nombre}.")
+    for grupo, datos in por_tasa.items():
+        if not isinstance(grupo, str) or not isinstance(datos, dict):
+            raise ErrorIvaContabilidad(f"Auditoría devolvió un grupo inválido en {nombre}.")
+        if not _decimal_2(datos.get("base")) or not _decimal_2(datos.get("iva")):
+            raise ErrorIvaContabilidad(f"Auditoría devolvió importes inválidos en el grupo {grupo} de {nombre}.")
+        if not _entero(datos.get("facturas")) or not _entero(datos.get("filas")):
+            raise ErrorIvaContabilidad(f"Auditoría devolvió conteos inválidos en el grupo {grupo} de {nombre}.")
+    filas = bloque.get("filas")
+    if not isinstance(filas, list):
+        raise ErrorIvaContabilidad(f"Auditoría devolvió filas inválidas en {nombre}.")
+    for fila in filas:
+        if not isinstance(fila, dict):
+            raise ErrorIvaContabilidad(f"Auditoría devolvió una fila inválida en {nombre}.")
+        if not isinstance(fila.get("factura_uuid"), str) or not fila.get("factura_uuid"):
+            raise ErrorIvaContabilidad(f"Auditoría devolvió una fila sin factura en {nombre}.")
+        if not _decimal_2(fila.get("base")) or not _decimal_2(fila.get("iva")):
+            raise ErrorIvaContabilidad(f"Auditoría devolvió importes inválidos en una fila de {nombre}.")
 
 
 def _validar_periodo(anio: Any, mes: Any) -> tuple[int, int]:
@@ -167,28 +205,10 @@ def _guardar_copia(conexion, tenant_id, anio: int, mes: int, libro: dict, proced
         raise ErrorIvaContabilidad("La huella de entradas del Libro debe tener 64 caracteres hexadecimales.")
     recibido_en = _ahora()
     with conexion(tenant_id) as con:
-        existente = con.execute(
-            """
-            SELECT payload, hash_entradas, base_fiscal, generado_en, recibido_en
-              FROM contabilidad_iva_libro
-             WHERE tenant_id = %s AND periodo_anio = %s AND periodo_mes = %s
-               FOR UPDATE
-            """,
-            (str(tenant_id), anio, mes),
-        ).fetchone()
-        if existente is not None:
-            existente_generado = _fecha_hora(existente["generado_en"])
-            if generado_en < existente_generado:
-                return {
-                    "guardada": False,
-                    "motivo": "respuesta_mas_vieja",
-                    "payload": dict(existente["payload"] or {}),
-                    "hash_entradas": existente["hash_entradas"],
-                    "base_fiscal": existente["base_fiscal"],
-                    "generado_en": existente_generado,
-                    "recibido_en": _fecha_hora(existente["recibido_en"]),
-                }
-        con.execute(
+        # INSERT ... ON CONFLICT RETURNING evita la carrera cuando aún no hay
+        # fila: si otra petición insertó una versión más nueva, el WHERE no
+        # actualiza y no devuelve fila; entonces se relee la copia nueva.
+        fila = con.execute(
             """
             INSERT INTO contabilidad_iva_libro (
                 tenant_id, periodo_anio, periodo_mes, payload, hash_entradas,
@@ -201,6 +221,7 @@ def _guardar_copia(conexion, tenant_id, anio: int, mes: int, libro: dict, proced
                 generado_en = EXCLUDED.generado_en,
                 recibido_en = EXCLUDED.recibido_en
             WHERE contabilidad_iva_libro.generado_en <= EXCLUDED.generado_en
+            RETURNING generado_en, recibido_en
             """,
             (
                 str(tenant_id),
@@ -212,11 +233,31 @@ def _guardar_copia(conexion, tenant_id, anio: int, mes: int, libro: dict, proced
                 generado_en,
                 recibido_en,
             ),
-        )
+        ).fetchone()
+        if fila is None:
+            existente = con.execute(
+                """
+                SELECT payload, hash_entradas, base_fiscal, generado_en, recibido_en
+                  FROM contabilidad_iva_libro
+                 WHERE tenant_id = %s AND periodo_anio = %s AND periodo_mes = %s
+                """,
+                (str(tenant_id), anio, mes),
+            ).fetchone()
+            if existente is None:
+                raise ErrorIvaContabilidad("No se pudo guardar ni leer la copia del Libro de IVA.")
+            return {
+                "guardada": False,
+                "motivo": "respuesta_mas_vieja",
+                "payload": dict(existente["payload"] or {}),
+                "hash_entradas": existente["hash_entradas"],
+                "base_fiscal": existente["base_fiscal"],
+                "generado_en": _fecha_hora(existente["generado_en"]),
+                "recibido_en": _fecha_hora(existente["recibido_en"]),
+            }
     return {
         "guardada": True,
-        "generado_en": generado_en,
-        "recibido_en": recibido_en,
+        "generado_en": _fecha_hora(fila["generado_en"]),
+        "recibido_en": _fecha_hora(fila["recibido_en"]),
         "hash_entradas": hash_entradas,
         "base_fiscal": procedencia["base_fiscal"],
     }
@@ -248,27 +289,54 @@ def _procedencia_servida(
     }
 
 
-def _validar_remoto(respuesta: dict, anio: int, mes: int, empresa_rfc: str) -> tuple[dict, dict, datetime]:
+def _validar_remoto(respuesta: Any, anio: int, mes: int, empresa_rfc: str) -> tuple[dict, dict, datetime]:
+    if not isinstance(respuesta, dict):
+        raise ErrorIvaContabilidad("Auditoría no devolvió un objeto de Libro de IVA válido.")
     libro = respuesta.get("libro")
     if not isinstance(libro, dict):
         raise ErrorIvaContabilidad("Auditoría no devolvió el objeto del Libro de IVA.")
-    periodo = libro.get("periodo") or {}
-    if int(periodo.get("anio") or 0) != anio or int(periodo.get("mes") or 0) != mes:
+    periodo = libro.get("periodo")
+    if not isinstance(periodo, dict):
+        raise ErrorIvaContabilidad("Auditoría devolvió un periodo inválido en el Libro de IVA.")
+    if not _entero(periodo.get("anio")) or not _entero(periodo.get("mes")):
+        raise ErrorIvaContabilidad("Auditoría devolvió un periodo inválido en el Libro de IVA.")
+    if periodo.get("anio") != anio or periodo.get("mes") != mes:
         raise ErrorIvaContabilidad("Auditoría devolvió el Libro de IVA de otro periodo.")
-    empresa = respuesta.get("empresa") or {}
-    if str(empresa.get("rfc") or "").strip().upper() != str(empresa_rfc).strip().upper():
+    if not isinstance(periodo.get("desde"), str) or not isinstance(periodo.get("hasta"), str):
+        raise ErrorIvaContabilidad("Auditoría devolvió fechas de periodo inválidas en el Libro de IVA.")
+    if not isinstance(periodo.get("empresa_rfc"), str) or not periodo.get("empresa_rfc"):
+        raise ErrorIvaContabilidad("Auditoría devolvió el RFC de empresa inválido en el Libro de IVA.")
+    empresa = respuesta.get("empresa")
+    if not isinstance(empresa, dict) or not isinstance(empresa.get("rfc"), str):
+        raise ErrorIvaContabilidad("Auditoría no devolvió la empresa del Libro de IVA.")
+    if empresa["rfc"].strip().upper() != str(empresa_rfc).strip().upper():
         raise ErrorIvaContabilidad("Auditoría devolvió el Libro de IVA de otra empresa.")
+    for nombre in ("causado", "acreditable", "no_acreditable"):
+        _validar_bloque(nombre, libro.get(nombre))
+    for nombre in ("pendiente_ppd", "excluidas", "avisos"):
+        valor = libro.get(nombre)
+        if not isinstance(valor, list) or any(not isinstance(item, dict) for item in valor):
+            raise ErrorIvaContabilidad(f"Auditoría devolvió {nombre} inválido en el Libro de IVA.")
+    for pendiente in libro.get("pendiente_ppd", []):
+        if not isinstance(pendiente.get("factura_uuid"), str) or not _decimal_2(pendiente.get("iva_pendiente")):
+            raise ErrorIvaContabilidad("Auditoría devolvió un pendiente PPD inválido en el Libro de IVA.")
+    if not _decimal_2(libro.get("pendiente_ppd_iva")):
+        raise ErrorIvaContabilidad("Auditoría devolvió el total pendiente PPD inválido en el Libro de IVA.")
+    if "pendiente_causar_iva" in libro and not _decimal_2(libro.get("pendiente_causar_iva")):
+        raise ErrorIvaContabilidad("Auditoría devolvió pendiente_causar_iva inválido en el Libro de IVA.")
+    if not isinstance(libro.get("cuadre"), dict):
+        raise ErrorIvaContabilidad("Auditoría devolvió el cuadre inválido en el Libro de IVA.")
     procedencia = respuesta.get("procedencia") or libro.get("procedencia")
     if not isinstance(procedencia, dict):
         raise ErrorIvaContabilidad("Auditoría no devolvió la procedencia del Libro de IVA.")
-    hash_entradas = str(procedencia.get("hash_entradas") or "")
+    hash_entradas = procedencia.get("hash_entradas")
     if not _hash_valido(hash_entradas):
         raise ErrorIvaContabilidad("Auditoría devolvió una huella de entradas inválida.")
-    base_fiscal = str(procedencia.get("base_fiscal") or "").strip()
-    if not base_fiscal:
+    base_fiscal = procedencia.get("base_fiscal")
+    if not isinstance(base_fiscal, str) or not base_fiscal.strip():
         raise ErrorIvaContabilidad("Auditoría no indicó la base fiscal del Libro de IVA.")
     generado_en = _fecha_hora(procedencia.get("generado_en"))
-    return libro, {**procedencia, "hash_entradas": hash_entradas, "base_fiscal": base_fiscal}, generado_en
+    return libro, {**procedencia, "hash_entradas": hash_entradas, "base_fiscal": base_fiscal.strip()}, generado_en
 
 
 def obtener_libro(conexion, tenant_id, anio: int, mes: int) -> dict[str, Any]:
@@ -285,7 +353,7 @@ def obtener_libro(conexion, tenant_id, anio: int, mes: int) -> dict[str, Any]:
         try:
             url, token = _configuracion_remota(con, tenant_id)
         except ErrorIvaContabilidad as error:
-            error_remoto = str(error)
+            error_remoto = str(error).strip().rstrip(".")
 
     if url and token:
         try:
@@ -322,7 +390,7 @@ def obtener_libro(conexion, tenant_id, anio: int, mes: int) -> dict[str, Any]:
             resultado = dict(libro)
             resultado["procedencia"] = _procedencia_servida(
                 procedencia,
-                generado_en=generado_en,
+                generado_en=guardado["generado_en"],
                 recibido_en=guardado["recibido_en"],
                 consultado_en=consultado_en,
                 estado_datos="al_dia",
@@ -332,8 +400,8 @@ def obtener_libro(conexion, tenant_id, anio: int, mes: int) -> dict[str, Any]:
             )
             resultado["contexto_contable"] = _contexto_contable(conexion, tenant_id, anio, mes)
             return resultado
-        except (puente.ErrorPuente, ErrorIvaContabilidad, ValueError) as error:
-            error_remoto = str(error)
+        except Exception as error:  # noqa: BLE001 - nunca 500 por una respuesta remota inválida
+            error_remoto = str(error).strip().rstrip(".") or type(error).__name__
             LOGGER.info("No se pudo traer el Libro de IVA de Auditoría: %s", error_remoto)
 
     # Sin respuesta viva: copia aislada de esta empresa, siempre atrasada.
@@ -356,10 +424,12 @@ def obtener_libro(conexion, tenant_id, anio: int, mes: int) -> dict[str, Any]:
     procedencia_guardada["base_fiscal"] = fila["base_fiscal"]
     procedencia_guardada["hash_entradas"] = fila["hash_entradas"]
     consultado_en = _ahora()
-    aviso = (
-        "No se pudo consultar Auditoría en esta consulta"
-        + (f": {error_remoto}" if error_remoto else ".")
-        + f". Se muestra la copia guardada del {fila['generado_en'].isoformat()}; no está al día."
+    aviso = "No se pudo consultar Auditoría en esta consulta"
+    if error_remoto:
+        aviso += f": {error_remoto}"
+    aviso += (
+        f". Se muestra la copia guardada del {fila['generado_en'].isoformat()}; "
+        "no está al día."
     )
     payload["procedencia"] = _procedencia_servida(
         procedencia_guardada,
