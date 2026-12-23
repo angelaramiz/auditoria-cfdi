@@ -79,7 +79,13 @@ def _cargar_periodo(con, tenant_id, anio: int, mes: int) -> dict:
         ).fetchall():
             conceptos_por_factura.setdefault(concepto["factura_id"], []).append(concepto)
         for fila in con.execute(
-            "SELECT * FROM clasificaciones_manuales WHERE factura_id = ANY(%s) ORDER BY factura_id, item_clave",
+            """
+            SELECT cm.*, u.email AS registrado_por_email, u.nombre AS registrado_por_nombre
+              FROM clasificaciones_manuales cm
+              LEFT JOIN usuarios u ON u.id = cm.registrado_por
+             WHERE cm.factura_id = ANY(%s)
+             ORDER BY cm.factura_id, cm.item_clave
+            """,
             (ids,),
         ).fetchall():
             overrides[(str(fila["factura_id"]), fila["item_clave"])] = fila
@@ -109,8 +115,20 @@ def _contexto_vehiculo(preguntas: list[dict], anio: int, mes: int) -> dict | Non
     return None
 
 
-def estado_resultados(con, tenant_id, anio: int, mes: int) -> dict:
-    """Estado de resultados del mes con detalle, cuadre y estado de la cola."""
+def _exigir_periodo_abierto(con, tenant_id, anio: int, mes: int) -> None:
+    """Un mes cerrado no admite cambios de cola ni clasificaciones: pide reabrir."""
+    import cierre_mes
+
+    cierre = cierre_mes.cierre_activo(con, tenant_id, anio, mes)
+    if cierre:
+        raise ConflictoContable(
+            f"El periodo {mes:02d}/{anio} está cerrado (versión {cierre['version']}). "
+            "Reabre el mes con motivo para modificar la clasificación o la cola."
+        )
+
+
+def calcular_estado_resultados(con, tenant_id, anio: int, mes: int) -> dict:
+    """Estado de resultados recalculado con los datos vivos del periodo."""
     datos = _cargar_periodo(con, tenant_id, anio, mes)
     preguntas_abiertas = {
         pregunta["clave"]: str(pregunta["id"])
@@ -147,6 +165,54 @@ def estado_resultados(con, tenant_id, anio: int, mes: int) -> dict:
         "preguntas_abiertas_clasificacion": abiertas_clasificacion,
         "preguntas_abiertas_contexto": abiertas_contexto,
     }
+    return estado
+
+
+def estado_resultados(con, tenant_id, anio: int, mes: int, conexion=None) -> dict:
+    """Estado del mes: foto si está cerrado; borrador recalculado si está abierto.
+
+    La forma de respuesta es la de siempre más los campos de cierre. Un mes
+    abierto se recalcula como antes y se identifica como borrador.
+    """
+    import cierre_mes
+
+    activo = cierre_mes.foto_activa(con, tenant_id, anio, mes)
+    if activo:
+        cierre = activo["cierre"]
+        foto = activo["foto"]
+        estado = dict(foto.get("estado_resultados") or {})
+        diferencias = cierre_mes.diferencias(
+            con, tenant_id, anio, mes, conexion=conexion, verificar_iva=True
+        )
+        estado.update(
+            cierre_mes.campos_cierre_publicos(
+                cierre,
+                diferencias=diferencias,
+                iva=foto.get("iva") or {},
+                hash_verificado=cierre_mes.verificar_hash_foto(cierre, foto),
+            )
+        )
+        estado["libro_iva_incluido"] = bool(foto.get("iva", {}).get("incluido"))
+        return estado
+    estado = calcular_estado_resultados(con, tenant_id, anio, mes)
+    estado.update(
+        {
+            "cerrado": False,
+            "version": None,
+            "usuario": None,
+            "usuario_id": None,
+            "usuario_nombre": None,
+            "fecha": None,
+            "hash": None,
+            "numero_diferencias": 0,
+            "diferencias": [],
+            "avisos_iva": [],
+            "estado_cierre": "borrador",
+            "borrador": True,
+            "etiqueta": "Borrador",
+            "libro_iva_incluido": False,
+        }
+    )
     return estado
 
 
@@ -298,6 +364,7 @@ def _actualizar_pregunta_clasificacion(con, pregunta_id, snap: dict, *, reabrir:
 
 def preparar_periodo(con, tenant_id, anio: int, mes: int) -> dict:
     """Sincroniza la cola de dudas del mes con las reglas, respuestas y facturas actuales."""
+    _exigir_periodo_abierto(con, tenant_id, anio, mes)
     datos = _cargar_periodo(con, tenant_id, anio, mes)
     cuentas_por_id = {str(cuenta["id"]): cuenta for cuenta in datos["cuentas"]}
     existentes = {pregunta["clave"]: pregunta for pregunta in datos["preguntas"]}
@@ -487,6 +554,13 @@ def _override_publico(con, fila: dict) -> dict:
     cuenta = con.execute(
         "SELECT id, codigo, nombre, tipo FROM cuentas_contables WHERE id = %s", (str(fila["cuenta_id"]),)
     ).fetchone()
+    quien = None
+    if fila.get("registrado_por"):
+        usuario_fila = con.execute(
+            "SELECT email, nombre FROM usuarios WHERE id = %s", (str(fila["registrado_por"]),)
+        ).fetchone()
+        if usuario_fila:
+            quien = usuario_fila.get("nombre") or usuario_fila.get("email")
     return {
         "factura_id": str(fila["factura_id"]),
         "item_clave": fila["item_clave"],
@@ -496,6 +570,10 @@ def _override_publico(con, fila: dict) -> dict:
         "cuenta_tipo": cuenta["tipo"] if cuenta else None,
         "justificacion": fila.get("justificacion") or "",
         "pregunta_id": str(fila["pregunta_id"]) if fila.get("pregunta_id") else None,
+        "registrado_por": quien,
+        "registrado_por_id": str(fila["registrado_por"]) if fila.get("registrado_por") else None,
+        "registrado_en": (fila.get("actualizado_en") or fila.get("creado_en")).isoformat()
+        if (fila.get("actualizado_en") or fila.get("creado_en")) else None,
         "creado_en": fila["creado_en"].isoformat(),
         "actualizado_en": fila["actualizado_en"].isoformat(),
     }
@@ -504,6 +582,7 @@ def _override_publico(con, fila: dict) -> dict:
 def responder_pregunta(con, tenant_id, usuario_id, pregunta_id, datos: dict) -> dict:
     """Responde una pregunta abierta: cuenta + justificación (y regla opcional) o contexto."""
     pregunta = obtener_pregunta(con, pregunta_id)
+    _exigir_periodo_abierto(con, tenant_id, int(pregunta["periodo_anio"]), int(pregunta["periodo_mes"]))
     if pregunta["estado"] != "abierta":
         raise ConflictoContable("La pregunta ya fue respondida o está cerrada.")
 
@@ -590,6 +669,7 @@ def clasificar_manual(con, tenant_id, usuario_id, datos: dict) -> dict:
     if not factura:
         raise NoEncontrado("Factura no encontrada.")
     anio, mes = factura["fecha"].year, factura["fecha"].month
+    _exigir_periodo_abierto(con, tenant_id, anio, mes)
     datos_periodo = _cargar_periodo(con, tenant_id, anio, mes)
     item = next(
         (fila for fila in datos_periodo["items"] if fila["factura_uuid"] == factura["uuid_cfdi"] and fila["item_clave"] == item_clave),
@@ -640,9 +720,12 @@ def clasificar_manual(con, tenant_id, usuario_id, datos: dict) -> dict:
 
 
 def eliminar_clasificacion_manual(con, tenant_id, factura_uuid: str, item_clave: str) -> dict:
-    factura = con.execute("SELECT id, uuid_cfdi FROM facturas WHERE uuid_cfdi = %s", (str(factura_uuid or "").strip(),)).fetchone()
+    factura = con.execute(
+        "SELECT id, uuid_cfdi, fecha FROM facturas WHERE uuid_cfdi = %s", (str(factura_uuid or "").strip(),)
+    ).fetchone()
     if not factura:
         raise NoEncontrado("Factura no encontrada.")
+    _exigir_periodo_abierto(con, tenant_id, factura["fecha"].year, factura["fecha"].month)
     fila = con.execute(
         "DELETE FROM clasificaciones_manuales WHERE factura_id = %s AND item_clave = %s RETURNING *",
         (str(factura["id"]), str(item_clave)),

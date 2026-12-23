@@ -672,15 +672,54 @@ def _marca_paquete_contabilidad(paquete: dict, facturas: list) -> dict:
 
 
 def paquete_contabilidad(con, tenant_id, anio: int, mes: int) -> dict:
-    """Base contable por factura del mes, más el resumen de alertas y pendientes."""
+    """Base contable por factura del mes, más el resumen de alertas y pendientes.
+
+    Si el mes está cerrado, las cifras salen de la foto vigente (pólizas,
+    resumen de alertas y pendientes) y se agregan los metadatos del cierre.
+    """
     import alertas
+    import cierre_mes
     import cola_contable
     from resultados import generar_polizas
 
     anio, mes = _validar_periodo(anio, mes)
     empresa = _empresa(con, tenant_id)
-    estado = cola_contable.estado_resultados(con, tenant_id, anio, mes)
-    polizas = generar_polizas(estado)
+    activo = cierre_mes.foto_activa(con, tenant_id, anio, mes)
+    metadatos_cierre: dict = {
+        "cerrado": False,
+        "version": None,
+        "usuario": None,
+        "fecha": None,
+        "hash": None,
+        "numero_diferencias": 0,
+        "estado_cierre": "borrador",
+        "borrador": True,
+        "iva": None,
+        "libro_iva": None,
+    }
+    if activo:
+        cierre = activo["cierre"]
+        foto = activo["foto"]
+        estado = foto.get("estado_resultados") or {}
+        polizas = foto.get("polizas") or []
+        alerta_res = foto.get("alertas") or {}
+        diferencias = cierre_mes.diferencias(
+            con, tenant_id, anio, mes, verificar_iva=False
+        )
+        metadatos_cierre = {
+            **cierre_mes.campos_cierre_publicos(
+                cierre,
+                diferencias=diferencias,
+                iva=foto.get("iva") or {},
+                hash_verificado=cierre_mes.verificar_hash_foto(cierre, foto),
+            ),
+            "iva": foto.get("iva") or {},
+            "libro_iva": foto.get("libro_iva"),
+        }
+    else:
+        estado = cola_contable.calcular_estado_resultados(con, tenant_id, anio, mes)
+        polizas = generar_polizas(estado)
+        alerta_res = alertas.generar_alertas(con, tenant_id, anio, mes)
     por_factura: dict[str, dict] = {}
     for poliza in polizas:
         uuid = str(poliza.get("factura_uuid") or "").strip()
@@ -707,7 +746,6 @@ def paquete_contabilidad(con, tenant_id, anio: int, mes: int) -> dict:
         }
         for r in sorted(por_factura.values(), key=lambda x: x["factura_uuid"])
     ]
-    alerta_res = alertas.generar_alertas(con, tenant_id, anio, mes)
     periodo = estado.get("periodo") or {}
     estado_clasificacion = estado.get("estado_clasificacion") or {}
     pendientes = int(estado_clasificacion.get("pendientes") or 0)
@@ -751,6 +789,7 @@ def paquete_contabilidad(con, tenant_id, anio: int, mes: int) -> dict:
         ),
         "facturas": facturas,
         "resumen": resumen,
+        **metadatos_cierre,
     }
 
 

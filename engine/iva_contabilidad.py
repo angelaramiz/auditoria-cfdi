@@ -170,7 +170,7 @@ def _contexto_contable(conexion, tenant_id, anio: int, mes: int) -> dict[str, An
     }
     try:
         with conexion(tenant_id) as con:
-            estado = cola_contable.estado_resultados(con, tenant_id, anio, mes)
+            estado = cola_contable.calcular_estado_resultados(con, tenant_id, anio, mes)
         clasificacion = estado.get("estado_clasificacion") or {}
         pendientes = int(clasificacion.get("pendientes") or 0)
         preguntas = int(clasificacion.get("preguntas_abiertas") or 0)
@@ -358,7 +358,7 @@ def _validar_remoto(respuesta: Any, anio: int, mes: int, empresa_rfc: str) -> tu
     return libro, {**procedencia, "hash_entradas": hash_entradas, "base_fiscal": base_fiscal.strip()}, generado_en
 
 
-def obtener_libro(conexion, tenant_id, anio: int, mes: int) -> dict[str, Any]:
+def obtener_libro(conexion, tenant_id, anio: int, mes: int, *, incluir_contexto: bool = True) -> dict[str, Any]:
     """Devuelve el Libro de IVA de Auditoría para la empresa y periodo."""
     anio, mes = _validar_periodo(anio, mes)
     with conexion(tenant_id) as con:
@@ -404,7 +404,8 @@ def obtener_libro(conexion, tenant_id, anio: int, mes: int) -> dict[str, Any]:
                         "se conserva la copia más reciente y no se marca al día."
                     ),
                 )
-                payload_nuevo["contexto_contable"] = _contexto_contable(conexion, tenant_id, anio, mes)
+                if incluir_contexto:
+                    payload_nuevo["contexto_contable"] = _contexto_contable(conexion, tenant_id, anio, mes)
                 return payload_nuevo
             resultado = dict(libro)
             resultado["procedencia"] = _procedencia_servida(
@@ -417,7 +418,8 @@ def obtener_libro(conexion, tenant_id, anio: int, mes: int) -> dict[str, Any]:
                 hash_comparado=True,
                 aviso=None,
             )
-            resultado["contexto_contable"] = _contexto_contable(conexion, tenant_id, anio, mes)
+            if incluir_contexto:
+                resultado["contexto_contable"] = _contexto_contable(conexion, tenant_id, anio, mes)
             return resultado
         except Exception as error:  # noqa: BLE001 - nunca 500 por una respuesta remota inválida
             error_remoto = str(error).strip().rstrip(".") or type(error).__name__
@@ -460,5 +462,6 @@ def obtener_libro(conexion, tenant_id, anio: int, mes: int) -> dict[str, Any]:
         hash_comparado=False,
         aviso=aviso,
     )
-    payload["contexto_contable"] = _contexto_contable(conexion, tenant_id, anio, mes)
+    if incluir_contexto:
+        payload["contexto_contable"] = _contexto_contable(conexion, tenant_id, anio, mes)
     return payload

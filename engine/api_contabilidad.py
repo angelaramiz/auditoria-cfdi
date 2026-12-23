@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
 import alertas
+import cierre_mes
 import cola_contable
 import contabilidad
 import iva_contabilidad
@@ -90,6 +91,34 @@ class ClasificacionEntrada(BaseModel):
     justificacion: str = Field(default="", max_length=500)
     recordar: bool = False
     regla: dict | None = None
+
+
+class CerrarEntrada(BaseModel):
+    sin_iva: bool = False
+    confirmar_sin_iva: bool = False
+    confirmar: bool = False
+    motivo_sin_iva: str = Field(default="", max_length=500)
+
+
+class ReabrirEntrada(BaseModel):
+    motivo: str = Field(min_length=1, max_length=500)
+
+
+def _error_cierre(error: cierre_mes.ErrorCierre) -> JSONResponse:
+    if isinstance(error, cierre_mes.NoEncontradoCierre):
+        codigo_http = 404
+    elif isinstance(error, cierre_mes.ConflictoCierre):
+        codigo_http = 409
+    else:
+        codigo_http = 400
+    contenido = {
+        "detail": str(error),
+        "motivo": str(error),
+        "codigo": getattr(error, "codigo", "error_cierre"),
+    }
+    if isinstance(error, cierre_mes.ConflictoCierre):
+        contenido.update(error.detalles)
+    return JSONResponse(status_code=codigo_http, content=contenido)
 
 
 def _cortar(error: contabilidad.ErrorContabilidad) -> HTTPException:
@@ -397,9 +426,164 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
     ) -> dict:
         try:
             with conexion(sesion["tenant_id"]) as con:
-                return cola_contable.estado_resultados(con, sesion["tenant_id"], anio, mes)
+                return cola_contable.estado_resultados(
+                    con, sesion["tenant_id"], anio, mes, conexion=conexion
+                )
         except contabilidad.ErrorContabilidad as error:
             raise _cortar(error) from error
+
+    # --- cierre de mes: foto inmutable y versionada --------------------------
+    @router.post("/periodos/{anio}/{mes}/cerrar")
+    def cerrar_periodo(
+        anio: int,
+        mes: int,
+        entrada: CerrarEntrada | None = None,
+        sesion: dict = Depends(sesion_actual),
+    ):
+        _exigir_edicion(sesion, "Solo administrador o fiscalista cierran el mes.")
+        datos = entrada or CerrarEntrada()
+        sin_iva = bool(datos.sin_iva or datos.confirmar_sin_iva or datos.confirmar)
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                cierre = cierre_mes.cerrar_periodo(
+                    con,
+                    conexion,
+                    sesion["tenant_id"],
+                    sesion["usuario_id"],
+                    anio,
+                    mes,
+                    sin_iva=sin_iva,
+                    motivo_sin_iva=datos.motivo_sin_iva,
+                )
+                bitacora(
+                    con,
+                    sesion["tenant_id"],
+                    sesion["usuario_id"],
+                    "contabilidad_periodo_cerrado",
+                    {
+                        "anio": anio,
+                        "mes": mes,
+                        "version": cierre["version"],
+                        "hash": cierre["hash"],
+                        "iva_incluido": cierre["iva_incluido"],
+                        "motivo_sin_iva": cierre.get("motivo_sin_iva"),
+                    },
+                )
+        except cierre_mes.ErrorCierre as error:
+            return _error_cierre(error)
+        except contabilidad.ErrorContabilidad as error:
+            raise _cortar(error) from error
+        return cierre
+
+    @router.post("/periodos/{anio}/{mes}/reabrir")
+    def reabrir_periodo(
+        anio: int,
+        mes: int,
+        entrada: ReabrirEntrada,
+        sesion: dict = Depends(sesion_actual),
+    ):
+        _exigir_edicion(sesion, "Solo administrador o fiscalista reabren el mes.")
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                resultado = cierre_mes.reabrir_periodo(
+                    con, sesion["tenant_id"], sesion["usuario_id"], anio, mes, entrada.motivo
+                )
+                bitacora(
+                    con,
+                    sesion["tenant_id"],
+                    sesion["usuario_id"],
+                    "contabilidad_periodo_reabierto",
+                    {
+                        "anio": anio,
+                        "mes": mes,
+                        "version_reabierta": resultado["version_reabierta"],
+                        "motivo": resultado["motivo"],
+                    },
+                )
+        except cierre_mes.ErrorCierre as error:
+            return _error_cierre(error)
+        except contabilidad.ErrorContabilidad as error:
+            raise _cortar(error) from error
+        return resultado
+
+    @router.get("/periodos/{anio}/{mes}/cierre")
+    def obtener_cierre_periodo(
+        anio: int,
+        mes: int,
+        version: int | None = Query(default=None, ge=1),
+        sesion: dict = Depends(sesion_actual),
+    ):
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                return cierre_mes.obtener_cierre(con, sesion["tenant_id"], anio, mes, version, conexion=conexion)
+        except cierre_mes.ErrorCierre as error:
+            return _error_cierre(error)
+
+    @router.get("/cierres/{anio}/{mes}")
+    def obtener_cierre(
+        anio: int,
+        mes: int,
+        version: int | None = Query(default=None, ge=1),
+        sesion: dict = Depends(sesion_actual),
+    ):
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                return cierre_mes.obtener_cierre(con, sesion["tenant_id"], anio, mes, version, conexion=conexion)
+        except cierre_mes.ErrorCierre as error:
+            return _error_cierre(error)
+
+    @router.get("/cierres/{anio}/{mes}/versiones")
+    def historial_cierres(
+        anio: int,
+        mes: int,
+        sesion: dict = Depends(sesion_actual),
+    ):
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                return cierre_mes.historial(con, sesion["tenant_id"], anio, mes)
+        except cierre_mes.ErrorCierre as error:
+            return _error_cierre(error)
+
+    @router.get("/cierres/{anio}/{mes}/versiones/{version}")
+    def obtener_version_cierre(
+        anio: int,
+        mes: int,
+        version: int,
+        sesion: dict = Depends(sesion_actual),
+    ):
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                return cierre_mes.obtener_cierre(con, sesion["tenant_id"], anio, mes, version, conexion=conexion)
+        except cierre_mes.ErrorCierre as error:
+            return _error_cierre(error)
+
+    @router.get("/cierres/{anio}/{mes}/diferencias")
+    def diferencias_cierre(
+        anio: int,
+        mes: int,
+        sesion: dict = Depends(sesion_actual),
+    ):
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                activo = cierre_mes.foto_activa(con, sesion["tenant_id"], anio, mes)
+                if not activo:
+                    raise cierre_mes.ConflictoCierre(
+                        f"El periodo {mes:02d}/{anio} está abierto; las diferencias solo aplican a un mes cerrado.",
+                        codigo="periodo_abierto",
+                    )
+                dif = cierre_mes.diferencias(
+                    con, sesion["tenant_id"], anio, mes, conexion=conexion, verificar_iva=True
+                )
+                cierre = activo["cierre"]
+                return {
+                    **dif,
+                    "aviso_iva": dif["avisos_iva"][0] if dif["avisos_iva"] else None,
+                    "usuario": cierre["usuario"],
+                    "usuario_id": cierre.get("usuario_id"),
+                    "fecha": cierre["fecha"],
+                }
+        except cierre_mes.ErrorCierre as error:
+            return _error_cierre(error)
 
     @router.get("/exportacion")
     def exportar(
@@ -409,19 +593,54 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
         formato: Literal["csv", "json"] = "csv",
         sesion: dict = Depends(sesion_actual),
     ) -> Response:
+        campos_cierre: dict = {
+            "cerrado": False,
+            "version": None,
+            "usuario": None,
+            "fecha": None,
+            "hash": None,
+            "numero_diferencias": 0,
+            "estado_cierre": "borrador",
+            "borrador": True,
+        }
         try:
             with conexion(sesion["tenant_id"]) as con:
-                estado = cola_contable.estado_resultados(con, sesion["tenant_id"], anio, mes)
+                activo = cierre_mes.foto_activa(con, sesion["tenant_id"], anio, mes)
+                if activo:
+                    cierre = activo["cierre"]
+                    foto = activo["foto"]
+                    estado = foto["estado_resultados"]
+                    if tipo == "polizas":
+                        filas = foto["polizas"]
+                        columnas = resultados.COLUMNAS_POLIZAS
+                        totales = foto.get("polizas_totales") or resultados.totales_polizas(filas)
+                    else:
+                        filas = foto["balanza"]
+                        columnas = resultados.COLUMNAS_BALANZA
+                        totales = foto.get("balanza_totales") or resultados.totales_balanza(filas)
+                    diferencias = cierre_mes.diferencias(
+                        con, sesion["tenant_id"], anio, mes, conexion=conexion, verificar_iva=True
+                    )
+                    campos_cierre = cierre_mes.campos_cierre_publicos(
+                        cierre,
+                        diferencias=diferencias,
+                        iva=foto.get("iva") or {},
+                        hash_verificado=cierre_mes.verificar_hash_foto(cierre, foto),
+                    )
+                else:
+                    estado = cola_contable.calcular_estado_resultados(
+                        con, sesion["tenant_id"], anio, mes
+                    )
+                    if tipo == "polizas":
+                        filas = resultados.generar_polizas(estado)
+                        columnas = resultados.COLUMNAS_POLIZAS
+                        totales = resultados.totales_polizas(filas)
+                    else:
+                        filas = resultados.generar_balanza(estado)
+                        columnas = resultados.COLUMNAS_BALANZA
+                        totales = resultados.totales_balanza(filas)
         except contabilidad.ErrorContabilidad as error:
             raise _cortar(error) from error
-        if tipo == "polizas":
-            filas = resultados.generar_polizas(estado)
-            columnas = resultados.COLUMNAS_POLIZAS
-            totales = resultados.totales_polizas(filas)
-        else:
-            filas = resultados.generar_balanza(estado)
-            columnas = resultados.COLUMNAS_BALANZA
-            totales = resultados.totales_balanza(filas)
         if formato == "csv":
             texto = resultados.filas_a_csv(filas, columnas)
             return Response(
@@ -442,6 +661,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                 "importe": estado["pendientes"]["importe"],
                 "filas": len(estado["pendientes"]["filas"]),
             },
+            **campos_cierre,
         })
 
     # --- Libro de IVA: un solo cálculo en Auditoría y copia aislada ----------
@@ -450,7 +670,35 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
         anio: int = Query(..., ge=2000, le=2100),
         mes: int = Query(..., ge=1, le=12),
         sesion: dict = Depends(sesion_actual),
-    ) -> dict:
+    ):
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                activo = cierre_mes.foto_activa(con, sesion["tenant_id"], anio, mes)
+                if activo:
+                    cierre = activo["cierre"]
+                    foto = activo["foto"]
+                    iva_info = foto.get("iva") or {}
+                    if not iva_info.get("incluido", True) or not isinstance(foto.get("libro_iva"), dict):
+                        raise cierre_mes.ConflictoCierre(
+                            f"El cierre de {mes:02d}/{anio} no incluye IVA: {iva_info.get('etiqueta') or 'IVA no incluido'}. "
+                            "La foto no guarda ceros ni una copia vieja como actual.",
+                            codigo="iva_no_incluido",
+                        )
+                    libro = dict(foto["libro_iva"])
+                    diferencias = cierre_mes.diferencias(
+                        con, sesion["tenant_id"], anio, mes, conexion=conexion, verificar_iva=True
+                    )
+                    libro.update(
+                        cierre_mes.campos_cierre_publicos(
+                            cierre,
+                            diferencias=diferencias,
+                            iva=iva_info,
+                            hash_verificado=cierre_mes.verificar_hash_foto(cierre, foto),
+                        )
+                    )
+                    return libro
+        except cierre_mes.ErrorCierre as error:
+            return _error_cierre(error)
         try:
             return iva_contabilidad.obtener_libro(conexion, sesion["tenant_id"], anio, mes)
         except iva_contabilidad.ErrorIvaContabilidad as error:
@@ -461,10 +709,29 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
         anio: int = Query(..., ge=2000, le=2100),
         mes: int = Query(..., ge=1, le=12),
         sesion: dict = Depends(sesion_actual),
-    ) -> dict:
+    ):
         try:
             with conexion(sesion["tenant_id"]) as con:
+                activo = cierre_mes.foto_activa(con, sesion["tenant_id"], anio, mes)
+                if activo:
+                    cierre = activo["cierre"]
+                    foto = activo["foto"]
+                    resultado_alertas = dict(foto.get("alertas") or {})
+                    diferencias = cierre_mes.diferencias(
+                        con, sesion["tenant_id"], anio, mes, conexion=conexion, verificar_iva=True
+                    )
+                    resultado_alertas.update(
+                        cierre_mes.campos_cierre_publicos(
+                            cierre,
+                            diferencias=diferencias,
+                            iva=foto.get("iva") or {},
+                            hash_verificado=cierre_mes.verificar_hash_foto(cierre, foto),
+                        )
+                    )
+                    return resultado_alertas
                 return alertas.generar_alertas(con, sesion["tenant_id"], anio, mes)
+        except cierre_mes.ErrorCierre as error:
+            return _error_cierre(error)
         except contabilidad.ErrorContabilidad as error:
             raise _cortar(error) from error
 

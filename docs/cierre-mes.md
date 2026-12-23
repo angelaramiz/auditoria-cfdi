@@ -1,0 +1,131 @@
+# Cierre de mes contable con foto inmutable (Entrega 4)
+
+Rama `feat/cierre-mes-d3bb321`, salida de `d3bb321` (Entrega 3 congelada).
+Solo rama; sin PR, merge, deploy ni migraciones aplicadas en producción. La
+migración aditiva es `044_cierre_mes_contable.sql`; la `042` sigue reservada y
+no se tocó `engine/iva.py` ni los cálculos de IVA o resultados de meses
+abiertos.
+
+## Qué guarda el cierre
+
+Cerrar un mes guarda una **foto** JSON con:
+
+- `estado_resultados` del mes (ingresos, costos, gastos, pendientes, cuadre,
+  estado de clasificación y detalle por factura, concepto, regla, justificación
+  y, en clasificaciones manuales, quién y cuándo);
+- `polizas` y `balanza` generadas del mismo estado, con sus totales;
+- `libro_iva` íntegro pedido a Auditoría al cerrar, con su procedencia y
+  huella, o la marca explícita `iva = {incluido: false, etiqueta: "IVA no
+  incluido", motivo}` y `libro_iva: null` cuando se confirma cerrar sin IVA;
+- `alertas` del periodo;
+
+más la versión, el hash SHA-256 sobre el JSON canónico (llaves ordenadas,
+importes como texto, sin espacios), el usuario que cerró y la fecha/hora.
+
+El hash es reproducible: `sha256(json.dumps(foto, sort_keys=True,
+separators=(",", ":"), ensure_ascii=False))` con decimales normalizados a
+texto. Al consultar una versión se recalcula y se expone `hash_verificado`.
+
+## Reglas de operación
+
+- **Mes incompleto:** cerrar responde `409` con el motivo, los renglones
+  pendientes y las preguntas abiertas; no crea versión.
+- **Libro de IVA:** al cerrar se pide a Auditoría. Si no se obtiene, no es
+  válido o solo hay una copia atrasada, responde `409` con el motivo. Solo con
+  confirmación explícita (`sin_iva: true` o `confirmar_sin_iva: true`) se cierra
+  sin IVA; la foto dice «IVA no incluido», nunca ceros ni una copia vieja como
+  actual. En un cierre sin IVA, `GET /api/v1/contabilidad/iva/libro` de ese mes
+  responde `409`.
+- **Roles:** solo `administrador` y `fiscalista` cierran y reabren; `auditor` y
+  `capturista` reciben `403`. Otra empresa no ve ni opera cierres ajenos (RLS
+  forzado).
+- **Reabrir:** exige motivo; deja el periodo abierto como borrador sin borrar
+  la foto. Volver a cerrar crea la versión siguiente (2, 3…); las anteriores
+  se conservan consultables con su hash. Cerrar, reabrir y cada versión quedan
+  en bitácora (`contabilidad_periodo_cerrado`, `contabilidad_periodo_reabierto`)
+  y en `cierres_contables_eventos`.
+- **Mes abierto:** recalcula como antes y las respuestas lo marcan como
+  borrador (`cerrado: false`, `estado_cierre: "borrador"`, `borrador: true`).
+- **Mes cerrado:** la pantalla (estado de resultados), las exportaciones, el
+  Libro, las alertas y el paquete del puente salen de la foto. Conservan la
+  forma de respuesta anterior y agregan `cerrado`, `version`, `usuario`,
+  `usuario_id`, `usuario_nombre`, `fecha`, `hash`, `numero_diferencias`,
+  `diferencias`, `avisos_iva`, `estado_cierre` y `borrador`.
+- **Después del cierre:** editar reglas o cuentas, recargar XML, recibir
+  paquetes del puente y cambiar el estatus SAT se acepta, pero no mueve la
+  foto. Preparar periodo, responder preguntas, clasificar o quitar una
+  clasificación manual en un mes cerrado responde `409` pidiendo reabrir.
+- **Diferencias:** se comparan las pólizas de la foto contra el cálculo vivo
+  por factura y renglón, con `antes` (cuenta anterior), `ahora` (cuenta
+  actual), `cuenta_antes`, `cuenta_ahora`, `importe`, `importe_antes` e
+  `importe_ahora`. Incluye facturas nuevas, facturas que ya no están, cambios
+  de cuenta o importe y facturas que cambiaron de mes (en el mes de la foto y,
+  si el otro mes también está cerrado, en ambos con `periodo_foto` y
+  `periodo_actual`). Si el Libro de IVA actual difiere del de la foto, se
+  agregan `diferencias_iva` y `avisos_iva` sin tocar la foto.
+- **Clasificaciones manuales:** los renglones clasificados a mano muestran
+  `registrado_por`, `registrado_por_id` y `registrado_en`. En CSV las columnas
+  nuevas van solo al final: `registrado_por`, `registrado_en` después de
+  `justificacion`.
+- **Atomicidad y concurrencia:** el cierre corre en una transacción; si algo
+  falla no deja foto ni estado a medias. El estado del periodo se bloquea con
+  `FOR UPDATE`, de modo que dos cierres simultáneos dejan uno solo (el otro
+  recibe `409`). Antes de calcular la foto se toma `LOCK TABLE ... IN SHARE
+  MODE` sobre facturas, conceptos, cuentas, reglas, clasificaciones, preguntas
+  e `iva_tratamiento_factura`: una ingesta o cambio concurrente espera y la
+  foto no queda mezclada.
+
+## Endpoints
+
+| Método y ruta | Quién | Qué hace |
+|---|---|---|
+| `POST /api/v1/contabilidad/periodos/{anio}/{mes}/cerrar` | administrador, fiscalista | Cierra y crea la versión siguiente. Cuerpo opcional `{sin_iva, confirmar_sin_iva, motivo_sin_iva}` |
+| `POST /api/v1/contabilidad/periodos/{anio}/{mes}/reabrir` | administrador, fiscalista | Reabre con `{motivo}` obligatorio; conserva versiones |
+| `GET /api/v1/contabilidad/periodos/{anio}/{mes}/cierre` | cualquier sesión de la empresa | Metadatos y foto de la versión vigente o `?version=N` |
+| `GET /api/v1/contabilidad/cierres/{anio}/{mes}` | cualquier sesión de la empresa | Igual que el anterior (`?version=N`) |
+| `GET /api/v1/contabilidad/cierres/{anio}/{mes}/versiones` | cualquier sesión de la empresa | Versiones y eventos (cierre, reapertura) |
+| `GET /api/v1/contabilidad/cierres/{anio}/{mes}/versiones/{version}` | cualquier sesión de la empresa | Foto, hash verificado y metadatos de una versión concreta |
+| `GET /api/v1/contabilidad/cierres/{anio}/{mes}/diferencias` | cualquier sesión de la empresa | Diferencias por factura y renglón y avisos de IVA de un mes cerrado |
+
+Las respuestas de negocio del cierre usan `409` (incompleto, ya cerrado, IVA
+no disponible, mes cerrado, Libro no incluido), `404` (versión inexistente),
+`400` (motivo inválido) y `403` (rol sin permiso). Los `409` de cierre incluyen
+`detail`, `motivo`, `codigo` y, cuando aplica, `pendientes`, `numero_pendientes`
+y `preguntas_abiertas`.
+
+## Migración 044
+
+`db/migraciones/044_cierre_mes_contable.sql` crea de forma aditiva:
+
+1. `cierres_contables`: una fila por versión (`tenant_id`, año, mes, `version`
+   única, `foto jsonb`, `hash char(64)` con CHECK hexadecimal, `iva_incluido`,
+   `motivo_sin_iva`, usuario, fecha). RLS habilitado y forzado. A `rol_app` se
+   le revocan `UPDATE`, `DELETE` y `TRUNCATE`; solo puede leer e insertar, así
+   que la foto no se edita ni se borra desde la aplicación.
+2. `cierres_contables_estado`: estado vivo por empresa y periodo
+   (`abierto`/`cerrado`, `version_actual`, `version_ultima`, reapertura y
+   motivo), RLS forzado.
+3. `cierres_contables_eventos`: bitácora propia del cierre y reapertura por
+   versión, RLS forzado, solo lectura e inserción para `rol_app`.
+
+Reversión documentada al pie de la migración (elimina las fotos).
+
+## Pruebas
+
+- `engine/pruebas_cierre_mes.py` (unitaria, corre sin PostgreSQL): JSON
+  canónico, hash reproducible, campos nuevos de cierre y detección de cambios
+  del Libro de IVA por total y por tasa.
+- `engine/pruebas_contabilidad.py`: integración con PostgreSQL/API de cierre
+  sin IVA confirmado, `409` sin Libro o con mes ya cerrado, campos nuevos y
+  forma de respuesta, exportación CSV desde la foto con columnas nuevas al
+  final, paquete del puente desde la foto, `409` en preparar/responder/
+  clasificar/quitar en mes cerrado, edición de regla posterior que no mueve la
+  foto y sí lista diferencias, `403` por rol, aislamiento RLS, rechazo de
+  `UPDATE`/`DELETE` como `rol_app`, reapertura con motivo y versión 2
+  conservando la 1 y sus eventos en bitácora.
+- `engine/pruebas_puente.py` conserva sus pruebas de puente y añade los campos
+  de cierre al paquete de Contabilidad cuando aplique; las pruebas de IVA con
+  ambos servicios pueden cerrar con Libro real al estar conectados.
+
+No se ejecutaron aquí las pruebas con PostgreSQL/API ni Node por faltar esas
+dependencias en esta VM; quedan para `grokbot`.

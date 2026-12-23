@@ -839,7 +839,7 @@ def probar_con_base() -> None:
         texto_pol = resp_pol.content.decode("utf-8-sig")
         lector = csv.DictReader(io.StringIO(texto_pol))
         filas_pol = list(lector)
-        revisar(lector.fieldnames == ["cuenta_codigo", "cuenta_nombre", "tipo_cuenta", "fecha", "tipo_cfdi", "ambito", "factura_uuid", "contraparte_rfc", "contraparte_nombre", "item_clave", "clave_prod_serv", "descripcion", "debe", "haber", "origen_clasificacion", "regla", "justificacion"], "el CSV de pólizas trae las columnas documentadas")
+        revisar(lector.fieldnames == ["cuenta_codigo", "cuenta_nombre", "tipo_cuenta", "fecha", "tipo_cfdi", "ambito", "factura_uuid", "contraparte_rfc", "contraparte_nombre", "item_clave", "clave_prod_serv", "descripcion", "debe", "haber", "origen_clasificacion", "regla", "justificacion", "registrado_por", "registrado_en"], "el CSV de pólizas trae las columnas documentadas y las de quién y cuándo al final")
         revisar(len(filas_pol) == 10 and all(f["cuenta_codigo"] != "SIN-CLASIFICAR" for f in filas_pol), "las pólizas tienen un renglón por renglón clasificado (10) y ninguno sin clasificar")
         suma_debe = sum(Decimal(f["debe"]) for f in filas_pol)
         suma_haber = sum(Decimal(f["haber"]) for f in filas_pol)
@@ -848,6 +848,7 @@ def probar_con_base() -> None:
         revisar(p06["cuenta_codigo"] == "601-001" and p06["tipo_cfdi"] == "E" and p06["debe"] == "0.00" and p06["haber"] == "1000.00" and p06["origen_clasificacion"] == "regla" and p06["regla"] == "clave_prod_serv:81111500 (prioridad 100)", "la nota de crédito 06 sale al haber de software con su regla trazable")
         p13 = next(f for f in filas_pol if f["factura_uuid"] == UUID_13)
         revisar(p13["cuenta_codigo"] == "604-001" and p13["item_clave"] == "cabecera" and p13["debe"] == "1160.00" and p13["origen_clasificacion"] == "manual" and p13["regla"] == "" and "sin desglose" in p13["justificacion"], "la cabecera 13 sale al debe de servicios profesionales como manual con su justificación")
+        revisar(bool(p13.get("registrado_por")) and bool(p13.get("registrado_en")), "el renglón manual de la 13 muestra quién lo clasificó y cuándo en el CSV")
         p16 = next(f for f in filas_pol if f["factura_uuid"] == UUID_16)
         revisar(p16["cuenta_codigo"] == "610-001" and p16["debe"] == "1000.00" and p16["origen_clasificacion"] == "regla" and p16["regla"] == "clave_prod_serv:99999999 (prioridad 100)", "la refacción 16 sale con la regla recordada 99999999")
         pgas = next(f for f in filas_pol if f["factura_uuid"] == UUID_GASOLINA)
@@ -944,6 +945,209 @@ def probar_con_base() -> None:
         revisar(esperados.issubset(set(eventos)), "la bitácora de GHA registra los 12 tipos de evento contables")
         eventos_ndi = [e["evento"] for e in json_ok(get_json("/api/v1/bitacora", tok_ndi, {"limite": 500}))["eventos"]]
         revisar("contabilidad_regla_eliminada" in eventos_ndi and "contabilidad_cuenta_creada" not in eventos_ndi, "la bitácora de NDI registra el borrado de su regla y no mezcla eventos de GHA")
+
+        print("Cierre de mes: foto inmutable, versiones, 409, permisos y protección en base")
+        import psycopg as _psycopg
+        from psycopg.rows import dict_row as _dict_row
+
+        def _paquete_cont(tenant):
+            with _psycopg.connect(dsn, row_factory=_dict_row) as con_p:
+                con_p.execute("SET ROLE rol_app")
+                con_p.execute("SELECT set_config('app.tenant_id', %s, true)", (str(tenant),))
+                paquete = __import__("puente").paquete_contabilidad(con_p, tenant, 2026, 11)
+                con_p.commit()
+                return paquete
+
+        est_abierto = estado(tok_admin)
+        revisar(
+            est_abierto["cerrado"] is False and est_abierto["version"] is None
+            and est_abierto["estado_cierre"] == "borrador" and est_abierto["borrador"] is True
+            and est_abierto["numero_diferencias"] == 0,
+            "un mes abierto recalcula como antes y se identifica como borrador",
+        )
+        filas_pol_antes = cliente.get(
+            "/api/v1/contabilidad/exportacion",
+            params={"anio": 2026, "mes": 11, "tipo": "polizas", "formato": "csv"},
+            headers=cab(tok_admin),
+        ).content
+        paquete_antes = _paquete_cont(rec_id)
+        revisar(
+            put_json("/api/v1/contabilidad/clasificaciones", tok_auditor, {"factura_uuid": UUID_16, "item_clave": item_16, "cuenta_id": cuentas["609-001"]["id"]}).status_code == 403,
+            "sin cambio: un auditor no clasifica manualmente",
+        )
+        # La consulta del Libro exige conexión viva: en esta suite de un solo
+        # servicio no hay Auditoría remota, así que cerrar sin IVA exige confirmación.
+        mal_sin_iva = post_json("/api/v1/contabilidad/periodos/2026/11/cerrar", tok_fiscal, {})
+        revisar(mal_sin_iva.status_code == 409 and "IVA" in mal_sin_iva.text, "cerrar sin Libro de IVA sin confirmación responde 409 con el motivo")
+        revisar(
+            post_json("/api/v1/contabilidad/periodos/2026/11/cerrar", tok_auditor, {}).status_code == 403
+            and post_json("/api/v1/contabilidad/periodos/2026/11/cerrar", tok_captura, {}).status_code == 403,
+            "auditor y capturista reciben 403 al cerrar",
+        )
+        cierre_v1 = json_ok(post_json(
+            "/api/v1/contabilidad/periodos/2026/11/cerrar", tok_fiscal,
+            {"sin_iva": True, "motivo_sin_iva": "Prueba de cierre sin Auditoría remota"},
+        ))
+        revisar(
+            cierre_v1["cerrado"] is True and cierre_v1["version"] == 1 and len(cierre_v1["hash"]) == 64
+            and cierre_v1["usuario"] == "fiscal@gha.mx" and bool(cierre_v1["fecha"])
+            and cierre_v1["iva_incluido"] is False
+            and cierre_v1["foto"]["iva"]["etiqueta"] == "IVA no incluido"
+            and cierre_v1["foto"]["libro_iva"] is None,
+            "cerrar sin IVA confirmado guarda versión 1, hash, usuario, fecha y la foto dice IVA no incluido sin ceros ni copia vieja",
+        )
+        est_cerrado = estado(tok_admin)
+        revisar(
+            est_cerrado["cerrado"] is True and est_cerrado["version"] == 1
+            and est_cerrado["usuario"] == "fiscal@gha.mx" and bool(est_cerrado["fecha"])
+            and est_cerrado["resultado"] == est_abierto["resultado"]
+            and est_cerrado["numero_diferencias"] == 0
+            and est_cerrado["libro_iva_incluido"] is False
+            and est_cerrado["estado_cierre"] == "cerrado",
+            "el mes cerrado muestra la misma forma de respuesta más los campos de cierre sin diferencias iniciales",
+        )
+        revisar(
+            cliente.get("/api/v1/contabilidad/iva/libro", params={"anio": 2026, "mes": 11}, headers=cab(tok_admin)).status_code == 409,
+            "un cierre sin IVA no devuelve ceros ni una copia vieja como Libro actual",
+        )
+        detalle_v1 = json_ok(get_json("/api/v1/contabilidad/cierres/2026/11", tok_admin))
+        revisar(
+            detalle_v1["version"] == 1 and detalle_v1["hash"] == cierre_v1["hash"]
+            and detalle_v1["hash_verificado"] is True and "foto" in detalle_v1,
+            "la foto guardada se puede consultar y su hash canónico se verifica",
+        )
+        revisar(
+            post_json("/api/v1/contabilidad/periodos/2026/11/cerrar", tok_fiscal, {"sin_iva": True, "motivo_sin_iva": "otra vez"}).status_code == 409,
+            "un segundo cierre del mismo mes sin reabrir responde 409 y no crea otra versión",
+        )
+        revisar(
+            post_json("/api/v1/contabilidad/periodos/2026/11/preparar", tok_fiscal).status_code == 409
+            and put_json("/api/v1/contabilidad/clasificaciones", tok_fiscal, {"factura_uuid": UUID_16, "item_clave": item_16, "cuenta_id": cuentas["609-001"]["id"]}).status_code == 409
+            and del_json("/api/v1/contabilidad/clasificaciones", tok_fiscal, {"factura_uuid": UUID_16, "item_clave": item_16}).status_code == 409,
+            "preparar, clasificar y quitar clasificación en un mes cerrado responden 409 pidiendo reabrir",
+        )
+        preguntas_cerradas = json_ok(get_json("/api/v1/contabilidad/preguntas", tok_admin, {"estado": "respondida", "anio": 2026, "mes": 11}))["preguntas"]
+        if preguntas_cerradas:
+            q_cerrada = preguntas_cerradas[0]
+            revisar(
+                post_json(f"/api/v1/contabilidad/preguntas/{q_cerrada['id']}/responder", tok_fiscal, {"cuenta_id": cuentas["609-001"]["id"]}).status_code == 409,
+                "responder una pregunta de un mes cerrado responde 409 pidiendo reabrir",
+            )
+        # Cambiar una regla en un mes cerrado se acepta, pero no mueve la foto.
+        regla_editada = json_ok(put_json(f"/api/v1/contabilidad/reglas/{r1['id']}", tok_admin, {"cuenta_id": cuentas["609-001"]["id"], "prioridad": 1000}))
+        revisar(regla_editada["cuenta_codigo"] == "609-001" and regla_editada["prioridad"] == 1000, "editar la regla de software después del cierre se acepta")
+        est_tras_regla = estado(tok_admin)
+        revisar(
+            est_tras_regla["resultado"] == est_cerrado["resultado"]
+            and est_tras_regla["ingresos"]["total"] == est_cerrado["ingresos"]["total"]
+            and est_tras_regla["gastos"]["total"] == est_cerrado["gastos"]["total"],
+            "editar una regla después del cierre se acepta y no mueve las cifras de la foto",
+        )
+        filas_pol_cerrado = cliente.get(
+            "/api/v1/contabilidad/exportacion",
+            params={"anio": 2026, "mes": 11, "tipo": "polizas", "formato": "csv"},
+            headers=cab(tok_admin),
+        ).content
+        revisar(
+            filas_pol_cerrado == filas_pol_antes,
+            "la exportación CSV de un mes cerrado sale de la foto y conserva columnas nuevas al final",
+        )
+        paquete_cerrado = _paquete_cont(rec_id)
+        revisar(
+            paquete_cerrado["cerrado"] is True and paquete_cerrado["version"] == 1
+            and paquete_cerrado["facturas"] == paquete_antes["facturas"]
+            and paquete_cerrado["resumen"] == paquete_antes["resumen"],
+            "el paquete del puente de un mes cerrado sale de la foto con los campos de cierre",
+        )
+        difs = json_ok(get_json("/api/v1/contabilidad/cierres/2026/11/diferencias", tok_admin))
+        revisar(
+            difs["numero_diferencias"] >= 1 and any(
+                d.get("antes") and d.get("ahora") and d.get("importe") for d in difs["diferencias"]
+            ) and any(d.get("factura_uuid") == UUID_06 for d in difs["diferencias"]),
+            "cambiar la clasificación de una factura después del cierre se lista como diferencia por factura y renglón con antes, ahora e importe",
+        )
+        est_tras_regla2 = estado(tok_admin)
+        revisar(
+            est_tras_regla2["resultado"] == est_cerrado["resultado"]
+            and est_tras_regla2["numero_diferencias"] == difs["numero_diferencias"],
+            "el estado del mes cerrado sigue con las cifras de la foto y reporta el número de diferencias",
+        )
+        # Otra empresa no ve ni consulta el cierre ajeno.
+        revisar(
+            get_json("/api/v1/contabilidad/cierres/2026/11", tok_b).status_code == 404
+            and post_json("/api/v1/contabilidad/periodos/2026/11/reabrir", tok_b, {"motivo": "ajeno"}).status_code == 409,
+            "otra empresa no ve ni reabre el cierre de la empresa original",
+        )
+        # RLS y protección de la foto directamente en la base como rol_app.
+        with _psycopg.connect(dsn) as con_protec:
+            tenant_b = con_protec.execute("SELECT id FROM tenants WHERE rfc = %s", (RFC_B,)).fetchone()[0]
+            con_protec.execute("SET ROLE rol_app")
+            con_protec.execute("SELECT set_config('app.tenant_id', %s, true)", (str(tenant_b),))
+            visibles_b = con_protec.execute("SELECT count(*) FROM cierres_contables").fetchone()[0]
+            con_protec.rollback()
+        revisar(visibles_b == 0, "otra empresa no ve las fotos de cierre ajenas por RLS")
+        with _psycopg.connect(dsn) as con_protec:
+            con_protec.execute("SET ROLE rol_app")
+            con_protec.execute("SELECT set_config('app.tenant_id', %s, true)", (str(rec_id),))
+            falla_update = falla_delete = False
+            try:
+                con_protec.execute("UPDATE cierres_contables SET hash = %s WHERE periodo_anio = 2026 AND periodo_mes = 11", ("0" * 64,))
+                con_protec.commit()
+            except Exception:
+                con_protec.rollback()
+                falla_update = True
+            try:
+                con_protec.execute("DELETE FROM cierres_contables WHERE periodo_anio = 2026 AND periodo_mes = 11")
+                con_protec.commit()
+            except Exception:
+                con_protec.rollback()
+                falla_delete = True
+        revisar(falla_update and falla_delete, "rol_app no puede editar ni borrar la foto de cierre en la base")
+        # Reabrir exige motivo y permiso; volver a cerrar crea versión 2 conservando la 1.
+        revisar(
+            post_json("/api/v1/contabilidad/periodos/2026/11/reabrir", tok_auditor, {"motivo": "sin permiso"}).status_code == 403
+            and post_json("/api/v1/contabilidad/periodos/2026/11/reabrir", tok_fiscal, {}).status_code in (400, 422),
+            "reabrir exige rol autorizado y motivo",
+        )
+        reabierto = json_ok(post_json("/api/v1/contabilidad/periodos/2026/11/reabrir", tok_fiscal, {"motivo": "Reclasificar servicios profesionales"}))
+        revisar(
+            reabierto["reabierto"] is True and reabierto["version_reabierta"] == 1
+            and estado(tok_admin)["borrador"] is True and estado(tok_admin)["cerrado"] is False,
+            "reabrir con motivo deja el mes como borrador sin borrar la versión 1",
+        )
+        revisar(
+            post_json("/api/v1/contabilidad/periodos/2026/11/cerrar", tok_fiscal, {}).status_code == 409,
+            "reabierto sin Auditoría, cerrar sin confirmar IVA vuelve a responder 409",
+        )
+        cierre_v2 = json_ok(post_json(
+            "/api/v1/contabilidad/periodos/2026/11/cerrar", tok_admin,
+            {"sin_iva": True, "motivo_sin_iva": "Prueba de versión 2 sin Auditoría remota"},
+        ))
+        revisar(
+            cierre_v2["version"] == 2 and cierre_v2["hash"] != cierre_v1["hash"]
+            and cierre_v2["usuario"] == "admin@gha.mx",
+            "volver a cerrar crea la versión 2 con su propio hash y usuario",
+        )
+        v1_guardada = json_ok(get_json("/api/v1/contabilidad/cierres/2026/11/versiones/1", tok_admin))
+        v2_actual = json_ok(get_json("/api/v1/contabilidad/cierres/2026/11/versiones/2", tok_admin))
+        historial = json_ok(get_json("/api/v1/contabilidad/cierres/2026/11/versiones", tok_admin))
+        revisar(
+            v1_guardada["version"] == 1 and v1_guardada["hash"] == cierre_v1["hash"]
+            and v1_guardada["hash_verificado"] is True and v1_guardada["vigente"] is False
+            and v2_actual["version"] == 2 and v2_actual["vigente"] is True,
+            "la versión 1 se conserva consultable con su hash y la 2 queda vigente",
+        )
+        revisar(
+            len(historial["versiones"]) == 2
+            and [e["evento"] for e in historial["eventos"]] == ["cerrado", "reabierto", "cerrado"],
+            "el historial y los eventos del cierre conservan las dos versiones y la reapertura",
+        )
+        eventos_final = [e["evento"] for e in json_ok(get_json("/api/v1/bitacora", tok_admin, {"limite": 500}))["eventos"]]
+        revisar(
+            "contabilidad_periodo_cerrado" in eventos_final and "contabilidad_periodo_reabierto" in eventos_final,
+            "cerrar y reabrir quedan registrados en la bitácora",
+        )
+        put_json(f"/api/v1/contabilidad/reglas/{r1['id']}", tok_admin, {"cuenta_id": cuentas["601-001"]["id"], "prioridad": 100})
     finally:
         limpiar()
         shutil.rmtree(tmp, ignore_errors=True)

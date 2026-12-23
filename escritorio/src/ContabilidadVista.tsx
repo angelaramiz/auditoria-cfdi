@@ -60,6 +60,17 @@ type EstadoResultados = {
   periodo: { anio: number; mes: number; desde: string; hasta: string; empresa_rfc: string; empresa_nombre: string };
   estado?: string;
   completo: boolean;
+  cerrado?: boolean;
+  version?: number | null;
+  usuario?: string | null;
+  usuario_nombre?: string | null;
+  fecha?: string | null;
+  hash?: string | null;
+  numero_diferencias?: number;
+  estado_cierre?: string;
+  borrador?: boolean;
+  aviso_iva?: string | null;
+  libro_iva_incluido?: boolean;
   catalogo?: { cuentas: number; activas: number };
   ingresos: BloqueEstado;
   costos: BloqueEstado;
@@ -109,6 +120,8 @@ type PolizaFila = {
   origen_clasificacion: string;
   regla: string;
   justificacion: string;
+  registrado_por?: string;
+  registrado_en?: string;
 };
 
 type PolizasRespuesta = {
@@ -568,6 +581,16 @@ export default function ContabilidadVista({
       valor: (f) => `${f.regla || ""} ${f.justificacion || ""}`.trim(),
       render: (f) => (<>{f.regla ? <span className="subtexto">{f.regla}</span> : null}{f.justificacion ? <span>{f.justificacion}</span> : null}{!f.regla && !f.justificacion ? <span className="subtexto">-</span> : null}</>),
     },
+    {
+      clave: "registrado_por", etiqueta: "Clasificó", ancho: 150, envolver: true,
+      valor: (f) => f.registrado_por || "",
+      render: (f) => f.registrado_por ? <span>{f.registrado_por}</span> : <span className="subtexto">-</span>,
+    },
+    {
+      clave: "registrado_en", etiqueta: "Cuándo", ancho: 160, envolver: true,
+      valor: (f) => f.registrado_en || "",
+      render: (f) => f.registrado_en ? <span className="mono">{f.registrado_en}</span> : <span className="subtexto">-</span>,
+    },
   ];
 
   return (
@@ -698,7 +721,14 @@ export default function ContabilidadVista({
           <div className="acciones-fila">
             {estado && (
               <>
-                <span className={estado.completo ? "chip chip-ok" : "chip chip-warn"}>{estado.completo ? "Estado completo" : "Borrador con pendientes"}</span>
+                {estado.cerrado ? (
+                  <span className="chip chip-ok">Cerrado v{estado.version}{estado.usuario ? ` · ${estado.usuario}` : ""}{estado.fecha ? ` · ${estado.fecha}` : ""}</span>
+                ) : (
+                  <span className="chip chip-warn">Borrador</span>
+                )}
+                {!!estado.numero_diferencias && (
+                  <span className="chip chip-warn">{estado.numero_diferencias} diferencia(s) contra la foto</span>
+                )}
                 <span className={estado.cuadre.cuadra ? "chip chip-ok" : "chip chip-bad"}>{estado.cuadre.cuadra ? "Cuadre al centavo" : "No cuadra"}</span>
               </>
             )}

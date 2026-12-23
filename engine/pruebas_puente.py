@@ -1625,6 +1625,127 @@ def probar_integracion() -> None:
             "otra empresa de Contabilidad no puede leer el Libro ni la copia de la empresa original",
         )
         revisar(copias_propias >= 1 and copias_ajenas == 0, "la copia del Libro está aislada por empresa en contabilidad_iva_libro (RLS)")
+
+        print("Cierre de mes con IVA real, foto desde el puente y aviso por cambio del Libro")
+        estado, libro_aud_antes = _http("GET", url_aud + "/api/v1/iva/libro?anio=2026&mes=11", token=tok_aud_admin)
+        revisar(estado == 200 and isinstance((libro_aud_antes or {}).get("acreditable"), dict), "Auditoría entrega el Libro del mes antes del cierre")
+        estado, estado_abierto_cont = _http(
+            "GET", url_cont + "/api/v1/contabilidad/estado-resultados?anio=2026&mes=11", token=tok_cont_admin
+        )
+        revisar(
+            estado == 200 and estado_abierto_cont.get("cerrado") is False
+            and estado_abierto_cont.get("borrador") is True
+            and estado_abierto_cont.get("estado_cierre") == "borrador",
+            "el mes abierto de Contabilidad se identifica como borrador",
+        )
+        estado, paquete_abierto_cont = _http(
+            "GET", url_cont + "/api/v1/puente/datos/contabilidad?anio=2026&mes=11", token=clave_cont["token"]
+        )
+        revisar(estado == 200 and paquete_abierto_cont.get("cerrado") is False, "el paquete del puente de un mes abierto conserva su forma y dice borrador")
+        estado, cierre_v1 = _http(
+            "POST", url_cont + "/api/v1/contabilidad/periodos/2026/11/cerrar", token=tok_cont_fiscal, cuerpo={}
+        )
+        revisar(
+            estado == 200 and cierre_v1.get("cerrado") is True and cierre_v1.get("version") == 1
+            and cierre_v1.get("iva_incluido") is True and cierre_v1.get("usuario") == "fiscal@puente.mx"
+            and len(cierre_v1.get("hash") or "") == 64 and cierre_v1.get("hash_verificado") is True,
+            "con Auditoría conectada, cerrar pide el Libro real y guarda versión 1 con hash, usuario y fecha",
+        )
+        foto_libro_v1 = ((cierre_v1.get("foto") or {}).get("libro_iva") or {})
+        revisar(
+            cierre_v1.get("foto", {}).get("iva", {}).get("etiqueta") == "IVA incluido"
+            and sin_meta(foto_libro_v1) == sin_meta(libro_aud_antes)
+            and foto_libro_v1.get("causado") == libro_aud_antes.get("causado")
+            and foto_libro_v1.get("acreditable") == libro_aud_antes.get("acreditable")
+            and foto_libro_v1.get("no_acreditable") == libro_aud_antes.get("no_acreditable")
+            and foto_libro_v1.get("procedencia", {}).get("base_fiscal") == libro_aud_antes.get("procedencia", {}).get("base_fiscal"),
+            "el Libro de la foto es igual al de Auditoría por grupos, tasas y facturas, con su procedencia",
+        )
+        estado, estado_cerrado_cont = _http(
+            "GET", url_cont + "/api/v1/contabilidad/estado-resultados?anio=2026&mes=11", token=tok_cont_admin
+        )
+        revisar(
+            estado == 200 and estado_cerrado_cont.get("cerrado") is True and estado_cerrado_cont.get("version") == 1
+            and estado_cerrado_cont.get("usuario") == "fiscal@puente.mx" and estado_cerrado_cont.get("fecha")
+            and estado_cerrado_cont.get("resultado") == estado_abierto_cont.get("resultado")
+            and estado_cerrado_cont.get("numero_diferencias") == 0
+            and estado_cerrado_cont.get("libro_iva_incluido") is True
+            and estado_cerrado_cont.get("estado_cierre") == "cerrado",
+            "el mes cerrado conserva las cifras de la foto, el estado cerrado y cero diferencias iniciales",
+        )
+        estado, libro_cerrado_cont = _http(
+            "GET", url_cont + "/api/v1/contabilidad/iva/libro?anio=2026&mes=11", token=tok_cont_admin
+        )
+        revisar(
+            estado == 200 and libro_cerrado_cont.get("cerrado") is True and libro_cerrado_cont.get("version") == 1
+            and libro_cerrado_cont.get("causado") == libro_aud_antes.get("causado")
+            and libro_cerrado_cont.get("acreditable") == libro_aud_antes.get("acreditable")
+            and libro_cerrado_cont.get("no_acreditable") == libro_aud_antes.get("no_acreditable")
+            and libro_cerrado_cont.get("procedencia", {}).get("hash_entradas") == libro_aud_antes.get("procedencia", {}).get("hash_entradas"),
+            "el Libro de un mes cerrado sale íntegro de la foto y coincide al centavo con Auditoría",
+        )
+        estado, paquete_cerrado_cont = _http(
+            "GET", url_cont + "/api/v1/puente/datos/contabilidad?anio=2026&mes=11", token=clave_cont["token"]
+        )
+        revisar(
+            estado == 200 and paquete_cerrado_cont.get("cerrado") is True
+            and paquete_cerrado_cont.get("version") == 1
+            and paquete_cerrado_cont.get("usuario") == "fiscal@puente.mx"
+            and paquete_cerrado_cont.get("facturas") == paquete_abierto_cont.get("facturas")
+            and paquete_cerrado_cont.get("resumen") == paquete_abierto_cont.get("resumen"),
+            "el paquete del puente de un mes cerrado sale de la foto con los campos de cierre",
+        )
+        estado, cambio_iva = _http(
+            "PUT", url_aud + f"/api/v1/iva/facturas/{UUID_01}/tratamiento", token=tok_aud_admin,
+            cuerpo={"tratamiento": "no_acreditable", "motivo": "Cambio posterior al cierre para probar el aviso"},
+        )
+        revisar(estado == 200, "Auditoría acepta cambiar el tratamiento de IVA después del cierre")
+        estado, libro_aud_cambiado = _http("GET", url_aud + "/api/v1/iva/libro?anio=2026&mes=11", token=tok_aud_admin)
+        estado_c, estado_cerrado_aviso = _http(
+            "GET", url_cont + "/api/v1/contabilidad/estado-resultados?anio=2026&mes=11", token=tok_cont_admin
+        )
+        estado_l, libro_cerrado_aviso = _http(
+            "GET", url_cont + "/api/v1/contabilidad/iva/libro?anio=2026&mes=11", token=tok_cont_admin
+        )
+        revisar(
+            estado == 200 and estado_c == 200 and estado_l == 200
+            and libro_aud_cambiado.get("acreditable") != libro_aud_antes.get("acreditable")
+            and estado_cerrado_aviso.get("resultado") == estado_cerrado_cont.get("resultado")
+            and estado_cerrado_aviso.get("numero_diferencias", 0) >= 1
+            and bool(estado_cerrado_aviso.get("avisos_iva"))
+            and libro_cerrado_aviso.get("acreditable") == libro_aud_antes.get("acreditable")
+            and bool(libro_cerrado_aviso.get("avisos_iva")),
+            "si el Libro cambia después del cierre, la foto no cambia y se avisa en el estado y en el Libro",
+        )
+        estado, cierre_v1_detalle = _http(
+            "GET", url_cont + "/api/v1/contabilidad/cierres/2026/11/versiones/1", token=tok_cont_admin
+        )
+        revisar(
+            estado == 200 and cierre_v1_detalle.get("hash") == cierre_v1.get("hash")
+            and cierre_v1_detalle.get("hash_verificado") is True
+            and cierre_v1_detalle.get("foto", {}).get("libro_iva", {}).get("acreditable") == libro_aud_antes.get("acreditable")
+            and bool(cierre_v1_detalle.get("avisos_iva")),
+            "la versión 1 conserva la foto original del Libro y avisa que el Libro actual difiere",
+        )
+        estado, reabierto_cont = _http(
+            "POST", url_cont + "/api/v1/contabilidad/periodos/2026/11/reabrir", token=tok_cont_fiscal,
+            cuerpo={"motivo": "Cerrar versión 2 con el IVA actualizado"},
+        )
+        estado_c, cierre_v2 = _http(
+            "POST", url_cont + "/api/v1/contabilidad/periodos/2026/11/cerrar", token=tok_cont_admin, cuerpo={}
+        )
+        estado_v1, v1_tras_v2 = _http(
+            "GET", url_cont + "/api/v1/contabilidad/cierres/2026/11/versiones/1", token=tok_cont_admin
+        )
+        revisar(
+            estado == 200 and reabierto_cont.get("reabierto") is True and estado_c == 200
+            and cierre_v2.get("version") == 2 and cierre_v2.get("hash") != cierre_v1.get("hash")
+            and cierre_v2.get("foto", {}).get("libro_iva", {}).get("acreditable") == libro_aud_cambiado.get("acreditable")
+            and estado_v1 == 200 and v1_tras_v2.get("hash") == cierre_v1.get("hash")
+            and v1_tras_v2.get("foto", {}).get("libro_iva", {}).get("acreditable") == libro_aud_antes.get("acreditable"),
+            "reabrir y volver a cerrar crea la versión 2 con el Libro actual y conserva intacta la versión 1",
+        )
+        _http("DELETE", url_aud + f"/api/v1/iva/facturas/{UUID_01}/tratamiento", token=tok_aud_admin)
     finally:
         for proceso in (proc_aud, proc_cont):
             if proceso.poll() is None:
