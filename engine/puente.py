@@ -516,21 +516,35 @@ def importar_paquete_auditoria(con, tenant_id, paquete: dict) -> dict:
             raise ErrorPuente("El paquete de Auditoría trae un concepto incompleto o inválido.") from error
         conceptos_guardados += int(resultado["total"])
         if not con_desglose:
-            # Un paquete viejo no trae desglose: si reemplazó conceptos cuyos
-            # renglones se borraron en cascada, la marca debe reflejar si
-            # quedan renglones guardados (y no quedarse en true con cero).
-            con.execute(
-                """
-                UPDATE facturas f
-                   SET desglose_impuestos = EXISTS (
-                       SELECT 1
-                         FROM concepto_impuestos ci
-                        WHERE ci.tenant_id = f.tenant_id AND ci.factura_id = f.id
-                   )
-                 WHERE f.tenant_id = %s AND f.id = %s
-                """,
-                (str(tenant_id), str(factura_id)),
-            )
+            if int(resultado.get("insertados", 0)) or int(resultado.get("eliminados", 0)):
+                # Un paquete viejo que reemplazó total o parcialmente los
+                # conceptos deja renglones huérfanos de los conceptos que sí
+                # se conservaron. No se declara un desglose parcial como
+                # completo: se borran los renglones restantes y la marca queda
+                # en false. Un paquete nuevo posterior la restaura.
+                con.execute(
+                    "DELETE FROM concepto_impuestos WHERE tenant_id = %s AND factura_id = %s",
+                    (str(tenant_id), str(factura_id)),
+                )
+                con.execute(
+                    "UPDATE facturas SET desglose_impuestos = false WHERE tenant_id = %s AND id = %s",
+                    (str(tenant_id), str(factura_id)),
+                )
+            else:
+                # Si no cambió ningún concepto, la marca refleja si quedan
+                # renglones guardados (factura nueva de paquete viejo: false).
+                con.execute(
+                    """
+                    UPDATE facturas f
+                       SET desglose_impuestos = EXISTS (
+                           SELECT 1
+                             FROM concepto_impuestos ci
+                            WHERE ci.tenant_id = f.tenant_id AND ci.factura_id = f.id
+                       )
+                     WHERE f.tenant_id = %s AND f.id = %s
+                    """,
+                    (str(tenant_id), str(factura_id)),
+                )
         periodos.add((fecha.year, fecha.month))
     return {
         "facturas_nuevas": nuevas,

@@ -964,6 +964,50 @@ def probar_integracion() -> None:
             )
             con.commit()
 
+        print("Puente: paquete viejo que cambia solo un concepto borra el desglose parcial")
+        uuid_parcial = "31313131-3131-3131-3131-313131313131"
+        with abrir_cont(cont_tenant) as con:
+            base_parcial = [concepto_paquete("Parcial A"), concepto_paquete("Parcial B")]
+            puente.importar_paquete_auditoria(con, cont_tenant, paquete_conceptos(base_parcial, uuid_parcial, fecha="2027-05-15", con_impuestos=True))
+            revisar(len(impuestos_bridge(con, uuid_parcial)) == 2, "el paquete nuevo de partida guarda un renglón por cada uno de los dos conceptos")
+            puente.importar_paquete_auditoria(con, cont_tenant, paquete_conceptos(
+                [concepto_paquete("Parcial A cambiada"), concepto_paquete("Parcial B")],
+                uuid_parcial, fecha="2027-05-15",
+            ))
+            marca_parcial = con.execute(
+                "SELECT desglose_impuestos FROM facturas WHERE uuid_cfdi = %s AND tenant_id = %s",
+                (uuid_parcial, cont_tenant),
+            ).fetchone()["desglose_impuestos"]
+            revisar(
+                marca_parcial is False and impuestos_bridge(con, uuid_parcial) == [],
+                "paquete viejo que cambia uno de dos conceptos deja la marca false y cero renglones",
+            )
+            regen_parcial = puente.paquete_auditoria(con, cont_tenant, 2027, 5)
+            factura_regen_parcial = next((f for f in regen_parcial.get("facturas", []) if f["uuid_cfdi"] == uuid_parcial), {})
+            revisar(
+                factura_regen_parcial.get("desglose_impuestos") is False
+                and all("impuestos" not in c for c in factura_regen_parcial.get("conceptos", [])),
+                "el paquete regenerado tras el cambio parcial no declara desglose ni impuestos",
+            )
+            con.commit()
+        estado, detalle_parcial = _http("GET", url_cont + f"/api/v1/facturas/{uuid_parcial}", token=tok_cont_admin)
+        revisar(
+            estado == 200 and (detalle_parcial or {}).get("desglose_impuestos") is False
+            and all(not c.get("impuestos") for c in (detalle_parcial or {}).get("conceptos", [])),
+            "el detalle por API tras el cambio parcial queda sin desglose declarado y con impuestos vacíos",
+        )
+        with abrir_cont(cont_tenant) as con:
+            puente.importar_paquete_auditoria(con, cont_tenant, paquete_conceptos(base_parcial, uuid_parcial, fecha="2027-05-15", con_impuestos=True))
+            marca_parcial_restaurada = con.execute(
+                "SELECT desglose_impuestos FROM facturas WHERE uuid_cfdi = %s AND tenant_id = %s",
+                (uuid_parcial, cont_tenant),
+            ).fetchone()["desglose_impuestos"]
+            revisar(
+                marca_parcial_restaurada is True and len(impuestos_bridge(con, uuid_parcial)) == 2,
+                "un paquete nuevo posterior restaura la marca true y los dos renglones tras el cambio parcial",
+            )
+            con.commit()
+
         print("Puente: línea incompleta no rechaza el paquete")
         uuid_incompleto_puente = "30303030-3030-3030-3030-303030303030"
         with abrir_cont(cont_tenant) as con:

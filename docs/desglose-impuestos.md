@@ -58,11 +58,11 @@ además de borrar la fila de control de la 043.
   `desglose_impuestos=false` y no inventa renglones; si la factura ya tenía
   desglose, conserva la marca `true`, sus renglones y sus ids mientras los
   conceptos sigan siendo los mismos. Si el paquete viejo trae conceptos
-  distintos, los anteriores se reemplazan y sus renglones se borran en
-  cascada; la marca se recalcula según queden filas en `concepto_impuestos`,
-  así que queda `false` con cero renglones y el detalle y el paquete regenerado
-  lo muestran sin desglose. Un paquete nuevo posterior restaura la marca y los
-  renglones.
+  distintos (todos o solo uno de varios), la sincronización reemplaza los
+  cambiados y se borran todos los renglones que quedaban de esa factura; la
+  marca queda `false` con cero renglones, sin declarar un desglose parcial como
+  completo, y el detalle y el paquete regenerado lo muestran sin desglose. Un
+  paquete nuevo posterior restaura la marca y los renglones.
 
 ## Comparación del motor
 
@@ -86,9 +86,17 @@ además de borrar la fila de control de la 043.
   `engine/referencia/cuotas_ieps_2a.json` en centavos por litro, con vigencia y
   fuente DOF (2023 a 2027); el código no fija cuotas. Si la fecha no tiene
   cuota publicada en la tabla se emite `FISCAL_IVA_DESGLOSE` con gravedad
-  `ALERTA` (no `BLOQUEO` ni silencio). Una diferencia que no corresponde a la
-  cuota, o una clave/unidad que no es gasolina o diésel en litros, sigue en
-  `BLOQUEO`. Una línea de IVA `Exento` no se contrasta contra base.
+  `ALERTA`. Con cuota publicada, una diferencia que no corresponde a la cuota,
+  o una clave/unidad que no es gasolina o diésel en litros, sigue en
+  `BLOQUEO`. Sin cuota para la fecha, se calcula la cuota implícita
+  `(base general - base declarada) / litros` y se compara con la cuota cargada
+  más cercana en fecha para la misma clave: si la diferencia es mayor que 0 y
+  hasta 1.15 veces esa cuota (constante técnica
+  `MARGEN_CUOTA_2A_SIN_VIGENCIA`, no criterio fiscal), respetando la tolerancia
+  de redondeo, queda solo la `ALERTA`; si excede el tope, la base declarada
+  supera la general o no hay referencia, además del `ALERTA` el IVA esperado se
+  calcula sobre la base general para que `FISCAL_IVA` y `FISCAL_TOTAL` sigan
+  bloqueando. Una línea de IVA `Exento` no se contrasta contra base.
 - El IVA trasladado esperado es la suma de las líneas de IVA del concepto. Por
   eso un concepto con IEPS ordinario calcula el IVA sobre la base declarada que
   ya lo incluye (1,000.00 + IEPS 8% = base IVA 1,080.00; IVA 16% = 172.80; total

@@ -430,7 +430,43 @@ def test_combustibles_2a() -> None:
     revisar(
         any(h.codigo == "FISCAL_IVA_DESGLOSE" and h.gravedad == "ALERTA" for h in hallazgos)
         and "BLOQUEO" not in gravedades,
-        "sin cuota publicada para la fecha se emite ALERTA y no BLOQUEO",
+        "sin cuota publicada para la fecha con base plausible se emite solo ALERTA y no BLOQUEO",
+    )
+
+    r = _factura_2a("15101514", Decimal("0.591390"), "501.13", "80.18", fecha="2028-06-15T10:15:30")
+    _, hallazgos = calcular(r.factura)
+    revisar(
+        any(h.codigo == "FISCAL_IVA_DESGLOSE" and h.gravedad == "ALERTA" for h in hallazgos)
+        and not any(h.gravedad == "BLOQUEO" for h in hallazgos),
+        "gasolina de 2028 con base plausible y sin cuota publicada queda solo con ALERTA",
+    )
+
+    r = _factura_2a("15101514", Decimal("0.591390"), "450.00", "72.00", fecha="2022-11-20T10:15:30")
+    _, hallazgos = calcular(r.factura)
+    codigos = {h.codigo for h in hallazgos}
+    gravedades = {h.gravedad for h in hallazgos}
+    revisar(
+        any(h.codigo == "FISCAL_IVA_DESGLOSE" and h.gravedad == "ALERTA" for h in hallazgos)
+        and {"FISCAL_IVA", "FISCAL_TOTAL"} <= codigos and "BLOQUEO" in gravedades,
+        "sin cuota 2022, gasolina con base 450.00 e IVA 72.00 deja ALERTA y BLOQUEO de IVA y total",
+    )
+
+    r = _factura_2a("15101514", Decimal("0.591390"), "450.00", "72.00", fecha="2028-06-15T10:15:30")
+    _, hallazgos = calcular(r.factura)
+    codigos = {h.codigo for h in hallazgos}
+    gravedades = {h.gravedad for h in hallazgos}
+    revisar(
+        any(h.codigo == "FISCAL_IVA_DESGLOSE" and h.gravedad == "ALERTA" for h in hallazgos)
+        and {"FISCAL_IVA", "FISCAL_TOTAL"} <= codigos and "BLOQUEO" in gravedades,
+        "sin cuota 2028, gasolina con base 450.00 e IVA 72.00 deja ALERTA y BLOQUEO de IVA y total",
+    )
+
+    r = _factura_2a("15101514", Decimal("0.591390"), "501.13", "70.00", fecha="2022-11-20T10:15:30")
+    _, hallazgos = calcular(r.factura)
+    codigos = {h.codigo for h in hallazgos}
+    revisar(
+        "FISCAL_IVA" in codigos and any(h.codigo == "FISCAL_IVA_DESGLOSE" and h.gravedad == "ALERTA" for h in hallazgos),
+        "sin cuota 2022, gasolina con base correcta e IVA 70.00 sigue bloqueada en FISCAL_IVA",
     )
 
     r = _factura_2a("15101514", Decimal("0.591390"), "501.13", "80.18", clave_unidad="E48")

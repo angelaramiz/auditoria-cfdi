@@ -20,6 +20,10 @@ _CUOTAS_2A: dict | None = None
 
 TASAS_VALIDAS = {Decimal("0"), Decimal("0.08"), Decimal("0.16")}
 TOLERANCIA = Decimal("0.01")
+# Margen técnico de revisión (no criterio fiscal) para aceptar como solo ALERTA
+# una cuota implícita de gasolina/diésel cuando la fecha no tiene cuota 2-A
+# publicada en la tabla de referencia.
+MARGEN_CUOTA_2A_SIN_VIGENCIA = Decimal("1.15")
 FORMAS_PAGO_VALIDAS = {f"{i:02d}" for i in range(1, 100)}
 
 # --- retenciones de honorarios (persona física -> persona moral) ------------
@@ -211,6 +215,50 @@ def _cuota_2a(concepto: Concepto, fecha) -> tuple[Decimal | None, str | None, bo
     return None, categoria, True
 
 
+def _cuota_2a_cercana(concepto: Concepto, fecha) -> Decimal | None:
+    """Cuota 2-A en pesos por litro de la vigencia más cercana a la fecha.
+
+    Se usa solo como referencia cuando la fecha de la factura no tiene cuota
+    publicada en la tabla, para distinguir una base plausible (ALERTA) de un
+    error real de base (BLOQUEO por IVA y total).
+    """
+    tabla = _tabla_cuotas_2a()
+    if not tabla:
+        return None
+    clave = str(getattr(concepto, "clave_prod_serv", "") or "").strip()
+    categoria = tabla["claves"].get(clave)
+    if not categoria:
+        return None
+    fecha_txt = fecha.isoformat() if hasattr(fecha, "isoformat") else str(fecha or "")[:10]
+    try:
+        from datetime import date as _date
+        dia = _date.fromisoformat(fecha_txt[:10])
+    except (TypeError, ValueError):
+        return None
+    mejor: tuple[int, Decimal] | None = None
+    for vigencia in tabla["vigencias"]:
+        if not isinstance(vigencia, dict):
+            continue
+        valor = (vigencia.get("cuotas") or {}).get(categoria)
+        if valor is None:
+            continue
+        try:
+            desde = _date.fromisoformat(str(vigencia.get("desde") or "")[:10])
+            hasta = _date.fromisoformat(str(vigencia.get("hasta") or "")[:10])
+            cuota = Decimal(str(valor)) / Decimal("100")
+        except (InvalidOperation, TypeError, ValueError):
+            continue
+        if dia < desde:
+            distancia = (desde - dia).days
+        elif dia > hasta:
+            distancia = (dia - hasta).days
+        else:
+            distancia = 0
+        if mejor is None or distancia < mejor[0]:
+            mejor = (distancia, cuota)
+    return mejor[1] if mejor is not None else None
+
+
 def _ieps_trasladado_declarado(concepto: Concepto) -> Decimal:
     total = Decimal("0")
     for linea in _lineas_traslado(concepto, "IEPS"):
@@ -252,18 +300,35 @@ def _iva_desde_desglose(concepto: Concepto, fecha) -> tuple[Decimal, list[Hallaz
     )
     if aplica_2a and cuota_2a is None:
         fecha_txt = fecha.isoformat() if hasattr(fecha, "isoformat") else str(fecha or "")
-        total = sumar(*(_esperado_linea(concepto, linea) for linea in lineas))
-        return q(total), [
-            Hallazgo(
-                "FISCAL_IVA_DESGLOSE",
-                "ALERTA",
-                f"No hay cuota vigente del artículo 2o.-A de la LIEPS para la fecha de la factura en '{concepto.descripcion[:60]}'; no se pudo validar la base del IVA.",
-                "cuota 2-A publicada en el DOF para la fecha",
-                f"sin cuota para {fecha_txt}",
-                "fiscalista",
-                "revisar la cuota del DOF o agregarla a la tabla de referencia",
-            )
-        ]
+        alerta = Hallazgo(
+            "FISCAL_IVA_DESGLOSE",
+            "ALERTA",
+            f"No hay cuota vigente del artículo 2o.-A de la LIEPS para la fecha de la factura en '{concepto.descripcion[:60]}'; no se pudo validar la base del IVA.",
+            "cuota 2-A publicada en el DOF para la fecha",
+            f"sin cuota para {fecha_txt}",
+            "fiscalista",
+            "revisar la cuota del DOF o agregarla a la tabla de referencia",
+        )
+        diff = base_general - suma_bases
+        if abs(diff) <= TOLERANCIA:
+            total = sumar(*(_esperado_linea(concepto, linea) for linea in lineas))
+            return q(total), [alerta]
+        cuota_ref = _cuota_2a_cercana(concepto, fecha)
+        plausible = False
+        if diff > TOLERANCIA and cuota_ref is not None and concepto.cantidad > 0:
+            tope = cuota_ref * MARGEN_CUOTA_2A_SIN_VIGENCIA * concepto.cantidad
+            plausible = diff <= tope + TOLERANCIA
+        if plausible:
+            total = sumar(*(_esperado_linea(concepto, linea) for linea in lineas))
+            return q(total), [alerta]
+        # Cuota implícita fuera del margen, base declarada mayor que la general
+        # o sin referencia: se calcula el IVA sobre la base general para que
+        # FISCAL_IVA y FISCAL_TOTAL bloqueen como antes de la excepción 2-A.
+        if len(lineas) == 1:
+            total = _esperado_con_base(base_general, concepto, lineas[0])
+        else:
+            total = sumar(*(_esperado_linea(concepto, linea) for linea in lineas))
+        return q(total), [alerta]
     if abs(suma_bases - base_general) <= TOLERANCIA or (
         base_2a is not None and abs(suma_bases - base_2a) <= TOLERANCIA
     ):
