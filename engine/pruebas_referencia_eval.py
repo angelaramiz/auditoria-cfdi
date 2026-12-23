@@ -15,9 +15,9 @@ Se comprueba que el calificador mida de verdad y falle cerrado:
 - un hallazgo observado sin código o un esperado sin gravedad o causante
   => error;
 - JSON mal formado o estructura inválida => error controlado sin traza;
-- el manifiesto cubre los 43 casos base del simulador y declara la semilla 0;
-- el reporte incluye siempre los 12 no cubiertos y la advertencia de que
-  43/43 con 0 FP y 0 FN es base de regresión y no mide exactitud fiscal.
+- el manifiesto cubre los 47 casos del simulador (43 base + 4 de IVA v0.4) y declara la semilla 0;
+- el reporte incluye siempre los 11 no cubiertos y la advertencia de que
+  47/47 con 0 FP y 0 FN es base de regresión y no mide exactitud fiscal.
 
 Corre con: python pruebas_referencia_eval.py
 """
@@ -98,36 +98,36 @@ def test_borrador_contra_simulador() -> None:
     manifiesto, resultados = _cargar()
     reporte = evaluar(manifiesto, resultados)
     r = reporte["resumen"]
-    revisar(r["casos_evaluados"] == 43, f"se esperaban 43 casos evaluados, dio {r['casos_evaluados']}")
+    revisar(r["casos_evaluados"] == 47, f"se esperaban 47 casos evaluados, dio {r['casos_evaluados']}")
     revisar(r["casos_ok"] == r["casos_evaluados"], "todos los casos del manifiesto deben coincidir")
     revisar(r["fp"] == 0 and r["fn"] == 0, "el tablero base no debe dar FP ni FN contra el manifiesto")
     revisar(r["fn_bloqueos_fiscales_y_vigencia"] == [], "no debe haber FN en bloqueos fiscales ni de vigencia")
     revisar(r["controles_con_bloqueo_inventado"] == 0, "ningún control limpio con bloqueo inventado")
     revisar(r["cumple_criterio_interno"] is True, "el criterio interno debe cumplirse con el tablero base")
     revisar(not reporte["errores"], "el tablero base no debe producir errores de entrada")
-    revisar(reporte["no_evaluados"] == [], "con los 43 casos evaluados no debe haber excluidos")
-    revisar(len(reporte["no_cubiertos"]) == 12, "el manifiesto y el reporte deben declarar 12 huecos no cubiertos")
+    revisar(reporte["no_evaluados"] == [], "con los 47 casos evaluados no debe haber excluidos")
+    revisar(len(reporte["no_cubiertos"]) == 11, "el manifiesto y el reporte deben declarar 11 huecos no cubiertos")
     revisar(manifiesto.get("semilla_base") == 0, "el manifiesto debe declarar que es solo para semilla 0")
 
-    # A2: los 43 casos base están declarados, sin ids ni resultado_id repetidos.
+    # A2: los 47 casos del manifiesto están declarados, sin ids ni resultado_id repetidos.
     ids_m = [c["id"] for c in manifiesto["casos"]]
     rids_m = [c["resultado_id"] for c in manifiesto["casos"]]
     ids_sim = [c["id"] for c in resultados["casos"]]
-    revisar(len(ids_m) == len(set(ids_m)) == 43, "el manifiesto debe tener 43 ids únicos")
-    revisar(len(rids_m) == len(set(rids_m)) == 43, "el manifiesto debe tener 43 resultado_id únicos")
-    revisar(set(rids_m) == set(ids_sim), "el manifiesto debe cubrir exactamente los 43 casos del simulador base")
+    revisar(len(ids_m) == len(set(ids_m)) == 47, "el manifiesto debe tener 47 ids únicos")
+    revisar(len(rids_m) == len(set(rids_m)) == 47, "el manifiesto debe tener 47 resultado_id únicos")
+    revisar(set(rids_m) == set(ids_sim), "el manifiesto debe cubrir exactamente los 47 casos del simulador base")
     revisar(all(c.get("fundamento") for c in manifiesto["casos"]), "cada caso debe declarar su fundamento")
     revisar(reporte["por_regla"].get("INT_RFC_EMISOR", {}).get("tp") == 1, "las reglas antes sin caso ahora se evalúan")
 
     # La huella aprobada y la lista fija de casos/temas coinciden.
     revisar(huella_esperados(manifiesto) == HUELLA_ESPERADOS, "la huella de esperados debe coincidir con la aprobada")
-    revisar(len(CASOS_BASE) == 43, "la lista fija debe tener los 43 casos base")
-    revisar([c["tema"] for c in manifiesto["no_cubiertos"]] == list(TEMAS_NO_CUBIERTOS), "los 12 temas no cubiertos deben ser los aprobados")
+    revisar(len(CASOS_BASE) == 47, "la lista fija debe tener los 47 casos")
+    revisar([c["tema"] for c in manifiesto["no_cubiertos"]] == list(TEMAS_NO_CUBIERTOS), "los 11 temas no cubiertos deben ser los aprobados")
 
     # N8: estado y codigos coinciden con la definicion escrita a mano del
     # simulador, y la evidencia contiene todas las claves de esa definicion.
     por_resultado = {c.id: c for c in construir_casos()}
-    revisar(len(por_resultado) == 43, "el simulador base debe definir 43 casos")
+    revisar(len(por_resultado) == 47, "el simulador base debe definir 47 casos")
     for caso in manifiesto["casos"]:
         defs = por_resultado[caso["resultado_id"]]
         esperado = caso["esperado"]
@@ -146,16 +146,16 @@ def test_borrador_contra_simulador() -> None:
     # Advertencia y no cubiertos siempre presentes en JSON y texto.
     temas_manifiesto = [x["tema"] for x in manifiesto["no_cubiertos"]]
     temas_reporte = [x["tema"] for x in reporte["no_cubiertos"]]
-    revisar(temas_reporte == temas_manifiesto and len(temas_reporte) == 12, "el reporte JSON debe traer los 12 no cubiertos con su tema")
+    revisar(temas_reporte == temas_manifiesto and len(temas_reporte) == 11, "el reporte JSON debe traer los 11 no cubiertos con su tema")
     revisar(all(x.get("motivo") for x in reporte["no_cubiertos"]), "cada no cubierto del reporte debe conservar su motivo")
-    revisar(r["no_cubiertos"] == 12, "el resumen debe contar los 12 no cubiertos")
+    revisar(r["no_cubiertos"] == 11, "el resumen debe contar los 11 no cubiertos")
     texto = formatear_reporte(reporte)
-    revisar(all(tema in texto for tema in temas_manifiesto), "el texto debe listar siempre los 12 no cubiertos")
-    revisar("no mide exactitud fiscal" in texto.lower(), "el texto debe decir que 43/43 no mide exactitud fiscal")
-    revisar("base de regresión" in texto.lower(), "el texto debe decir que 43/43 es base de regresión")
+    revisar(all(tema in texto for tema in temas_manifiesto), "el texto debe listar siempre los 11 no cubiertos")
+    revisar("no mide exactitud fiscal" in texto.lower(), "el texto debe decir que 47/47 no mide exactitud fiscal")
+    revisar("base de regresión" in texto.lower(), "el texto debe decir que 47/47 es base de regresión")
     revisar("semilla 0" in texto.lower(), "el texto debe decir que el manifiesto es solo para semilla 0")
     revisar("no mide exactitud fiscal" in reporte["advertencia"].lower(), "el JSON debe llevar la advertencia de que no mide exactitud fiscal")
-    revisar("base de regresión" in reporte["advertencia"].lower(), "el JSON debe decir que 43/43 es base de regresión")
+    revisar("base de regresión" in reporte["advertencia"].lower(), "el JSON debe decir que 47/47 es base de regresión")
 
 
 def test_a1_falla_cerrado_manifiesto() -> None:
@@ -211,7 +211,7 @@ def test_n2_excluido_no_permitido() -> None:
     c["motivo_exclusion"] = "Ejemplo de exclusión documentada para probar el reporte"
     _falla(manifiesto, resultados, "excluido con motivo en el tablero base")
     reporte = evaluar(manifiesto, resultados)
-    revisar(reporte["resumen"]["casos_evaluados"] == 42, "un excluido no se evalúa")
+    revisar(reporte["resumen"]["casos_evaluados"] == 46, "un excluido no se evalúa")
     revisar(reporte["resumen"]["no_evaluados"] == 1, "el resumen debe contar un no evaluado")
     revisar(any(x["id"] == "S-041" for x in reporte["no_evaluados"]), "el excluido debe aparecer en no_evaluados")
     revisar("S-041" in formatear_reporte(reporte), "el texto debe listar el no evaluado con su motivo")
@@ -422,8 +422,8 @@ def test_m5_no_cubiertos_obligatorios() -> None:
     sin_huecos.pop("no_cubiertos", None)
     _falla(sin_huecos, resultados, "manifiesto sin no_cubiertos")
     pocos = copy.deepcopy(manifiesto)
-    pocos["no_cubiertos"] = pocos["no_cubiertos"][:11]
-    _falla(pocos, resultados, "manifiesto con solo 11 no cubiertos")
+    pocos["no_cubiertos"] = pocos["no_cubiertos"][:10]
+    _falla(pocos, resultados, "manifiesto con solo 10 no cubiertos")
     sin_motivo = copy.deepcopy(manifiesto)
     sin_motivo["no_cubiertos"][0]["motivo"] = ""
     _falla(sin_motivo, resultados, "no cubierto sin motivo")
@@ -508,7 +508,7 @@ def test_detecta_falso_negativo() -> None:
     )
     revisar(r["cumple_criterio_interno"] is False, "con un FN fiscal no puede cumplir el criterio interno")
     revisar(reporte["por_regla"]["FISCAL_IVA"]["fn"] == 1, "la regla FISCAL_IVA debe registrar su FN")
-    revisar(len(reporte["no_cubiertos"]) == 12, "los 12 no cubiertos siguen en el resultado aunque haya un FN")
+    revisar(len(reporte["no_cubiertos"]) == 11, "los 11 no cubiertos siguen en el resultado aunque haya un FN")
     texto = formatear_reporte(reporte)
     revisar(all(x["tema"] in texto for x in reporte["no_cubiertos"]), "el texto lista los no cubiertos aunque haya un FN")
 
@@ -526,7 +526,7 @@ def test_detecta_falso_positivo_y_bloqueo_inventado() -> None:
     revisar(r["casos_con_falsos_positivos"] == 1, "debe contar el caso con FP")
     revisar(r["estados_incorrectos"] == 1, "el estado EXCEPCION no esperado debe contar como incorrecto")
     revisar(r["cumple_criterio_interno"] is False, "un bloqueo inventado en control limpio rompe el criterio")
-    revisar(len(reporte["no_cubiertos"]) == 12, "los 12 no cubiertos siguen en el resultado aunque haya un FP")
+    revisar(len(reporte["no_cubiertos"]) == 11, "los 11 no cubiertos siguen en el resultado aunque haya un FP")
 
 
 def test_detecta_estado_incorrecto() -> None:
@@ -570,6 +570,29 @@ def test_detecta_caso_sin_resultado() -> None:
     revisar("S-010" in r["faltantes_sin_resultado"], "un caso sin resultado debe aparecer como faltante")
     revisar(r["casos_ok"] < r["casos_evaluados"], "un caso sin resultado no puede contar como OK")
     revisar(r["cumple_criterio_interno"] is False, "con un caso sin resultado no se cumple el criterio")
+
+
+def test_iva_v04_casos_norma_clara() -> None:
+    """Los 4 casos de IVA del manifiesto v0.4 salen con el resultado actual."""
+    manifiesto, resultados = _cargar()
+    revisar(manifiesto.get("version") == "0.4-borrador-interno", "el manifiesto debe ser v0.4")
+    por_id = {c["id"]: c for c in manifiesto["casos"]}
+    for cid, rid, estado in (
+        ("S-044", "C05", "LISTO"),
+        ("S-045", "C06", "LISTO"),
+        ("S-046", "D22", "EXCEPCION"),
+        ("S-047", "C07", "LISTO"),
+    ):
+        revisar(cid in por_id and por_id[cid]["resultado_id"] == rid, f"{cid} debe mapear a {rid}")
+        caso = _caso(resultados, rid)
+        revisar(caso["estado"] == estado, f"{rid} debe salir {estado}")
+        revisar(por_id[cid]["requiere_validacion_fiscalista"] is True, f"{cid} debe llevar nota de criterio pendiente")
+        revisar("Criterio pendiente del fiscalista" in por_id[cid]["fundamento"], f"{cid} debe explicar el criterio pendiente")
+    d22 = _caso(resultados, "D22")
+    codigos = sorted(h["codigo"] for h in d22["avisos"])
+    revisar(codigos == ["FISCAL_IVA", "FISCAL_TOTAL"], "1C debe marcar FISCAL_IVA y FISCAL_TOTAL")
+    revisar(all(h["gravedad"] == "BLOQUEO" for h in d22["avisos"]), "1C debe marcar ambos hallazgos como BLOQUEO")
+    revisar("iva_tasa_cero" not in [x["tema"] for x in manifiesto["no_cubiertos"]], "1A retira iva_tasa_cero de los no cubiertos")
 
 
 def test_h3_verificar_solo_referencia_fiscal() -> None:
@@ -669,6 +692,7 @@ def main() -> int:
     test_detecta_evidencia_desviada()
     test_detecta_gravedad_o_causante_distinto()
     test_detecta_caso_sin_resultado()
+    test_iva_v04_casos_norma_clara()
     test_h3_verificar_solo_referencia_fiscal()
     test_puertas_y_no_cubiertos()
 

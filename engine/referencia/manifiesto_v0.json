@@ -1,9 +1,9 @@
 {
-  "version": "0.3-borrador-interno",
+  "version": "0.4-borrador-interno",
   "fecha": "2026-12-23",
   "base": "158c492 (backend 0.38.0)",
   "estado": "borrador-interno-no-validado",
-  "advertencia": "Borrador interno armado a partir de los 43 casos sinteticos del simulador base. No usa CFDI reales ni de clientes y no ha sido validado por un fiscalista. No certifica la exactitud del resultado fiscal. 43/43 con 0 FP y 0 FN es solo base de regresion interna; cualquier cambio de esperados requiere revision explicita del fiscalista.",
+  "advertencia": "Borrador interno armado a partir de los 47 casos sinteticos del simulador base (43 originales y 4 de IVA del plan v0.4). No usa CFDI reales ni de clientes y no ha sido validado por un fiscalista. No certifica la exactitud del resultado fiscal. 47/47 con 0 FP y 0 FN es solo base de regresion interna; los casos nuevos de IVA llevan nota de criterio pendiente del fiscalista y cualquier cambio de esperados requiere revision explicita.",
   "criterio_propuesto": {
     "falsos_negativos_bloqueos_fiscales_y_vigencia": 0,
     "tasa_fp_inicial_max": "0.10",
@@ -958,6 +958,73 @@
         }
       },
       "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-044",
+      "origen": "sintetico",
+      "categoria": "control",
+      "descripcion": "IVA 1A: tasa 0% con IVA 0.00 y total 1000.00 (control)",
+      "resultado_id": "C05",
+      "esperado": {
+        "estado": "LISTO",
+        "hallazgos": [],
+        "evidencia": {}
+      },
+      "fundamento": "LIVA art. 2-A (tasa 0% en enajenación de bienes, prestación de servicios independientes, uso o goce temporal de bienes e importación) y Anexo 20 CFDI 4.0 (c_ObjetoImp 02 y traslado a tasa 0%). Criterio pendiente del fiscalista: distinguir 0% de exento y no objeto en el reporte; el caso solo comprueba la aritmética actual.",
+      "requiere_validacion_fiscalista": true
+    },
+    {
+      "id": "S-045",
+      "origen": "sintetico",
+      "categoria": "control",
+      "descripcion": "IVA 1B: base exenta de 1000.00 con IVA 0.00 y total 1000.00 (control)",
+      "resultado_id": "C06",
+      "esperado": {
+        "estado": "LISTO",
+        "hallazgos": [],
+        "evidencia": {}
+      },
+      "fundamento": "LIVA art. 15 (actos exentos) y Anexo 20 CFDI 4.0 (c_ObjetoImp 02 sin traslado). Criterio pendiente del fiscalista: confirmar que la exención corresponde al servicio y cómo distinguirla de 0% y no objeto; el caso solo comprueba la aritmética actual.",
+      "requiere_validacion_fiscalista": true
+    },
+    {
+      "id": "S-046",
+      "origen": "sintetico",
+      "categoria": "fiscal",
+      "descripcion": "IVA 1C: base exenta de 1000.00 con IVA declarado indebido de 160.00 y total fijo de 1160.00",
+      "resultado_id": "D22",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "FISCAL_IVA",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          },
+          {
+            "codigo": "FISCAL_TOTAL",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          }
+        ],
+        "evidencia": {}
+      },
+      "fundamento": "LIVA art. 15 (operación exenta) y Anexo 20 CFDI 4.0 (en operación exenta no se traslada IVA); CFF art. 29-A. El IVA trasladado de 160.00 y el total de 1160.00 no cuadran contra la base exenta de 1000.00. Criterio pendiente del fiscalista: código y gravedad definitivos; con total fijo de 1000.00 solo se marcaría FISCAL_IVA.",
+      "requiere_validacion_fiscalista": true
+    },
+    {
+      "id": "S-047",
+      "origen": "sintetico",
+      "categoria": "control",
+      "descripcion": "IVA 4: tasa 8% de región fronteriza, base 1000.00, IVA 80.00, total 1080.00, fecha 2026-11-15 (control aritmético)",
+      "resultado_id": "C07",
+      "esperado": {
+        "estado": "LISTO",
+        "hallazgos": [],
+        "evidencia": {}
+      },
+      "fundamento": "LIVA art. 1 (tasa general y estímulo de región fronteriza) y Decreto de estímulo fiscal de la región fronteriza norte. El caso solo comprueba la aritmética 1000.00 x 8% = 80.00 y total 1080.00; el motor no valida región ni fecha. Criterio pendiente del fiscalista: requisitos y vigencia del decreto a la fecha del CFDI (2026-11-15).",
+      "requiere_validacion_fiscalista": true
     }
   ],
   "no_cubiertos": [
@@ -1004,14 +1071,10 @@
     {
       "tema": "notas_credito_otro_mes",
       "motivo": "No se maneja el efecto contable de notas de otro mes."
-    },
-    {
-      "tema": "iva_tasa_cero",
-      "motivo": "Falta caso dedicado de tasa 0 en el conjunto de referencia."
     }
   ],
   "semilla_base": 0,
-  "alcance": "Solo el tablero base de 43 casos (sin semilla o semilla 0). Las semillas 7, 19 y 42 no se evalúan con este manifiesto: sus importes absolutos y cantidad de casos cambian.",
+  "alcance": "Solo el tablero base ampliado a 47 casos (sin semilla o semilla 0). Las semillas 7, 19 y 42 no se evalúan con este manifiesto: sus importes absolutos y cantidad de casos cambian.",
   "nota_evidencia": "esperado.evidencia incluye todas las claves de la definicion escrita a mano del simulador; en algunos casos agrega claves adicionales que el simulador tambien declara y que no contradicen esa definicion.",
   "revision_fiscalista": [
     {

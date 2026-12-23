@@ -49,12 +49,12 @@ def test_tablero_completo() -> None:
     print("Tablero completo")
     resultados = correr()
     datos = resumen(resultados)
-    revisar(len(resultados) == 43, f"43 casos armados ({len(resultados)})")
-    revisar(datos["controles"] == 7, "7 controles")
-    revisar(datos["defectos"] == 36, "36 casos con defectos o alertas")
+    revisar(len(resultados) == 47, f"47 casos armados ({len(resultados)})")
+    revisar(datos["controles"] == 10, "10 controles")
+    revisar(datos["defectos"] == 37, "37 casos con defectos o alertas")
     revisar(
-        datos["veredictos_correctos"] == 43,
-        f"43/43 veredictos correctos ({datos['veredictos_correctos']})",
+        datos["veredictos_correctos"] == 47,
+        f"47/47 veredictos correctos ({datos['veredictos_correctos']})",
     )
     revisar(all(r.veredicto == "PASA" for r in resultados), "ningún caso reprueba")
     revisar(
@@ -83,7 +83,7 @@ def test_avisos() -> None:
         )
         total += len(r.avisos)
     datos = resumen(resultados)
-    revisar(datos["avisos"] == total == 41, f"la bandeja recibió los {total} avisos")
+    revisar(datos["avisos"] == total == 43, f"la bandeja recibió los {total} avisos")
     revisar(
         set(datos["por_actor"]) == {"proveedor", "interno", "fiscalista", "sistema"},
         "los cuatro responsables reciben avisos",
@@ -274,7 +274,7 @@ def test_semillas() -> None:
     revisar(len(conteos) >= 3, f"la cantidad de casos cambia entre semillas ({sorted(conteos)})")
     revisar(
         [c.id for c in construir_casos(0)] == [c.id for c in construir_casos()],
-        "semilla 0 conserva el tablero base de 43 casos",
+        "semilla 0 conserva el tablero base de 47 casos",
     )
 
     # El tablero con semilla también sabe reprobar: un auditor ciego falla.
@@ -344,8 +344,8 @@ def test_exportacion() -> None:
     exportar(resultados, ruta)
     with open(ruta, encoding="utf-8") as archivo:
         datos = json.load(archivo)
-    revisar(datos["resumen"]["casos"] == 43, "el resumen trae los 43 casos")
-    revisar(len(datos["casos"]) == 43, "el detalle trae los 43 casos")
+    revisar(datos["resumen"]["casos"] == 47, "el resumen trae los 47 casos")
+    revisar(len(datos["casos"]) == 47, "el detalle trae los 47 casos")
     revisar(
         all("avisos" in c and "veredicto" in c for c in datos["casos"]),
         "cada caso trae avisos y veredicto",
@@ -361,7 +361,7 @@ def test_exportacion() -> None:
         "T01 exporta la tolerancia configurada y su cifra exacta",
     )
     revisar(
-        datos["resumen"]["por_sector"].get("control") == 7
+        datos["resumen"]["por_sector"].get("control") == 10
         and datos["resumen"]["por_sector"].get("tolerancia") == 5,
         "el resumen trae el conteo por sector",
     )

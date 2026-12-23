@@ -6,17 +6,17 @@
 **Advertencia:** este documento y el conjunto de `engine/referencia/` son un
 borrador interno. No están validados por un fiscalista, no usan CFDI reales ni
 de clientes y **no certifican** la exactitud del resultado fiscal. El tablero
-de 43 casos del simulador sigue siendo una prueba de regresión interna.
+de 47 casos del simulador (43 originales más 4 de IVA del plan v0.4) sigue siendo una prueba de regresión interna.
 
-**Qué significa 43/43 con 0 FP y 0 FN:** es una línea base de regresión, **no
-una medida de exactitud fiscal**. Los 43 casos salen del mismo simulador y las
+**Qué significa 47/47 con 0 FP y 0 FN:** es una línea base de regresión, **no
+una medida de exactitud fiscal**. Los 47 casos salen del mismo simulador y las
 respuestas esperadas las escribió este proyecto; sirven para detectar que un
 cambio rompa lo ya acordado, no para afirmar que el motor acierta contra la
 realidad. La exactitud solo se podrá medir con CFDI reales autorizados y un
 fiscalista que valide los esperados.
 
-**Alcance:** el manifiesto v0.3 es solo para el tablero base (semilla 0, 43
-casos). Las semillas 7, 19 y 42 no se evalúan con él: cambian importes
+**Alcance:** el manifiesto v0.4 es solo para el tablero base ampliado (semilla 0, 47
+casos: 43 originales y 4 de IVA). Las semillas 7, 19 y 42 no se evalúan con él: cambian importes
 absolutos de evidencia y cantidad de casos, y el calificador solo avisa cuando
 recibe una semilla distinta de 0.
 
@@ -205,14 +205,13 @@ se cuentan como acierto mientras no haya una regla validada.
 | Estatus SAT real y descarga con e.firma sin validar | `docs/fuente-de-verdad.md:327-328`; `docs/dos-servicios.md:619-622` | G2 confía en el dato local mientras no haya consulta real |
 | Complementos distintos de pago (Carta Porte y otros) | `parser_cfdi.py:711-721` | Solo aviso `XML_COMPLEMENTO_NO_AUDITADO` |
 | Notas de crédito con efecto en otro mes | `docs/contabilidad-resultados.md:473` | No se maneja el efecto contable |
-| IVA tasa 0 sin fixture específico | `docs/simulador.md`; fixtures actuales | Hay base y pruebas, pero falta caso de referencia dedicado |
 
 ## 4. Borrador interno del conjunto sintético v1
 
 ### 4.1 Estructura
 
 - `engine/referencia/manifiesto_v0.json`: manifiesto de casos, versión
-  `0.3-borrador-interno`, con los **43 casos base** del simulador declarados y
+  `0.4-borrador-interno`, con los **47 casos del simulador** declarados y
   evaluados uno a uno. Cada caso tiene `id`, `origen` (`sintetico`),
   `categoria`, `descripcion`, `resultado_id` (para empatar con la salida del
   simulador), `fundamento` (ley, artículo o guía para que lo valide el
@@ -220,8 +219,8 @@ se cuentan como acierto mientras no haya una regla validada.
   gravedad, causante}`) y `esperado.evidencia` opcional (cifras exactas al
   centavo). Los casos que requieren mirada especial llevan `nota_fiscalista`,
   `limites` o `naturaleza`.
-- `no_cubiertos`: 12 huecos que no se evalúan ni cuentan como acierto; el
-  calificador exige la lista fija de 12 temas aprobados, cada uno con motivo,
+- `no_cubiertos`: 11 huecos que no se evalúan ni cuentan como acierto; el
+  calificador exige la lista fija de 11 temas aprobados, cada uno con motivo,
   y falla si un tema falta, sobra, se repite o se sustituye.
 - La evidencia de cada esperado contiene todas las claves de la definición
   escrita a mano del simulador; cuando agrega claves adicionales que el
@@ -248,7 +247,7 @@ se cuentan como acierto mientras no haya una regla validada.
 - Por caso: estado esperado contra observado; códigos esperados contra
   hallados; gravedad y causante; evidencia numérica cuando el manifiesto la
   declara.
-- Por regla (código): verdaderos positivos, FP y FN. Con los 43 casos base
+- Por regla (código): verdaderos positivos, FP y FN. Con los 47 casos del tablero
   quedan cubiertas también las reglas antes sin caso, como `INT_RFC_EMISOR`,
   `INT_FECHA_FUTURA`, `INT_RFC_RECEPTOR`, `FISCAL_SIN_CONCEPTOS`,
   `FISCAL_TIPO_CAMBIO`, `CONC_SIN_OC`, `CONC_OC_NO_APROBADA`, `CONC_SOBREPAGO`,
@@ -262,11 +261,18 @@ se cuentan como acierto mientras no haya una regla validada.
   esperadas, FN en bloqueos fiscales y de vigencia, controles limpios con
   bloqueo inventado.
 - Los códigos de `no_cubiertos` no suman aciertos ni se evalúan como FN.
-- Los 12 huecos de `no_cubiertos` aparecen siempre en el resultado, tanto en
+- Los 11 huecos de `no_cubiertos` aparecen siempre en el resultado, tanto en
   el reporte JSON (lista `no_cubiertos` con `tema` y `motivo`, más su conteo
   en `resumen`) como en la salida de texto, aunque haya FP, FN o casos sin
-  resultado. El reporte también lleva la advertencia de que 43/43 con 0 FP y
+  resultado. El reporte también lleva la advertencia de que 47/47 con 0 FP y
   0 FN es base de regresión y no mide exactitud fiscal.
+- Los 4 casos nuevos de IVA (S-044 a S-047: 1A, 1B, 1C y 4) llevan
+  `requiere_validacion_fiscalista: true` y la nota de criterio pendiente en su
+  `fundamento`. El caso 2 (PPD recibida) y los escenarios del libro se evalúan
+  aparte con `engine/iva_libro_eval.py` y
+  `engine/referencia/iva_libro_escenarios_v0.json`, como paso
+  `libro_iva_escenarios` de `scripts/verificar.py`; no cambian el cálculo del
+  libro ni el calificador por factura.
 
 ### 4.3 Reglas de falla cerrada del calificador
 
@@ -276,12 +282,12 @@ esto ocurre, `resumen.cumple_criterio_interno` queda en `false`, la lista
 
 - manifiesto `{}` o sin casos, o caso sin `id` o `resultado_id`;
 - `id` de caso o `resultado_id` repetido en el manifiesto;
-- falta alguno de los 43 casos base con su `resultado_id` fijo, sobra un caso
+- falta alguno de los 47 casos del tablero con su `resultado_id` fijo, sobra un caso
   o cambia el emparejamiento (lista fija `CASOS_BASE` en el calificador);
 - `cobertura: "no_cubierto"` dentro de `casos` (los huecos solo van en
   `no_cubiertos`); ningún caso puede excluirse: no hay exclusiones aprobadas y
   un `cobertura: "excluido"` con o sin motivo es error;
-- la huella sha256 canónica de los 43 esperados y del texto fiscal
+- la huella sha256 canónica de los 47 esperados y del texto fiscal
   (`HUELLA_ESPERADOS`, sobre `id`, `resultado_id`, estado, hallazgos con
   gravedad y causante, evidencia y `fundamento` de cada caso, más `tema` y
   `motivo` de los no cubiertos) no coincide con la aprobada; cualquier cambio
@@ -298,7 +304,7 @@ esto ocurre, `resumen.cumple_criterio_interno` queda en `false`, la lista
 - gravedad o causante ausente o distinto en un hallazgo observado;
 - evidencia numérica distinta aunque sea un centavo, estado incorrecto o
   cualquier FP, incluso una ALERTA en un control limpio;
-- `no_cubiertos` ausente, con cantidad distinta de 12, con un tema no
+- `no_cubiertos` ausente, con cantidad distinta de 11, con un tema no
   aprobado (lista fija `TEMAS_NO_CUBIERTOS`), sin tema o sin motivo;
 - JSON mal formado o estructura inválida: error controlado con mensaje, sin
   traza de Python, y salida 1.
@@ -352,7 +358,9 @@ correctos, sin errores ni avisos pendientes que oculten un fallo.
 2. Ampliar el manifiesto a ~50 casos (meta inicial) con XML sintéticos
    propios, no solo referencias al simulador actual. El plan de los casos de
    IVA 1 a 6 está en [`docs/referencia-iva-plan.md`](referencia-iva-plan.md):
-   es solo propuesta, sin cambio de motor ni del manifiesto todavía.
+   ya incorpora los casos de norma clara 1A, 1B, 1C y 4 en el manifiesto v0.4
+   y los casos del libro en el evaluador de escenarios; los pendientes del
+   fiscalista siguen inactivos y no se cambia el cálculo.
 3. Validación del fiscalista caso por caso (nombre/rol, fecha y criterio).
 4. El calificador ya corre como paso explícito de `scripts/verificar.py`
    (simulador base + `referencia_eval.py`); cuando el conjunto tenga validación
@@ -367,9 +375,13 @@ python simulador.py --json /tmp/simulacion.json
 python referencia_eval.py --manifiesto referencia/manifiesto_v0.json \
   --resultados /tmp/simulacion.json
 python pruebas_referencia_eval.py
+python iva_libro_eval.py --escenarios referencia/iva_libro_escenarios_v0.json
+python pruebas_iva_libro_eval.py
 ```
 
 En la raíz del repo, `python scripts/verificar.py` incluye además el paso
 explícito `referencia_fiscal` (simulador base y calificador contra el
-manifiesto). Con `--solo referencia_fiscal` se ejecuta ese paso; un filtro
-que no coincide con ningún paso sale con código distinto de cero.
+manifiesto) y el paso aparte `libro_iva_escenarios` (escenarios del Libro de
+IVA). Con `--solo referencia_fiscal` o `--solo libro_iva_escenarios` se
+ejecuta solo el paso correspondiente; un filtro que no coincide con ningún
+paso o de solo espacios sale con código distinto de cero.

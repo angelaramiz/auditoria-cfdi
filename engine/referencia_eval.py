@@ -9,9 +9,10 @@ por regla y por puerta.
 Es un borrador interno: no sustituye la validación de un fiscalista ni
 certifica la exactitud del resultado fiscal. No usa base de datos ni red.
 
-43/43 con 0 FP y 0 FN es solo línea base de regresión: los casos salen del
+47/47 con 0 FP y 0 FN es solo línea base de regresión: los casos salen del
 mismo simulador y las respuestas esperadas las escribió el proyecto, así que
-no mide exactitud fiscal. Los huecos declarados en ``no_cubiertos`` aparecen
+no mide exactitud fiscal. Los 4 casos nuevos de IVA llevan nota de criterio
+pendiente del fiscalista. Los huecos declarados en ``no_cubiertos`` aparecen
 siempre en el reporte (JSON y texto) y no cuentan como acierto ni como FN.
 
 Uso:
@@ -40,8 +41,8 @@ PUERTA_POR_PREFIJO = {
     "PRE": "G6",
 }
 PUERTAS = ("INGESTA", "G1", "G2", "G3", "G4", "G5", "G6", "OTRA")
-# Tablero base (semilla 0): los 43 casos del manifiesto aprobado, con su
-# resultado_id fijo. Si falta uno, cambia el emparejamiento o se agrega otro,
+# Tablero base (semilla 0): los 47 casos del manifiesto v0.4 (43 originales y
+# 4 de IVA), con su resultado_id fijo. Si falta uno, cambia el emparejamiento o se agrega otro,
 # el calificador falla cerrado.
 CASOS_BASE: dict[str, str] = {
     "S-001": "C01", "S-002": "C02", "S-003": "C03", "S-004": "C04",
@@ -55,25 +56,27 @@ CASOS_BASE: dict[str, str] = {
     "S-033": "T05", "S-034": "T06", "S-035": "M01", "S-036": "M02",
     "S-037": "M03", "S-038": "M04", "S-039": "M06", "S-040": "P01",
     "S-041": "P02", "S-042": "P04", "S-043": "P05",
+    "S-044": "C05", "S-045": "C06", "S-046": "D22", "S-047": "C07",
 }
-# Lista fija de los 12 huecos aprobados. Sustituir un tema por otro es error.
+# Lista fija de los 11 huecos aprobados. Sustituir un tema por otro es error.
+# iva_tasa_cero se retiró en la v0.4 porque el caso 1A (S-044) ya cubre tasa 0%.
 TEMAS_NO_CUBIERTOS: tuple[str, ...] = (
     "nomina", "traslado", "efos_69b", "cancelado_sin_consulta_sat",
     "duplicados_globales", "retenciones_no_profesionales",
     "moneda_extranjera_iva_resultados", "no_deducibles_isr",
     "complementos_distintos_pago", "estatus_sat_real_y_efirma",
-    "notas_credito_otro_mes", "iva_tasa_cero",
+    "notas_credito_otro_mes",
 )
 # Exclusiones aprobadas: ninguna. Cualquier caso excluido es error.
 EXCLUSIONES_APROBADAS: dict[str, str] = {}
 # Huella canónica de estado, hallazgos (código, gravedad, causante),
-# evidencia, fundamento de los 43 esperados y tema/motivo de los no cubiertos.
+# evidencia, fundamento de los 47 esperados y tema/motivo de los no cubiertos.
 # Un cambio exige actualizarla a propósito tras revisión explícita (y del
 # fiscalista cuando esté asignado).
-HUELLA_ESPERADOS = "d1e04efa5fdf78a264573de8097a968453f682de84e31ed517dd9739fe0c81b8"
+HUELLA_ESPERADOS = "6a31cdcb00faff7add3c6f5bace6e030b4e932ce78f6d2e8c3f53f50cb9afb14"
 GRAVEDADES_VALIDAS = ("BLOQUEO", "ALERTA", "INFO")
 ADVERTENCIA = (
-    "Borrador interno sin validar por fiscalista. 43/43 con 0 FP y 0 FN es "
+    "Borrador interno sin validar por fiscalista. 47/47 con 0 FP y 0 FN es "
     "base de regresión, pero no mide exactitud fiscal: los casos salen del "
     "mismo simulador y las respuestas esperadas las escribió el proyecto. "
     "El manifiesto es solo para el tablero base (semilla 0); las semillas "
@@ -281,7 +284,7 @@ def _validar_entrada(manifiesto: dict, resultados: dict) -> tuple[list[str], lis
                     f"caso {cid or '#' + str(indice + 1)}: hallazgo esperado {codigo} sin causante"
                 )
 
-    # El tablero base es fijo: los 43 casos con su resultado_id, sin faltantes,
+    # El tablero base es fijo: los 47 casos con su resultado_id, sin faltantes,
     # cambios de emparejamiento ni casos extra.
     for cid_base, rid_base in CASOS_BASE.items():
         if cid_base not in ids:
@@ -634,7 +637,7 @@ def formatear_reporte(reporte: dict) -> str:
     r = reporte["resumen"]
     lineas = [
         "CALIFICADOR DE REFERENCIA FISCAL (borrador interno, sin validar por fiscalista)",
-        "AVISO: 43/43 con 0 FP y 0 FN es base de regresión, no mide exactitud fiscal:",
+        "AVISO: 47/47 (43 base + 4 IVA) con 0 FP y 0 FN es base de regresión, no mide exactitud fiscal:",
         "los casos salen del mismo simulador y las respuestas esperadas las escribió el proyecto.",
         "Este manifiesto es solo para el tablero base (semilla 0); no cubre las semillas 7, 19 ni 42.",
         f"Manifiesto: {reporte['manifiesto'].get('version')} · {reporte['manifiesto'].get('estado')}",

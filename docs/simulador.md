@@ -1,7 +1,7 @@
 # Simulador de auditoría
 
 Un auditor que nunca se equivoca no existe; uno que no se puede medir tampoco
-sirve. El simulador arma 43 facturas de prueba con la respuesta correcta
+sirve. El simulador arma 47 facturas de prueba (43 originales y 4 de IVA) con la respuesta correcta
 escrita a mano y también puede generar tableros variantes con una semilla:
 otras facturas, montos, tipos de cambio y cantidad de casos.
 
@@ -16,13 +16,13 @@ python pruebas_simulador.py
 
 ## Semillas: otras facturas, casos y cantidad
 
-Sin `--semilla` (o con semilla 0) corre el tablero base curado de 43 casos. Con
+Sin `--semilla` (o con semilla 0) corre el tablero base curado de 47 casos. Con
 cualquier otra semilla se arma una variante reproducible desde recetas con
 verdad explícita (`simulador_semillas.py`):
 
 | Semilla | Casos | Controles | Alertas | Rechazos | Avisos |
 |---|---|---|---|---|---|
-| Base (0) | 43 | 7 | 4 | 32 | 41 |
+| Base (0) | 47 | 10 | 4 | 33 | 43 |
 | 7 | 51 | 10 | 5 | 36 | 46 |
 | 19 | 48 | 8 | 4 | 36 | 46 |
 | 42 | 50 | 8 | 5 | 37 | 50 |
@@ -185,7 +185,7 @@ python pruebas_panel.py
   rechazos, la bandeja final agrega filas y crece para que las fichas y el pie
   no se traslapen.
 - **Semillas en el panel.** `docs/panel-simulador.html` publica cuatro
-  corridas: Base (43), semilla 7 (51), semilla 19 (48) y semilla 42 (50). La
+  corridas: Base (47), semilla 7 (51), semilla 19 (48) y semilla 42 (50). La
   barra superior cambia de semilla y reemplaza el panel completo (encabezado,
   diagrama, colores, expedientes y feed) sin recargar; el bucle de animación
   anterior se detiene. Para publicar una sola semilla:

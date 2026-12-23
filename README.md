@@ -171,8 +171,8 @@ El detalle está en [docs/lector-ia.md](docs/lector-ia.md).
 
 ## Simulador de auditoría
 
-43 facturas de prueba con la respuesta correcta escrita a mano: 7 controles
-limpios y 36 casos con defectos o alertas deliberadas. Sirve para saber si el
+47 facturas de prueba con la respuesta correcta escrita a mano: 10 controles
+limpios y 37 casos con defectos o alertas deliberadas (43 originales más 4 de IVA). Sirve para saber si el
 auditor detecta lo que debe, si respeta el Setup y si no inventa hallazgos
 donde no los hay. Con `--semilla N` se generan tableros reproducibles con otras
 facturas, montos, tipos de cambio y cantidad de casos (por ejemplo, semilla 7
@@ -353,7 +353,7 @@ engine/
   pruebas_conciliacion.py       Pruebas de conciliación exacta, Setup y casos aleatorios
   pruebas_cfdi.py               Pruebas del parser
   pruebas_documentos.py         Pruebas de Excel, CSV y PDF
-  simulador.py                  Tablero base de 43 casos y variantes con semilla
+  simulador.py                  Tablero base de 47 casos y variantes con semilla
   simulador_base.py             Helpers, Caso y Setup de prueba
   simulador_conciliacion.py     Casos de tolerancia, moneda, pagos y Setup
   simulador_semillas.py         Recetas reproducibles para --semilla N

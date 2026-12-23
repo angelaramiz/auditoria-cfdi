@@ -8,8 +8,9 @@ sirve. Este módulo arma un tablero de casos:
 - Facturas con un defecto deliberado, cada una con la lista exacta de
   hallazgos que el auditor debe producir. Si falta uno, es un falso negativo.
 
-La corrida base tiene 43 casos y su verdad esperada está escrita a mano, caso
-por caso, no calculada por el auditor. Además, ``--semilla N`` pide una
+La corrida base tiene 47 casos (43 originales y 4 de IVA del manifiesto
+v0.4) y su verdad esperada está escrita a mano, caso por caso, no calculada
+por el auditor. Además, ``--semilla N`` pide una
 variante reproducible (otras facturas, montos y cantidad de casos) armada con
 recetas de verdad explícita en ``simulador_semillas.py``.
 
@@ -86,6 +87,37 @@ def _construir_casos_base() -> list[Caso]:
         uuid_relacionado="00000000-0000-4000-8000-000000000099",
     )
     casos.append(Caso("C04", "Nota de crédito con origen", "control", f, _contexto(f, oc=None, pago=None), "LISTO", ()))
+
+    # IVA 1A, 1B, 1C y 4 (plan de IVA, manifiesto v0.4): regresión de la
+    # aritmética actual. La vigencia del estímulo del 8 % y la distinción fina
+    # entre 0 %, exento y no objeto siguen pendientes del fiscalista.
+    f = _factura(_uuid(49), _concepto(tasa="0", exento=False))
+    casos.append(Caso("C05", "Tasa 0% con IVA 0.00", "control", f, _contexto(f), "LISTO", ()))
+
+    f = _factura(_uuid(50), _concepto(tasa="0", exento=True))
+    casos.append(Caso("C06", "Servicio exento con IVA 0.00", "control", f, _contexto(f), "LISTO", ()))
+
+    f = _factura(
+        _uuid(51),
+        _concepto(tasa="0", exento=True),
+        iva_trasladado=d("160"),
+        total=d("1160"),
+    )
+    casos.append(
+        Caso(
+            "D22", "Operación exenta con IVA trasladado de 160.00", "fiscal",
+            f, _contexto(f), "EXCEPCION", ("FISCAL_IVA", "FISCAL_TOTAL"),
+        )
+    )
+
+    f = _factura(
+        _uuid(52),
+        _concepto(tasa="0.08"),
+        fecha=date(2026, 11, 15),
+    )
+    casos.append(
+        Caso("C07", "Tasa 8% de región fronteriza: aritmética", "control", f, _contexto(f), "LISTO", ())
+    )
 
     # G1 Integridad
     f = _factura("ABC-12", _concepto())
@@ -164,7 +196,7 @@ def _construir_casos_base() -> list[Caso]:
 def construir_casos(semilla: int | None = None) -> list[Caso]:
     """Tablero completo.
 
-    Sin semilla (o con semilla 0) devuelve los 43 casos curados escritos a mano.
+    Sin semilla (o con semilla 0) devuelve los 47 casos curados escritos a mano.
     Con otra semilla devuelve una variante reproducible con otras facturas,
     montos, tipos de cambio y cantidad de casos.
     """
