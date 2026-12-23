@@ -35,7 +35,6 @@ type LibroIvaContabilidad = {
   no_acreditable: BloqueIva;
   pendiente_ppd: Array<{ factura_uuid?: string; uuid?: string; iva_pendiente?: string; [k: string]: unknown }>;
   pendiente_ppd_iva: string;
-  pagos_excluidos?: Array<{ factura_uuid?: string; uuid_rep?: string; fecha_pago?: string; imp_pagado?: string; motivo?: string }>;
   excluidas: Array<{ factura_uuid: string; fecha?: string; moneda?: string; importe?: string; motivo: string }>;
   avisos?: Array<{ tipo?: string; factura_uuid?: string; mensaje?: string }>;
   cuadre: { cuadra: boolean; [k: string]: unknown };
@@ -295,47 +294,25 @@ export default function IvaContabilidadVista({
         </section>
       )}
 
-      {libro && (libro.pendiente_ppd.length > 0 || (libro.pagos_excluidos?.length ?? 0) > 0) && (
+      {libro && libro.pendiente_ppd.length > 0 && (
         <section className="panel separado">
-          <h3 className="subtitulo">Pendiente PPD y pagos excluidos</h3>
-          {libro.pendiente_ppd.length > 0 && (
-            <>
-              <p className="nota">IVA pendiente de acreditar en PPD: {libro.pendiente_ppd_iva}. No es el campo legado pendiente_causar_iva.</p>
-              <div className="tabla-envoltura">
-                <table className="tabla tabla-compacta">
-                  <thead><tr><th>Factura</th><th className="der">IVA total</th><th className="der">Acreditado</th><th className="der">Pendiente</th></tr></thead>
-                  <tbody>
-                    {libro.pendiente_ppd.map((p, i) => (
-                      <tr key={`${p.factura_uuid || p.uuid || "ppd"}-${i}`}>
-                        <td className="mono">{String(p.factura_uuid || p.uuid || "-")}</td>
-                        <td className="der">{String(p.iva_total ?? "-")}</td>
-                        <td className="der">{String(p.iva_acreditable_acumulado ?? "-")}</td>
-                        <td className="der">{String(p.iva_pendiente ?? "-")}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </>
-          )}
-          {(libro.pagos_excluidos?.length ?? 0) > 0 && (
-            <div className="tabla-envoltura espacio-arriba">
-              <table className="tabla tabla-compacta">
-                <thead><tr><th>Factura</th><th>REP</th><th>Fecha pago</th><th className="der">Pagado</th><th>Motivo</th></tr></thead>
-                <tbody>
-                  {libro.pagos_excluidos!.map((p, i) => (
-                    <tr key={`${p.uuid_rep || "rep"}-${i}`}>
-                      <td className="mono">{p.factura_uuid || "-"}</td>
-                      <td className="mono">{p.uuid_rep || "-"}</td>
-                      <td>{p.fecha_pago || "-"}</td>
-                      <td className="der">{p.imp_pagado || "-"}</td>
-                      <td>{p.motivo || "-"}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
+          <h3 className="subtitulo">Pendiente PPD</h3>
+          <p className="nota">IVA pendiente de acreditar en PPD: {libro.pendiente_ppd_iva}. No es el campo legado pendiente_causar_iva.</p>
+          <div className="tabla-envoltura">
+            <table className="tabla tabla-compacta">
+              <thead><tr><th>Factura</th><th className="der">IVA total</th><th className="der">Acreditado</th><th className="der">Pendiente</th></tr></thead>
+              <tbody>
+                {libro.pendiente_ppd.map((p, i) => (
+                  <tr key={`${p.factura_uuid || p.uuid || "ppd"}-${i}`}>
+                    <td className="mono">{String(p.factura_uuid || p.uuid || "-")}</td>
+                    <td className="der">{String(p.iva_total ?? "-")}</td>
+                    <td className="der">{String(p.iva_acreditable_acumulado ?? "-")}</td>
+                    <td className="der">{String(p.iva_pendiente ?? "-")}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </section>
       )}
 

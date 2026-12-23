@@ -89,8 +89,7 @@ def construir_entradas(con, tenant_id, anio: int, mes: int) -> dict[str, Any]:
         con,
         """
         SELECT uuid_rep, rfc_emisor, rfc_receptor, fecha_pago, forma_pago, moneda,
-               tipo_cambio, monto_total, estatus_sat, estatus_consultado_en,
-               estatus_motivo_cancelacion
+               tipo_cambio, monto_total
           FROM complementos_pago
          WHERE tenant_id = %s
          ORDER BY uuid_rep

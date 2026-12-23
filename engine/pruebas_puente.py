@@ -1109,7 +1109,7 @@ def probar_integracion() -> None:
             "al volver Auditoría, el Libro de Contabilidad se actualiza y vuelve a marcar al día",
         )
 
-        print("IVA en Contabilidad: grupos, no acreditable, PPD con y sin REP, REP cancelado")
+        print("IVA en Contabilidad: grupos, no acreditable y PPD con y sin REP")
         import uuid as uuid_mod
         from decimal import Decimal as Dec
 
@@ -1251,34 +1251,89 @@ def probar_integracion() -> None:
             and all(p.get("factura_uuid") != uuid_ppd for p in libro_cont_con_rep.get("pendiente_ppd", [])),
             "con el REP vigente, la PPD se acredita por 160.00 en Contabilidad igual que en Auditoría",
         )
-        with psycopg.connect(aud_dsn) as con:
-            con.execute("SET ROLE rol_app")
-            con.execute("SELECT set_config('app.tenant_id', %s, true)", (str(aud_tenant),))
-            con.execute(
-                """
-                UPDATE complementos_pago
-                   SET estatus_sat = 'cancelado', estatus_consultado_en = now(),
-                       estatus_motivo_cancelacion = 'Cancelación de prueba'
-                 WHERE tenant_id = %s AND uuid_rep = %s
-                """,
-                (str(aud_tenant), uuid_rep_prueba),
-            )
-        libro_aud_rep_cancelado = libro_auditoria()
-        estado_rep_cancelado, libro_cont_rep_cancelado = libro_contabilidad()
-        pendiente_cancelado = next(
-            (p for p in libro_cont_rep_cancelado.get("pendiente_ppd", []) if p.get("factura_uuid") == uuid_ppd),
+        aviso_rep_aud = next(
+            (
+                a for a in libro_aud_con_rep.get("avisos", [])
+                if a.get("tipo") == "rep_estatus_sin_consultar" and a.get("uuid_rep") == uuid_rep_prueba
+            ),
             None,
         )
-        excluido_rep = next(
-            (p for p in libro_cont_rep_cancelado.get("pagos_excluidos", []) if p.get("uuid_rep") == uuid_rep_prueba),
+        aviso_rep_cont = next(
+            (
+                a for a in libro_cont_con_rep.get("avisos", [])
+                if a.get("tipo") == "rep_estatus_sin_consultar" and a.get("uuid_rep") == uuid_rep_prueba
+            ),
             None,
         )
         revisar(
-            estado_rep_cancelado == 200 and sin_meta(libro_cont_rep_cancelado) == sin_meta(libro_aud_rep_cancelado)
-            and pendiente_cancelado is not None and pendiente_cancelado.get("iva_pendiente") == "160.00"
-            and excluido_rep is not None and "cancelado" in excluido_rep.get("motivo", "").lower(),
-            "con el REP cancelado, la PPD vuelve a pendiente y Contabilidad muestra la misma exclusión que Auditoría",
+            aviso_rep_aud is not None and aviso_rep_cont is not None
+            and aviso_rep_aud.get("mensaje") == "Estatus del REP sin consultar en el SAT"
+            and aviso_rep_cont.get("mensaje") == "Estatus del REP sin consultar en el SAT"
+            and all(f.get("factura_uuid") != uuid_ppd for f in libro_cont_con_rep.get("pendiente_ppd", []))
+            and pago_ppd_cont is not None and pago_ppd_cont.get("iva") == "160.00",
+            "el REP sin estatus SAT muestra la advertencia en Auditoría y Contabilidad sin revertir el IVA de la PPD",
         )
+
+        print("IVA en Contabilidad: copia no se pisa con respuesta vieja y valida periodo/huella")
+        with abrir_cont(cont_tenant) as con_copia:
+            con_copia.execute(
+                "UPDATE contabilidad_iva_libro SET generado_en = now() + interval '1 day' WHERE periodo_anio = 2026 AND periodo_mes = 11"
+            )
+            con_copia.commit()
+        estado_vieja, libro_vieja = libro_contabilidad()
+        revisar(
+            estado_vieja == 200 and libro_vieja.get("procedencia", {}).get("estado_datos") == "atrasado"
+            and libro_vieja.get("procedencia", {}).get("hash_comparado") is False
+            and "anterior" in (libro_vieja.get("procedencia", {}).get("aviso") or ""),
+            "una respuesta de Auditoría con generado_en más viejo no pisa la copia nueva ni se marca al día",
+        )
+        with abrir_cont(cont_tenant) as con_copia:
+            sigue_futura = con_copia.execute(
+                "SELECT generado_en > now() AS futuro FROM contabilidad_iva_libro WHERE periodo_anio = 2026 AND periodo_mes = 11"
+            ).fetchone()["futuro"]
+            con_copia.execute(
+                "UPDATE contabilidad_iva_libro SET generado_en = now() - interval '1 day' WHERE periodo_anio = 2026 AND periodo_mes = 11"
+            )
+            con_copia.commit()
+        revisar(sigue_futura is True, "la copia con generado_en posterior se conserva intacta")
+        estado_re2, libro_re2 = libro_contabilidad()
+        revisar(
+            estado_re2 == 200 and libro_re2.get("procedencia", {}).get("estado_datos") == "al_dia"
+            and libro_re2.get("procedencia", {}).get("hash_comparado") is True,
+            "al volver una respuesta más nueva, la copia se actualiza y vuelve a estar al día",
+        )
+        huella_mala_rechazada = False
+        with abrir_cont(cont_tenant) as con_copia:
+            try:
+                con_copia.execute(
+                    """
+                    INSERT INTO contabilidad_iva_libro
+                        (tenant_id, periodo_anio, periodo_mes, payload, hash_entradas, base_fiscal, generado_en, recibido_en)
+                    VALUES (%s, 2027, 11, '{}'::jsonb, %s, 'x', now(), now())
+                    """,
+                    (str(cont_tenant), "g" * 64),
+                )
+                con_copia.commit()
+            except Exception:
+                con_copia.rollback()
+                huella_mala_rechazada = True
+        revisar(huella_mala_rechazada, "la tabla de copia rechaza una huella que no tiene 64 caracteres hexadecimales")
+        mes_malo_rechazado = False
+        with abrir_cont(cont_tenant) as con_copia:
+            try:
+                con_copia.execute(
+                    """
+                    INSERT INTO contabilidad_iva_libro
+                        (tenant_id, periodo_anio, periodo_mes, payload, hash_entradas, base_fiscal, generado_en, recibido_en)
+                    VALUES (%s, 2027, 13, '{}'::jsonb, %s, 'x', now(), now())
+                    """,
+                    (str(cont_tenant), "a" * 64),
+                )
+                con_copia.commit()
+            except Exception:
+                con_copia.rollback()
+                mes_malo_rechazado = True
+        revisar(mes_malo_rechazado, "la tabla de copia rechaza un periodo_mes fuera de 1 a 12")
 
         print("IVA en Contabilidad: aislamiento de la copia entre empresas")
         with _entorno("contabilidad", cont_dsn, str(archivos_cont)):

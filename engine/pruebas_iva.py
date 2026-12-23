@@ -698,7 +698,7 @@ def probar_con_base() -> None:
                     (rec_id, UUID_16),
                 )
 
-        print("REP cancelado no acredita y vuelve al pendiente")
+        print("REP sin estatus SAT: advertencia visible sin cambiar cifras")
         with psycopg.connect(dsn, autocommit=True) as con:
             rep_14 = con.execute(
                 """
@@ -711,65 +711,23 @@ def probar_con_base() -> None:
                 """,
                 (rec_id, UUID_14),
             ).fetchone()[0]
-        libro_rep_base = libro(tok_admin)
-        hash_rep_base = libro_rep_base["procedencia"]["hash_entradas"]
-        acreditable_base = Decimal(libro_rep_base["acreditable"]["total_iva"])
-        pendiente_base = Decimal(libro_rep_base["pendiente_ppd_iva"])
-        iva_pago_14 = next(
-            f["iva"] for f in libro_rep_base["acreditable"]["filas"]
-            if f["factura_uuid"] == UUID_14 and f["origen"] == "pago_ppd"
-        )
-        iva_pago_14_dec = Decimal(iva_pago_14)
-        with psycopg.connect(dsn, autocommit=True) as con:
-            con.execute(
-                """
-                UPDATE complementos_pago
-                   SET estatus_sat = 'cancelado', estatus_consultado_en = now(),
-                       estatus_motivo_cancelacion = 'Cancelado por prueba'
-                 WHERE tenant_id = %s AND uuid_rep = %s
-                """,
-                (rec_id, rep_14),
-            )
-        libro_rep_cancelado = libro(tok_admin)
-        excluido_rep = next(
-            (p for p in libro_rep_cancelado.get("pagos_excluidos", []) if p["uuid_rep"] == rep_14),
+        libro_rep = libro(tok_admin)
+        aviso_rep = next(
+            (
+                a for a in libro_rep["avisos"]
+                if a.get("tipo") == "rep_estatus_sin_consultar" and a.get("uuid_rep") == rep_14
+            ),
             None,
         )
-        pendiente_14 = next((p for p in libro_rep_cancelado["pendiente_ppd"] if p["factura_uuid"] == UUID_14), None)
         revisar(
-            Decimal(libro_rep_cancelado["acreditable"]["total_iva"]) == acreditable_base - iva_pago_14_dec
-            and all(f["factura_uuid"] != UUID_14 for f in libro_rep_cancelado["acreditable"]["filas"]),
-            "un REP cancelado saca su pago del IVA acreditable del periodo",
+            aviso_rep is not None and aviso_rep.get("mensaje") == "Estatus del REP sin consultar en el SAT"
+            and aviso_rep.get("factura_uuid") == UUID_14,
+            "el Libro muestra «Estatus del REP sin consultar en el SAT» para el REP de la PPD",
         )
         revisar(
-            excluido_rep is not None and excluido_rep["factura_uuid"] == UUID_14
-            and excluido_rep["imp_pagado"] == "5000.00" and "cancelado" in excluido_rep["motivo"].lower()
-            and excluido_rep["estatus_sat"] == "cancelado",
-            "el pago del REP cancelado se lista con factura, importe y motivo",
-        )
-        revisar(
-            pendiente_14 is not None and pendiente_14["iva_pendiente"] == "800.00"
-            and Decimal(libro_rep_cancelado["pendiente_ppd_iva"]) == pendiente_base + iva_pago_14_dec
-            and libro_rep_cancelado["procedencia"]["hash_entradas"] != hash_rep_base,
-            "al cancelar el REP, la PPD vuelve a quedar pendiente por la parte no pagada y cambia la huella",
-        )
-        with psycopg.connect(dsn, autocommit=True) as con:
-            con.execute(
-                """
-                UPDATE complementos_pago
-                   SET estatus_sat = 'vigente', estatus_consultado_en = NULL,
-                       estatus_motivo_cancelacion = NULL
-                 WHERE tenant_id = %s AND uuid_rep = %s
-                """,
-                (rec_id, rep_14),
-            )
-        libro_rep_restaurado = libro(tok_admin)
-        revisar(
-            libro_rep_restaurado["acreditable"]["total_iva"] == libro_rep_base["acreditable"]["total_iva"]
-            and libro_rep_restaurado["pendiente_ppd_iva"] == libro_rep_base["pendiente_ppd_iva"]
-            and not any(p["uuid_rep"] == rep_14 for p in libro_rep_restaurado.get("pagos_excluidos", []))
-            and libro_rep_restaurado["procedencia"]["hash_entradas"] == hash_rep_base,
-            "al restaurar el REP vuelven el IVA acreditable, el pendiente y la huella original",
+            libro_rep["acreditable"]["total_iva"] == "2599.66"
+            and libro_rep["pendiente_ppd_iva"] == "110.34",
+            "sin estatus SAT el REP no revierte cifras: la PPD sigue acreditada y el pendiente no cambia",
         )
 
         print("Huella de entradas: mismo periodo, extractos, movimientos y conciliaciones")

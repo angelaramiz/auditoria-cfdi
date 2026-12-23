@@ -26,6 +26,22 @@ from boveda import descifrar_secreto
 
 LOGGER = logging.getLogger(__name__)
 SERVICIO_REMOTO = "auditoria"
+HEXADECIMALES = set("0123456789abcdef")
+
+
+def _hash_valido(valor: Any) -> bool:
+    texto = str(valor or "")
+    return len(texto) == 64 and all(c in HEXADECIMALES for c in texto)
+
+
+def _validar_periodo(anio: Any, mes: Any) -> tuple[int, int]:
+    try:
+        anio_int, mes_int = int(anio), int(mes)
+    except (TypeError, ValueError) as error:
+        raise ErrorIvaContabilidad("El periodo debe indicar año y mes.") from error
+    if not (2000 <= anio_int <= 2100) or not (1 <= mes_int <= 12):
+        raise ErrorIvaContabilidad("El periodo debe tener un año entre 2000 y 2100 y un mes entre 1 y 12.")
+    return anio_int, mes_int
 
 DECISIONES_PENDIENTES: tuple[dict[str, str], ...] = (
     {
@@ -85,16 +101,6 @@ def _fecha_hora(valor: Any) -> datetime:
     return fecha.astimezone(timezone.utc)
 
 
-def _validar_periodo(anio: Any, mes: Any) -> tuple[int, int]:
-    try:
-        anio_int, mes_int = int(anio), int(mes)
-    except (TypeError, ValueError) as error:
-        raise ErrorIvaContabilidad("El periodo debe indicar año y mes.") from error
-    if not (2000 <= anio_int <= 2100) or not (1 <= mes_int <= 12):
-        raise ErrorIvaContabilidad("El periodo debe tener un año entre 2000 y 2100 y un mes entre 1 y 12.")
-    return anio_int, mes_int
-
-
 def _configuracion_remota(con, tenant_id) -> tuple[str, str]:
     fila = con.execute(
         "SELECT url, token_cifrado, activo FROM puente_conexiones WHERE servicio_remoto = %s",
@@ -148,9 +154,40 @@ def _contexto_contable(conexion, tenant_id, anio: int, mes: int) -> dict[str, An
     return contexto
 
 
-def _guardar_copia(conexion, tenant_id, anio: int, mes: int, libro: dict, procedencia: dict, generado_en: datetime) -> datetime:
+def _guardar_copia(conexion, tenant_id, anio: int, mes: int, libro: dict, procedencia: dict, generado_en: datetime) -> dict[str, Any]:
+    """Guarda la copia solo si no existe una respuesta más nueva de Auditoría.
+
+    ``generado_en`` es la hora de Auditoría; ``recibido_en`` es la hora de
+    Contabilidad. Si ya hay una copia con ``generado_en`` posterior, la
+    respuesta vieja no la pisa y se devuelve la copia más nueva para servirla.
+    """
+    anio, mes = _validar_periodo(anio, mes)
+    hash_entradas = str(procedencia.get("hash_entradas") or "")
+    if not _hash_valido(hash_entradas):
+        raise ErrorIvaContabilidad("La huella de entradas del Libro debe tener 64 caracteres hexadecimales.")
     recibido_en = _ahora()
     with conexion(tenant_id) as con:
+        existente = con.execute(
+            """
+            SELECT payload, hash_entradas, base_fiscal, generado_en, recibido_en
+              FROM contabilidad_iva_libro
+             WHERE tenant_id = %s AND periodo_anio = %s AND periodo_mes = %s
+               FOR UPDATE
+            """,
+            (str(tenant_id), anio, mes),
+        ).fetchone()
+        if existente is not None:
+            existente_generado = _fecha_hora(existente["generado_en"])
+            if generado_en < existente_generado:
+                return {
+                    "guardada": False,
+                    "motivo": "respuesta_mas_vieja",
+                    "payload": dict(existente["payload"] or {}),
+                    "hash_entradas": existente["hash_entradas"],
+                    "base_fiscal": existente["base_fiscal"],
+                    "generado_en": existente_generado,
+                    "recibido_en": _fecha_hora(existente["recibido_en"]),
+                }
         con.execute(
             """
             INSERT INTO contabilidad_iva_libro (
@@ -163,19 +200,26 @@ def _guardar_copia(conexion, tenant_id, anio: int, mes: int, libro: dict, proced
                 base_fiscal = EXCLUDED.base_fiscal,
                 generado_en = EXCLUDED.generado_en,
                 recibido_en = EXCLUDED.recibido_en
+            WHERE contabilidad_iva_libro.generado_en <= EXCLUDED.generado_en
             """,
             (
                 str(tenant_id),
                 anio,
                 mes,
                 json.dumps(libro, ensure_ascii=False, default=str),
-                procedencia["hash_entradas"],
+                hash_entradas,
                 procedencia["base_fiscal"],
                 generado_en,
                 recibido_en,
             ),
         )
-    return recibido_en
+    return {
+        "guardada": True,
+        "generado_en": generado_en,
+        "recibido_en": recibido_en,
+        "hash_entradas": hash_entradas,
+        "base_fiscal": procedencia["base_fiscal"],
+    }
 
 
 def _procedencia_servida(
@@ -218,7 +262,7 @@ def _validar_remoto(respuesta: dict, anio: int, mes: int, empresa_rfc: str) -> t
     if not isinstance(procedencia, dict):
         raise ErrorIvaContabilidad("Auditoría no devolvió la procedencia del Libro de IVA.")
     hash_entradas = str(procedencia.get("hash_entradas") or "")
-    if len(hash_entradas) != 64 or any(c not in "0123456789abcdef" for c in hash_entradas):
+    if not _hash_valido(hash_entradas):
         raise ErrorIvaContabilidad("Auditoría devolvió una huella de entradas inválida.")
     base_fiscal = str(procedencia.get("base_fiscal") or "").strip()
     if not base_fiscal:
@@ -249,15 +293,37 @@ def obtener_libro(conexion, tenant_id, anio: int, mes: int) -> dict[str, Any]:
             libro, procedencia, generado_en = _validar_remoto(
                 respuesta, anio, mes, str(empresa["rfc"])
             )
-            recibido_en = _guardar_copia(
+            guardado = _guardar_copia(
                 conexion, tenant_id, anio, mes, libro, procedencia, generado_en
             )
             consultado_en = _ahora()
+            if not guardado["guardada"]:
+                # Llegó una respuesta con generado_en más viejo que la copia:
+                # no se pisa la copia nueva y se sirve esa copia, no al día.
+                payload_nuevo = dict(guardado.get("payload") or {})
+                procedencia_nueva = dict(payload_nuevo.get("procedencia") or {})
+                procedencia_nueva["base_fiscal"] = guardado["base_fiscal"]
+                procedencia_nueva["hash_entradas"] = guardado["hash_entradas"]
+                payload_nuevo["procedencia"] = _procedencia_servida(
+                    procedencia_nueva,
+                    generado_en=guardado["generado_en"],
+                    recibido_en=guardado["recibido_en"],
+                    consultado_en=consultado_en,
+                    estado_datos="atrasado",
+                    servido_desde="copia_local",
+                    hash_comparado=False,
+                    aviso=(
+                        "Auditoría devolvió una versión anterior a la copia guardada; "
+                        "se conserva la copia más reciente y no se marca al día."
+                    ),
+                )
+                payload_nuevo["contexto_contable"] = _contexto_contable(conexion, tenant_id, anio, mes)
+                return payload_nuevo
             resultado = dict(libro)
             resultado["procedencia"] = _procedencia_servida(
                 procedencia,
                 generado_en=generado_en,
-                recibido_en=recibido_en,
+                recibido_en=guardado["recibido_en"],
                 consultado_en=consultado_en,
                 estado_datos="al_dia",
                 servido_desde="auditoria",

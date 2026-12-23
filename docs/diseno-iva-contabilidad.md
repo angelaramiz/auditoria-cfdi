@@ -111,6 +111,14 @@ y periodo, igual que la marca de meses incompletos de la Entrega 1. La copia
 guarda el libro recibido tal cual y el hash con el que Auditoría lo calculó;
 no se reescribe ni se completa localmente.
 
+La tabla valida `periodo_mes` entre 1 y 12 y que `hash_entradas` tenga 64
+caracteres hexadecimales. `generado_en` es la hora de Auditoría y `recibido_en`
+la de Contabilidad: una respuesta de Auditoría con `generado_en` más vieja que
+la copia guardada no pisa la copia nueva. **La copia es solo para mostrar el
+Libro; no se usa para declarar ni para cerrar un periodo.** Si Auditoría no
+responde y no hay copia, la pantalla dice que no hay dato y nunca muestra
+ceros.
+
 ## 2. Datos que hoy no viajan en el paquete
 
 El paquete actual `Auditoría -> Contabilidad` contiene:
@@ -196,8 +204,6 @@ Contenido mínimo del objeto canónico:
     {"uuid_rep": "…", "rfc_emisor": "…", "rfc_receptor": "…",
      "fecha_pago": "2026-11-25", "forma_pago": "03", "moneda": "MXN",
      "tipo_cambio": "1.000000", "monto_total": "10000.00",
-     "estatus_sat": "vigente", "estatus_consultado_en": null,
-     "estatus_motivo_cancelacion": null,
      "doctos": [
        {"uuid_factura": "…", "moneda_dr": "MXN", "equivalencia": "1.000000",
         "num_parcialidad": 1, "imp_pagado": "10000.00",
@@ -225,25 +231,23 @@ Contenido mínimo del objeto canónico:
 Reglas de canonicalización y alcance:
 
 - Se incluyen todas las facturas de la empresa (con sus conceptos), todos los
-  REP/doctos con su estatus, los tratamientos de IVA vigentes y **todos** los
-  datos bancarios de la empresa: si hay movimientos, extractos, movimientos y
-  conciliaciones. Los avisos PUE dependen de si existe cualquier movimiento
-  bancario y de la fecha, importe y diferencia del movimiento conciliado; por
-  eso la huella incluye `banco.hay_movimientos`, cada extracto (incluido su
-  `sha256`), cada movimiento y cada conciliación con fecha, importe y
-  diferencia del movimiento. Así cargar o borrar un extracto, o cambiar un
-  movimiento conciliado, cambia la huella. Se excluyen tokens, contraseñas,
-  datos personales sin relación con el cálculo y campos de auditoría de UI.
-- **Cancelar un REP:** `complementos_pago` no tiene un estatus SAT propio en
-  `9bd48a6`; para que «REP cancelado» sea un hecho guardado y auditable, la
-  migración de la Entrega 2 agrega `estatus_sat` (`vigente` por omisión),
-  `estatus_consultado_en` y `estatus_motivo_cancelacion`. Un REP está cancelado
-  solo cuando `estatus_sat` normalizado empieza por `cancelad` (dato de
-  consulta SAT o actualización autorizada); no se deduce de la ausencia de
-  pago ni de un XML sin estatus. La huella incluye ese estatus. Los pagos de
-  un REP cancelado no suman al pagado acumulado ni al IVA acreditable del
-  periodo y se listan con su motivo; la factura PPD vuelve a quedar pendiente
-  por la parte no pagada con REP vigente.
+  REP/doctos, los tratamientos de IVA vigentes y **todos** los datos bancarios
+  de la empresa: si hay movimientos, extractos, movimientos y conciliaciones.
+  Los avisos PUE dependen de si existe cualquier movimiento bancario y de la
+  fecha, importe y diferencia del movimiento conciliado; por eso la huella
+  incluye `banco.hay_movimientos`, cada extracto (incluido su `sha256`), cada
+  movimiento y cada conciliación con fecha, importe y diferencia del
+  movimiento. Así cargar o borrar un extracto, o cambiar un movimiento
+  conciliado, cambia la huella. Se excluyen tokens, contraseñas, datos
+  personales sin relación con el cálculo y campos de auditoría de UI.
+- **REP cancelado queda fuera de la Entrega 2.** No se incluye la migración
+  042 ni se cambian las cifras del Libro por el estatus del REP. En tanto no
+  exista el criterio del fiscalista y la propuesta completa (estatus sin
+  DEFAULT para filas no consultadas, valores permitidos, historial
+  `sat_estatus_rep`, `total_comprobante` y `cfdi_relacionados`), el Libro
+  muestra la advertencia visible «Estatus del REP sin consultar en el SAT» por
+  cada REP y no revierte el IVA acreditable. La propuesta queda aparte en
+  `docs/propuesta-rep-cancelado.md`.
 - Orden estable: facturas por `uuid_cfdi`; conceptos por `posicion`; REP por
   `uuid_rep`; doctos por `num_parcialidad` y UUID; tratamientos por
   `factura_uuid`; extractos, movimientos y conciliaciones por `id`. Importes
@@ -265,10 +269,9 @@ de estos eventos en Auditoría:
    un PPD/pago (cambia `xml_hash` o conceptos);
 2. consulta de estatus SAT que cambie `estatus_sat` a cancelada/no encontrada,
    o lo revierta;
-3. carga, corrección o cancelación de un REP o de sus documentos, incluido un
-   pago con `fecha_pago` en otro mes; **cancelar un REP** significa cambiar su
-   `estatus_sat` a un valor que empiece por `cancelad`, no eliminarlo ni
-   suponerlo por falta de pago;
+3. carga o corrección de un REP o de sus documentos, incluido un pago con
+   `fecha_pago` en otro mes (el estatus/cancelación de un REP queda fuera hasta
+   que exista la propuesta completa separada);
 4. carga o borrado de un extracto bancario, o cambio de cualquier movimiento
    bancario (fecha, importe, tipo, cuenta o borrado);
 5. conciliación o desconciliación bancaria de una factura PUE o de un REP,
@@ -339,8 +342,10 @@ de `9bd48a6` y su separación:
 - **IEPS dentro de la base de IVA:** el libro de Auditoría conserva 160.00 en
   el grupo 16 % y 12.80 en `ajuste_cabecera` marcado revisar; no se recalcula
   en Contabilidad.
-- **Avisos PUE:** viajan en `avisos` (pagada/cobrada en otro mes, sin pago
-  conciliado); no cambian importes por sí solos y se muestran tal cual.
+- **Avisos PUE y del REP:** viajan en `avisos` (PUE pagada/cobrada en otro
+  mes, sin pago conciliado, y «Estatus del REP sin consultar en el SAT» por
+  cada REP). No cambian importes por sí solos y se muestran tal cual; en esta
+  entrega el estatus del REP no revierte IVA ni modifica la PPD.
 
 Criterios de aceptación de la Entrega 2 cuando se programe:
 
@@ -369,8 +374,9 @@ Criterios de aceptación de la Entrega 2 cuando se programe:
    diferencia de un movimiento conciliado, cambia `hash_entradas` del periodo
    afectado.
 8. Pruebas de contrato con un libro real de `9bd48a6` (incluye canceladas,
-   `no_objeto`, avisos PUE, `pendiente_ppd` y REP cancelado) y prueba de
-   caída/timeout del puente.
+   `no_objeto`, avisos PUE, `pendiente_ppd` y la advertencia «Estatus del REP
+   sin consultar en el SAT» sin cambiar cifras) y prueba de caída/timeout del
+   puente.
 
 ## 6. Decisiones que debe tomar el contador o fiscalista
 
@@ -386,6 +392,7 @@ la pregunta abierta y muestra el comportamiento actual solo como referencia.
 | Moneda extranjera | Facturas o pagos distintos de MXN se excluyen con motivo; no se convierte | ¿Se excluye, se convierte al tipo de cambio del CFDI o al del banco/DOF? ¿Qué pasa con pagos en otra moneda? | Excluir con motivo hasta que el fiscalista defina tipo de cambio y fuente; no inventar conversión |
 | Mes incompleto | El libro calcula con las facturas/REP disponibles; en la Entrega 1 el hecho contable queda `consistente` | ¿Un mes incompleto se muestra con aviso o se bloquean las cifras? ¿Se permite exportar? | Mostrar aviso visible y marca de no definitivo, bloquear contabilización/exportación; confirmar |
 | Libro atrasado | No hay sello de frescura por evento en `9bd48a6` | ¿Qué eventos invalidan la copia, cuál es la antigüedad máxima y si un mes cerrado bloquea la copia atrasada? | Invalidar por los eventos de 4.2 (incluidos extractos y movimientos), intentar actualizar en cada consulta y mostrar aviso si falla; fijar `max_age` y bloqueo con el fiscalista |
+| REP cancelado | Sin estatus SAT guardado; el Libro muestra «Estatus del REP sin consultar en el SAT» y no revierte IVA | Criterio del fiscalista sobre cancelación, estatus permitido, historial `sat_estatus_rep`, `total_comprobante` y `cfdi_relacionados` | No programar la 042 en la Entrega 2; mantener la propuesta aparte hasta que decida el fiscalista |
 
 ## 7. Lo que queda fuera de esta página
 

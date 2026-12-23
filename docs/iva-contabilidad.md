@@ -33,13 +33,12 @@ aplicadas en producción. 1A y 1B quedan congeladas en
   conciliaciones con fecha, importe y diferencia). SHA-256 de esa
   serialización. `iva.libro_iva` devuelve `procedencia.hash_entradas`,
   `procedencia.generado_en` y `procedencia.base_fiscal` (`9bd48a6`).
-- **REP cancelado:** la migración 042 agrega `estatus_sat` (default
-  `vigente`), `estatus_consultado_en` y `estatus_motivo_cancelacion` a
-  `complementos_pago`. Un REP con `estatus_sat` que empieza por `cancelad` no
-  suma al pagado acumulado ni al IVA acreditable del periodo; se lista en
-  `pagos_excluidos` con factura, UUID, fecha, importe y motivo, y la PPD vuelve
-  a quedar pendiente por la parte no pagada con REP vigente. La ingesta de un
-  REP existente no pisa esos campos (solo actualiza monto y fecha de pago).
+- **REP sin estatus SAT:** la migración 042 y el cambio de cifras por REP
+  cancelado **no se incluyen** en la Entrega 2; quedan aparte hasta el criterio
+  del fiscalista. `iva.libro_iva` agrega en `avisos` una entrada por cada REP
+  con `tipo: rep_estatus_sin_consultar` y
+  `mensaje: "Estatus del REP sin consultar en el SAT"`; no revierte el IVA
+  acreditable ni mueve la PPD. La vista muestra esa advertencia.
 - **Interfaz:** `escritorio/src/IvaContabilidadVista.tsx` muestra el Libro en
   Contabilidad en solo lectura, con estado de frescura, huella, base fiscal,
   aviso de copia atrasada, pendiente PPD/pagos excluidos y la lista visible de
@@ -50,35 +49,39 @@ aplicadas en producción. 1A y 1B quedan congeladas en
   exponen como pendientes en `contexto_contable.decisiones_pendientes` y en
   pantalla; no cambian las cifras del Libro.
 
-## Migraciones nuevas (solo rama; avisadas en `c-my0j00uc-76ae`)
+## Migración nueva (solo rama; avisada en `c-my0j00uc-76ae`)
 
 1. `041_iva_contabilidad_libro.sql`: tabla `contabilidad_iva_libro` con PK por
-   `(tenant_id, periodo_anio, periodo_mes)`, `payload`, `hash_entradas`,
-   `base_fiscal`, `generado_en`, `recibido_en`, RLS forzado, política
-   `aislamiento_tenant` y GRANT a `rol_app`. Reversión:
-   `DROP TABLE IF EXISTS contabilidad_iva_libro;` y borrar su fila de
-   `migraciones_aplicadas`.
-2. `042_rep_estatus.sql`: tres columnas aditivas en `complementos_pago`;
-   reversión con `DROP COLUMN IF EXISTS` de las tres y borrar su fila de
-   `migraciones_aplicadas` (implica perder el estatus de REP guardado; hacer
-   respaldo antes).
+   `(tenant_id, periodo_anio, periodo_mes)`, `payload`, `hash_entradas`
+   (`CHECK` de 64 hexadecimales), `base_fiscal`, `generado_en`, `recibido_en`,
+   `periodo_mes` entre 1 y 12, RLS forzado, política `aislamiento_tenant` y
+   GRANT a `rol_app`. Reversión: `DROP TABLE IF EXISTS contabilidad_iva_libro;`
+   y borrar su fila de `migraciones_aplicadas`.
+   `generado_en` es la hora de Auditoría y `recibido_en` la de Contabilidad; una
+   respuesta de Auditoría con `generado_en` más viejo que la copia guardada no
+   la pisa. La copia solo se usa para mostrar el Libro, no para declarar ni
+   cerrar un periodo.
+2. `042_rep_estatus.sql`: **retirada de la Entrega 2**; queda aparte, sin
+   programar, hasta el criterio del fiscalista sobre REP cancelado (estatus sin
+   DEFAULT, valores permitidos, historial `sat_estatus_rep`, `total_comprobante`
+   y `cfdi_relacionados`). El Libro solo muestra la advertencia «Estatus del
+   REP sin consultar en el SAT» y no cambia cifras.
 
-No tocan `039` ni `040`; `db/aplicar.py` las aplica en orden junto con las
+No toca `039` ni `040`; `db/aplicar.py` la aplica en orden junto con las
 existentes.
 
 ## Pruebas añadidas
 
 - `engine/pruebas_iva.py`: unitaria de serialización canónica; integración de
-  REP cancelado (sale del acreditable, vuelve al pendiente, se lista en
-  `pagos_excluidos`, cambia la huella y al restaurarlo vuelve todo); huella
-  estable y cambios al cargar/editar/borrar extracto, y al cambiar fecha,
-  importe o diferencia de un movimiento conciliado.
+  la advertencia «Estatus del REP sin consultar en el SAT» sin cambiar cifras;
+  huella estable y cambios al cargar/editar/borrar extracto, y al cambiar
+  fecha, importe o diferencia de un movimiento conciliado.
 - `engine/pruebas_puente.py`: superficies y auth de la ruta de servicio;
   igualdad al centavo entre el Libro de Contabilidad y Auditoría; frescura
   (`al_dia` solo con hash comparado); fallback a copia atrasada y 503 sin
   copia; grupos 16/8/0/exento/no objeto y no acreditable; PPD sin REP, con REP
-  vigente y con REP cancelado; aislamiento de la copia y endpoint entre dos
-  empresas.
+  vigente y con REP sin estatus mostrando la advertencia sin revertir el IVA;
+  aislamiento de la copia y endpoint entre dos empresas.
 - Lo que no se pudo correr en esta VM por falta de PostgreSQL, psycopg,
   FastAPI, lxml/cryptography/cbor2 y Node queda para `grokbot`; aquí solo
   corrieron `py_compile`, `pruebas_conceptos.py` y la parte unitaria de

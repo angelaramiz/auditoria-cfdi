@@ -11,7 +11,7 @@ CREATE TABLE IF NOT EXISTS contabilidad_iva_libro (
     periodo_anio     integer NOT NULL CHECK (periodo_anio BETWEEN 2000 AND 2100),
     periodo_mes      integer NOT NULL CHECK (periodo_mes BETWEEN 1 AND 12),
     payload          jsonb NOT NULL,
-    hash_entradas    char(64) NOT NULL,
+    hash_entradas    char(64) NOT NULL CHECK (hash_entradas ~ '^[0-9a-f]{64}$'),
     base_fiscal      text NOT NULL,
     generado_en      timestamptz NOT NULL,
     recibido_en      timestamptz NOT NULL DEFAULT now(),
