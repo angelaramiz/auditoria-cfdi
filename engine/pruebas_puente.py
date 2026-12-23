@@ -578,8 +578,19 @@ def probar_integracion() -> None:
         with psycopg.connect(cont_dsn) as con:
             total_cont = con.execute("SELECT count(*) FROM facturas WHERE tenant_id = %s", (cont_tenant,)).fetchone()[0]
             ids_antes = [fila[0] for fila in con.execute("SELECT id FROM conceptos WHERE tenant_id = %s ORDER BY id", (cont_tenant,)).fetchall()]
+            impuestos_ids_antes = [fila[0] for fila in con.execute("SELECT id FROM concepto_impuestos WHERE tenant_id = %s ORDER BY id", (cont_tenant,)).fetchall()]
+            impuestos_cont = con.execute("SELECT count(*) FROM concepto_impuestos WHERE tenant_id = %s", (cont_tenant,)).fetchone()[0]
+            desglose_cont = con.execute("SELECT bool_and(desglose_impuestos) FROM facturas WHERE tenant_id = %s AND uuid_cfdi = %s", (cont_tenant, UUID_01)).fetchone()[0]
             factura_01 = con.execute("SELECT estatus_sat, rfc_emisor, total FROM facturas WHERE tenant_id = %s AND uuid_cfdi = %s", (cont_tenant, UUID_01)).fetchone()
         revisar(total_cont == 3 and factura_01 is not None and factura_01[0] == "vigente", "Contabilidad tiene sus 3 facturas: la propia (03) y las 2 de Auditoría (01 y 06)")
+        revisar(impuestos_cont >= 2 and desglose_cont is True, "el paquete real de Auditoría trae el desglose por concepto y Contabilidad lo guarda")
+        estado, detalle_cont = _http("GET", url_cont + f"/api/v1/facturas/{UUID_01}", token=tok_cont_admin)
+        revisar(
+            estado == 200 and (detalle_cont or {}).get("desglose_impuestos") is True
+            and all("impuestos" in c for c in (detalle_cont or {}).get("conceptos", []))
+            and {"cabecera", "concepto", "diferencia", "coincide"} <= set(((detalle_cont or {}).get("retenciones") or {}).keys()),
+            "el detalle de factura expone el desglose por concepto y la comparación de retenciones",
+        )
         revisar(len(res_sync.get("contabilidad") or []) >= 1 and (res_sync.get("contabilidad") or [{}])[0].get("pendientes", 0) >= 1, "al importar, Contabilidad prepara la cola de dudas: la factura 01 sin regla queda pendiente")
         with psycopg.connect(cont_dsn) as con:
             preguntas = con.execute("SELECT count(*) FROM preguntas_contables WHERE tenant_id = %s AND estado = 'abierta'", (cont_tenant,)).fetchone()[0]
@@ -590,8 +601,9 @@ def probar_integracion() -> None:
         revisar(estado == 200 and res2.get("facturas_nuevas") == 0 and res2.get("facturas_actualizadas") == 2, "una segunda sincronización es idempotente: 0 nuevas, 2 actualizadas")
         with psycopg.connect(cont_dsn) as con:
             ids_despues = [fila[0] for fila in con.execute("SELECT id FROM conceptos WHERE tenant_id = %s ORDER BY id", (cont_tenant,)).fetchall()]
+            impuestos_ids_despues = [fila[0] for fila in con.execute("SELECT id FROM concepto_impuestos WHERE tenant_id = %s ORDER BY id", (cont_tenant,)).fetchall()]
             total_cont2 = con.execute("SELECT count(*) FROM facturas WHERE tenant_id = %s", (cont_tenant,)).fetchone()[0]
-        revisar(ids_antes == ids_despues and total_cont2 == 3, "la sincronización repetida conserva los ids de conceptos (no rompe preguntas ni clasificaciones) y no duplica facturas")
+        revisar(ids_antes == ids_despues and impuestos_ids_antes == impuestos_ids_despues and total_cont2 == 3, "la sincronización repetida conserva los ids de conceptos y del desglose (no rompe preguntas ni clasificaciones) y no duplica facturas")
 
         print("Puente: reconciliación de conceptos con clasificaciones manuales")
         from decimal import Decimal
@@ -607,10 +619,23 @@ def probar_integracion() -> None:
             base.update(cambios)
             return base
 
-        def paquete_conceptos(conceptos: list[dict], uuid: str, empresa_rfc: str = RFC, fecha: str = "2027-01-15") -> dict:
+        def paquete_conceptos(conceptos: list[dict], uuid: str, empresa_rfc: str = RFC, fecha: str = "2027-01-15", con_impuestos: bool = False) -> dict:
             subtotal = sum((Decimal(str(c["importe"])) for c in conceptos), Decimal("0"))
             iva = sum((Decimal("0") if c.get("iva_exento") else Decimal(str(c["importe"])) * Decimal(str(c.get("tasa_iva", "0.16"))) for c in conceptos), Decimal("0"))
-            return {
+            conceptos_paquete = []
+            for c in conceptos:
+                copia = dict(c)
+                if con_impuestos and "impuestos" not in copia:
+                    tasa = Decimal(str(copia.get("tasa_iva", "0.16")))
+                    importe = Decimal(str(copia["importe"]))
+                    copia["impuestos"] = [{
+                        "tipo": "traslado", "impuesto": "002",
+                        "base": f"{importe:.2f}", "tipo_factor": "Exento" if copia.get("iva_exento") else "Tasa",
+                        "tasa_o_cuota": None if copia.get("iva_exento") else f"{tasa:.6f}",
+                        "importe": None if copia.get("iva_exento") else f"{importe * tasa:.2f}",
+                    }]
+                conceptos_paquete.append(copia)
+            paquete = {
                 "servicio": "auditoria", "version": 1,
                 "empresa": {"rfc": empresa_rfc, "nombre": "Prueba puente"},
                 "periodo": {"anio": 2027, "mes": 1, "desde": "2027-01-01", "hasta": "2027-01-31"},
@@ -625,10 +650,13 @@ def probar_integracion() -> None:
                     "subtotal": f"{subtotal:.2f}", "descuento": "0.00", "total": f"{subtotal + iva:.2f}",
                     "iva_trasladado": f"{iva:.2f}", "iva_retenido": "0.00", "isr_retenido": "0.00",
                     "ieps": "0.00", "estatus_sat": "vigente", "uuid_relacionado": None,
-                    "xml_hash": "a" * 64, "conceptos": conceptos,
+                    "xml_hash": "a" * 64, "conceptos": conceptos_paquete,
+                    **({"desglose_impuestos": True} if con_impuestos else {}),
                 }],
                 "verificacion": {},
+                **({"desglose_impuestos": True} if con_impuestos else {}),
             }
+            return paquete
 
         def abrir_cont(tenant_id, row_factory=dict_row):
             con = psycopg.connect(cont_dsn, row_factory=row_factory)
@@ -642,6 +670,17 @@ def probar_integracion() -> None:
                 SELECT c.id, c.descripcion, c.importe, c.cantidad, c.valor_unitario
                   FROM conceptos c JOIN facturas f ON f.id = c.factura_id
                  WHERE f.uuid_cfdi = %s ORDER BY c.id
+                """,
+                (uuid_cfdi,),
+            ).fetchall()]
+
+        def impuestos_bridge(con, uuid_cfdi: str) -> list[dict]:
+            return [dict(f) for f in con.execute(
+                """
+                SELECT ci.id, ci.concepto_id, ci.orden, ci.tipo, ci.impuesto, ci.base,
+                       ci.tipo_factor, ci.tasa_o_cuota, ci.importe
+                  FROM concepto_impuestos ci JOIN facturas f ON f.id = ci.factura_id
+                 WHERE f.uuid_cfdi = %s ORDER BY ci.concepto_id, ci.orden, ci.id
                 """,
                 (uuid_cfdi,),
             ).fetchall()]
@@ -811,9 +850,26 @@ def probar_integracion() -> None:
 
         ids_antes_error_puente = []
         overrides_antes_error_puente = {}
+        impuestos_antes_error_puente = []
+        uuid_desglose_puente = "19191919-1919-1919-1919-191919191919"
+        uuid_puente_viejo = "20202020-2020-2020-2020-202020202020"
         with abrir_cont(cont_tenant) as con:
             ids_antes_error_puente = conceptos_bridge(con, uuid_puente)
             overrides_antes_error_puente = overrides_bridge(con, uuid_puente)
+            base_desglose = [concepto_paquete("Desglose A"), concepto_paquete("Desglose B"), concepto_paquete("Desglose C"), concepto_paquete("Desglose D")]
+            puente.importar_paquete_auditoria(con, cont_tenant, paquete_conceptos(base_desglose, uuid_desglose_puente, con_impuestos=True))
+            impuestos_iniciales_puente = impuestos_bridge(con, uuid_desglose_puente)
+            ids_desglose = {f["descripcion"]: int(f["id"]) for f in conceptos_bridge(con, uuid_desglose_puente)}
+            revisar(len(impuestos_iniciales_puente) == 4 and all(x["tipo"] == "traslado" and x["impuesto"] == "002" and x["tipo_factor"] == "Tasa" for x in impuestos_iniciales_puente), "por el puente, el paquete nuevo guarda el desglose por concepto")
+            puente.importar_paquete_auditoria(con, cont_tenant, paquete_conceptos(base_desglose, uuid_desglose_puente, con_impuestos=True))
+            revisar(impuestos_bridge(con, uuid_desglose_puente) == impuestos_iniciales_puente and {f["descripcion"]: int(f["id"]) for f in conceptos_bridge(con, uuid_desglose_puente)} == ids_desglose, "por el puente, recargar el mismo paquete conserva ids y renglones de impuestos")
+            reordenado_desglose = [base_desglose[3], base_desglose[1], base_desglose[0], base_desglose[2]]
+            puente.importar_paquete_auditoria(con, cont_tenant, paquete_conceptos(reordenado_desglose, uuid_desglose_puente, con_impuestos=True))
+            revisar(impuestos_bridge(con, uuid_desglose_puente) == impuestos_iniciales_puente, "por el puente, cambiar el orden conserva los renglones de impuestos")
+            puente.importar_paquete_auditoria(con, cont_tenant, paquete_conceptos([concepto_paquete("Viejo A"), concepto_paquete("Viejo B")], uuid_puente_viejo))
+            marca_vieja = con.execute("SELECT desglose_impuestos FROM facturas WHERE uuid_cfdi = %s", (uuid_puente_viejo,)).fetchone()["desglose_impuestos"]
+            revisar(marca_vieja is False and impuestos_bridge(con, uuid_puente_viejo) == [], "por el puente, un paquete viejo sin desglose se marca sin desglose y no inventa renglones")
+            impuestos_antes_error_puente = impuestos_bridge(con, uuid_desglose_puente)
             con.commit()
         con_error = psycopg.connect(cont_dsn, row_factory=dict_row)
         try:
@@ -834,6 +890,7 @@ def probar_integracion() -> None:
             con_error.close()
         with abrir_cont(cont_tenant) as con:
             revisar(conceptos_bridge(con, uuid_puente) == ids_antes_error_puente and overrides_bridge(con, uuid_puente) == overrides_antes_error_puente, "por el puente, un error a media carga no pierde conceptos ni clasificaciones")
+            revisar(impuestos_bridge(con, uuid_desglose_puente) == impuestos_antes_error_puente, "por el puente, un error a media carga no pierde ni duplica el desglose de impuestos")
             con.commit()
 
         with _entorno("contabilidad", cont_dsn, str(archivos_cont)):
@@ -843,18 +900,21 @@ def probar_integracion() -> None:
                 "INSERT INTO cuentas_contables (tenant_id, codigo, nombre, tipo) VALUES (%s, '601-001', 'Gasto otra', 'gasto') RETURNING id",
                 (str(cont_otra),),
             ).fetchone()["id"]
-            paquete_otra = paquete_conceptos(base_puente, uuid_puente_otra, empresa_rfc="OTR200101AB1")
+            paquete_otra = paquete_conceptos(base_puente, uuid_puente_otra, empresa_rfc="OTR200101AB1", con_impuestos=True)
             puente.importar_paquete_auditoria(con_otra, cont_otra, paquete_otra)
             filas_otra_puente = conceptos_bridge(con_otra, uuid_puente_otra)
             ids_otra_puente = [int(f["id"]) for f in filas_otra_puente]
             clasificar_bridge(con_otra, uuid_puente_otra, ids_otra_puente[0], cuenta_otra)
             overrides_otra_puente = overrides_bridge(con_otra, uuid_puente_otra)
+            impuestos_otra_puente = impuestos_bridge(con_otra, uuid_puente_otra)
             con_otra.commit()
         with abrir_cont(cont_tenant) as con:
             puente.importar_paquete_auditoria(con, cont_tenant, paquete_conceptos(base_puente, uuid_puente))
+            revisar(len(impuestos_bridge(con, uuid_desglose_puente)) == 4, "por el puente, el desglose de una empresa sigue completo tras otra importación")
             con.commit()
         with abrir_cont(cont_otra) as con_otra:
             revisar([int(f["id"]) for f in conceptos_bridge(con_otra, uuid_puente_otra)] == ids_otra_puente and overrides_bridge(con_otra, uuid_puente_otra) == overrides_otra_puente, "por el puente, importar en una empresa no cambia conceptos ni clasificaciones de otra")
+            revisar(len(impuestos_bridge(con_otra, uuid_puente_otra)) == 4 and len(impuestos_otra_puente) == 4, "por el puente, importar en una empresa no cambia el desglose de impuestos de otra")
             con_otra.commit()
         _sql(cont_dsn, "DELETE FROM tenants WHERE rfc = %s", ("OTR200101AB1",))
 

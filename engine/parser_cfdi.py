@@ -28,6 +28,7 @@ from dominio import (
     Factura,
     Hallazgo,
     Impuesto,
+    ImpuestoConcepto,
     d,
 )
 from esquemas import NS_CFDI, NS_CFDI33, NS_PAGOS10, NS_PAGOS20, NS_TFD, ResultadoEsquema
@@ -526,9 +527,31 @@ def parsear(
         tasa_ieps = d("0")
         tiene_traslados = False
         retenciones_concepto: list[Impuesto] = []
+        impuestos_concepto: list[ImpuestoConcepto] = []
+
+        def opcional(nodo_impuesto, atributo: str):
+            valor = _texto(nodo_impuesto, atributo)
+            return _num(valor) if valor else None
 
         for retencion in _hijos(_hijo(_hijo(nodo, ns, "Impuestos"), ns, "Retenciones"), ns, "Retencion"):
             codigo_impuesto = _texto(retencion, "Impuesto")
+            factor_retencion = _texto(retencion, "TipoFactor")
+            base_retencion = _num(_texto(retencion, "Base"))
+            if factor_retencion == "Exento":
+                tasa_opcional = importe_opcional = None
+            else:
+                tasa_opcional = opcional(retencion, "TasaOCuota")
+                importe_opcional = opcional(retencion, "Importe")
+            impuestos_concepto.append(
+                ImpuestoConcepto(
+                    tipo="retencion",
+                    impuesto=codigo_impuesto,
+                    base=base_retencion,
+                    tipo_factor=factor_retencion,
+                    tasa_o_cuota=tasa_opcional,
+                    importe=importe_opcional,
+                )
+            )
             tipo_retencion = {"001": "ISR", "002": "IVA", "003": "IEPS"}.get(codigo_impuesto)
             if not tipo_retencion:
                 lector.aviso(
@@ -540,9 +563,7 @@ def parsear(
                     "revisar manualmente la retención",
                 )
                 continue
-            factor_retencion = _texto(retencion, "TipoFactor")
             tasa_retencion = _num(_texto(retencion, "TasaOCuota")) if factor_retencion == "Tasa" else d("0")
-            base_retencion = _num(_texto(retencion, "Base"))
             importe_retencion = _num(_texto(retencion, "Importe"))
             retenciones_concepto.append(
                 Impuesto(
@@ -559,6 +580,21 @@ def parsear(
             factor = _texto(traslado, "TipoFactor")
             tasa = _num(_texto(traslado, "TasaOCuota"))
             base = _num(_texto(traslado, "Base"))
+            if factor == "Exento":
+                tasa_opcional = importe_opcional = None
+            else:
+                tasa_opcional = opcional(traslado, "TasaOCuota")
+                importe_opcional = opcional(traslado, "Importe")
+            impuestos_concepto.append(
+                ImpuestoConcepto(
+                    tipo="traslado",
+                    impuesto=impuesto,
+                    base=base,
+                    tipo_factor=factor,
+                    tasa_o_cuota=tasa_opcional,
+                    importe=importe_opcional,
+                )
+            )
 
             if impuesto == "002":
                 tiene_traslados = True
@@ -590,14 +626,14 @@ def parsear(
                             "proveedor",
                             "revisar manualmente: el motor calcula IEPS sobre el importe",
                         )
-                else:
+                elif factor not in ("Cuota", "Exento"):
                     lector.aviso(
                         "XML_IEPS_CUOTA",
-                        f"IEPS por cuota en '{descripcion[:40]}': no se recalcula por tasa.",
-                        "Tasa",
+                        f"IEPS con tipo de factor '{factor or 'vacío'}' en '{descripcion[:40]}' no reconocido.",
+                        "Tasa, Cuota o Exento",
                         factor or "vacío",
                         "proveedor",
-                        "revisar manualmente, el motor no calcula cuotas",
+                        "revisar manualmente el IEPS del concepto",
                     )
 
         if objeto_imp == "01" and tiene_traslados:
@@ -645,6 +681,7 @@ def parsear(
                 iva_exento=exento,
                 tasa_ieps=tasa_ieps,
                 retenciones=retenciones_concepto,
+                impuestos=impuestos_concepto,
                 clave_unidad=_texto(nodo, "ClaveUnidad"),
                 objeto_imp=objeto_imp,
             )

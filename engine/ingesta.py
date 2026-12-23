@@ -35,14 +35,16 @@ def _insertar_factura(cursor, tenant_id, factura: Factura) -> UUID:
             nombre_receptor, fecha, fecha_hora, moneda, tipo_cambio, metodo_pago,
             forma_pago, subtotal, descuento, total, iva_trasladado, iva_retenido,
             isr_retenido, ieps, estatus_sat, uuid_relacionado, xml_hash,
-            uso_cfdi, exportacion, regimen_emisor, regimen_receptor
+            uso_cfdi, exportacion, regimen_emisor, regimen_receptor,
+            desglose_impuestos
         ) VALUES (
             %(tenant_id)s, %(uuid_cfdi)s, %(tipo)s, %(rfc_emisor)s, %(nombre_emisor)s,
             %(rfc_receptor)s, %(nombre_receptor)s, %(fecha)s, %(fecha_hora)s, %(moneda)s,
             %(tipo_cambio)s, %(metodo_pago)s, %(forma_pago)s, %(subtotal)s, %(descuento)s,
             %(total)s, %(iva_trasladado)s, %(iva_retenido)s, %(isr_retenido)s, %(ieps)s,
             %(estatus_sat)s, %(uuid_relacionado)s, %(xml_hash)s, %(uso_cfdi)s,
-            %(exportacion)s, %(regimen_emisor)s, %(regimen_receptor)s
+            %(exportacion)s, %(regimen_emisor)s, %(regimen_receptor)s,
+            %(desglose_impuestos)s
         )
         ON CONFLICT (tenant_id, uuid_cfdi) DO UPDATE SET
             total           = EXCLUDED.total,
@@ -67,7 +69,8 @@ def _insertar_factura(cursor, tenant_id, factura: Factura) -> UUID:
             uso_cfdi        = COALESCE(NULLIF(EXCLUDED.uso_cfdi, ''), facturas.uso_cfdi),
             exportacion     = COALESCE(NULLIF(EXCLUDED.exportacion, ''), facturas.exportacion),
             regimen_emisor  = COALESCE(NULLIF(EXCLUDED.regimen_emisor, ''), facturas.regimen_emisor),
-            regimen_receptor = COALESCE(NULLIF(EXCLUDED.regimen_receptor, ''), facturas.regimen_receptor)
+            regimen_receptor = COALESCE(NULLIF(EXCLUDED.regimen_receptor, ''), facturas.regimen_receptor),
+            desglose_impuestos = EXCLUDED.desglose_impuestos
         RETURNING id
         """,
         {
@@ -98,6 +101,7 @@ def _insertar_factura(cursor, tenant_id, factura: Factura) -> UUID:
             "exportacion": factura.exportacion or "",
             "regimen_emisor": factura.regimen_emisor or "",
             "regimen_receptor": factura.regimen_receptor or "",
+            "desglose_impuestos": bool(factura.conceptos) and factura.procedencia == "xml",
         },
     )
     return cursor.fetchone()[0]

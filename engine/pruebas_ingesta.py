@@ -157,6 +157,25 @@ def conceptos_de(repo: Repositorio, empresa: UUID, uuid_cfdi: str) -> list[dict]
             return [dict(fila) for fila in cursor.fetchall()]
 
 
+def impuestos_de(repo: Repositorio, empresa: UUID, uuid_cfdi: str) -> list[dict]:
+    with repo.sesion(empresa) as conexion:
+        with conexion.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT ci.id, ci.concepto_id, ci.orden, ci.tipo, ci.impuesto, ci.base,
+                       ci.tipo_factor, ci.tasa_o_cuota, ci.importe
+                  FROM concepto_impuestos ci
+                  JOIN facturas f ON f.id = ci.factura_id
+                 WHERE f.uuid_cfdi = %s
+                 ORDER BY ci.concepto_id, ci.orden, ci.id
+                """,
+                (uuid_cfdi,),
+            )
+            nombres = ("id", "concepto_id", "orden", "tipo", "impuesto", "base",
+                       "tipo_factor", "tasa_o_cuota", "importe")
+            return [dict(zip(nombres, fila)) for fila in cursor.fetchall()]
+
+
 def cuentas_de_prueba(repo: Repositorio, empresa: UUID) -> dict[str, UUID]:
     cuentas: dict[str, UUID] = {}
     with repo.sesion(empresa) as conexion:
@@ -254,6 +273,15 @@ def main() -> None:
 
     revisar(contar(repo, empresa, "facturas") == 11, "la tabla facturas tiene 11 filas")
     revisar(contar(repo, empresa, "conceptos") == 10, "la tabla conceptos tiene 10 filas")
+    revisar(contar(repo, empresa, "concepto_impuestos") > 0, "el desglose declarado por concepto queda guardado")
+    impuesto_exento = impuestos_de(repo, empresa, "33333333-3333-3333-3333-333333333333")
+    revisar(
+        len(impuesto_exento) == 1
+        and impuesto_exento[0]["tipo"] == "traslado" and impuesto_exento[0]["impuesto"] == "002"
+        and impuesto_exento[0]["tipo_factor"] == "Exento"
+        and impuesto_exento[0]["tasa_o_cuota"] is None and impuesto_exento[0]["importe"] is None,
+        "Exento se guarda con tasa e importe nulos, no con ceros",
+    )
     revisar(contar(repo, empresa, "complementos_pago") == 2, "dos complementos en la tabla")
     revisar(contar(repo, empresa, "doctos_pago") == 2, "dos documentos relacionados")
     revisar(contar(repo, empresa, "importaciones") == 1, "un registro de importación")
@@ -360,6 +388,12 @@ def main() -> None:
     iniciales = conceptos_de(repo, empresa, uuid_reimp)
     ids_por_desc = {fila["descripcion"]: fila["id"] for fila in iniciales}
     revisar(len(iniciales) == 4, "se guardan cuatro conceptos de prueba")
+    impuestos_iniciales = impuestos_de(repo, empresa, uuid_reimp)
+    revisar(
+        len(impuestos_iniciales) == 4
+        and all(x["tipo"] == "traslado" and x["impuesto"] == "002" and x["tipo_factor"] == "Tasa" for x in impuestos_iniciales),
+        "la ingesta guarda un traslado de IVA por cada concepto",
+    )
     for descripcion, codigo in zip(("Concepto A", "Concepto B", "Concepto C", "Concepto D"), ("601-001", "602-001", "603-001", "604-001")):
         clasificar_manual(repo, empresa, uuid_reimp, ids_por_desc[descripcion], cuentas[codigo])
     overrides_iniciales = overrides_de(repo, empresa, uuid_reimp)
@@ -370,6 +404,7 @@ def main() -> None:
     despues = conceptos_de(repo, empresa, uuid_reimp)
     estado_despues = estado_resultados(repo, empresa)
     revisar([f["id"] for f in despues] == [f["id"] for f in iniciales], "recargar el mismo XML conserva los ids de los cuatro conceptos")
+    revisar(impuestos_de(repo, empresa, uuid_reimp) == impuestos_iniciales, "recargar el mismo XML conserva ids y renglones de impuestos sin duplicar")
     revisar(overrides_de(repo, empresa, uuid_reimp) == overrides_iniciales, "recargar el mismo XML conserva las cuatro clasificaciones manuales")
     revisar(estado_despues["resultado"] == estado_antes["resultado"] and estado_despues["cuadre"] == estado_antes["cuadre"], "recargar el mismo XML no cambia los importes del estado de resultados")
 
@@ -377,6 +412,7 @@ def main() -> None:
     cargar_xml(repo, empresa, xml_factura(reordenado, uuid=uuid_reimp))
     filas = conceptos_de(repo, empresa, uuid_reimp)
     revisar({f["descripcion"]: f["id"] for f in filas} == ids_por_desc, "cambiar el orden del XML conserva el id de cada concepto por contenido")
+    revisar(impuestos_de(repo, empresa, uuid_reimp) == impuestos_iniciales, "cambiar el orden del XML conserva los renglones de impuestos de cada concepto")
     revisar(overrides_de(repo, empresa, uuid_reimp) == overrides_iniciales, "cambiar el orden no mueve las clasificaciones manuales de concepto")
 
     agregado = base + [c("Concepto E")]
@@ -469,6 +505,7 @@ def main() -> None:
     ids_antes_error = conceptos_de(repo, empresa, uuid_reimp)
     overrides_antes_error = overrides_de(repo, empresa, uuid_reimp)
     estado_antes_error = estado_resultados(repo, empresa)
+    impuestos_antes_error = impuestos_de(repo, empresa, uuid_reimp)
 
     def romper_primero(lote) -> None:
         lote.resultados[0].factura.conceptos[0].descripcion += "\x00"
@@ -480,6 +517,7 @@ def main() -> None:
         fallo_controlado = False
     revisar(fallo_controlado, "un error de base a media carga no tumba el lote completo")
     revisar(conceptos_de(repo, empresa, uuid_reimp) == ids_antes_error, "tras el error a media carga los conceptos conservan sus ids y contenido")
+    revisar(impuestos_de(repo, empresa, uuid_reimp) == impuestos_antes_error, "tras el error a media carga el desglose de impuestos queda igual")
     revisar(overrides_de(repo, empresa, uuid_reimp) == overrides_antes_error, "tras el error a media carga las clasificaciones manuales no se pierden")
     revisar(estado_resultados(repo, empresa)["resultado"] == estado_antes_error["resultado"], "tras el error a media carga el estado de resultados no cambia")
     with repo.sesion(empresa) as conexion:
@@ -500,8 +538,10 @@ def main() -> None:
     ids_otra = conceptos_de(repo, otra, uuid_otra)
     clasificar_manual(repo, otra, uuid_otra, ids_otra[0]["id"], cuentas_otra["601-001"])
     overrides_otra = overrides_de(repo, otra, uuid_otra)
+    impuestos_otra = impuestos_de(repo, otra, uuid_otra)
     cargar_xml(repo, empresa, xml_factura(cambiado_b, uuid=uuid_reimp))
     revisar(conceptos_de(repo, otra, uuid_otra) == ids_otra, "reimportar en una empresa no cambia los ids de conceptos de la otra")
+    revisar(impuestos_de(repo, otra, uuid_otra) == impuestos_otra, "reimportar en una empresa no cambia el desglose de impuestos de la otra")
     revisar(overrides_de(repo, otra, uuid_otra) == overrides_otra, "reimportar en una empresa no cambia las clasificaciones manuales de la otra")
 
     print("\nEspacios en la descripción conservan id, clasificación y pregunta")
@@ -572,6 +612,45 @@ def main() -> None:
             and pregunta_espacios["item_clave"] == str(id_espacios),
             f"recargar «{texto}» conserva la pregunta respondida",
         )
+
+    print("\nDesglose IEPS por ingesta")
+    from pruebas_desglose import cfdi_xml, conceptos_ieps
+    conceptos_ieps_xml, cabecera_ieps_xml, _ = conceptos_ieps()
+    uuid_ieps = "1a1a1a1a-1a1a-4a1a-8a1a-1a1a1a1a1a1a"
+    cargar_xml(
+        repo, empresa,
+        cfdi_xml(conceptos_ieps_xml, subtotal="1000.00", total="1252.80", traslados_cabecera=cabecera_ieps_xml, uuid=uuid_ieps),
+        nombre="desglose-ieps.xml",
+    )
+    impuestos_ieps = impuestos_de(repo, empresa, uuid_ieps)
+    revisar(
+        len(impuestos_ieps) == 2
+        and impuestos_ieps[0]["impuesto"] == "003" and impuestos_ieps[0]["base"] == Decimal("1000")
+        and impuestos_ieps[0]["tasa_o_cuota"] == Decimal("0.08") and impuestos_ieps[0]["importe"] == Decimal("80")
+        and impuestos_ieps[1]["impuesto"] == "002" and impuestos_ieps[1]["base"] == Decimal("1080")
+        and impuestos_ieps[1]["tasa_o_cuota"] == Decimal("0.16") and impuestos_ieps[1]["importe"] == Decimal("172.80"),
+        "la ingesta guarda IEPS e IVA con base, tasa e importe tal como vienen",
+    )
+    with repo.sesion(empresa) as conexion:
+        marca_ieps = conexion.execute("SELECT desglose_impuestos FROM facturas WHERE uuid_cfdi = %s", (uuid_ieps,)).fetchone()[0]
+    revisar(marca_ieps is True, "la factura con desglose queda marcada con desglose")
+    with sesion_dict(repo, empresa) as conexion:
+        import iva
+        libro_ieps = iva.libro_iva(conexion, empresa, 2026, 11)
+    filas_ieps = [f for f in libro_ieps["acreditable"]["filas"] if f["factura_uuid"] == uuid_ieps]
+    revisar(
+        sum((Decimal(str(f["base"])) for f in filas_ieps), Decimal("0")) == Decimal("1000.00")
+        and sum((Decimal(str(f["iva"])) for f in filas_ieps), Decimal("0")) == Decimal("172.80")
+        and any(f["origen"] == "concepto" and Decimal(str(f["iva"])) == Decimal("160.00") for f in filas_ieps)
+        and any(f["origen"] == "ajuste_cabecera" and Decimal(str(f["iva"])) == Decimal("12.80") for f in filas_ieps),
+        "el Libro de IVA no cambia: sigue en 160.00 al 16% más 12.80 de ajuste a revisar",
+    )
+    cargar_xml(
+        repo, empresa,
+        cfdi_xml(conceptos_ieps_xml, subtotal="1000.00", total="1252.80", traslados_cabecera=cabecera_ieps_xml, uuid=uuid_ieps),
+        nombre="desglose-ieps.xml",
+    )
+    revisar(impuestos_de(repo, empresa, uuid_ieps) == impuestos_ieps, "recargar el XML de IEPS conserva ids y renglones de impuestos sin duplicar")
 
     print("\nLimpieza")
     repo.borrar_empresa(empresa)

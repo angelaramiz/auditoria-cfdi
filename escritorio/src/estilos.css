@@ -3441,6 +3441,17 @@ select:focus {
   min-width: 200px;
 }
 
+.impuestos-concepto {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  font-size: 12px;
+  color: var(--tinta-suave, #555);
+}
+
+.impuestos-concepto li {
+  margin: 2px 0;
+}
+
 @media (max-width: 900px) {
   .mesa-buscadores {
     grid-template-columns: 1fr;

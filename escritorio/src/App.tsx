@@ -1559,22 +1559,68 @@ function DetalleDrawer({
 
           <section>
             <h3>Conceptos</h3>
+            {!detalle.desglose_impuestos && (
+              <p className="nota">Sin desglose de impuestos por concepto en este origen.</p>
+            )}
             <table className="tabla tabla-compacta">
               <thead>
                 <tr><th>Descripción</th><th>Cant.</th><th>Val. unitario</th><th>IVA</th><th>Importe</th></tr>
               </thead>
               <tbody>
                 {detalle.conceptos.map((c, i) => (
-                  <tr key={`${c.clave_prod_serv}-${i}`}>
-                    <td>{c.descripcion}<div className="mono subtexto">{c.clave_prod_serv}</div></td>
-                    <td>{c.cantidad}</td>
-                    <td>{c.valor_unitario}</td>
-                    <td>{c.iva_exento ? "Exento" : `${(Number(c.tasa_iva) * 100).toFixed(0)}%`}</td>
-                    <td><Importe valor={c.importe} moneda={f.moneda} /></td>
-                  </tr>
+                  <Fragment key={`${c.clave_prod_serv}-${i}`}>
+                    <tr>
+                      <td>{c.descripcion}<div className="mono subtexto">{c.clave_prod_serv}</div></td>
+                      <td>{c.cantidad}</td>
+                      <td>{c.valor_unitario}</td>
+                      <td>{c.iva_exento ? "Exento" : `${(Number(c.tasa_iva) * 100).toFixed(0)}%`}</td>
+                      <td><Importe valor={c.importe} moneda={f.moneda} /></td>
+                    </tr>
+                    <tr>
+                      <td colSpan={5}>
+                        {(c.impuestos || []).length === 0 ? (
+                          <span className="subtexto">Sin impuestos declarados en el concepto.</span>
+                        ) : (
+                          <ul className="impuestos-concepto">
+                            {c.impuestos.map((imp) => (
+                              <li key={imp.id}>
+                                <strong>{imp.tipo === "retencion" ? "Retención" : "Traslado"} {imp.impuesto_nombre}</strong>
+                                {" · "}base {imp.base}
+                                {" · "}{imp.tipo_factor}
+                                {imp.tasa_o_cuota !== null ? ` · tasa/cuota ${imp.tasa_o_cuota}` : ""}
+                                {" · "}importe {imp.importe !== null ? imp.importe : "—"}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </td>
+                    </tr>
+                  </Fragment>
                 ))}
               </tbody>
             </table>
+          </section>
+
+          <section>
+            <h3>Retenciones por concepto y cabecera</h3>
+            {!detalle.desglose_impuestos ? (
+              <p className="nota">Sin desglose por concepto: no se comparan retenciones ni se inventan importes.</p>
+            ) : (
+              <>
+                <table className="tabla tabla-compacta">
+                  <thead>
+                    <tr><th>Retención</th><th>Cabecera</th><th>Por concepto</th><th>Diferencia (cabecera − concepto)</th></tr>
+                  </thead>
+                  <tbody>
+                    <tr><td>ISR</td><td>{detalle.retenciones.cabecera.isr_retenido}</td><td>{detalle.retenciones.concepto.isr_retenido}</td><td>{detalle.retenciones.diferencia.isr_retenido}</td></tr>
+                    <tr><td>IVA</td><td>{detalle.retenciones.cabecera.iva_retenido}</td><td>{detalle.retenciones.concepto.iva_retenido}</td><td>{detalle.retenciones.diferencia.iva_retenido}</td></tr>
+                  </tbody>
+                </table>
+                {!detalle.retenciones.coincide && (
+                  <p className="nota">Las retenciones por concepto y las de cabecera difieren; se muestran ambas sin elegir una.</p>
+                )}
+              </>
+            )}
           </section>
 
           <section>

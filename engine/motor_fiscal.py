@@ -57,6 +57,76 @@ class Totales:
     total: Decimal
 
 
+def _codigo_impuesto(linea) -> str:
+    valor = str(getattr(linea, "impuesto", "") or "").strip().upper()
+    return {"001": "ISR", "002": "IVA", "003": "IEPS", "004": "IEH"}.get(valor, valor)
+
+
+def _esperado_linea(concepto: Concepto, linea) -> Decimal:
+    """Importe que resulta de la base y el factor declarados en la línea."""
+    factor = str(getattr(linea, "tipo_factor", "") or "").strip().lower()
+    if factor == "exento":
+        return Decimal("0.00")
+    tasa = getattr(linea, "tasa_o_cuota", None)
+    if tasa is None:
+        importe = getattr(linea, "importe", None)
+        return q(importe) if importe is not None else Decimal("0.00")
+    if factor == "cuota":
+        return q(concepto.cantidad * tasa)
+    return q(linea.base * tasa)
+
+
+def _suma_desglose(concepto: Concepto, tipo: str, codigo: str) -> Decimal:
+    lineas = [
+        linea for linea in (getattr(concepto, "impuestos", None) or [])
+        if str(getattr(linea, "tipo", "") or "").strip().lower() == tipo and _codigo_impuesto(linea) == codigo
+    ]
+    return sumar(*(_esperado_linea(concepto, linea) for linea in lineas))
+
+
+def _hallazgos_desglose(concepto: Concepto) -> list[Hallazgo]:
+    """Marca líneas declaradas cuya base por tasa o cuota no da su importe."""
+    out: list[Hallazgo] = []
+    for linea in (getattr(concepto, "impuestos", None) or []):
+        factor = str(getattr(linea, "tipo_factor", "") or "").strip().lower()
+        importe = getattr(linea, "importe", None)
+        if factor == "exento" or importe is None:
+            continue
+        esperado = _esperado_linea(concepto, linea)
+        if abs(esperado - q(importe)) <= TOLERANCIA:
+            continue
+        tipo = str(getattr(linea, "tipo", "") or "").strip().lower()
+        codigo = _codigo_impuesto(linea)
+        if tipo == "retencion":
+            codigo_hallazgo = "FISCAL_RET_DESGLOSE"
+            etiqueta = f"retención de {codigo}"
+            accion = "solicitar sustitución: la retención por concepto no coincide con su base y tasa"
+        elif codigo == "IVA":
+            codigo_hallazgo = "FISCAL_IVA_DESGLOSE"
+            etiqueta = "IVA trasladado"
+            accion = "solicitar sustitución con desglose"
+        elif codigo == "IEPS":
+            codigo_hallazgo = "FISCAL_IEPS_DESGLOSE"
+            etiqueta = "IEPS trasladado"
+            accion = "solicitar sustitución con desglose"
+        else:
+            codigo_hallazgo = "FISCAL_IMPUESTO_DESGLOSE"
+            etiqueta = f"impuesto {codigo}"
+            accion = "revisar el desglose de impuestos declarado"
+        out.append(
+            Hallazgo(
+                codigo_hallazgo,
+                "BLOQUEO",
+                f"El importe declarado de {etiqueta} en '{concepto.descripcion[:60]}' no coincide con su base y {factor}.",
+                m(esperado),
+                m(importe),
+                "proveedor",
+                accion,
+            )
+        )
+    return out
+
+
 def calcular(factura: Factura) -> tuple[Totales, list[Hallazgo]]:
     """Recalcula todo desde los conceptos. No confía en el total declarado."""
     if not factura.conceptos and factura.procedencia != "xml":
@@ -85,8 +155,17 @@ def calcular(factura: Factura) -> tuple[Totales, list[Hallazgo]]:
     for concepto in factura.conceptos:
         subtotal += concepto.cantidad * concepto.valor_unitario
         descuento += concepto.descuento
-        iva += concepto.iva
-        ieps += concepto.ieps
+        if getattr(concepto, "impuestos", None):
+            # El XML declara base, factor y tasa/cuota por concepto. El motor
+            # contrasta contra eso: así el IVA de un bien con IEPS se calcula
+            # sobre la base declarada y una base o importe mal declarado se
+            # sigue marcando.
+            iva += _suma_desglose(concepto, "traslado", "IVA")
+            ieps += _suma_desglose(concepto, "traslado", "IEPS")
+            hallazgos.extend(_hallazgos_desglose(concepto))
+        else:
+            iva += concepto.iva
+            ieps += concepto.ieps
 
         if not concepto.iva_exento and concepto.tasa_iva not in TASAS_VALIDAS:
             hallazgos.append(

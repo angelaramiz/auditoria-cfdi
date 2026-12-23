@@ -111,8 +111,11 @@ Se dice explícitamente para que nadie lo suponga:
 - **Nómina (tipo N)**: se detecta y se aparta. El complemento `nomina12` no se audita.
 - **Carta Porte y Comercio Exterior**: se reportan como complemento no auditado.
 - **CFDI 3.3**: se lee, pero no se valida contra su XSD ni se garantiza el comportamiento.
-- **Retenciones por concepto**: se toman del comprobante, no de cada línea.
-- **IEPS por cuota**: se detecta y se avisa; el motor solo calcula por tasa.
+- **Retenciones por concepto**: se guardan tal como vienen en cada línea
+  (`Concepto.impuestos`) y se conserva `Concepto.retenciones` para el motor.
+- **IEPS por cuota**: se guarda con su `TipoFactor`, cuota e importe declarados;
+  el desglose nuevo se audita contra lo declarado. El resumen histórico del
+  Libro de IVA no cambia.
 - **Cancelaciones**: el estatus viene de fuera (`estatus_por_uuid`). El XML no lo trae. Eso lo resuelve el conector del SAT.
 - **Factura global**: se lee, pero no se reparte entre los comprobantes que la componen.
 

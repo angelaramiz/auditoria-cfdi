@@ -48,6 +48,12 @@ def _num_txt(valor: Any, decimales: int = 2) -> str:
     return format(Decimal(str(valor)).quantize(cuantia), "f")
 
 
+def _num_opcional_txt(valor: Any, decimales: int = 6) -> str | None:
+    if valor is None:
+        return None
+    return _num_txt(valor, decimales)
+
+
 def _fecha(valor: Any) -> date:
     if isinstance(valor, date) and not isinstance(valor, datetime):
         return valor
@@ -254,7 +260,7 @@ def paquete_auditoria(con, tenant_id, anio: int, mes: int) -> dict:
                fecha, fecha_hora, moneda, tipo_cambio, metodo_pago, forma_pago, uso_cfdi,
                exportacion, regimen_emisor, regimen_receptor, subtotal, descuento, total,
                iva_trasladado, iva_retenido, isr_retenido, ieps, estatus_sat,
-               uuid_relacionado, xml_hash
+               uuid_relacionado, xml_hash, desglose_impuestos
           FROM facturas
          WHERE fecha BETWEEN %s AND %s
          ORDER BY fecha, uuid_cfdi
@@ -262,33 +268,58 @@ def paquete_auditoria(con, tenant_id, anio: int, mes: int) -> dict:
         (inicio, fin),
     ).fetchall()
     ids = [f["id"] for f in filas]
+    facturas_con_desglose = {f["id"] for f in filas if f["desglose_impuestos"]}
     conceptos_por: dict[Any, list[dict]] = {}
     if ids:
-        for c in con.execute(
+        filas_conceptos = con.execute(
             """
-            SELECT factura_id, clave_prod_serv, clave_unidad, objeto_imp, descripcion, cantidad,
+            SELECT id, factura_id, clave_prod_serv, clave_unidad, objeto_imp, descripcion, cantidad,
                    valor_unitario, descuento, tasa_iva, iva_exento, tasa_ieps, importe
               FROM conceptos
              WHERE factura_id = ANY(%s)
              ORDER BY factura_id, id
             """,
             (ids,),
-        ).fetchall():
-            conceptos_por.setdefault(c["factura_id"], []).append(
-                {
-                    "clave_prod_serv": c["clave_prod_serv"],
-                    "clave_unidad": c.get("clave_unidad") or "",
-                    "objeto_imp": c.get("objeto_imp") or "",
-                    "descripcion": c["descripcion"],
-                    "cantidad": _num_txt(c["cantidad"], 4),
-                    "valor_unitario": _num_txt(c["valor_unitario"], 4),
-                    "descuento": _num_txt(c["descuento"], 2),
-                    "tasa_iva": _num_txt(c["tasa_iva"], 4),
-                    "iva_exento": bool(c["iva_exento"]),
-                    "tasa_ieps": _num_txt(c["tasa_ieps"], 4),
-                    "importe": _num_txt(c["importe"], 2),
-                }
-            )
+        ).fetchall()
+        concepto_ids = [c["id"] for c in filas_conceptos]
+        impuestos_por: dict[Any, list[dict]] = {}
+        if concepto_ids:
+            for imp in con.execute(
+                """
+                SELECT concepto_id, tipo, impuesto, base, tipo_factor, tasa_o_cuota, importe
+                  FROM concepto_impuestos
+                 WHERE tenant_id = %s AND concepto_id = ANY(%s)
+                 ORDER BY concepto_id, orden, id
+                """,
+                (str(tenant_id), concepto_ids),
+            ).fetchall():
+                impuestos_por.setdefault(imp["concepto_id"], []).append(
+                    {
+                        "tipo": imp["tipo"],
+                        "impuesto": imp["impuesto"],
+                        "base": _num_txt(imp["base"], 6),
+                        "tipo_factor": imp["tipo_factor"],
+                        "tasa_o_cuota": _num_opcional_txt(imp["tasa_o_cuota"]),
+                        "importe": _num_opcional_txt(imp["importe"]),
+                    }
+                )
+        for c in filas_conceptos:
+            concepto = {
+                "clave_prod_serv": c["clave_prod_serv"],
+                "clave_unidad": c.get("clave_unidad") or "",
+                "objeto_imp": c.get("objeto_imp") or "",
+                "descripcion": c["descripcion"],
+                "cantidad": _num_txt(c["cantidad"], 4),
+                "valor_unitario": _num_txt(c["valor_unitario"], 4),
+                "descuento": _num_txt(c["descuento"], 2),
+                "tasa_iva": _num_txt(c["tasa_iva"], 4),
+                "iva_exento": bool(c["iva_exento"]),
+                "tasa_ieps": _num_txt(c["tasa_ieps"], 4),
+                "importe": _num_txt(c["importe"], 2),
+            }
+            if c["factura_id"] in facturas_con_desglose:
+                concepto["impuestos"] = impuestos_por.get(c["id"], [])
+            conceptos_por.setdefault(c["factura_id"], []).append(concepto)
 
     verificacion: dict[str, dict] = {}
     try:
@@ -335,6 +366,7 @@ def paquete_auditoria(con, tenant_id, anio: int, mes: int) -> dict:
                 "estatus_sat": f["estatus_sat"],
                 "uuid_relacionado": f["uuid_relacionado"],
                 "xml_hash": f["xml_hash"],
+                "desglose_impuestos": bool(f["desglose_impuestos"]),
                 "conceptos": conceptos_por.get(f["id"], []),
                 "verificacion": verificacion.get(uuid),
             }
@@ -345,6 +377,7 @@ def paquete_auditoria(con, tenant_id, anio: int, mes: int) -> dict:
         "empresa": empresa,
         "periodo": {"anio": anio, "mes": mes, "desde": inicio.isoformat(), "hasta": fin.isoformat()},
         "generado_en": _ahora(),
+        "desglose_impuestos": True,
         "facturas": facturas,
         "verificacion": verificacion,
     }
@@ -355,10 +388,11 @@ INSERT INTO facturas (
     tenant_id, uuid_cfdi, tipo, rfc_emisor, nombre_emisor, rfc_receptor, nombre_receptor,
     fecha, fecha_hora, moneda, tipo_cambio, metodo_pago, forma_pago, uso_cfdi,
     exportacion, regimen_emisor, regimen_receptor, subtotal, descuento, total,
-    iva_trasladado, iva_retenido, isr_retenido, ieps, estatus_sat, uuid_relacionado, xml_hash
+    iva_trasladado, iva_retenido, isr_retenido, ieps, estatus_sat, uuid_relacionado, xml_hash,
+    desglose_impuestos
 ) VALUES (
     %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
 )
 ON CONFLICT (tenant_id, uuid_cfdi) DO UPDATE SET
     tipo = EXCLUDED.tipo,
@@ -389,7 +423,8 @@ ON CONFLICT (tenant_id, uuid_cfdi) DO UPDATE SET
         ELSE EXCLUDED.estatus_sat
     END,
     uuid_relacionado = EXCLUDED.uuid_relacionado,
-    xml_hash = COALESCE(EXCLUDED.xml_hash, facturas.xml_hash)
+    xml_hash = COALESCE(EXCLUDED.xml_hash, facturas.xml_hash),
+    desglose_impuestos = EXCLUDED.desglose_impuestos
 RETURNING id, (xmax = 0) AS creada
 """
 
@@ -407,6 +442,21 @@ def importar_paquete_auditoria(con, tenant_id, paquete: dict) -> dict:
     for f in facturas:
         if not isinstance(f, dict) or not str(f.get("uuid_cfdi") or "").strip():
             raise ErrorPuente("El paquete de Auditoría trae una factura sin UUID.")
+        conceptos_factura = f.get("conceptos")
+        if "desglose_impuestos" in f:
+            con_desglose = f.get("desglose_impuestos") is True
+        elif "desglose_impuestos" in paquete:
+            con_desglose = paquete.get("desglose_impuestos") is True
+        else:
+            con_desglose = (
+                isinstance(conceptos_factura, list)
+                and len(conceptos_factura) > 0
+                and all(isinstance(c, dict) and "impuestos" in c for c in conceptos_factura)
+            )
+        if con_desglose:
+            con_desglose = isinstance(conceptos_factura, list) and all(
+                isinstance(c, dict) and "impuestos" in c for c in conceptos_factura
+            )
         try:
             fecha = _fecha(f["fecha"])
             uuid = str(f["uuid_cfdi"]).strip()
@@ -440,6 +490,7 @@ def importar_paquete_auditoria(con, tenant_id, paquete: dict) -> dict:
                     str(f.get("estatus_sat") or "vigente"),
                     f.get("uuid_relacionado"),
                     f.get("xml_hash"),
+                    con_desglose,
                 ),
             ).fetchone()
         except (KeyError, ValueError, TypeError, ArithmeticError) as error:
@@ -452,6 +503,11 @@ def importar_paquete_auditoria(con, tenant_id, paquete: dict) -> dict:
         nuevos = f.get("conceptos") or []
         if not isinstance(nuevos, list):
             raise ErrorPuente("El paquete de Auditoría trae conceptos inválidos.")
+        if not con_desglose:
+            nuevos = [
+                {k: v for k, v in c.items() if k != "impuestos"} if isinstance(c, dict) else c
+                for c in nuevos
+            ]
         try:
             # Misma reconciliación que la ingesta local: ids estables por
             # contenido, sin reutilizar el id de un concepto cambiado.

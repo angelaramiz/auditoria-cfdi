@@ -11,9 +11,12 @@ La regla es una sola para la ingesta local (``ingesta.py``) y para el puente
 
 - Se empareja por **contenido completo** del concepto (clave, unidad, objeto de
   impuesto, descripción, cantidad, valor unitario, descuento, importe y los
-  impuestos que se guardan: tasa de IVA, exento y tasa de IEPS), no por
-  posición. Para comparar la descripción se ignoran espacios al inicio, al
-  final y repetidos; el texto guardado no se cambia. Los renglones idénticos se
+  impuestos resumidos que ya guardaba la tabla: tasa de IVA, exento y tasa de
+  IEPS), no por posición. El desglose declarado nuevo (``concepto_impuestos``)
+  no cambia la identidad del concepto, para que las bases anteriores a la 043
+  conserven sus ids al recargar el XML; sus renglones se sincronizan aparte.
+  Para comparar la descripción se ignoran espacios al inicio, al final y
+  repetidos; el texto guardado no se cambia. Los renglones idénticos se
   emparejan en su orden estable para que dos conceptos iguales con
   clasificaciones distintas conserven la suya.
 - Solo los conceptos idénticos conservan su id. Los que cambiaron (o no se
@@ -69,6 +72,49 @@ def _descripcion_comparable(valor: Any) -> str:
     return " ".join(str(valor or "").split())
 
 
+def _decimal_opcional(valor: Any, campo: str) -> Decimal | None:
+    if valor is None:
+        return None
+    if isinstance(valor, str) and not valor.strip():
+        return None
+    return _decimal(valor, campo)
+
+
+def normalizar_impuesto(valor: Any) -> dict[str, Any]:
+    """Normaliza un traslado o retención declarado por concepto."""
+    if isinstance(valor, Mapping):
+        leer = valor.get
+    else:
+        def leer(campo, por_omision=None):
+            return getattr(valor, campo, por_omision)
+    tipo = str(leer("tipo", "") or "").strip().lower()
+    if tipo == "retención":
+        tipo = "retencion"
+    if tipo not in ("traslado", "retencion"):
+        raise ValueError("El impuesto del concepto debe ser traslado o retención.")
+    impuesto = str(leer("impuesto", "") or "").strip()
+    if not impuesto:
+        raise ValueError("El impuesto del concepto no indica impuesto.")
+    factor_crudo = str(leer("tipo_factor", "") or "").strip()
+    factor = factor_crudo[:1].upper() + factor_crudo[1:].lower() if factor_crudo else ""
+    if factor not in ("Tasa", "Cuota", "Exento"):
+        raise ValueError("El impuesto del concepto no indica un tipo de factor válido.")
+    base = _decimal(leer("base"), "base")
+    if factor == "Exento":
+        tasa = importe = None
+    else:
+        tasa = _decimal_opcional(leer("tasa_o_cuota"), "tasa_o_cuota")
+        importe = _decimal_opcional(leer("importe"), "importe")
+    return {
+        "tipo": tipo,
+        "impuesto": impuesto,
+        "base": base,
+        "tipo_factor": factor,
+        "tasa_o_cuota": tasa,
+        "importe": importe,
+    }
+
+
 def normalizar_concepto(valor: Any) -> dict[str, Any]:
     """Normaliza un concepto de dominio o de paquete al contenido comparable."""
     clave = str(_leer(valor, "clave_prod_serv", "") or "").strip()[:50]
@@ -83,6 +129,13 @@ def normalizar_concepto(valor: Any) -> dict[str, Any]:
     tasa_iva = _decimal(_leer(valor, "tasa_iva", "0") or "0", "tasa_iva")
     tasa_ieps = _decimal(_leer(valor, "tasa_ieps", "0") or "0", "tasa_ieps")
     importe = _decimal(_leer(valor, "importe"), "importe")
+    impuestos_crudos = _leer(valor, "impuestos", None)
+    if impuestos_crudos is None:
+        impuestos = None
+    elif isinstance(impuestos_crudos, (list, tuple)):
+        impuestos = [normalizar_impuesto(item) for item in impuestos_crudos]
+    else:
+        raise ValueError("Los impuestos del concepto deben venir en una lista.")
     return {
         "clave_prod_serv": clave,
         "clave_unidad": str(_leer(valor, "clave_unidad", "") or "")[:20],
@@ -95,6 +148,7 @@ def normalizar_concepto(valor: Any) -> dict[str, Any]:
         "iva_exento": bool(_leer(valor, "iva_exento", False)),
         "tasa_ieps": tasa_ieps,
         "importe": importe,
+        "impuestos": impuestos,
     }
 
 
@@ -191,6 +245,109 @@ def _leer_existentes(ejecutor, tenant_id, factura_id) -> list[dict[str, Any]]:
     return salida
 
 
+def _clave_impuesto_guardado(tipo, impuesto, base, tipo_factor, tasa_o_cuota, importe) -> tuple[Any, ...]:
+    def opcional(valor):
+        return None if valor is None else _clave_decimal(_decimal(valor, "impuesto"))
+
+    return (
+        str(tipo or ""),
+        str(impuesto or ""),
+        _clave_decimal(_decimal(base, "base")),
+        str(tipo_factor or ""),
+        opcional(tasa_o_cuota),
+        opcional(importe),
+    )
+
+
+def _clave_impuesto_normalizado(impuesto: dict[str, Any]) -> tuple[Any, ...]:
+    return _clave_impuesto_guardado(
+        impuesto["tipo"],
+        impuesto["impuesto"],
+        impuesto["base"],
+        impuesto["tipo_factor"],
+        impuesto["tasa_o_cuota"],
+        impuesto["importe"],
+    )
+
+
+def _sincronizar_impuestos(ejecutor, tenant_id, factura_id, concepto_id, impuestos: list[dict[str, Any]] | None) -> int:
+    """Sincroniza el desglose de un concepto conservando ids de filas idénticas.
+
+    ``impuestos`` en None significa paquete viejo sin desglose: no se inventa
+    ni se borra nada. Una lista (aunque sea vacía) es un desglose declarado y
+    reemplaza exactamente lo que tenía el concepto.
+    """
+    if impuestos is None:
+        return 0
+    filas = ejecutor.execute(
+        """
+        SELECT id, orden, tipo, impuesto, base, tipo_factor, tasa_o_cuota, importe
+          FROM concepto_impuestos
+         WHERE tenant_id = %s AND concepto_id = %s
+         ORDER BY id
+        """,
+        (str(tenant_id), str(concepto_id)),
+    ).fetchall()
+    por_clave: dict[tuple[Any, ...], deque[dict[str, Any]]] = defaultdict(deque)
+    for fila in filas:
+        clave = _clave_impuesto_guardado(
+            _campo(fila, "tipo", 2),
+            _campo(fila, "impuesto", 3),
+            _campo(fila, "base", 4),
+            _campo(fila, "tipo_factor", 5),
+            _campo(fila, "tasa_o_cuota", 6),
+            _campo(fila, "importe", 7),
+        )
+        registro = {
+            "id": int(_campo(fila, "id", 0)),
+            "orden": int(_campo(fila, "orden", 1)),
+        }
+        por_clave[clave].append(registro)
+
+    conservar: list[tuple[dict[str, Any], dict[str, Any], int]] = []
+    insertar: list[tuple[dict[str, Any], int]] = []
+    for orden, impuesto in enumerate(impuestos):
+        clave = _clave_impuesto_normalizado(impuesto)
+        if por_clave.get(clave):
+            conservar.append((por_clave[clave].popleft(), impuesto, orden))
+        else:
+            insertar.append((impuesto, orden))
+    eliminar = sorted(registro["id"] for cola in por_clave.values() for registro in cola)
+    if eliminar:
+        ejecutor.execute(
+            "DELETE FROM concepto_impuestos WHERE tenant_id = %s AND id = ANY(%s::bigint[])",
+            (str(tenant_id), eliminar),
+        )
+    for registro, _, orden in conservar:
+        if registro["orden"] != orden:
+            ejecutor.execute(
+                "UPDATE concepto_impuestos SET orden = %s WHERE tenant_id = %s AND id = %s",
+                (orden, str(tenant_id), registro["id"]),
+            )
+    for impuesto, orden in insertar:
+        ejecutor.execute(
+            """
+            INSERT INTO concepto_impuestos (
+                tenant_id, factura_id, concepto_id, orden, tipo, impuesto,
+                base, tipo_factor, tasa_o_cuota, importe
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                str(tenant_id),
+                str(factura_id),
+                int(concepto_id),
+                orden,
+                impuesto["tipo"],
+                impuesto["impuesto"],
+                impuesto["base"],
+                impuesto["tipo_factor"],
+                impuesto["tasa_o_cuota"],
+                impuesto["importe"],
+            ),
+        )
+    return len(impuestos)
+
+
 def sincronizar_conceptos(ejecutor, tenant_id, factura_id, conceptos: list[Any]) -> dict[str, Any]:
     """Conserva ids de conceptos idénticos y reemplaza los cambiados.
 
@@ -228,15 +385,21 @@ def sincronizar_conceptos(ejecutor, tenant_id, factura_id, conceptos: list[Any])
             "DELETE FROM conceptos WHERE tenant_id = %s AND factura_id = %s AND id::text = ANY(%s::text[])",
             (str(tenant_id), str(factura_id), ids_texto),
         )
+    impuestos_sincronizados = 0
+    for par in plan["pares"]:
+        impuestos_sincronizados += _sincronizar_impuestos(
+            ejecutor, tenant_id, factura_id, par["id"], par["concepto"]["impuestos"]
+        )
     for item in plan["insertar"]:
         c = item["concepto"]
-        ejecutor.execute(
+        concepto_id = ejecutor.execute(
             """
             INSERT INTO conceptos (
                 tenant_id, factura_id, clave_prod_serv, clave_unidad, objeto_imp,
                 descripcion, cantidad, valor_unitario, descuento, tasa_iva,
                 iva_exento, tasa_ieps, importe
             ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            RETURNING id
             """,
             (
                 str(tenant_id),
@@ -253,10 +416,14 @@ def sincronizar_conceptos(ejecutor, tenant_id, factura_id, conceptos: list[Any])
                 c["tasa_ieps"],
                 c["importe"],
             ),
+        ).fetchone()[0]
+        impuestos_sincronizados += _sincronizar_impuestos(
+            ejecutor, tenant_id, factura_id, concepto_id, c["impuestos"]
         )
     return {
         "total": plan["total"],
         "conservados": len(plan["pares"]),
         "insertados": len(plan["insertar"]),
         "eliminados": len(ids_eliminar),
+        "impuestos": impuestos_sincronizados,
     }

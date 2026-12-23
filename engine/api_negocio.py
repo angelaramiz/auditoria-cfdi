@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+from decimal import Decimal
 from typing import Any
 from uuid import uuid4
 
@@ -28,6 +29,7 @@ NOMBRES_GATE = {
     "G6": "Pre-flight",
 }
 ESTADOS_HALLAZGO = ("abierto", "en_revision", "resuelto", "aceptado")
+NOMBRES_IMPUESTO = {"001": "ISR", "002": "IVA", "003": "IEPS", "004": "IEH"}
 
 
 def _texto(v: Any) -> str | None:
@@ -244,6 +246,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
             "bloqueos": f["bloqueos"],
             "alertas": f["alertas"],
             "bloqueos_abiertos": f["bloqueos_abiertos"],
+            "desglose_impuestos": bool(f.get("desglose_impuestos")),
         }
 
     @router.get("/api/v1/facturas")
@@ -287,12 +290,60 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
                 raise HTTPException(status_code=404, detail="Factura no encontrada.")
             conceptos = con.execute(
                 """
-                SELECT clave_prod_serv, descripcion, cantidad, valor_unitario, descuento,
-                       tasa_iva, iva_exento, tasa_ieps, importe
+                SELECT id, clave_prod_serv, clave_unidad, objeto_imp, descripcion,
+                       cantidad, valor_unitario, descuento, tasa_iva, iva_exento,
+                       tasa_ieps, importe
                 FROM conceptos WHERE factura_id = %s ORDER BY id
                 """,
                 (f["id"],),
             ).fetchall()
+            filas_impuestos = con.execute(
+                """
+                SELECT id, concepto_id, orden, tipo, impuesto, base, tipo_factor,
+                       tasa_o_cuota, importe
+                  FROM concepto_impuestos
+                 WHERE tenant_id = %s AND factura_id = %s
+                 ORDER BY concepto_id, orden, id
+                """,
+                (sesion["tenant_id"], f["id"]),
+            ).fetchall()
+            impuestos_por_concepto: dict[Any, list[dict]] = {}
+            for imp in filas_impuestos:
+                impuestos_por_concepto.setdefault(imp["concepto_id"], []).append(
+                    {
+                        "id": str(imp["id"]),
+                        "tipo": imp["tipo"],
+                        "impuesto": imp["impuesto"],
+                        "impuesto_nombre": NOMBRES_IMPUESTO.get(str(imp["impuesto"]).strip(), imp["impuesto"]),
+                        "base": _texto(imp["base"]),
+                        "tipo_factor": imp["tipo_factor"],
+                        "tasa_o_cuota": _texto(imp["tasa_o_cuota"]),
+                        "importe": _texto(imp["importe"]),
+                    }
+                )
+            retenciones_concepto = {"isr_retenido": Decimal("0"), "iva_retenido": Decimal("0")}
+            for imp in filas_impuestos:
+                if str(imp["tipo"]).strip().lower() != "retencion" or imp["importe"] is None:
+                    continue
+                nombre = NOMBRES_IMPUESTO.get(str(imp["impuesto"]).strip(), str(imp["impuesto"]).strip())
+                if nombre == "ISR":
+                    retenciones_concepto["isr_retenido"] += Decimal(str(imp["importe"]))
+                elif nombre == "IVA":
+                    retenciones_concepto["iva_retenido"] += Decimal(str(imp["importe"]))
+            retenciones_cabecera = {
+                "isr_retenido": Decimal(str(f["isr_retenido"] or 0)),
+                "iva_retenido": Decimal(str(f["iva_retenido"] or 0)),
+            }
+            retenciones_diferencia = {
+                clave: retenciones_cabecera[clave] - retenciones_concepto[clave]
+                for clave in ("isr_retenido", "iva_retenido")
+            }
+            retenciones_resumen = {
+                "cabecera": {k: _texto(v) for k, v in retenciones_cabecera.items()},
+                "concepto": {k: _texto(v) for k, v in retenciones_concepto.items()},
+                "diferencia": {k: _texto(v) for k, v in retenciones_diferencia.items()},
+                "coincide": all(abs(retenciones_diferencia[k]) <= Decimal("0.01") for k in retenciones_diferencia),
+            }
             auditoria = None
             if f["auditoria_id"]:
                 hallazgos = con.execute(
@@ -383,7 +434,10 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
             "factura": _factura_lista(f),
             "conceptos": [
                 {
+                    "id": str(c["id"]),
                     "clave_prod_serv": c["clave_prod_serv"],
+                    "clave_unidad": c.get("clave_unidad") or "",
+                    "objeto_imp": c.get("objeto_imp") or "",
                     "descripcion": c["descripcion"],
                     "cantidad": _texto(c["cantidad"]),
                     "valor_unitario": _texto(c["valor_unitario"]),
@@ -392,9 +446,12 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
                     "iva_exento": c["iva_exento"],
                     "tasa_ieps": _texto(c["tasa_ieps"]),
                     "importe": _texto(c["importe"]),
+                    "impuestos": impuestos_por_concepto.get(c["id"], []),
                 }
                 for c in conceptos
             ],
+            "desglose_impuestos": bool(f["desglose_impuestos"]),
+            "retenciones": retenciones_resumen,
             "auditoria": auditoria,
             "trazabilidad": [
                 {

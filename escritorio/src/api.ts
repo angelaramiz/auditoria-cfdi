@@ -30,6 +30,25 @@ export type Factura = {
   alertas: number;
   bloqueos_abiertos: number;
   estatus_sat: string;
+  desglose_impuestos?: boolean;
+};
+
+export type ImpuestoConcepto = {
+  id: string;
+  tipo: "traslado" | "retencion";
+  impuesto: string;
+  impuesto_nombre: string;
+  base: string;
+  tipo_factor: "Tasa" | "Cuota" | "Exento";
+  tasa_o_cuota: string | null;
+  importe: string | null;
+};
+
+export type RetencionesResumen = {
+  cabecera: { isr_retenido: string; iva_retenido: string };
+  concepto: { isr_retenido: string; iva_retenido: string };
+  diferencia: { isr_retenido: string; iva_retenido: string };
+  coincide: boolean;
 };
 
 export type HallazgoFactura = {
@@ -57,8 +76,14 @@ export type DetalleFactura = {
     descuento: string;
     tasa_iva: string;
     iva_exento: boolean;
+    tasa_ieps?: string;
     importe: string;
+    clave_unidad?: string;
+    objeto_imp?: string;
+    impuestos: ImpuestoConcepto[];
   }>;
+  desglose_impuestos: boolean;
+  retenciones: RetencionesResumen;
   auditoria: null | {
     id: string;
     estado: string;
