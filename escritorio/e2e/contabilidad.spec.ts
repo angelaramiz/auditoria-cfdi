@@ -450,6 +450,8 @@ test("capturista: consulta Contabilidad en solo lectura", async () => {
     await fijarPeriodo(page, datos.fixture.anio, datos.fixture.mes);
     await expect(tarjetaResumen(page, "Base clasificada")).toHaveText("1000.00", { timeout: 20_000 });
     await expect(page.getByRole("button", { name: "Preparar periodo" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Cerrar mes", exact: true })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Reabrir mes", exact: true })).toHaveCount(0);
 
     await irASeccion(page, "Puente", "Puente entre servicios");
     await expect(page.locator(".principal")).toContainText("Tu rol es de solo lectura");
@@ -458,6 +460,88 @@ test("capturista: consulta Contabilidad en solo lectura", async () => {
     expect(erroresPagina, "sin errores no capturados en la interfaz").toEqual([]);
   } finally {
     await app.close().catch(() => undefined);
+    paginaActual = null;
+  }
+});
+
+test("cierre de mes: cerrar sin IVA confirmado, consultar desde la foto, reabrir con motivo y cerrar versión 2", async () => {
+  const erroresPagina: string[] = [];
+  const { app, page } = await abrirApp("admin-cierre");
+  appAdmin = app;
+  paginaActual = page;
+  page.on("pageerror", (error) => erroresPagina.push(String(error)));
+
+  try {
+    await entrar(page, datos.usuarios.administrador, datos.password);
+    await fijarPeriodo(page, datos.fixture.anio, datos.fixture.mes);
+    await expect(tarjetaResumen(page, "Base clasificada")).toHaveText("1000.00", { timeout: 20_000 });
+    await expect(page.locator(".chip").filter({ hasText: /^Borrador$/ })).toBeVisible();
+    await expect(page.locator(".chip").filter({ hasText: /^Cerrado/ })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Reabrir mes", exact: true })).toHaveCount(0);
+
+    await test.step("sin Libro de IVA el cierre sin confirmar responde 409 y sigue en borrador", async () => {
+      await page.getByRole("button", { name: "Cerrar mes", exact: true }).click();
+      await expect(page.locator(".aviso-error")).toContainText(/IVA/i, { timeout: 20_000 });
+      await expect(page.locator(".chip").filter({ hasText: /^Borrador$/ })).toBeVisible();
+    });
+
+    await test.step("confirmar cierre sin IVA crea la versión 1 y muestra la foto con su aviso", async () => {
+      await page.getByLabel("Confirmar cierre sin IVA si falta el Libro").check();
+      await page.getByRole("button", { name: "Cerrar mes", exact: true }).click();
+      await expect(page.locator(".aviso-info").filter({ hasText: "Mes cerrado" })).toContainText("versión 1", { timeout: 20_000 });
+      await expect(page.locator(".chip").filter({ hasText: "Cerrado v1" })).toBeVisible();
+      await expect(page.locator(".chip").filter({ hasText: /^Borrador$/ })).toHaveCount(0);
+      await expect(page.locator(".chip").filter({ hasText: "IVA no incluido" })).toBeVisible();
+      const panelCierre = page.locator("section.panel").filter({ hasText: "Diferencias y avisos del cierre" });
+      await expect(panelCierre).toContainText("La foto de este cierre no incluye el Libro de IVA.");
+      await expect(tarjetaResumen(page, "Gastos")).toHaveText("1000.00");
+      await expect(tarjetaResumen(page, "Resultado")).toHaveText("-1000.00");
+      await expect(page.getByRole("button", { name: "Cerrar mes", exact: true })).toHaveCount(0);
+    });
+
+    await test.step("pólizas del mes cerrado salen de la foto con columnas Clasificó y Cuándo", async () => {
+      await page.getByRole("button", { name: "Pólizas del mes" }).click();
+      const panel = page.locator("section.panel").filter({ hasText: "Póliza de resultados del mes" });
+      const tabla = panel.locator("table.tabla-polizas");
+      const fila = tabla.locator("tbody tr").filter({ hasText: "601-001" });
+      await expect(fila).toHaveCount(1, { timeout: 20_000 });
+      await expect(fila).toContainText("1000.00");
+      await expect(fila).toContainText("Manual");
+      await expect(fila).toContainText("Admin E2E");
+      await expect(tabla.locator("thead tr.hoja-etiquetas")).toContainText("Clasificó");
+      await expect(tabla.locator("thead tr.hoja-etiquetas")).toContainText("Cuándo");
+      await expect(tabla.locator("tfoot")).toContainText("Totales del periodo (1 renglón(es))");
+    });
+
+    await test.step("reabrir exige motivo; reabrir deja borrador y volver a cerrar crea la versión 2", async () => {
+      await page.getByRole("button", { name: "Estado de resultados, cola y alertas" }).click();
+      const reabrir = page.getByRole("button", { name: "Reabrir mes", exact: true });
+      await expect(reabrir).toBeVisible({ timeout: 20_000 });
+      await reabrir.click();
+      await expect(page.locator(".aviso-error")).toContainText("motivo de la reapertura");
+      await page.getByLabel("Motivo de reapertura").fill("Reclasificar prueba E2E");
+      await reabrir.click();
+      await expect(page.locator(".aviso-info").filter({ hasText: "Mes reabierto" })).toContainText("versión 1", { timeout: 20_000 });
+      await expect(page.locator(".chip").filter({ hasText: /^Borrador$/ })).toBeVisible();
+      await expect(page.locator(".chip").filter({ hasText: /^Cerrado/ })).toHaveCount(0);
+
+      await page.getByRole("button", { name: "Cerrar mes", exact: true }).click();
+      await expect(page.locator(".aviso-error")).toContainText(/IVA/i, { timeout: 20_000 });
+      await page.getByLabel("Confirmar cierre sin IVA si falta el Libro").check();
+      await page.getByRole("button", { name: "Cerrar mes", exact: true }).click();
+      await expect(page.locator(".aviso-info").filter({ hasText: "Mes cerrado" })).toContainText("versión 2", { timeout: 20_000 });
+      await expect(page.locator(".chip").filter({ hasText: "Cerrado v2" })).toBeVisible();
+      await expect(page.locator(".chip").filter({ hasText: "IVA no incluido" })).toBeVisible();
+      await expect(page.locator("section.panel").filter({ hasText: "Diferencias y avisos del cierre" })).toContainText(
+        "La foto de este cierre no incluye el Libro de IVA.",
+      );
+      await expect(tarjetaResumen(page, "Resultado")).toHaveText("-1000.00");
+    });
+
+    expect(erroresPagina, "sin errores no capturados en la interfaz").toEqual([]);
+  } finally {
+    await app.close().catch(() => undefined);
+    appAdmin = null;
     paginaActual = null;
   }
 });
