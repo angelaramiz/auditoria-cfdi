@@ -1023,7 +1023,27 @@ def sincronizar(conexion, tenant_id, usuario_id, anio: int, mes: int) -> dict:
             resultado = importar_paquete_auditoria(con, tenant_id, paquete)
             preparados = []
             for periodo in resultado["periodos"]:
-                prep = cola_contable.preparar_periodo(con, tenant_id, periodo["anio"], periodo["mes"])
+                try:
+                    prep = cola_contable.preparar_periodo(con, tenant_id, periodo["anio"], periodo["mes"])
+                except cola_contable.ConflictoContable:
+                    import cierre_mes
+
+                    if cierre_mes.cierre_activo(con, tenant_id, periodo["anio"], periodo["mes"]):
+                        # Un mes cerrado no prepara la cola ni se modifica; el
+                        # paquete ya se importó y las diferencias quedan listadas.
+                        preparados.append(
+                            {
+                                "anio": periodo["anio"],
+                                "mes": periodo["mes"],
+                                "preguntas_abiertas": None,
+                                "pendientes": None,
+                                "cola_en_cero": None,
+                                "cerrado": True,
+                                "preparacion_omitida": True,
+                            }
+                        )
+                        continue
+                    raise
                 preparados.append(
                     {
                         "anio": periodo["anio"],

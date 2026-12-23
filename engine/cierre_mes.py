@@ -21,20 +21,6 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
 
-# Tablas de datos que alimentan la foto. Un LOCK SHARE durante el cierre impide
-# que una ingesta, regla o clasificación concurrente deje una foto mezclada.
-_TABLAS_FOTO = (
-    "facturas",
-    "conceptos",
-    "concepto_impuestos",
-    "cuentas_contables",
-    "reglas_contables",
-    "clasificaciones_manuales",
-    "preguntas_contables",
-    "iva_tratamiento_factura",
-)
-
-
 class ErrorCierre(ValueError):
     """Error de negocio del cierre de mes."""
 
@@ -105,6 +91,14 @@ def json_canonico(foto: Any) -> str:
 
 def hash_foto(foto: Any) -> str:
     return hashlib.sha256(json_canonico(foto).encode("utf-8")).hexdigest()
+
+
+def clave_bloqueo_cierre(tenant_id: Any, anio: int, mes: int) -> int:
+    """Clave de candado asesor de sesión por empresa y periodo (no global)."""
+    digest = hashlib.sha256(
+        f"cierre_contable:{tenant_id}:{int(anio):04d}:{int(mes):02d}".encode("utf-8")
+    ).digest()
+    return int.from_bytes(digest[:8], "big", signed=True)
 
 
 def _foto_dict(valor: Any) -> dict:
@@ -189,7 +183,11 @@ def cierre_activo(con, tenant_id, anio: int, mes: int) -> dict | None:
 
 
 def foto_activa(con, tenant_id, anio: int, mes: int) -> dict | None:
-    """Cierre vigente con su foto completa, o None si el periodo está abierto."""
+    """Cierre vigente con su foto completa, o None si el periodo está abierto.
+
+    Si la foto guardada no supera la verificación de su hash, se rechaza con
+    un error controlado: nunca se sirve ni se exporta una foto alterada.
+    """
     try:
         anio, mes = validar_periodo(anio, mes)
     except DatosInvalidosCierre:
@@ -197,7 +195,16 @@ def foto_activa(con, tenant_id, anio: int, mes: int) -> dict | None:
     fila = _row_activa(con, tenant_id, anio, mes, con_foto=True)
     if not fila:
         return None
-    return {"cierre": _publico_fila(fila), "foto": _foto_dict(fila.get("foto"))}
+    cierre = _publico_fila(fila)
+    foto = _foto_dict(fila.get("foto"))
+    if not verificar_hash_foto(cierre, foto):
+        raise ConflictoCierre(
+            f"La foto de cierre de {mes:02d}/{anio} (versión {cierre['version']}) no supera la "
+            "verificación de integridad (hash). No se sirve ni se exporta hasta corregir el cierre.",
+            codigo="foto_invalida",
+            detalles={"anio": anio, "mes": mes, "version": cierre["version"]},
+        )
+    return {"cierre": cierre, "foto": foto}
 
 
 def verificar_hash_foto(cierre: dict, foto: dict) -> bool:
@@ -296,6 +303,107 @@ def _libro_comparable(libro: dict | None) -> dict | None:
     return copia
 
 
+def _facturas_libro_comparables(libro: dict | None) -> set[str]:
+    """Facturas del periodo según el Libro: solo filas con momento factura.
+
+    Los pagos PPD (momento ``pago``) pueden corresponder a facturas de otro mes
+    y no son una discrepancia contra las facturas del periodo de Contabilidad.
+    """
+    if not isinstance(libro, dict):
+        return set()
+    uuids: set[str] = set()
+    for bloque in ("causado", "acreditable", "no_acreditable"):
+        filas = (libro.get(bloque) or {}).get("filas") or []
+        if not isinstance(filas, list):
+            continue
+        for fila in filas:
+            if not isinstance(fila, dict):
+                continue
+            if str(fila.get("momento") or "factura") == "pago":
+                continue
+            uuid = str(fila.get("factura_uuid") or "").strip()
+            if uuid:
+                uuids.add(uuid)
+    return uuids
+
+
+def _facturas_contables_comparables(empresa_rfc: Any, filas: list[Any]) -> set[str]:
+    """Facturas del periodo que también deben aparecer en el Libro del mes.
+
+    Incluye emitidas (I/E) y recibidas PUE o notas de crédito; deja fuera las
+    recibidas PPD (su IVA se acredita al pago), las canceladas y las ajenas.
+    """
+    rfc = str(empresa_rfc or "").strip().upper()
+    uuids: set[str] = set()
+    for fila in filas or []:
+        if not isinstance(fila, dict):
+            continue
+        if str(fila.get("estatus_sat") or "").strip().lower() == "cancelada":
+            continue
+        tipo = str(fila.get("tipo") or "").strip().upper()
+        if tipo not in ("I", "E"):
+            continue
+        uuid = str(fila.get("uuid_cfdi") or "").strip()
+        if not uuid:
+            continue
+        emisor = str(fila.get("rfc_emisor") or "").strip().upper()
+        receptor = str(fila.get("rfc_receptor") or "").strip().upper()
+        metodo = str(fila.get("metodo_pago") or "").strip().upper()
+        if emisor == rfc:
+            uuids.add(uuid)
+        elif receptor == rfc and (tipo == "E" or metodo == "PUE"):
+            uuids.add(uuid)
+    return uuids
+
+
+def _comparar_facturas_libro(con, tenant_id, anio: int, mes: int, libro: dict) -> None:
+    """Comprueba que Libro de IVA y Contabilidad tengan las mismas facturas del periodo."""
+    import resultados
+
+    periodo_txt = f"{anio:04d}-{mes:02d}"
+    empresa = con.execute("SELECT rfc FROM tenants WHERE id = %s", (str(tenant_id),)).fetchone()
+    if not empresa:
+        raise ConflictoCierre("La empresa no existe.", codigo="empresa_inexistente")
+    rfc = str(empresa["rfc"])
+    inicio, fin = resultados.intervalo_mes(anio, mes)
+    filas = con.execute(
+        """
+        SELECT uuid_cfdi, tipo, rfc_emisor, rfc_receptor, metodo_pago, estatus_sat
+          FROM facturas
+         WHERE (rfc_emisor = %s OR rfc_receptor = %s)
+           AND tipo IN ('I', 'E') AND estatus_sat <> 'cancelada'
+           AND fecha BETWEEN %s AND %s
+        """,
+        (rfc, rfc, inicio, fin),
+    ).fetchall()
+    facturas_cont = _facturas_contables_comparables(rfc, filas)
+    excluidas = {
+        str(item.get("factura_uuid") or "").strip()
+        for item in (libro.get("excluidas") or [])
+        if isinstance(item, dict)
+    }
+    facturas_cont -= excluidas
+    facturas_libro = _facturas_libro_comparables(libro)
+    faltan_en_contabilidad = sorted(facturas_libro - facturas_cont)
+    faltan_en_libro = sorted(facturas_cont - facturas_libro)
+    if not faltan_en_contabilidad and not faltan_en_libro:
+        return
+    partes = ["El Libro de IVA de Auditoría y las facturas del periodo en Contabilidad no coinciden."]
+    if faltan_en_contabilidad:
+        partes.append("Faltan en Contabilidad: " + ", ".join(faltan_en_contabilidad) + ".")
+    if faltan_en_libro:
+        partes.append("Faltan en el Libro de IVA: " + ", ".join(faltan_en_libro) + ".")
+    partes.append(f"Sincroniza el periodo {periodo_txt} y vuelve a cerrar.")
+    raise ConflictoCierre(
+        " ".join(partes),
+        codigo="libro_desactualizado",
+        detalles={
+            "faltan_en_contabilidad": faltan_en_contabilidad,
+            "faltan_en_libro": faltan_en_libro,
+        },
+    )
+
+
 def _diferencias_iva(foto_libro: dict | None, actual: dict | None) -> tuple[list[dict], list[str]]:
     if not isinstance(foto_libro, dict) or not isinstance(actual, dict):
         return [], []
@@ -348,19 +456,8 @@ def _diferencias_iva(foto_libro: dict | None, actual: dict | None) -> tuple[list
                     "importe": actual.get(campo),
                 }
             )
-    hash_antes = ((foto_libro.get("procedencia") or {}).get("hash_entradas"))
-    hash_ahora = ((actual.get("procedencia") or {}).get("hash_entradas"))
-    if not diferencias and hash_antes != hash_ahora:
-        diferencias.append(
-            {
-                "tipo": "iva_cambiado",
-                "bloque": "procedencia",
-                "campo": "hash_entradas",
-                "antes": hash_antes,
-                "ahora": hash_ahora,
-                "importe": None,
-            }
-        )
+    # La huella global de entradas incluye facturas de todos los meses: no sirve
+    # para comparar el Libro de un mes. Solo el contenido del Libro decide.
     if not diferencias:
         if _libro_comparable(foto_libro) != _libro_comparable(actual):
             diferencias.append(
@@ -483,6 +580,7 @@ def diferencias(
         if antes == ahora:
             continue
         otro_periodo = None
+        campos_cambiados: list[str] = []
         if antes is None and ahora is not None:
             otro_periodo = _otro_cierre_con(uuid)
             tipo = "factura_cambio_mes" if otro_periodo else "factura_nueva"
@@ -494,14 +592,22 @@ def diferencias(
                 else "factura_eliminada"
             )
         else:
-            cambio_cuenta = antes.get("cuenta_codigo") != ahora.get("cuenta_codigo")
+            campos_cambiados = sorted(
+                campo for campo in set(antes) | set(ahora) if antes.get(campo) != ahora.get(campo)
+            )
+            cambio_codigo = antes.get("cuenta_codigo") != ahora.get("cuenta_codigo")
+            cambio_nombre = antes.get("cuenta_nombre") != ahora.get("cuenta_nombre")
             cambio_importe = antes.get("importe") != ahora.get("importe")
-            if cambio_cuenta and cambio_importe:
+            if cambio_importe and (cambio_codigo or cambio_nombre):
                 tipo = "cambio_renglon"
             elif cambio_importe:
                 tipo = "cambio_importe"
-            else:
+            elif cambio_codigo:
                 tipo = "cambio_cuenta"
+            elif cambio_nombre:
+                tipo = "cambio_nombre_cuenta"
+            else:
+                tipo = "cambio_renglon"
         referencia = ahora or antes or {}
         entrada = {
             "tipo": tipo,
@@ -512,6 +618,9 @@ def diferencias(
             "ahora": ahora.get("cuenta_codigo") if ahora else None,
             "cuenta_antes": antes.get("cuenta_codigo") if antes else None,
             "cuenta_ahora": ahora.get("cuenta_codigo") if ahora else None,
+            "cuenta_nombre_antes": antes.get("cuenta_nombre") if antes else None,
+            "cuenta_nombre_ahora": ahora.get("cuenta_nombre") if ahora else None,
+            "campos_cambiados": campos_cambiados,
             "importe": referencia.get("importe"),
             "importe_antes": antes.get("importe") if antes else None,
             "importe_ahora": ahora.get("importe") if ahora else None,
@@ -570,9 +679,53 @@ def diferencias(
     }
 
 
-def _bloquear_foto(con) -> None:
-    tablas = ", ".join(_TABLAS_FOTO)
-    con.execute(f"LOCK TABLE {tablas} IN SHARE MODE")
+def traer_libro_cierre(conexion, tenant_id, anio: int, mes: int) -> tuple[dict | None, dict | None]:
+    """Pide el Libro de IVA vigente a Auditoría fuera de la transacción de cierre.
+
+    Devuelve ``(libro, None)`` si está vigente y validado, o ``(None, fallo)``
+    con ``codigo``, ``motivo`` y ``detalles`` si no se pudo obtener o no está
+    al día. No lanza por fallas de red ni respuestas remotas inválidas.
+    """
+    import iva_contabilidad
+
+    try:
+        libro_iva = iva_contabilidad.obtener_libro(
+            conexion, tenant_id, anio, mes, incluir_contexto=False
+        )
+    except Exception as error:  # noqa: BLE001 - se informa como 409 con motivo
+        detalle = str(error)[:300] or type(error).__name__
+        return None, {
+            "codigo": "iva_no_disponible",
+            "motivo": (
+                "No se pudo obtener el Libro de IVA vigente de Auditoría para cerrar el mes: "
+                f"{detalle}. Corrige la conexión o confirma el cierre sin IVA."
+            ),
+            "detalles": {},
+        }
+    if not isinstance(libro_iva, dict):
+        return None, {
+            "codigo": "iva_no_disponible",
+            "motivo": (
+                "No se pudo obtener el Libro de IVA vigente de Auditoría para cerrar el mes: "
+                "respuesta inválida. Corrige la conexión o confirma el cierre sin IVA."
+            ),
+            "detalles": {},
+        }
+    procedencia = libro_iva.get("procedencia") or {}
+    if (
+        procedencia.get("estado_datos") != "al_dia"
+        or procedencia.get("hash_comparado") is not True
+        or procedencia.get("servido_desde") != "auditoria"
+    ):
+        return None, {
+            "codigo": "iva_no_vigente",
+            "motivo": (
+                "No se obtuvo un Libro de IVA vigente y validado de Auditoría; "
+                "no se usa una copia vieja ni ceros como actual. Corrige la conexión o confirma el cierre sin IVA."
+            ),
+            "detalles": {"procedencia": procedencia},
+        }
+    return libro_iva, None
 
 
 def _evento(con, tenant_id, anio, mes, version, evento, usuario_id, email, motivo=None, detalle=None) -> None:
@@ -592,23 +745,42 @@ def _evento(con, tenant_id, anio, mes, version, evento, usuario_id, email, motiv
 
 def cerrar_periodo(
     con,
-    conexion,
     tenant_id,
     usuario_id,
     anio: int,
     mes: int,
     *,
+    libro_iva: dict | None = None,
+    fallo_libro: dict | None = None,
     sin_iva: bool = False,
     motivo_sin_iva: str = "",
 ) -> dict:
-    """Crea una versión nueva de la foto de cierre de forma atómica."""
+    """Crea una versión nueva de la foto de cierre de forma atómica.
+
+    Se ejecuta dentro de una transacción REPEATABLE READ, con un candado asesor
+    de sesión por empresa y periodo tomado antes de abrir la instantánea. El
+    Libro de IVA se obtuvo fuera de la transacción (``traer_libro_cierre``) y
+    aquí solo se contrasta con las facturas del periodo.
+    """
     anio, mes = validar_periodo(anio, mes)
     sin_iva = bool(sin_iva)
+    if sin_iva and isinstance(libro_iva, dict):
+        raise ConflictoCierre(
+            "El Libro de IVA de Auditoría está vigente y disponible para este periodo; "
+            "no se omite el IVA en silencio. Vuelve a cerrar sin marcar el cierre sin IVA.",
+            codigo="iva_disponible",
+        )
+    if not sin_iva and not isinstance(libro_iva, dict) and fallo_libro is None:
+        raise ConflictoCierre(
+            "No se obtuvo un Libro de IVA vigente y validado de Auditoría; "
+            "no se usa una copia vieja ni ceros como actual. Corrige la conexión o confirma el cierre sin IVA.",
+            codigo="iva_no_vigente",
+        )
     motivo_limpio = str(motivo_sin_iva or "").strip()[:500]
     if sin_iva and not motivo_limpio:
         motivo_limpio = "Cierre sin IVA confirmado explícitamente por el usuario."
 
-    # Fila de estado del periodo: serializa dos cierres simultáneos.
+    # Fila de estado del periodo: serializa dos cierres simultáneos del mismo mes.
     con.execute(
         """
         INSERT INTO cierres_contables_estado (tenant_id, periodo_anio, periodo_mes)
@@ -625,14 +797,16 @@ def cerrar_periodo(
         """,
         (str(tenant_id), anio, mes),
     ).fetchone()
+    if not estado_fila:
+        raise ConflictoCierre(
+            "No se pudo bloquear el estado del periodo para cerrar; intenta de nuevo.",
+            codigo="cierre_concurrente",
+        )
     if estado_fila["estado"] == "cerrado":
         raise ConflictoCierre(
             f"El periodo {mes:02d}/{anio} ya está cerrado en la versión {estado_fila['version_actual']}. "
             "Para volver a cerrarlo primero reábrelo con motivo."
         )
-
-    # Bloquea escrituras concurrentes sobre los datos que formarán la foto.
-    _bloquear_foto(con)
 
     import cola_contable
     import resultados
@@ -666,39 +840,32 @@ def cerrar_periodo(
             },
         )
 
+    if not sin_iva and not isinstance(libro_iva, dict):
+        fallo = fallo_libro or {
+            "codigo": "iva_no_vigente",
+            "motivo": "No se obtuvo un Libro de IVA vigente y validado de Auditoría.",
+            "detalles": {},
+        }
+        raise ConflictoCierre(
+            fallo["motivo"],
+            codigo=fallo["codigo"],
+            detalles=fallo.get("detalles") or {},
+        )
+
+    if not sin_iva and isinstance(libro_iva, dict):
+        _comparar_facturas_libro(con, tenant_id, anio, mes, libro_iva)
+
     polizas = resultados.generar_polizas(estado)
     balanza = resultados.generar_balanza(estado)
 
-    libro_iva = None
     if sin_iva:
+        libro_iva = None
         iva_info = {
             "incluido": False,
             "etiqueta": "IVA no incluido",
             "motivo": motivo_limpio,
         }
     else:
-        import iva_contabilidad
-
-        try:
-            libro_iva = iva_contabilidad.obtener_libro(conexion, tenant_id, anio, mes, incluir_contexto=False)
-        except Exception as error:  # noqa: BLE001 - se informa como 409 con motivo
-            raise ConflictoCierre(
-                "No se pudo obtener el Libro de IVA vigente de Auditoría para cerrar el mes: "
-                f"{str(error)[:300]}. Corrige la conexión o confirma el cierre sin IVA.",
-                codigo="iva_no_disponible",
-            ) from error
-        procedencia = libro_iva.get("procedencia") or {}
-        if (
-            procedencia.get("estado_datos") != "al_dia"
-            or procedencia.get("hash_comparado") is not True
-            or procedencia.get("servido_desde") != "auditoria"
-        ):
-            raise ConflictoCierre(
-                "No se obtuvo un Libro de IVA vigente y validado de Auditoría; "
-                "no se usa una copia vieja ni ceros como actual. Corrige la conexión o confirma el cierre sin IVA.",
-                codigo="iva_no_vigente",
-                detalles={"procedencia": procedencia},
-            )
         iva_info = {"incluido": True, "etiqueta": "IVA incluido", "motivo": None}
 
     import alertas
@@ -861,6 +1028,13 @@ def obtener_cierre(
         raise NoEncontradoCierre(f"No existe la versión {version} del cierre de {mes:02d}/{anio}.")
     foto = _foto_dict(fila.get("foto"))
     publico = _publico_fila(fila)
+    if not verificar_hash_foto(publico, foto):
+        raise ConflictoCierre(
+            f"La foto de cierre de {mes:02d}/{anio} (versión {version}) no supera la "
+            "verificación de integridad (hash). No se sirve ni se exporta hasta corregir el cierre.",
+            codigo="foto_invalida",
+            detalles={"anio": anio, "mes": mes, "version": version},
+        )
     publico["vigente"] = bool(
         estado_fila and estado_fila["estado"] == "cerrado" and int(estado_fila["version_actual"]) == version
     )
@@ -871,7 +1045,7 @@ def obtener_cierre(
     publico["version_actual"] = int(estado_fila["version_actual"]) if estado_fila and estado_fila["version_actual"] else None
     publico["version_ultima"] = int(estado_fila["version_ultima"]) if estado_fila else version
     publico["foto"] = foto
-    publico["hash_verificado"] = verificar_hash_foto(publico, foto)
+    publico["hash_verificado"] = True
     publico["libro_iva"] = foto.get("libro_iva")
     publico["iva"] = foto.get("iva")
     if publico["vigente"]:

@@ -15,6 +15,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
+import cierre_mes
 import puente
 from servicio import NOMBRES, SERVICIO_PAR, servicio_actual
 
@@ -170,6 +171,8 @@ def crear_router_datos(conexion) -> APIRouter:
                 if actual == "auditoria":
                     return puente.paquete_auditoria(con, tenant_id, anio, mes)
                 return puente.paquete_contabilidad(con, tenant_id, anio, mes)
+        except cierre_mes.ErrorCierre as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
         except puente.ErrorPuente as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
 

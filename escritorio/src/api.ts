@@ -211,9 +211,11 @@ declare global {
 
 export class ErrorApi extends Error {
   status: number;
-  constructor(status: number, mensaje: string) {
+  codigo?: string;
+  constructor(status: number, mensaje: string, codigo?: string) {
     super(mensaje);
     this.status = status;
+    this.codigo = codigo;
   }
 }
 
@@ -252,7 +254,11 @@ export async function pedir<T>(
           ? String((datos as { detail: unknown }).detail)
           : JSON.stringify((datos as { detail: unknown }).detail)
         : `Error ${respuesta.status}`;
-    throw new ErrorApi(respuesta.status, detalle);
+    const codigo =
+      datos && typeof datos === "object" && "codigo" in datos && typeof (datos as { codigo: unknown }).codigo === "string"
+        ? String((datos as { codigo: unknown }).codigo)
+        : undefined;
+    throw new ErrorApi(respuesta.status, detalle, codigo);
   }
   return datos as T;
 }

@@ -429,6 +429,8 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                 return cola_contable.estado_resultados(
                     con, sesion["tenant_id"], anio, mes, conexion=conexion
                 )
+        except cierre_mes.ErrorCierre as error:
+            return _error_cierre(error)
         except contabilidad.ErrorContabilidad as error:
             raise _cortar(error) from error
 
@@ -444,14 +446,32 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
         datos = entrada or CerrarEntrada()
         sin_iva = bool(datos.sin_iva or datos.confirmar_sin_iva or datos.confirmar)
         try:
-            with conexion(sesion["tenant_id"]) as con:
+            anio_ok, mes_ok = cierre_mes.validar_periodo(anio, mes)
+            # El Libro se pide fuera de la transacción: sin candados abiertos ni
+            # bloqueo de otras empresas mientras Auditoría responde.
+            libro_iva, fallo_libro = cierre_mes.traer_libro_cierre(
+                conexion, sesion["tenant_id"], anio_ok, mes_ok
+            )
+            if sin_iva:
+                if libro_iva is not None:
+                    raise cierre_mes.ConflictoCierre(
+                        "El Libro de IVA de Auditoría está vigente y disponible para este periodo; "
+                        "no se omite el IVA en silencio. Vuelve a cerrar sin marcar el cierre sin IVA.",
+                        codigo="iva_disponible",
+                    )
+            with conexion(
+                sesion["tenant_id"],
+                aislamiento="REPEATABLE READ",
+                bloqueo_sesion=cierre_mes.clave_bloqueo_cierre(sesion["tenant_id"], anio_ok, mes_ok),
+            ) as con:
                 cierre = cierre_mes.cerrar_periodo(
                     con,
-                    conexion,
                     sesion["tenant_id"],
                     sesion["usuario_id"],
-                    anio,
-                    mes,
+                    anio_ok,
+                    mes_ok,
+                    libro_iva=libro_iva,
+                    fallo_libro=fallo_libro,
                     sin_iva=sin_iva,
                     motivo_sin_iva=datos.motivo_sin_iva,
                 )
@@ -461,8 +481,8 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                     sesion["usuario_id"],
                     "contabilidad_periodo_cerrado",
                     {
-                        "anio": anio,
-                        "mes": mes,
+                        "anio": anio_ok,
+                        "mes": mes_ok,
                         "version": cierre["version"],
                         "hash": cierre["hash"],
                         "iva_incluido": cierre["iva_incluido"],
@@ -473,6 +493,20 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             return _error_cierre(error)
         except contabilidad.ErrorContabilidad as error:
             raise _cortar(error) from error
+        except Exception:  # noqa: BLE001 - mensaje controlado, sin foto a medias
+            import logging
+
+            logging.getLogger(__name__).exception("Error interno al cerrar el periodo %04d-%02d", anio, mes)
+            return JSONResponse(
+                status_code=500,
+                content={
+                    "detail": (
+                        "No se pudo completar el cierre del periodo por un error interno; "
+                        "no se guardó ninguna foto ni se cambió el estado del mes. Intenta de nuevo."
+                    ),
+                    "codigo": "error_cierre_interno",
+                },
+            )
         return cierre
 
     @router.post("/periodos/{anio}/{mes}/reabrir")
@@ -639,6 +673,8 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                         filas = resultados.generar_balanza(estado)
                         columnas = resultados.COLUMNAS_BALANZA
                         totales = resultados.totales_balanza(filas)
+        except cierre_mes.ErrorCierre as error:
+            return _error_cierre(error)
         except contabilidad.ErrorContabilidad as error:
             raise _cortar(error) from error
         if formato == "csv":

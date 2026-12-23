@@ -194,9 +194,27 @@ def _horas_sesion() -> int:
 
 
 @contextmanager
-def conexion(tenant_id: str | UUID | None = None) -> Iterator[dict]:
-    """Transacción como rol_app con la empresa fijada. RLS hace el resto."""
+def conexion(
+    tenant_id: str | UUID | None = None,
+    *,
+    aislamiento: str | None = None,
+    bloqueo_sesion: int | None = None,
+) -> Iterator[dict]:
+    """Transacción como rol_app con la empresa fijada. RLS hace el resto.
+
+    ``aislamiento`` permite abrir la transacción en REPEATABLE READ para una
+    foto consistente sin bloquear escrituras; ``bloqueo_sesion`` toma un
+    candado asesor de sesión (se libera al cerrar la conexión) antes de iniciar
+    la instantánea, para serializar solo el periodo indicado.
+    """
     with psycopg.connect(_dsn(), row_factory=dict_row) as con:
+        if bloqueo_sesion is not None:
+            con.execute("SELECT pg_advisory_lock(%s)", (int(bloqueo_sesion),))
+            con.commit()
+        if aislamiento:
+            if aislamiento not in ("REPEATABLE READ", "SERIALIZABLE"):
+                raise ValueError("Nivel de aislamiento no permitido.")
+            con.execute(f"SET TRANSACTION ISOLATION LEVEL {aislamiento}")
         con.execute("SET ROLE rol_app")
         if tenant_id:
             con.execute("SELECT set_config('app.tenant_id', %s, true)", (str(tenant_id),))

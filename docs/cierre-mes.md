@@ -30,12 +30,20 @@ texto. Al consultar una versión se recalcula y se expone `hash_verificado`.
 
 - **Mes incompleto:** cerrar responde `409` con el motivo, los renglones
   pendientes y las preguntas abiertas; no crea versión.
-- **Libro de IVA:** al cerrar se pide a Auditoría. Si no se obtiene, no es
-  válido o solo hay una copia atrasada, responde `409` con el motivo. Solo con
-  confirmación explícita (`sin_iva: true` o `confirmar_sin_iva: true`) se cierra
-  sin IVA; la foto dice «IVA no incluido», nunca ceros ni una copia vieja como
-  actual. En un cierre sin IVA, `GET /api/v1/contabilidad/iva/libro` de ese mes
-  responde `409`.
+- **Libro de IVA:** al cerrar se pide a Auditoría **fuera de la transacción**
+  (sin candados abiertos). Si no se obtiene, no es válido o solo hay una copia
+  atrasada, responde `409` con el motivo. Si el Libro sí está vigente y se pide
+  `sin_iva: true`, responde `409` (`iva_disponible`): nunca omite el IVA en
+  silencio. Solo cuando el Libro no está disponible y hay confirmación
+  explícita (`sin_iva: true` o `confirmar_sin_iva: true`) se cierra sin IVA; la
+  foto dice «IVA no incluido», nunca ceros ni una copia vieja como actual. En
+  un cierre sin IVA, `GET /api/v1/contabilidad/iva/libro` de ese mes responde
+  `409`.
+- **Facturas del periodo:** antes de guardar la foto se comparan las facturas
+  del periodo en el Libro de Auditoría (filas con momento `factura`) contra las
+  de Contabilidad (emitidas y recibidas PUE o notas de crédito). Si falta alguna
+  de un lado, responde `409` (`libro_desactualizado`) con los UUID faltantes;
+  los pagos PPD de facturas de otro mes no son discrepancia.
 - **Roles:** solo `administrador` y `fiscalista` cierran y reabren; `auditor` y
   `capturista` reciben `403`. Otra empresa no ve ni opera cierres ajenos (RLS
   forzado).
@@ -57,31 +65,42 @@ texto. Al consultar una versión se recalcula y se expone `hash_verificado`.
   clasificación manual en un mes cerrado responde `409` pidiendo reabrir.
 - **Diferencias:** se comparan las pólizas de la foto contra el cálculo vivo
   por factura y renglón, con `antes` (cuenta anterior), `ahora` (cuenta
-  actual), `cuenta_antes`, `cuenta_ahora`, `importe`, `importe_antes` e
-  `importe_ahora`. Incluye facturas nuevas, facturas que ya no están, cambios
-  de cuenta o importe y facturas que cambiaron de mes (en el mes de la foto y,
-  si el otro mes también está cerrado, en ambos con `periodo_foto` y
-  `periodo_actual`). Si el Libro de IVA actual difiere del de la foto, se
-  agregan `diferencias_iva` y `avisos_iva` sin tocar la foto.
+  actual), `cuenta_antes`, `cuenta_ahora`, `cuenta_nombre_antes`,
+  `cuenta_nombre_ahora`, `campos_cambiados`, `importe`, `importe_antes` e
+  `importe_ahora`. Un renombre de cuenta se lista como `cambio_nombre_cuenta`
+  con los nombres anterior y nuevo. Incluye facturas nuevas, facturas que ya no
+  están, cambios de cuenta o importe y facturas que cambiaron de mes (en el mes
+  de la foto y, si el otro mes también está cerrado, en ambos con
+  `periodo_foto` y `periodo_actual`). Si el contenido del Libro de IVA actual
+  difiere del de la foto, se agregan `diferencias_iva` y `avisos_iva` sin tocar
+  la foto; la huella global de entradas (que abarca todos los meses) no decide
+  esa comparación.
 - **Clasificaciones manuales:** los renglones clasificados a mano muestran
   `registrado_por`, `registrado_por_id` y `registrado_en`. En CSV las columnas
   nuevas van solo al final: `registrado_por`, `registrado_en` después de
   `justificacion`.
 - **Pantalla:** en Estado de resultados el administrador o fiscalista ve
-  **Cerrar mes** (con casilla explícita «Confirmar cierre sin IVA si falta el
-  Libro» y motivo opcional) mientras está en borrador, y **Reabrir mes** con
-  motivo obligatorio cuando está cerrado; los avisos de error muestran el
-  motivo del `409`. El chip indica `Estado completo` o `Borrador con
-  pendientes` y, además, `Cerrado vN`, `IVA no incluido` o `Borrador`; si hay
-  cambios contra la foto o avisos de IVA aparece el panel **Diferencias y
-  avisos del cierre**.
-- **Atomicidad y concurrencia:** el cierre corre en una transacción; si algo
-  falla no deja foto ni estado a medias. El estado del periodo se bloquea con
-  `FOR UPDATE`, de modo que dos cierres simultáneos dejan uno solo (el otro
-  recibe `409`). Antes de calcular la foto se toma `LOCK TABLE ... IN SHARE
-  MODE` sobre facturas, conceptos, cuentas, reglas, clasificaciones, preguntas
-  e `iva_tratamiento_factura`: una ingesta o cambio concurrente espera y la
-  foto no queda mezclada.
+  **Cerrar mes** mientras está en borrador y **Reabrir mes** con motivo
+  obligatorio cuando está cerrado; los avisos de error muestran el motivo del
+  `409`. La casilla «Confirmar cierre sin IVA si falta el Libro» aparece solo
+  después de un `409` por falta de Libro, desmarcada; se limpia al cambiar de
+  mes y después de cada intento de cierre. Al cambiar de mes se limpian de
+  inmediato datos, acciones y mensajes del mes anterior; no se muestran acciones
+  hasta que el estado cargado corresponde al mes elegido y se ignoran respuestas
+  tardías. Un doble clic en Cerrar o Reabrir envía una sola petición. El chip
+  indica `Estado completo` o `Borrador con pendientes` y, además, `Cerrado vN`,
+  `IVA no incluido` o `Borrador`; si hay cambios contra la foto o avisos de IVA
+  aparece el panel **Diferencias y avisos del cierre**.
+- **Atomicidad y concurrencia:** el cierre corre en una transacción
+  `REPEATABLE READ`, de modo que todas las lecturas de la foto son una misma
+  instantánea y una ingesta concurrente no deja la foto mezclada. El Libro se
+  pide antes, sin transacción ni candados abiertos. Un candado asesor de sesión
+  por empresa y periodo serializa dos cierres simultáneos del mismo mes sin
+  bloquear a otras empresas; además se usa `FOR UPDATE` en el estado del
+  periodo. Si algo falla no queda foto ni estado a medias y la API responde un
+  error controlado (`500` con `detail`, `codigo: error_cierre_interno`). La API
+  nunca sirve ni exporta una foto cuyo hash no verifica: responde `409`
+  (`foto_invalida`).
 
 ## Endpoints
 
@@ -115,6 +134,12 @@ y `preguntas_abiertas`.
    motivo), RLS forzado.
 3. `cierres_contables_eventos`: bitácora propia del cierre y reapertura por
    versión, RLS forzado, solo lectura e inserción para `rol_app`.
+
+Además, la base protege la integridad: un trigger `BEFORE INSERT` en
+`cierres_contables` exige versión consecutiva (1, 2, 3…), y un trigger
+diferido en `cierres_contables_estado` exige que el cierre o la reapertura
+tengan su foto y su evento creados en la misma transacción. Si no, el commit
+se rechaza.
 
 Reversión documentada al pie de la migración (elimina las fotos).
 

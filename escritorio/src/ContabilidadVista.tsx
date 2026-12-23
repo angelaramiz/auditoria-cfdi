@@ -1,5 +1,5 @@
-import { FormEvent, useEffect, useState } from "react";
-import { descargarArchivo, pedir } from "./api";
+import { FormEvent, useEffect, useRef, useState } from "react";
+import { descargarArchivo, ErrorApi, pedir } from "./api";
 import { claseEstado, dosDigitos, mensajeDe, periodoAnterior } from "./comun";
 import ContabilidadConfig from "./ContabilidadConfig";
 import HojaCalculo, { type ColumnaHoja, type FilaHoja } from "./HojaCalculo";
@@ -268,11 +268,15 @@ export default function ContabilidadVista({
   const [cerrando, setCerrando] = useState(false);
   const [reabriendo, setReabriendo] = useState(false);
   const [confirmarSinIva, setConfirmarSinIva] = useState(false);
+  const [puedeCerrarSinIva, setPuedeCerrarSinIva] = useState(false);
   const [motivoSinIva, setMotivoSinIva] = useState("");
   const [motivoReapertura, setMotivoReapertura] = useState("");
   const [mensaje, setMensaje] = useState("");
   const [mensajeTipo, setMensajeTipo] = useState<"info" | "error">("info");
   const [version, setVersion] = useState(0);
+  const preparandoRef = useRef(false);
+  const cerrandoRef = useRef(false);
+  const reabriendoRef = useRef(false);
   const [clasif, setClasif] = useState<Record<string, RespuestaClasif>>({});
   const [contexto, setContexto] = useState<Record<string, RespuestaContexto>>({});
   const [guardandoId, setGuardandoId] = useState("");
@@ -303,6 +307,30 @@ export default function ContabilidadVista({
     setMensajeTipo(tipoMensaje);
   }
 
+  function coincidePeriodo(actual: EstadoResultados | null, ano: number, mesNumero: number): boolean {
+    return !!actual && actual.periodo?.anio === ano && actual.periodo?.mes === mesNumero;
+  }
+
+  function cambiarPeriodo(nuevoAnio: number, nuevoMes: number) {
+    if (!Number.isFinite(nuevoAnio) || !Number.isFinite(nuevoMes)) return;
+    if (nuevoAnio === anio && nuevoMes === mes) return;
+    setAnio(nuevoAnio);
+    setMes(nuevoMes);
+    // Limpia los datos y acciones del mes anterior de inmediato: nada de lo que
+    // estaba visible puede accionarse contra el mes nuevo mientras carga.
+    setEstado(null);
+    setPolizas(null);
+    setPreguntas([]);
+    setAlertas(null);
+    setConfirmarSinIva(false);
+    setPuedeCerrarSinIva(false);
+    setMotivoSinIva("");
+    setMotivoReapertura("");
+    setMensaje("");
+    setMensajeTipo("info");
+    setCargando(true);
+  }
+
   useEffect(() => {
     let activo = true;
     setCargando(true);
@@ -313,7 +341,7 @@ export default function ContabilidadVista({
       pedir<{ cuentas: CuentaContable[] }>(servidor, token, "/api/v1/contabilidad/cuentas"),
     ])
       .then(([e, p, a, c]) => {
-        if (!activo) return;
+        if (!activo || !coincidePeriodo(e, anio, mes)) return;
         setEstado(e);
         setPreguntas(p.preguntas);
         setAlertas(a);
@@ -336,7 +364,7 @@ export default function ContabilidadVista({
       servidor, token, `/api/v1/contabilidad/exportacion?anio=${anio}&mes=${mes}&tipo=polizas&formato=json`,
     )
       .then((r) => {
-        if (activo) setPolizas(r);
+        if (activo && r.periodo?.anio === anio && r.periodo?.mes === mes) setPolizas(r);
       })
       .catch((e) => activo && informar(mensajeDe(e), "error"))
       .finally(() => activo && setCargandoPolizas(false));
@@ -346,6 +374,8 @@ export default function ContabilidadVista({
   }, [servidor, token, anio, mes, recarga, version, pestana]);
 
   async function prepararPeriodo() {
+    if (preparandoRef.current || cargando || !coincidePeriodo(estado, anio, mes)) return;
+    preparandoRef.current = true;
     setPreparando(true);
     setMensaje("");
     try {
@@ -359,16 +389,22 @@ export default function ContabilidadVista({
     } catch (e) {
       informar(mensajeDe(e), "error");
     } finally {
+      preparandoRef.current = false;
       setPreparando(false);
     }
   }
 
   async function cerrarMes() {
+    if (cerrandoRef.current || cargando || !coincidePeriodo(estado, anio, mes)) return;
+    cerrandoRef.current = true;
     setCerrando(true);
     setMensaje("");
+    setPuedeCerrarSinIva(false);
+    const confirmaSinIva = confirmarSinIva;
+    const motivo = motivoSinIva;
     try {
-      const cuerpo = confirmarSinIva
-        ? { sin_iva: true, motivo_sin_iva: motivoSinIva.trim() || "Cierre sin IVA confirmado desde la pantalla." }
+      const cuerpo = confirmaSinIva
+        ? { sin_iva: true, motivo_sin_iva: motivo.trim() || "Cierre sin IVA confirmado desde la pantalla." }
         : {};
       const datos = await pedir<{ version: number }>(
         servidor, token, `/api/v1/contabilidad/periodos/${anio}/${mes}/cerrar`, {
@@ -377,22 +413,34 @@ export default function ContabilidadVista({
         },
       );
       informar(`Mes cerrado: versión ${datos.version} guardada con su foto inmutable.`);
-      setConfirmarSinIva(false);
-      setMotivoSinIva("");
+      setEstado(null);
+      setCargando(true);
       setVersion((v) => v + 1);
     } catch (e) {
+      if (
+        e instanceof ErrorApi && e.status === 409
+        && (e.codigo === "iva_no_disponible" || e.codigo === "iva_no_vigente"
+          || (e.codigo === undefined && /Libro de IVA/i.test(e.message)))
+      ) {
+        setPuedeCerrarSinIva(true);
+      }
       informar(mensajeDe(e), "error");
     } finally {
+      setConfirmarSinIva(false);
+      setMotivoSinIva("");
+      cerrandoRef.current = false;
       setCerrando(false);
     }
   }
 
   async function reabrirMes() {
+    if (reabriendoRef.current || cargando || !coincidePeriodo(estado, anio, mes)) return;
     const motivo = motivoReapertura.trim();
     if (!motivo) {
       informar("Escribe el motivo de la reapertura.", "error");
       return;
     }
+    reabriendoRef.current = true;
     setReabriendo(true);
     setMensaje("");
     try {
@@ -405,10 +453,13 @@ export default function ContabilidadVista({
       const versionTexto = datos.version_reabierta ? ` la versión ${datos.version_reabierta} se conserva y` : "";
       informar(`Mes reabierto:${versionTexto} el periodo queda como borrador.`);
       setMotivoReapertura("");
+      setEstado(null);
+      setCargando(true);
       setVersion((v) => v + 1);
     } catch (e) {
       informar(mensajeDe(e), "error");
     } finally {
+      reabriendoRef.current = false;
       setReabriendo(false);
     }
   }
@@ -698,7 +749,7 @@ export default function ContabilidadVista({
             <div className="fila-tres filtro-periodo">
               <label>
                 Mes
-                <select value={mes} onChange={(e) => setMes(Number(e.target.value))}>
+                <select value={mes} onChange={(e) => cambiarPeriodo(anio, Number(e.target.value))}>
                   {MESES.map((nombre, i) => (
                     <option key={nombre} value={i + 1}>{nombre}</option>
                   ))}
@@ -706,7 +757,7 @@ export default function ContabilidadVista({
               </label>
               <label>
                 Año
-                <input type="number" min={2000} max={2100} value={anio} onChange={(e) => setAnio(Number(e.target.value))} />
+                <input type="number" min={2000} max={2100} value={anio} onChange={(e) => cambiarPeriodo(Number(e.target.value), mes)} />
               </label>
               <label>
                 Origen
@@ -791,7 +842,7 @@ export default function ContabilidadVista({
           <div className="fila-tres filtro-periodo">
             <label>
               Mes
-              <select value={mes} onChange={(e) => setMes(Number(e.target.value))}>
+              <select value={mes} onChange={(e) => cambiarPeriodo(anio, Number(e.target.value))}>
                 {MESES.map((nombre, i) => (
                   <option key={nombre} value={i + 1}>{nombre}</option>
                 ))}
@@ -799,7 +850,7 @@ export default function ContabilidadVista({
             </label>
             <label>
               Año
-              <input type="number" min={2000} max={2100} value={anio} onChange={(e) => setAnio(Number(e.target.value))} />
+              <input type="number" min={2000} max={2100} value={anio} onChange={(e) => cambiarPeriodo(Number(e.target.value), mes)} />
             </label>
           </div>
           <div className="acciones-fila">
@@ -828,27 +879,31 @@ export default function ContabilidadVista({
             </button>
             {estado && puedeEditar && !estado.cerrado && (
               <>
-                <label className="campo-check">
-                  <input
-                    type="checkbox"
-                    checked={confirmarSinIva}
-                    onChange={(e) => setConfirmarSinIva(e.target.checked)}
-                    disabled={cerrando}
-                  />
-                  Confirmar cierre sin IVA si falta el Libro
-                </label>
-                {confirmarSinIva && (
-                  <label>
-                    Motivo sin IVA
-                    <input
-                      value={motivoSinIva}
-                      onChange={(e) => setMotivoSinIva(e.target.value)}
-                      placeholder="Ej. Libro de IVA no disponible"
-                      disabled={cerrando}
-                    />
-                  </label>
+                {puedeCerrarSinIva && (
+                  <>
+                    <label className="campo-check">
+                      <input
+                        type="checkbox"
+                        checked={confirmarSinIva}
+                        onChange={(e) => setConfirmarSinIva(e.target.checked)}
+                        disabled={cerrando || cargando}
+                      />
+                      Confirmar cierre sin IVA si falta el Libro
+                    </label>
+                    {confirmarSinIva && (
+                      <label>
+                        Motivo sin IVA
+                        <input
+                          value={motivoSinIva}
+                          onChange={(e) => setMotivoSinIva(e.target.value)}
+                          placeholder="Ej. Libro de IVA no disponible"
+                          disabled={cerrando || cargando}
+                        />
+                      </label>
+                    )}
+                  </>
                 )}
-                <button className="boton boton-primario" onClick={() => void cerrarMes()} disabled={cerrando}>
+                <button className="boton boton-primario" onClick={() => void cerrarMes()} disabled={cerrando || cargando}>
                   {cerrando ? "Cerrando." : "Cerrar mes"}
                 </button>
               </>
@@ -861,16 +916,16 @@ export default function ContabilidadVista({
                     value={motivoReapertura}
                     onChange={(e) => setMotivoReapertura(e.target.value)}
                     placeholder="Ej. Reclasificar un gasto"
-                    disabled={reabriendo}
+                    disabled={reabriendo || cargando}
                   />
                 </label>
-                <button className="boton boton-secundario" onClick={() => void reabrirMes()} disabled={reabriendo}>
+                <button className="boton boton-secundario" onClick={() => void reabrirMes()} disabled={reabriendo || cargando}>
                   {reabriendo ? "Reabriendo." : "Reabrir mes"}
                 </button>
               </>
             )}
-            {puedeEditar && !estado?.cerrado && (
-              <button className="boton boton-primario" onClick={() => void prepararPeriodo()} disabled={preparando}>
+            {estado && puedeEditar && !estado.cerrado && (
+              <button className="boton boton-primario" onClick={() => void prepararPeriodo()} disabled={preparando || cargando}>
                 {preparando ? "Preparando." : "Preparar periodo"}
               </button>
             )}
