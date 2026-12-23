@@ -129,7 +129,7 @@ Documentación interactiva en `http://127.0.0.1:8000/docs`.
 - Las sesiones creadas al entrar con una passkey, al vincular el teléfono y
   las del escritorio aprobadas por el móvil quedan ligadas a su dispositivo y
   credencial (`cuentas_sesiones.dispositivo_id` y `credencial_id`; en las
-  solicitudes de escritorio la migración `005` guarda quién las aprobó).
+  solicitudes de escritorio la migración `006` guarda quién las aprobó).
   Revocar el dispositivo o borrar la passkey cierra de inmediato las sesiones
   abiertas con ellos, incluida la persistente. La cuenta puede revisar sus
   sesiones activas y cerrar todas. Las sesiones anteriores a la migración

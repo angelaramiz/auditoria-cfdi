@@ -13,9 +13,3 @@ CREATE INDEX IF NOT EXISTS cuentas_sesiones_dispositivo_idx
 
 CREATE INDEX IF NOT EXISTS cuentas_sesiones_credencial_idx
     ON cuentas_sesiones (credencial_id) WHERE revocada_en IS NULL;
-
--- La sesion que recibe el escritorio cuando el movil aprueba su acceso o login
--- tambien queda ligada a la passkey y al dispositivo que la aprobaron.
-ALTER TABLE cuentas_recordar_solicitudes
-    ADD COLUMN IF NOT EXISTS aprobado_credencial_id uuid REFERENCES cuentas_credenciales(id) ON DELETE SET NULL,
-    ADD COLUMN IF NOT EXISTS aprobado_dispositivo_id uuid REFERENCES cuentas_dispositivos(id) ON DELETE SET NULL;
