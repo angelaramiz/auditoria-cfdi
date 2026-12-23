@@ -720,6 +720,21 @@ def main() -> int:
         and 'localStorage.setItem("aprobaciones_token"' not in app_js,
         "M3: app.js de la PWA no guarda tokens en localStorage",
     )
+    r = cliente.get("/cuenta/")
+    csp_cuenta = r.headers.get("content-security-policy", "")
+    revisar(
+        r.status_code == 200 and csp_cuenta == csp
+        and r.headers.get("x-content-type-options") == "nosniff"
+        and r.headers.get("x-frame-options") == "DENY",
+        "M3: /cuenta/ envía la misma CSP y cabeceras estrictas que /aprobaciones/",
+    )
+    app_cuenta = cliente.get("/cuenta/app.js").text
+    revisar(
+        "localStorage.setItem" not in app_cuenta and "Authorization" not in app_cuenta
+        and 'localStorage.getItem("cuenta_token")' not in app_cuenta
+        and "credentials: \"same-origin\"" in app_cuenta,
+        "M3: /cuenta/app.js usa la cookie HttpOnly y no guarda tokens en localStorage",
+    )
     r = cliente.get("/soporte/app.js")
     revisar(r.status_code == 200 and 'cache: opciones.cache || "no-store"' in r.text and 'accion === "actualizar"' in r.text, "/soporte/ consulta sin caché y ofrece Actualizar datos")
     revisar('id="form-vincular-empresa"' in r.text and 'Vincular empresa existente' in r.text, "/soporte/ permite vincular una empresa ya creada a la cuenta")

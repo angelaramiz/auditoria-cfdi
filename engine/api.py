@@ -1341,7 +1341,11 @@ _CSP_APROBACIONES = (
 async def _cabeceras_aprobaciones(request, call_next):
     respuesta = await call_next(request)
     ruta = request.url.path
-    if ruta == "/aprobaciones" or ruta.startswith("/aprobaciones/"):
+    if (
+        ruta in ("/aprobaciones", "/cuenta")
+        or ruta.startswith("/aprobaciones/")
+        or ruta.startswith("/cuenta/")
+    ):
         respuesta.headers.setdefault("Content-Security-Policy", _CSP_APROBACIONES)
         respuesta.headers.setdefault("X-Content-Type-Options", "nosniff")
         respuesta.headers.setdefault("X-Frame-Options", "DENY")
