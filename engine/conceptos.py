@@ -105,10 +105,6 @@ def normalizar_impuesto(valor: Any) -> dict[str, Any]:
     else:
         tasa = _decimal_opcional(leer("tasa_o_cuota"), "tasa_o_cuota")
         importe = _decimal_opcional(leer("importe"), "importe")
-        if tasa is None or importe is None:
-            raise ValueError(
-                f"El impuesto del concepto con factor {factor} debe indicar tasa_o_cuota e importe."
-            )
     return {
         "tipo": tipo,
         "impuesto": impuesto,
@@ -274,15 +270,31 @@ def _clave_impuesto_normalizado(impuesto: dict[str, Any]) -> tuple[Any, ...]:
     )
 
 
+def es_impuesto_almacenable(impuesto: dict[str, Any]) -> bool:
+    """Indica si una línea normalizada cumple el CHECK para concepto_impuestos.
+
+    Exento siempre se guarda (tasa e importe nulos). Tasa y Cuota exigen ambos
+    datos; si vienen incompletos, la línea no se guarda pero la factura y el
+    concepto sí. El motor marca la línea incompleta con FISCAL_*_DESGLOSE.
+    """
+    factor = str(impuesto.get("tipo_factor") or "")
+    if factor == "Exento":
+        return True
+    return impuesto.get("tasa_o_cuota") is not None and impuesto.get("importe") is not None
+
+
 def _sincronizar_impuestos(ejecutor, tenant_id, factura_id, concepto_id, impuestos: list[dict[str, Any]] | None) -> int:
     """Sincroniza el desglose de un concepto conservando ids de filas idénticas.
 
     ``impuestos`` en None significa paquete viejo sin desglose: no se inventa
     ni se borra nada. Una lista (aunque sea vacía) es un desglose declarado y
-    reemplaza exactamente lo que tenía el concepto.
+    reemplaza exactamente lo que tenía el concepto; las líneas Tasa/Cuota
+    incompatibles con el CHECK de la 043 se omiten para no abortar el lote ni
+    rechazar el paquete completo (el motor las reporta como hallazgo).
     """
     if impuestos is None:
         return 0
+    impuestos = [impuesto for impuesto in impuestos if es_impuesto_almacenable(impuesto)]
     filas = ejecutor.execute(
         """
         SELECT id, orden, tipo, impuesto, base, tipo_factor, tasa_o_cuota, importe

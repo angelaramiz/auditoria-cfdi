@@ -916,6 +916,79 @@ def probar_integracion() -> None:
             revisar(impuestos_bridge(con, uuid_desglose_puente) == impuestos_antes_error_puente, "por el puente, un error a media carga no pierde ni duplica el desglose de impuestos")
             con.commit()
 
+        print("Puente: paquete viejo con conceptos distintos quita la marca sin renglones")
+        uuid_quita_desglose = "29292929-2929-2929-2929-292929292929"
+        with abrir_cont(cont_tenant) as con:
+            base_quita = [concepto_paquete("Quita A"), concepto_paquete("Quita B")]
+            puente.importar_paquete_auditoria(con, cont_tenant, paquete_conceptos(base_quita, uuid_quita_desglose, fecha="2027-03-15", con_impuestos=True))
+            revisar(len(impuestos_bridge(con, uuid_quita_desglose)) == 2, "el paquete nuevo de partida guarda dos renglones de impuestos")
+            variantes_quita = [
+                ("descripción", [concepto_paquete("Quita A cambiada"), concepto_paquete("Quita B")]),
+                ("clave", [concepto_paquete("Quita A", clave_prod_serv="81111600"), concepto_paquete("Quita B")]),
+            ]
+            for indice, (etiqueta, conceptos_viejos) in enumerate(variantes_quita):
+                if indice > 0:
+                    puente.importar_paquete_auditoria(con, cont_tenant, paquete_conceptos(base_quita, uuid_quita_desglose, fecha="2027-03-15", con_impuestos=True))
+                puente.importar_paquete_auditoria(con, cont_tenant, paquete_conceptos(conceptos_viejos, uuid_quita_desglose, fecha="2027-03-15"))
+                marca_quita = con.execute(
+                    "SELECT desglose_impuestos FROM facturas WHERE uuid_cfdi = %s AND tenant_id = %s",
+                    (uuid_quita_desglose, cont_tenant),
+                ).fetchone()["desglose_impuestos"]
+                revisar(
+                    marca_quita is False and impuestos_bridge(con, uuid_quita_desglose) == [],
+                    f"paquete viejo con {etiqueta} distinta deja la marca false y cero renglones",
+                )
+            regen_quita = puente.paquete_auditoria(con, cont_tenant, 2027, 3)
+            factura_regen_quita = next((f for f in regen_quita.get("facturas", []) if f["uuid_cfdi"] == uuid_quita_desglose), {})
+            revisar(
+                factura_regen_quita.get("desglose_impuestos") is False
+                and all("impuestos" not in c for c in factura_regen_quita.get("conceptos", [])),
+                "el paquete regenerado no declara desglose ni impuestos por concepto",
+            )
+            con.commit()
+        estado, detalle_quita = _http("GET", url_cont + f"/api/v1/facturas/{uuid_quita_desglose}", token=tok_cont_admin)
+        revisar(
+            estado == 200 and (detalle_quita or {}).get("desglose_impuestos") is False
+            and all(not c.get("impuestos") for c in (detalle_quita or {}).get("conceptos", [])),
+            "el detalle queda sin desglose declarado y con impuestos vacíos",
+        )
+        with abrir_cont(cont_tenant) as con:
+            puente.importar_paquete_auditoria(con, cont_tenant, paquete_conceptos(base_quita, uuid_quita_desglose, fecha="2027-03-15", con_impuestos=True))
+            marca_restaurada = con.execute(
+                "SELECT desglose_impuestos FROM facturas WHERE uuid_cfdi = %s AND tenant_id = %s",
+                (uuid_quita_desglose, cont_tenant),
+            ).fetchone()["desglose_impuestos"]
+            revisar(
+                marca_restaurada is True and len(impuestos_bridge(con, uuid_quita_desglose)) == 2,
+                "un paquete nuevo posterior restaura la marca true y los dos renglones",
+            )
+            con.commit()
+
+        print("Puente: línea incompleta no rechaza el paquete")
+        uuid_incompleto_puente = "30303030-3030-3030-3030-303030303030"
+        with abrir_cont(cont_tenant) as con:
+            conceptos_incompletos = [concepto_paquete("Incompleto puente", impuestos=[
+                {
+                    "tipo": "traslado", "impuesto": "002", "base": "250.00",
+                    "tipo_factor": "Tasa", "tasa_o_cuota": "0.160000", "importe": "40.00",
+                },
+                {
+                    "tipo": "traslado", "impuesto": "003", "base": "250.00",
+                    "tipo_factor": "Tasa", "tasa_o_cuota": "0.080000", "importe": None,
+                },
+            ])]
+            resultado_incompleto = puente.importar_paquete_auditoria(
+                con, cont_tenant,
+                paquete_conceptos(conceptos_incompletos, uuid_incompleto_puente, fecha="2027-04-15", con_impuestos=True),
+            )
+            revisar(
+                resultado_incompleto["facturas_nuevas"] == 1
+                and len(conceptos_bridge(con, uuid_incompleto_puente)) == 1
+                and len(impuestos_bridge(con, uuid_incompleto_puente)) == 1,
+                "la línea incompleta por el puente no rechaza el paquete y guarda solo la completa",
+            )
+            con.commit()
+
         with _entorno("contabilidad", cont_dsn, str(archivos_cont)):
             cont_otra = api_cli.crear_empresa("Otra Puente", "OTR200101AB1")
         with abrir_cont(cont_otra) as con_otra:

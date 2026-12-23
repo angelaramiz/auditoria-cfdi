@@ -652,6 +652,51 @@ def main() -> None:
     )
     revisar(impuestos_de(repo, empresa, uuid_ieps) == impuestos_ieps, "recargar el XML de IEPS conserva ids y renglones de impuestos sin duplicar")
 
+    print("\nLote con línea incompleta no aborta la ingesta")
+    tmp_incompleto = tempfile.mkdtemp(prefix="auditoria_lote_incompleto_")
+    try:
+        uuid_lote_a = "2b2b2b2b-2b2b-4b2b-8b2b-2b2b2b2b2b2a"
+        uuid_lote_b = "2b2b2b2b-2b2b-4b2b-8b2b-2b2b2b2b2b2b"
+        uuid_lote_c = "2b2b2b2b-2b2b-4b2b-8b2b-2b2b2b2b2b2c"
+        xml_lote_a = xml_factura([{"descripcion": "Lote correcto A", "importe": "100.00"}], uuid=uuid_lote_a, fecha="2027-01-16T10:00:00", folio="9101")
+        xml_lote_b = xml_factura([{"descripcion": "Lote incompleto B", "importe": "100.00"}], uuid=uuid_lote_b, fecha="2027-01-16T10:00:00", folio="9102")
+        xml_lote_b = xml_lote_b.replace(b' TasaOCuota="0.160000" Importe="16.00"', b' TasaOCuota="0.160000"', 1)
+        xml_lote_c = xml_factura([{"descripcion": "Lote correcto C", "importe": "200.00"}], uuid=uuid_lote_c, fecha="2027-01-16T10:00:00", folio="9103")
+        for nombre, contenido in (("a.xml", xml_lote_a), ("b.xml", xml_lote_b), ("c.xml", xml_lote_c)):
+            with open(os.path.join(tmp_incompleto, nombre), "wb") as archivo:
+                archivo.write(contenido)
+        lote_incompleto = cargar(tmp_incompleto, tenant_rfc=RFC_EMPRESA, validar_esquema=False)
+        resumen_incompleto = guardar_lote(repo, empresa, lote_incompleto)
+        with repo.sesion(empresa) as conexion:
+            with conexion.cursor() as cursor:
+                cursor.execute(
+                    "SELECT count(*) FROM facturas WHERE uuid_cfdi = ANY(%s)",
+                    ([uuid_lote_a, uuid_lote_b, uuid_lote_c],),
+                )
+                guardadas_lote = cursor.fetchone()[0]
+                cursor.execute(
+                    """
+                    SELECT count(*) FROM hallazgos h
+                      JOIN auditorias a ON a.id = h.auditoria_id
+                      JOIN facturas f ON f.id = a.factura_id
+                     WHERE f.uuid_cfdi = %s AND h.codigo = 'FISCAL_IVA_DESGLOSE'
+                    """,
+                    (uuid_lote_b,),
+                )
+                hallazgos_lote_b = cursor.fetchone()[0]
+        revisar(
+            resumen_incompleto["facturas_guardadas"] >= 3 and guardadas_lote == 3,
+            "el lote de 3 XML guarda las 3 facturas: la incompleta queda guardada con hallazgo",
+        )
+        revisar(hallazgos_lote_b >= 1, "la factura con línea Tasa sin Importe guarda el hallazgo FISCAL_IVA_DESGLOSE")
+        revisar(
+            impuestos_de(repo, empresa, uuid_lote_a) and not impuestos_de(repo, empresa, uuid_lote_b)
+            and impuestos_de(repo, empresa, uuid_lote_c),
+            "se omite solo la línea incompleta; las facturas correctas guardan su desglose",
+        )
+    finally:
+        shutil.rmtree(tmp_incompleto, ignore_errors=True)
+
     print("\nLimpieza")
     repo.borrar_empresa(empresa)
     repo.borrar_empresa(otra)

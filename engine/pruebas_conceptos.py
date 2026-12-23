@@ -151,10 +151,19 @@ def main() -> None:
     print("Sincronización con cursor de tuplas y con dict_row")
     for como_dict in (False, True):
         ejecutor = _EjecutorFalso(como_dict, concepto_id=77)
-        nuevo = concepto("Concepto nuevo", impuestos=[{
-            "tipo": "traslado", "impuesto": "002", "base": "250.00",
-            "tipo_factor": "Tasa", "tasa_o_cuota": "0.16", "importe": "40.00",
-        }])
+        nuevo = concepto(
+            "Concepto nuevo",
+            impuestos=[
+                {
+                    "tipo": "traslado", "impuesto": "002", "base": "250.00",
+                    "tipo_factor": "Tasa", "tasa_o_cuota": "0.16", "importe": "40.00",
+                },
+                {
+                    "tipo": "traslado", "impuesto": "003", "base": "250.00",
+                    "tipo_factor": "Tasa", "tasa_o_cuota": "0.08", "importe": None,
+                },
+            ],
+        )
         resultado = sincronizar_conceptos(
             ejecutor,
             "11111111-1111-1111-1111-111111111111",
@@ -166,8 +175,8 @@ def main() -> None:
         revisar(
             resultado["insertados"] == 1 and resultado["impuestos"] == 1
             and len(insert_concepto) == 1 and len(insert_impuesto) == 1
-            and insert_impuesto[0][2] == 77,
-            f"un concepto nuevo guarda su desglose con el id devuelto ({'dict_row' if como_dict else 'tuplas'})",
+            and insert_impuesto[0][2] == 77 and insert_impuesto[0][5] == "002",
+            f"concepto nuevo guarda solo la línea completa con el id devuelto ({'dict_row' if como_dict else 'tuplas'})",
         )
 
     print()

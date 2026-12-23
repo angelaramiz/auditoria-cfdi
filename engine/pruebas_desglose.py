@@ -14,7 +14,7 @@ from xml.sax.saxutils import escape
 
 sys.stdout.reconfigure(encoding="utf-8")
 
-from conceptos import normalizar_concepto, normalizar_impuesto
+from conceptos import es_impuesto_almacenable, normalizar_concepto, normalizar_impuesto
 from dinero import d
 from motor_fiscal import calcular
 from parser_cfdi import parsear
@@ -69,10 +69,11 @@ def cfdi_xml(
         if c.get("descuento") is not None and Decimal(str(c["descuento"])) != 0:
             descuento_concepto = f' Descuento="{c["descuento"]}"'
         lineas.append(
-            '    <cfdi:Concepto ClaveProdServ="%s" Cantidad="%s" ClaveUnidad="E48" Descripcion="%s" '
+            '    <cfdi:Concepto ClaveProdServ="%s" Cantidad="%s" ClaveUnidad="%s" Descripcion="%s" '
             'ValorUnitario="%s"%s Importe="%s" ObjetoImp="%s">%s</cfdi:Concepto>'
             % (
-                c.get("clave", "81111500"), c.get("cantidad", "1"), escape(c["descripcion"]),
+                c.get("clave", "81111500"), c.get("cantidad", "1"), c.get("clave_unidad", "E48"),
+                escape(c["descripcion"]),
                 c.get("valor_unitario", c["importe"]), descuento_concepto, c["importe"],
                 c.get("objeto_imp", "02"), impuestos,
             )
@@ -328,12 +329,15 @@ def test_impuesto_incompleto() -> None:
         for quitar in ("tasa_o_cuota", "importe"):
             datos = {**base, "tipo_factor": factor}
             datos.pop(quitar)
-            try:
-                normalizar_impuesto(datos)
-                rechazado = False
-            except ValueError:
-                rechazado = True
-            revisar(rechazado, f"normalizar rechaza {factor} sin {quitar}")
+            normalizado = normalizar_impuesto(datos)
+            revisar(
+                normalizado[quitar] is None and not es_impuesto_almacenable(normalizado),
+                f"{factor} sin {quitar} se normaliza pero no se guarda en concepto_impuestos",
+            )
+    revisar(
+        es_impuesto_almacenable(normalizar_impuesto({**base, "tipo_factor": "Exento"})),
+        "Exento sí es almacenable con tasa e importe nulos",
+    )
     xml_incompleto = cfdi_xml(
         [{
             "descripcion": "IVA sin importe",
@@ -346,6 +350,114 @@ def test_impuesto_incompleto() -> None:
     _, hallazgos = calcular(r.factura)
     codigos = {h.codigo for h in hallazgos}
     revisar("FISCAL_IVA_DESGLOSE" in codigos, "el motor marca la línea Tasa a la que le falta el importe")
+
+
+def test_ieps_iva_exento() -> None:
+    print("IEPS 8% con IVA Exento")
+    conceptos = [{
+        "descripcion": "Bebida con IEPS e IVA exento",
+        "importe": "1000.00",
+        "traslados": [
+            {"base": "1000.00", "impuesto": "003", "factor": "Tasa", "tasa": "0.080000", "importe": "80.00"},
+            {"base": "1000.00", "impuesto": "002", "factor": "Exento"},
+        ],
+    }]
+    cabecera = [
+        {"base": "1000.00", "impuesto": "003", "factor": "Tasa", "tasa": "0.080000", "importe": "80.00"},
+        {"base": "1000.00", "impuesto": "002", "factor": "Exento"},
+    ]
+    r = parsear_xml(cfdi_xml(conceptos, subtotal="1000.00", total="1080.00", traslados_cabecera=cabecera))
+    totales, hallazgos = calcular(r.factura)
+    revisar(not hallazgos, "IEPS 80.00 con IVA Exento no marca la base de la línea Exento")
+    revisar(totales.iva_trasladado == d("0") and totales.ieps == d("80.00") and totales.total == d("1080.00"), "IEPS 80.00 e IVA exento suman total 1080.00")
+
+
+def _factura_2a(clave: str, cuota_pesos: Decimal, base: str, iva: str, *, fecha: str = "2026-11-20T10:15:30", clave_unidad: str = "LTR"):
+    cantidad = Decimal("24.843")
+    importe = Decimal("515.82")
+    valor_unitario = "20.7632"
+    iva_base = Decimal(base)
+    iva_importe = Decimal(iva)
+    total = importe + iva_importe
+    conceptos = [{
+        "descripcion": "Combustible",
+        "clave": clave,
+        "clave_unidad": clave_unidad,
+        "cantidad": "24.843",
+        "valor_unitario": valor_unitario,
+        "importe": f"{importe:.2f}",
+        "traslados": [
+            {"base": f"{iva_base:.2f}", "impuesto": "002", "factor": "Tasa", "tasa": "0.160000", "importe": f"{iva_importe:.2f}"},
+        ],
+    }]
+    cabecera = [
+        {"base": f"{iva_base:.2f}", "impuesto": "002", "factor": "Tasa", "tasa": "0.160000", "importe": f"{iva_importe:.2f}"},
+    ]
+    return parsear_xml(cfdi_xml(
+        conceptos, subtotal=f"{importe:.2f}", total=f"{total:.2f}",
+        traslados_cabecera=cabecera, fecha=fecha,
+    ))
+
+
+def test_combustibles_2a() -> None:
+    print("Gasolinas y diésel con cuota del art. 2o.-A de la LIEPS")
+    r = _factura_2a("15101514", Decimal("0.591390"), "501.13", "80.18")
+    totales, hallazgos = calcular(r.factura)
+    revisar(not hallazgos, "24.843 L de gasolina regular menor a 91 con base 501.13, IVA 80.18 y total 596.00 no tiene hallazgos")
+    revisar(totales.base_gravada == d("515.82") and totales.iva_trasladado == d("80.18") and totales.total == d("596.00"), "el IVA se calcula sobre 501.13 y el total da 596.00")
+
+    r = _factura_2a("15101515", Decimal("0.721605"), "497.89", "79.66")
+    _, hallazgos = calcular(r.factura)
+    revisar(not hallazgos, "gasolina mayor o igual a 91 octanos con la cuota 72.1605 de 2026 es correcta")
+
+    r = _factura_2a("15101505", Decimal("0.490817"), "503.62", "80.58")
+    _, hallazgos = calcular(r.factura)
+    revisar(not hallazgos, "diésel con la cuota 49.0817 de 2026 es correcto")
+
+    r = _factura_2a("15101514", Decimal("0.591390"), "450.00", "72.00")
+    _, hallazgos = calcular(r.factura)
+    codigos = {h.codigo for h in hallazgos}
+    revisar("FISCAL_IVA_DESGLOSE" in codigos and "FISCAL_IVA" in codigos, "la misma gasolina con base 450.00 e IVA 72.00 se marca")
+
+    r = _factura_2a("15101500", Decimal("0.591390"), "501.13", "80.18")
+    _, hallazgos = calcular(r.factura)
+    codigos = {h.codigo for h in hallazgos}
+    revisar("FISCAL_IVA_DESGLOSE" in codigos and "FISCAL_IVA" in codigos, "base 501.13 con clave de otro producto se marca")
+
+    r = _factura_2a("15101514", Decimal("0.591390"), "501.13", "80.18", fecha="2022-11-20T10:15:30")
+    _, hallazgos = calcular(r.factura)
+    gravedades = {h.gravedad for h in hallazgos}
+    revisar(
+        any(h.codigo == "FISCAL_IVA_DESGLOSE" and h.gravedad == "ALERTA" for h in hallazgos)
+        and "BLOQUEO" not in gravedades,
+        "sin cuota publicada para la fecha se emite ALERTA y no BLOQUEO",
+    )
+
+    r = _factura_2a("15101514", Decimal("0.591390"), "501.13", "80.18", clave_unidad="E48")
+    _, hallazgos = calcular(r.factura)
+    codigos = {h.codigo for h in hallazgos}
+    revisar("FISCAL_IVA_DESGLOSE" in codigos, "la misma clave con unidad distinta de LTR se marca")
+
+    print("IEPS 80.00 con base de IVA 1000.00")
+    conceptos = [{
+        "descripcion": "IEPS con base de IVA menor",
+        "importe": "1000.00",
+        "traslados": [
+            {"base": "1000.00", "impuesto": "003", "factor": "Tasa", "tasa": "0.080000", "importe": "80.00"},
+            {"base": "1000.00", "impuesto": "002", "factor": "Tasa", "tasa": "0.160000", "importe": "160.00"},
+        ],
+    }]
+    cabecera = [
+        {"base": "1000.00", "impuesto": "003", "factor": "Tasa", "tasa": "0.080000", "importe": "80.00"},
+        {"base": "1000.00", "impuesto": "002", "factor": "Tasa", "tasa": "0.160000", "importe": "160.00"},
+    ]
+    r = parsear_xml(cfdi_xml(conceptos, subtotal="1000.00", total="1240.00", traslados_cabecera=cabecera))
+    _, hallazgos = calcular(r.factura)
+    codigos = {h.codigo for h in hallazgos}
+    revisar(
+        {"FISCAL_IVA_DESGLOSE", "FISCAL_IVA", "FISCAL_TOTAL"} <= codigos,
+        "IEPS 80.00 con base de IVA 1000.00 e IVA 160.00 se sigue marcando",
+    )
 
 
 def test_normalizacion_paquete() -> None:
@@ -371,6 +483,8 @@ def main() -> None:
     test_varios_impuestos()
     test_base_iva_contra_concepto()
     test_impuesto_incompleto()
+    test_ieps_iva_exento()
+    test_combustibles_2a()
     test_normalizacion_paquete()
     print()
     if FALLOS:

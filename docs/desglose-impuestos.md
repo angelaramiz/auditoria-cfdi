@@ -20,8 +20,11 @@ reservada; esta migración no toca migraciones anteriores ni producción.
   `importe numeric(24,6)`.
 - `Exento` guarda `tasa_o_cuota` e `importe` en `NULL`, nunca cero. Una
   línea `Tasa` o `Cuota` exige `tasa_o_cuota` e `importe` no nulos (CHECK en la
-  base y validación al normalizar). Un concepto puede tener varios renglones,
-  incluso del mismo impuesto.
+  base). Al normalizar una línea incompleta no se aborta el lote: la factura y
+  el concepto se guardan, se omite solo esa línea en `concepto_impuestos` y el
+  motor la reporta como `FISCAL_*_DESGLOSE`; el puente tampoco rechaza el
+  paquete completo. Un concepto puede tener varios renglones, incluso del mismo
+  impuesto.
 - Llaves foráneas compuestas `(tenant_id, factura_id)` hacia `facturas` y
   `(tenant_id, factura_id, concepto_id)` hacia `conceptos`, con índices únicos
   de respaldo: un renglón no puede apuntar a un concepto de otra empresa ni de
@@ -53,8 +56,13 @@ además de borrar la fila de control de la 043.
   tiene desglose. `importar_paquete_auditoria` guarda el desglose por el mismo
   camino. Un paquete viejo sin desglose deja una factura nueva en
   `desglose_impuestos=false` y no inventa renglones; si la factura ya tenía
-  desglose, conserva la marca `true`, sus renglones y sus ids (no degrada el
-  detalle ni la comparación de retenciones).
+  desglose, conserva la marca `true`, sus renglones y sus ids mientras los
+  conceptos sigan siendo los mismos. Si el paquete viejo trae conceptos
+  distintos, los anteriores se reemplazan y sus renglones se borran en
+  cascada; la marca se recalcula según queden filas en `concepto_impuestos`,
+  así que queda `false` con cero renglones y el detalle y el paquete regenerado
+  lo muestran sin desglose. Un paquete nuevo posterior restaura la marca y los
+  renglones.
 
 ## Comparación del motor
 
@@ -70,10 +78,21 @@ además de borrar la fila de control de la 043.
   correcta y por eso también siguen marcándose `FISCAL_IVA` y `FISCAL_TOTAL`
   cuando la cabecera no cuadra. Un descuento de 100 sobre 1,000 con base 900
   no se marca; un concepto de 1,000 con base de IVA 900 sí.
+- **Excepción de gasolinas y diésel (art. 2o.-A LIEPS).** Solo para las claves
+  `15101505` (diésel), `15101514` (gasolina menor a 91 octanos) y `15101515`
+  (gasolina mayor o igual a 91 octanos) con unidad `LTR`, se acepta también
+  `base = importe - descuento + IEPS trasladado - litros * cuota 2-A de la fecha`
+  y el IVA esperado se calcula sobre esa base. Las cuotas están en la tabla
+  `engine/referencia/cuotas_ieps_2a.json` en centavos por litro, con vigencia y
+  fuente DOF (2023 a 2027); el código no fija cuotas. Si la fecha no tiene
+  cuota publicada en la tabla se emite `FISCAL_IVA_DESGLOSE` con gravedad
+  `ALERTA` (no `BLOQUEO` ni silencio). Una diferencia que no corresponde a la
+  cuota, o una clave/unidad que no es gasolina o diésel en litros, sigue en
+  `BLOQUEO`. Una línea de IVA `Exento` no se contrasta contra base.
 - El IVA trasladado esperado es la suma de las líneas de IVA del concepto. Por
-  eso un concepto con IEPS calcula el IVA sobre la base declarada que ya lo
-  incluye (1,000.00 + IEPS 8% = base IVA 1,080.00; IVA 16% = 172.80; total
-  1,252.80).
+  eso un concepto con IEPS ordinario calcula el IVA sobre la base declarada que
+  ya lo incluye (1,000.00 + IEPS 8% = base IVA 1,080.00; IVA 16% = 172.80; total
+  1,252.80); con IVA `Exento` el IEPS no obliga a igualar base y no hay IVA.
 - Si una línea declarada no coincide con su base y tasa o cuota se agrega un
   hallazgo de bloqueo (`FISCAL_IVA_DESGLOSE`, `FISCAL_IEPS_DESGLOSE`,
   `FISCAL_RET_DESGLOSE` o `FISCAL_IMPUESTO_DESGLOSE`). Los hallazgos contra la
