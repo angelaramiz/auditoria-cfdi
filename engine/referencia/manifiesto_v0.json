@@ -486,7 +486,7 @@
       "categoria": "fiscal",
       "descripcion": "Dólares con tipo de cambio 1",
       "resultado_id": "D11",
-      "fundamento": "CFF art. 29-A y Anexo 20 CFDI 4.0 (TipoCambio obligatorio en moneda extranjera); guía de llenado del CFDI 4.0: se registra el tipo de cambio FIX del día de emisión publicado por el Banco de México. Validar criterio con fiscalista.",
+      "fundamento": "CFF art. 29-A y Anexo 20 CFDI 4.0 (TipoCambio obligatorio en moneda extranjera); guía de llenado del CFDI 4.0: se puede registrar el FIX conforme a la moneda, dentro del porcentaje de c_Moneda; el FIX del día de emisión publicado por el Banco de México se contempla como opción para integrantes del sistema financiero. Validar criterio con fiscalista.",
       "esperado": {
         "estado": "EXCEPCION",
         "hallazgos": [

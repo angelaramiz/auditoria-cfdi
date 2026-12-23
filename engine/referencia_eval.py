@@ -66,10 +66,11 @@ TEMAS_NO_CUBIERTOS: tuple[str, ...] = (
 )
 # Exclusiones aprobadas: ninguna. Cualquier caso excluido es error.
 EXCLUSIONES_APROBADAS: dict[str, str] = {}
-# Huella canónica de estado, hallazgos (código, gravedad, causante) y
-# evidencia de los 43 esperados. Un cambio exige actualizarla a propósito
-# tras revisión explícita (y del fiscalista cuando esté asignado).
-HUELLA_ESPERADOS = "296c64907289b3a876570895d2ab4c2eb142787f9b948e7ac4186eeb6cbfafc6"
+# Huella canónica de estado, hallazgos (código, gravedad, causante),
+# evidencia, fundamento de los 43 esperados y tema/motivo de los no cubiertos.
+# Un cambio exige actualizarla a propósito tras revisión explícita (y del
+# fiscalista cuando esté asignado).
+HUELLA_ESPERADOS = "d1e04efa5fdf78a264573de8097a968453f682de84e31ed517dd9739fe0c81b8"
 GRAVEDADES_VALIDAS = ("BLOQUEO", "ALERTA", "INFO")
 ADVERTENCIA = (
     "Borrador interno sin validar por fiscalista. 43/43 con 0 FP y 0 FN es "
@@ -100,7 +101,7 @@ def puerta_de(codigo: str) -> str:
 
 
 def huella_esperados(manifiesto: dict) -> str:
-    """sha256 canónico de id, resultado_id y esperado de cada caso."""
+    """sha256 canónico de esperados, fundamentos y motivos de no cubiertos."""
     casos = manifiesto.get("casos") if isinstance(manifiesto, dict) else []
     if not isinstance(casos, list):
         casos = []
@@ -112,9 +113,13 @@ def huella_esperados(manifiesto: dict) -> str:
             "id": caso.get("id"),
             "resultado_id": caso.get("resultado_id"),
             "esperado": caso.get("esperado"),
+            "fundamento": caso.get("fundamento"),
         })
     piezas.sort(key=lambda x: str(x.get("id") or ""))
-    texto = json.dumps(piezas, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    no_cubiertos = _normalizar_no_cubiertos(manifiesto)
+    no_cubiertos.sort(key=lambda x: x["tema"])
+    contenido = {"casos": piezas, "no_cubiertos": no_cubiertos}
+    texto = json.dumps(contenido, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(texto.encode("utf-8")).hexdigest()
 
 
@@ -294,8 +299,8 @@ def _validar_entrada(manifiesto: dict, resultados: dict) -> tuple[list[str], lis
     huella = huella_esperados(manifiesto)
     if huella != HUELLA_ESPERADOS:
         errores.append(
-            "huella de esperados distinta de la aprobada "
-            f"({huella} != {HUELLA_ESPERADOS}): cualquier cambio de esperados requiere revision explicita"
+            "huella de esperados, fundamentos y no cubiertos distinta de la aprobada "
+            f"({huella} != {HUELLA_ESPERADOS}): cualquier cambio de esperados o texto fiscal requiere revision explicita"
         )
 
     no_cub = manifiesto.get("no_cubiertos")

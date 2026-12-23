@@ -281,11 +281,12 @@ esto ocurre, `resumen.cumple_criterio_interno` queda en `false`, la lista
 - `cobertura: "no_cubierto"` dentro de `casos` (los huecos solo van en
   `no_cubiertos`); ningún caso puede excluirse: no hay exclusiones aprobadas y
   un `cobertura: "excluido"` con o sin motivo es error;
-- la huella sha256 canónica de los 43 esperados (`HUELLA_ESPERADOS`, sobre
-  `id`, `resultado_id`, estado, hallazgos con gravedad y causante, y
-  evidencia) no coincide con la aprobada; cualquier cambio de esperados exige
-  actualizarla a propósito tras revisión explícita y del fiscalista cuando
-  esté asignado;
+- la huella sha256 canónica de los 43 esperados y del texto fiscal
+  (`HUELLA_ESPERADOS`, sobre `id`, `resultado_id`, estado, hallazgos con
+  gravedad y causante, evidencia y `fundamento` de cada caso, más `tema` y
+  `motivo` de los no cubiertos) no coincide con la aprobada; cualquier cambio
+  de esperados, fundamento o motivo exige actualizarla a propósito tras
+  revisión explícita y del fiscalista cuando esté asignado;
 - un hallazgo observado sin `codigo`, o un hallazgo esperado sin `gravedad`
   válida o sin `causante`;
 - hallazgo esperado repetido en un mismo caso, o hallazgo observado repetido
@@ -349,7 +350,9 @@ correctos, sin errores ni avisos pendientes que oculten un fallo.
 
 1. Que Angel defina la fuente de CFDI reales y el fiscalista validador.
 2. Ampliar el manifiesto a ~50 casos (meta inicial) con XML sintéticos
-   propios, no solo referencias al simulador actual.
+   propios, no solo referencias al simulador actual. El plan de los casos de
+   IVA 1 a 6 está en [`docs/referencia-iva-plan.md`](referencia-iva-plan.md):
+   es solo propuesta, sin cambio de motor ni del manifiesto todavía.
 3. Validación del fiscalista caso por caso (nombre/rol, fecha y criterio).
 4. El calificador ya corre como paso explícito de `scripts/verificar.py`
    (simulador base + `referencia_eval.py`); cuando el conjunto tenga validación
@@ -368,4 +371,5 @@ python pruebas_referencia_eval.py
 
 En la raíz del repo, `python scripts/verificar.py` incluye además el paso
 explícito `referencia_fiscal` (simulador base y calificador contra el
-manifiesto).
+manifiesto). Con `--solo referencia_fiscal` se ejecuta ese paso; un filtro
+que no coincide con ningún paso sale con código distinto de cero.

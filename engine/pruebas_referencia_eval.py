@@ -8,8 +8,10 @@ Se comprueba que el calificador mida de verdad y falle cerrado:
   metadatos ausentes o evidencia desviada => error, caso fallido y criterio
   interno en falso;
 - si falta un caso base, se excluye un caso, se cambia un tema de
-  ``no_cubiertos`` o se altera un esperado sin actualizar la huella aprobada
-  => error;
+  ``no_cubiertos`` o se altera un esperado, fundamento o motivo sin
+  actualizar la huella aprobada => error;
+- ``scripts/verificar.py --solo referencia_fiscal`` corre el paso, falla si
+  el calificador falla y un filtro sin pasos sale distinto de 0;
 - un hallazgo observado sin código o un esperado sin gravedad o causante
   => error;
 - JSON mal formado o estructura inválida => error controlado sin traza;
@@ -26,6 +28,8 @@ import contextlib
 import copy
 import io
 import json
+import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -292,6 +296,21 @@ def test_n4_huella_esperados_inmutable() -> None:
     _falla(alterado2, res2, "N4: esperado de control ajustado a bloqueo inventado")
     rc, _, _ = _codigo_salida(alterado2, res2)
     revisar(rc != 0, "N4: main debe salir distinto de 0 con control alterado")
+    # H2: la huella cubre también el fundamento y el motivo de los no cubiertos.
+    fundamento_alterado = copy.deepcopy(manifiesto)
+    _caso_manifiesto(fundamento_alterado, "S-020")["fundamento"] = "CFF art. 29-A fr. I"
+    revisar(
+        huella_esperados(fundamento_alterado) != HUELLA_ESPERADOS,
+        "H2: cambiar el fundamento de un caso debe cambiar la huella",
+    )
+    _falla(fundamento_alterado, resultados, "H2: fundamento alterado sin actualizar la huella")
+    motivo_alterado = copy.deepcopy(manifiesto)
+    motivo_alterado["no_cubiertos"][0]["motivo"] = "x"
+    revisar(
+        huella_esperados(motivo_alterado) != HUELLA_ESPERADOS,
+        "H2: cambiar el motivo de un no cubierto debe cambiar la huella",
+    )
+    _falla(motivo_alterado, resultados, "H2: motivo de no cubierto alterado sin actualizar la huella")
 
 
 def test_n6_hallazgo_observado_sin_codigo() -> None:
@@ -553,6 +572,67 @@ def test_detecta_caso_sin_resultado() -> None:
     revisar(r["cumple_criterio_interno"] is False, "con un caso sin resultado no se cumple el criterio")
 
 
+def test_h3_verificar_solo_referencia_fiscal() -> None:
+    verificar = RAIZ.parent / "scripts" / "verificar.py"
+    revisar(verificar.exists(), "H3: debe existir scripts/verificar.py")
+    if not verificar.exists():
+        return
+    # --solo referencia_fiscal corre el paso y lo reporta.
+    p = subprocess.run(
+        [sys.executable, str(verificar), "--solo", "referencia_fiscal", "--sin-escritorio"],
+        cwd=str(RAIZ.parent),
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    salida = p.stdout + p.stderr
+    revisar(p.returncode == 0, "H3: --solo referencia_fiscal debe salir 0 con el manifiesto base")
+    revisar("referencia_fiscal" in salida, "H3: --solo referencia_fiscal debe ejecutar y nombrar el paso")
+    revisar("1/1 paso(s) en verde" in salida, "H3: --solo referencia_fiscal debe contar un paso ejecutado")
+    # Un filtro que no coincide con ningún paso no puede salir 0.
+    p_vacio = subprocess.run(
+        [sys.executable, str(verificar), "--solo", "filtro_que_no_existe_xyz", "--sin-escritorio"],
+        cwd=str(RAIZ.parent),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    revisar(p_vacio.returncode != 0, "H3: un filtro sin pasos debe salir distinto de 0")
+    # Si el calificador falla, --solo referencia_fiscal también falla.
+    with tempfile.TemporaryDirectory() as tmp:
+        raiz = Path(tmp)
+        (raiz / "scripts").mkdir()
+        shutil.copy2(verificar, raiz / "scripts" / "verificar.py")
+        shutil.copytree(
+            RAIZ,
+            raiz / "engine",
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
+        manifiesto = json.loads(
+            (raiz / "engine" / "referencia" / "manifiesto_v0.json").read_text(encoding="utf-8")
+        )
+        s008 = _caso_manifiesto(manifiesto, "S-008")
+        s008["esperado"]["hallazgos"] = [
+            h for h in s008["esperado"]["hallazgos"] if h["codigo"] != "FISCAL_IVA"
+        ]
+        (raiz / "engine" / "referencia" / "manifiesto_v0.json").write_text(
+            json.dumps(manifiesto, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        p_malo = subprocess.run(
+            [sys.executable, str(raiz / "scripts" / "verificar.py"), "--solo", "referencia_fiscal", "--sin-escritorio"],
+            cwd=str(raiz),
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        salida_malo = p_malo.stdout + p_malo.stderr
+        revisar(p_malo.returncode != 0, "H3: --solo referencia_fiscal debe fallar si el calificador falla")
+        revisar(
+            "referencia_fiscal" in salida_malo and "FALLA" in salida_malo,
+            "H3: la salida debe mostrar referencia_fiscal en FALLA",
+        )
+
+
 def test_puertas_y_no_cubiertos() -> None:
     revisar(puerta_de("FISCAL_IVA") == "G3", "FISCAL_* pertenece a G3")
     revisar(puerta_de("REP_MONTO_TOTAL") == "G4", "REP_* pertenece a G4")
@@ -589,6 +669,7 @@ def main() -> int:
     test_detecta_evidencia_desviada()
     test_detecta_gravedad_o_causante_distinto()
     test_detecta_caso_sin_resultado()
+    test_h3_verificar_solo_referencia_fiscal()
     test_puertas_y_no_cubiertos()
 
     print()

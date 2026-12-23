@@ -56,8 +56,15 @@ de esperados distinta de la aprobada, hallazgos observados duplicados o sin
 `codigo`, resultados duplicados o extra, hallazgo esperado sin gravedad o
 causante, evidencia o metadatos distintos, y `no_cubiertos` ausente o con
 temas distintos de la lista fija de 12 dejan `cumple_criterio_interno` en
-falso, reportan el error y devuelven código distinto de 0. Los 12 no
-cubiertos se listan siempre en JSON y texto.
+falso, reportan el error y devuelven código distinto de 0. La huella cubre
+también el `fundamento` de cada caso y el `motivo` de cada no cubierto. Los 12
+no cubiertos se listan siempre en JSON y texto.
 
 `scripts/verificar.py` corre además el simulador base y este calificador como
-paso explícito `referencia_fiscal`.
+paso explícito `referencia_fiscal`; con `--solo referencia_fiscal` también lo
+corre y falla si el calificador falla. Un filtro que no selecciona ningún paso
+sale con código distinto de cero.
+
+El plan propuesto para los casos de IVA 1 a 6 está en
+[`docs/referencia-iva-plan.md`](../../docs/referencia-iva-plan.md). Es una
+propuesta sin cambios en el motor ni en el manifiesto actual.
