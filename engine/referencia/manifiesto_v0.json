@@ -1,0 +1,367 @@
+{
+  "version": "0.1-borrador-interno",
+  "fecha": "2026-12-23",
+  "base": "158c492 (backend 0.38.0)",
+  "estado": "borrador-interno-no-validado",
+  "advertencia": "Borrador interno armado a partir de casos sinteticos del simulador. No usa CFDI reales ni de clientes y no ha sido validado por un fiscalista. No certifica la exactitud del resultado fiscal.",
+  "criterio_propuesto": {
+    "falsos_negativos_bloqueos_fiscales_y_vigencia": 0,
+    "tasa_fp_inicial_max": "0.10",
+    "tasa_fp_despues_max": "0.03",
+    "controles_limpios_con_bloqueo_inventado": 0
+  },
+  "casos": [
+    {
+      "id": "S-001",
+      "origen": "sintetico",
+      "categoria": "control",
+      "descripcion": "Servicio con OC y pago (control limpio)",
+      "resultado_id": "C01",
+      "esperado": {
+        "estado": "LISTO",
+        "hallazgos": [],
+        "evidencia": {
+          "oc.diferencia": "0.00",
+          "pagos.pagado_interno": "1160.00"
+        }
+      }
+    },
+    {
+      "id": "S-002",
+      "origen": "sintetico",
+      "categoria": "control",
+      "descripcion": "Honorarios profesionales con retenciones correctas (control)",
+      "resultado_id": "C02",
+      "esperado": {
+        "estado": "LISTO",
+        "hallazgos": [],
+        "evidencia": {
+          "oc.monto_factura": "953.33"
+        }
+      }
+    },
+    {
+      "id": "S-003",
+      "origen": "sintetico",
+      "categoria": "control",
+      "descripcion": "Servicio exento de IVA (control)",
+      "resultado_id": "C03",
+      "esperado": {
+        "estado": "LISTO",
+        "hallazgos": [],
+        "evidencia": {}
+      }
+    },
+    {
+      "id": "S-004",
+      "origen": "sintetico",
+      "categoria": "control",
+      "descripcion": "Nota de crédito con UUID relacionado (control)",
+      "resultado_id": "C04",
+      "esperado": {
+        "estado": "LISTO",
+        "hallazgos": [],
+        "evidencia": {}
+      }
+    },
+    {
+      "id": "S-005",
+      "origen": "sintetico",
+      "categoria": "integridad",
+      "descripcion": "UUID con forma inválida",
+      "resultado_id": "D01",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "INT_UUID",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          }
+        ],
+        "evidencia": {}
+      }
+    },
+    {
+      "id": "S-006",
+      "origen": "sintetico",
+      "categoria": "integridad",
+      "descripcion": "Factura con total en cero",
+      "resultado_id": "D04",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "INT_TOTAL_CERO",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          }
+        ],
+        "evidencia": {}
+      }
+    },
+    {
+      "id": "S-007",
+      "origen": "sintetico",
+      "categoria": "vigencia",
+      "descripcion": "Factura cancelada en el SAT",
+      "resultado_id": "D06",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "VIG_ESTATUS",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          }
+        ],
+        "evidencia": {}
+      }
+    },
+    {
+      "id": "S-008",
+      "origen": "sintetico",
+      "categoria": "fiscal",
+      "descripcion": "IVA de 150 donde van 160 (arrastra total)",
+      "resultado_id": "D07",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "FISCAL_IVA",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          },
+          {
+            "codigo": "FISCAL_TOTAL",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          }
+        ],
+        "evidencia": {}
+      }
+    },
+    {
+      "id": "S-009",
+      "origen": "sintetico",
+      "categoria": "fiscal",
+      "descripcion": "Tasa de IVA de 15%",
+      "resultado_id": "D08",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "FISCAL_TASA_INVALIDA",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          }
+        ],
+        "evidencia": {}
+      }
+    },
+    {
+      "id": "S-010",
+      "origen": "sintetico",
+      "categoria": "fiscal",
+      "descripcion": "Descuento que no está en el concepto",
+      "resultado_id": "D12",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "FISCAL_DESCUENTO",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          }
+        ],
+        "evidencia": {}
+      }
+    },
+    {
+      "id": "S-011",
+      "origen": "sintetico",
+      "categoria": "conciliacion",
+      "descripcion": "Factura 60 pesos arriba de la OC",
+      "resultado_id": "D15",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "CONC_DIFERENCIA_OC",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          }
+        ],
+        "evidencia": {
+          "oc.diferencia": "60.00",
+          "oc.excede": "True"
+        }
+      }
+    },
+    {
+      "id": "S-012",
+      "origen": "sintetico",
+      "categoria": "conciliacion",
+      "descripcion": "PUE sin pago registrado (alerta, no bloqueo)",
+      "resultado_id": "D17",
+      "esperado": {
+        "estado": "LISTO",
+        "hallazgos": [
+          {
+            "codigo": "CONC_PUE_SIN_PAGO",
+            "gravedad": "ALERTA",
+            "causante": "interno"
+          }
+        ],
+        "evidencia": {
+          "pagos.pagado_interno": "0.00"
+        }
+      }
+    },
+    {
+      "id": "S-013",
+      "origen": "sintetico",
+      "categoria": "complementos",
+      "descripcion": "REP con saldo insoluto mal calculado",
+      "resultado_id": "D18",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "REP_SALDO_INSOLUTO",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          }
+        ],
+        "evidencia": {}
+      }
+    },
+    {
+      "id": "S-014",
+      "origen": "sintetico",
+      "categoria": "pagos",
+      "descripcion": "PPD con dos parcialidades: la cadena de saldos no empata",
+      "resultado_id": "P03",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "REP_CADENA_SALDOS",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          }
+        ],
+        "evidencia": {}
+      }
+    },
+    {
+      "id": "S-015",
+      "origen": "sintetico",
+      "categoria": "contable",
+      "descripcion": "Gasto sin regla contable ni cuenta asignada",
+      "resultado_id": "D21",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "CAT_SIN_REGLA",
+            "gravedad": "ALERTA",
+            "causante": "fiscalista"
+          },
+          {
+            "codigo": "PRE_CUENTA",
+            "gravedad": "BLOQUEO",
+            "causante": "fiscalista"
+          }
+        ],
+        "evidencia": {}
+      }
+    },
+    {
+      "id": "S-016",
+      "origen": "sintetico",
+      "categoria": "moneda",
+      "descripcion": "Fuente Setup: la factura declara TC 17.00 y Setup fija 18.50",
+      "resultado_id": "M05",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "CONC_TIPO_CAMBIO_DISTINTO",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          }
+        ],
+        "evidencia": {}
+      }
+    },
+    {
+      "id": "S-017",
+      "origen": "sintetico",
+      "categoria": "complementos",
+      "descripcion": "REP en USD un centavo abajo del total en pesos",
+      "resultado_id": "P06",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "REP_MONTO_TOTAL",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          }
+        ],
+        "evidencia": {}
+      }
+    }
+  ],
+  "no_cubiertos": [
+    {
+      "tema": "nomina",
+      "motivo": "Solo aviso INFO XML_NOMINA; no se arma factura (parser_cfdi.py:723-736)."
+    },
+    {
+      "tema": "traslado",
+      "motivo": "Se trata como factura; un traslado con total 0 da INT_TOTAL_CERO y FISCAL_FORMA_PAGO, falso positivo probable (parser_cfdi.py:735-737; gates.py:62-63)."
+    },
+    {
+      "tema": "efos_69b",
+      "motivo": "Sin regla ni consulta a listas del SAT."
+    },
+    {
+      "tema": "cancelado_sin_consulta_sat",
+      "motivo": "estatus_sat vale vigente por omision; sin consulta real una cancelada puede pasar G2."
+    },
+    {
+      "tema": "duplicados_globales",
+      "motivo": "Solo deduplicacion dentro del lote (cargador.py:272-311)."
+    },
+    {
+      "tema": "retenciones_no_profesionales",
+      "motivo": "No recalcula arrendamiento, autotransporte, comisionistas ni RESICO distinto."
+    },
+    {
+      "tema": "moneda_extranjera_iva_resultados",
+      "motivo": "Libro de IVA y resultados excluyen moneda extranjera."
+    },
+    {
+      "tema": "no_deducibles_isr",
+      "motivo": "La deducibilidad ISR es marca manual."
+    },
+    {
+      "tema": "complementos_distintos_pago",
+      "motivo": "Solo aviso XML_COMPLEMENTO_NO_AUDITADO (p. ej. Carta Porte)."
+    },
+    {
+      "tema": "estatus_sat_real_y_efirma",
+      "motivo": "Sin validar contra SAT real."
+    },
+    {
+      "tema": "notas_credito_otro_mes",
+      "motivo": "No se maneja el efecto contable de notas de otro mes."
+    },
+    {
+      "tema": "iva_tasa_cero",
+      "motivo": "Falta caso dedicado de tasa 0 en el conjunto de referencia."
+    }
+  ]
+}
