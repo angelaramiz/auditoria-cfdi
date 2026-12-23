@@ -418,12 +418,12 @@ test("contabilidad: login, carga con e.firma/XML, cola de dudas, clasificación,
       }
     });
     try {
-      await filtro.locator("select").selectOption(String(otroMes));
+      await filtro.getByLabel("Mes").selectOption(String(otroMes));
       const panel = page.locator("section.panel").filter({ hasText: "Póliza de resultados del mes" });
       await expect(panel.locator(".aviso-error")).toContainText("incompletas", { timeout: 15_000 });
       await expect(panel.locator("table.tabla-polizas")).toHaveCount(0);
       await expect(panel).not.toContainText("renglón(es)");
-      await filtro.locator("select").selectOption(String(datos.fixture.mes));
+      await filtro.getByLabel("Mes").selectOption(String(datos.fixture.mes));
       await expect(panel.locator(".aviso-error")).toHaveCount(0, { timeout: 15_000 });
       await expect(panel.locator("table.tabla-polizas")).toHaveCount(1, { timeout: 20_000 });
     } finally {
