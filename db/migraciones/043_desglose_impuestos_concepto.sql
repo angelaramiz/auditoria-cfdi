@@ -15,11 +15,18 @@
 ALTER TABLE facturas
     ADD COLUMN IF NOT EXISTS desglose_impuestos boolean NOT NULL DEFAULT false;
 
+-- Llaves únicas para que las foráneas compuestas de concepto_impuestos no
+-- acepten conceptos de otra empresa ni de otra factura.
+CREATE UNIQUE INDEX IF NOT EXISTS facturas_tenant_id_id_uidx
+    ON facturas (tenant_id, id);
+CREATE UNIQUE INDEX IF NOT EXISTS conceptos_tenant_factura_id_id_uidx
+    ON conceptos (tenant_id, factura_id, id);
+
 CREATE TABLE IF NOT EXISTS concepto_impuestos (
     id            bigserial PRIMARY KEY,
     tenant_id     uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    factura_id    uuid NOT NULL REFERENCES facturas(id) ON DELETE CASCADE,
-    concepto_id   bigint NOT NULL REFERENCES conceptos(id) ON DELETE CASCADE,
+    factura_id    uuid NOT NULL,
+    concepto_id   bigint NOT NULL,
     orden         integer NOT NULL DEFAULT 0,
     tipo          text NOT NULL CHECK (tipo IN ('traslado', 'retencion')),
     impuesto      text NOT NULL CHECK (impuesto <> ''),
@@ -27,7 +34,17 @@ CREATE TABLE IF NOT EXISTS concepto_impuestos (
     tipo_factor   text NOT NULL CHECK (tipo_factor IN ('Tasa', 'Cuota', 'Exento')),
     tasa_o_cuota  numeric(24,6),
     importe       numeric(24,6),
-    CHECK (tipo_factor <> 'Exento' OR (tasa_o_cuota IS NULL AND importe IS NULL))
+    CHECK (
+        (tipo_factor = 'Exento' AND tasa_o_cuota IS NULL AND importe IS NULL)
+        OR (
+            tipo_factor IN ('Tasa', 'Cuota')
+            AND tasa_o_cuota IS NOT NULL AND importe IS NOT NULL
+        )
+    ),
+    FOREIGN KEY (tenant_id, factura_id)
+        REFERENCES facturas (tenant_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (tenant_id, factura_id, concepto_id)
+        REFERENCES conceptos (tenant_id, factura_id, id) ON DELETE CASCADE
 );
 
 CREATE INDEX IF NOT EXISTS concepto_impuestos_factura_idx
@@ -46,4 +63,6 @@ GRANT USAGE, SELECT ON SEQUENCE concepto_impuestos_id_seq TO rol_app;
 -- Reversión (solo si se revierte la función; pierde el desglose por concepto):
 -- DROP TABLE IF EXISTS concepto_impuestos;
 -- ALTER TABLE facturas DROP COLUMN IF EXISTS desglose_impuestos;
+-- DROP INDEX IF EXISTS conceptos_tenant_factura_id_id_uidx;
+-- DROP INDEX IF EXISTS facturas_tenant_id_id_uidx;
 -- DELETE FROM migraciones_aplicadas WHERE nombre = '043_desglose_impuestos_concepto.sql';

@@ -424,7 +424,7 @@ ON CONFLICT (tenant_id, uuid_cfdi) DO UPDATE SET
     END,
     uuid_relacionado = EXCLUDED.uuid_relacionado,
     xml_hash = COALESCE(EXCLUDED.xml_hash, facturas.xml_hash),
-    desglose_impuestos = EXCLUDED.desglose_impuestos
+    desglose_impuestos = (facturas.desglose_impuestos OR EXCLUDED.desglose_impuestos)
 RETURNING id, (xmax = 0) AS creada
 """
 

@@ -14,7 +14,7 @@ from xml.sax.saxutils import escape
 
 sys.stdout.reconfigure(encoding="utf-8")
 
-from conceptos import normalizar_concepto
+from conceptos import normalizar_concepto, normalizar_impuesto
 from dinero import d
 from motor_fiscal import calcular
 from parser_cfdi import parsear
@@ -51,6 +51,7 @@ def cfdi_xml(
     *,
     subtotal: str,
     total: str,
+    descuento: str = "0.00",
     traslados_cabecera: list[dict] | None = None,
     retenciones_cabecera: list[dict] | None = None,
     rfc_emisor: str = "NDI150203K21",
@@ -64,12 +65,16 @@ def cfdi_xml(
     lineas = []
     for c in conceptos:
         impuestos = _impuestos_concepto(c.get("traslados", []), c.get("retenciones"))
+        descuento_concepto = ""
+        if c.get("descuento") is not None and Decimal(str(c["descuento"])) != 0:
+            descuento_concepto = f' Descuento="{c["descuento"]}"'
         lineas.append(
             '    <cfdi:Concepto ClaveProdServ="%s" Cantidad="%s" ClaveUnidad="E48" Descripcion="%s" '
-            'ValorUnitario="%s" Importe="%s" ObjetoImp="%s">%s</cfdi:Concepto>'
+            'ValorUnitario="%s"%s Importe="%s" ObjetoImp="%s">%s</cfdi:Concepto>'
             % (
                 c.get("clave", "81111500"), c.get("cantidad", "1"), escape(c["descripcion"]),
-                c.get("valor_unitario", c["importe"]), c["importe"], c.get("objeto_imp", "02"), impuestos,
+                c.get("valor_unitario", c["importe"]), descuento_concepto, c["importe"],
+                c.get("objeto_imp", "02"), impuestos,
             )
         )
     cab_traslados = ""
@@ -91,12 +96,15 @@ def cfdi_xml(
         atributos_impuestos += f' TotalImpuestosTrasladados="{total_traslados:.2f}"'
     if total_retenciones:
         atributos_impuestos += f' TotalImpuestosRetenidos="{total_retenciones:.2f}"'
+    atributos_descuento = ""
+    if Decimal(str(descuento)) != 0:
+        atributos_descuento = f' Descuento="{descuento}"'
     impuestos_cabecera = (
         f"<cfdi:Impuestos{atributos_impuestos}>{cab_retenciones}{cab_traslados}</cfdi:Impuestos>"
         if cab_retenciones or cab_traslados else ""
     )
     xml = f'''<?xml version="1.0" encoding="UTF-8"?>
-<cfdi:Comprobante xmlns:cfdi="http://www.sat.gob.mx/cfd/4" Version="4.0" Serie="A" Folio="43" Fecha="{fecha}" FormaPago="03" NoCertificado="30001000000400002434" Certificado="MIIF0jCCA7qgAwIBAgIUMDAwMDEwMDAwMDA0MDAwMDIzNDQwDQYJKoZIhvcNAQELBQAwggGyMTgwNgYDVQQDDC9BLkMuIGRlbCBTZXJ2aWNpbyBkZSBBZG1pbmlzdHJhY2nDs24gVHJpYnV0YXJpYTE=" SubTotal="{subtotal}" Moneda="MXN" Total="{total}" TipoDeComprobante="I" Exportacion="01" MetodoPago="PUE" LugarExpedicion="64000" Sello="ZmlybWEgZGUgcHJ1ZWJhIG5vIHZhbGlkYQ==">
+<cfdi:Comprobante xmlns:cfdi="http://www.sat.gob.mx/cfd/4" Version="4.0" Serie="A" Folio="43" Fecha="{fecha}" FormaPago="03" NoCertificado="30001000000400002434" Certificado="MIIF0jCCA7qgAwIBAgIUMDAwMDEwMDAwMDA0MDAwMDIzNDQwDQYJKoZIhvcNAQELBQAwggGyMTgwNgYDVQQDDC9BLkMuIGRlbCBTZXJ2aWNpbyBkZSBBZG1pbmlzdHJhY2nDs24gVHJpYnV0YXJpYTE=" SubTotal="{subtotal}"{atributos_descuento} Moneda="MXN" Total="{total}" TipoDeComprobante="I" Exportacion="01" MetodoPago="PUE" LugarExpedicion="64000" Sello="ZmlybWEgZGUgcHJ1ZWJhIG5vIHZhbGlkYQ==">
   <cfdi:Emisor Rfc="{rfc_emisor}" Nombre="{escape(nombre_emisor)}" RegimenFiscal="{regimen_emisor}"/>
   <cfdi:Receptor Rfc="{RFC_RECEPTOR}" Nombre="GRUPO HALCON SA DE CV" DomicilioFiscalReceptor="64000" RegimenFiscalReceptor="601" UsoCFDI="G03"/>
   <cfdi:Conceptos>
@@ -263,6 +271,83 @@ def test_varios_impuestos() -> None:
     revisar(totales.iva_trasladado == d("240.00") and totales.ieps == d("5.00") and totales.total == d("3145.00"), "suma IVA, IEPS por cuota y total al centavo")
 
 
+def test_base_iva_contra_concepto() -> None:
+    print("Base declarada del IVA contra el importe del concepto")
+    conceptos = [{
+        "descripcion": "Base de IVA menor al concepto",
+        "importe": "1000.00",
+        "traslados": [
+            {"base": "900.00", "impuesto": "002", "factor": "Tasa", "tasa": "0.160000", "importe": "144.00"},
+        ],
+    }]
+    cabecera = [
+        {"base": "900.00", "impuesto": "002", "factor": "Tasa", "tasa": "0.160000", "importe": "144.00"},
+    ]
+    r = parsear_xml(cfdi_xml(conceptos, subtotal="1000.00", total="1144.00", traslados_cabecera=cabecera))
+    totales, hallazgos = calcular(r.factura)
+    codigos = {h.codigo for h in hallazgos}
+    revisar(
+        "FISCAL_IVA_DESGLOSE" in codigos,
+        "una base de IVA de 900 sobre un concepto de 1000 se marca aunque 900 x 16% dé 144",
+    )
+    revisar(
+        "FISCAL_IVA" in codigos and "FISCAL_TOTAL" in codigos
+        and totales.iva_trasladado == d("160.00") and totales.total == d("1160.00"),
+        "la cabecera 144 y total 1144 también se marcan contra el IVA correcto de 160 y total 1160",
+    )
+
+    print("Descuento de 100 sobre 1000 con base de IVA 900")
+    conceptos = [{
+        "descripcion": "Servicio con descuento",
+        "valor_unitario": "1000.00",
+        "descuento": "100.00",
+        "importe": "900.00",
+        "traslados": [
+            {"base": "900.00", "impuesto": "002", "factor": "Tasa", "tasa": "0.160000", "importe": "144.00"},
+        ],
+    }]
+    r = parsear_xml(cfdi_xml(
+        conceptos, subtotal="1000.00", descuento="100.00", total="1044.00", traslados_cabecera=cabecera,
+    ))
+    totales, hallazgos = calcular(r.factura)
+    codigos = {h.codigo for h in hallazgos}
+    revisar(
+        not ({"FISCAL_IVA", "FISCAL_IVA_DESGLOSE", "FISCAL_TOTAL", "FISCAL_DESCUENTO"} & codigos),
+        "el descuento de 100 sobre 1000 con base de IVA 900 no se marca",
+    )
+    revisar(totales.iva_trasladado == d("144.00") and totales.total == d("1044.00"), "con descuento el total 1044.00 coincide")
+
+
+def test_impuesto_incompleto() -> None:
+    print("Tasa o cuota sin tasa ni importe")
+    base = {
+        "tipo": "traslado", "impuesto": "002", "base": "100.00",
+        "tipo_factor": "Tasa", "tasa_o_cuota": "0.160000", "importe": "16.00",
+    }
+    for factor in ("Tasa", "Cuota"):
+        for quitar in ("tasa_o_cuota", "importe"):
+            datos = {**base, "tipo_factor": factor}
+            datos.pop(quitar)
+            try:
+                normalizar_impuesto(datos)
+                rechazado = False
+            except ValueError:
+                rechazado = True
+            revisar(rechazado, f"normalizar rechaza {factor} sin {quitar}")
+    xml_incompleto = cfdi_xml(
+        [{
+            "descripcion": "IVA sin importe",
+            "importe": "100.00",
+            "traslados": [{"base": "100.00", "impuesto": "002", "factor": "Tasa", "tasa": "0.160000"}],
+        }],
+        subtotal="100.00", total="100.00",
+    )
+    r = parsear_xml(xml_incompleto)
+    _, hallazgos = calcular(r.factura)
+    codigos = {h.codigo for h in hallazgos}
+    revisar("FISCAL_IVA_DESGLOSE" in codigos, "el motor marca la línea Tasa a la que le falta el importe")
+
+
 def test_normalizacion_paquete() -> None:
     print("Normalización de paquete nuevo y viejo")
     base = {
@@ -284,6 +369,8 @@ def main() -> None:
     test_honorarios()
     test_ieps_iva_incorrecto()
     test_varios_impuestos()
+    test_base_iva_contra_concepto()
+    test_impuesto_incompleto()
     test_normalizacion_paquete()
     print()
     if FALLOS:

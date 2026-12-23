@@ -62,8 +62,8 @@ def _codigo_impuesto(linea) -> str:
     return {"001": "ISR", "002": "IVA", "003": "IEPS", "004": "IEH"}.get(valor, valor)
 
 
-def _esperado_linea(concepto: Concepto, linea) -> Decimal:
-    """Importe que resulta de la base y el factor declarados en la línea."""
+def _esperado_con_base(base: Decimal, concepto: Concepto, linea) -> Decimal:
+    """Importe que resulta de una base y el factor declarados en la línea."""
     factor = str(getattr(linea, "tipo_factor", "") or "").strip().lower()
     if factor == "exento":
         return Decimal("0.00")
@@ -73,7 +73,22 @@ def _esperado_linea(concepto: Concepto, linea) -> Decimal:
         return q(importe) if importe is not None else Decimal("0.00")
     if factor == "cuota":
         return q(concepto.cantidad * tasa)
-    return q(linea.base * tasa)
+    return q(base * tasa)
+
+
+def _esperado_linea(concepto: Concepto, linea) -> Decimal:
+    """Importe que resulta de la base y el factor declarados en la línea."""
+    base = getattr(linea, "base", None)
+    return _esperado_con_base(q(base) if base is not None else Decimal("0.00"), concepto, linea)
+
+
+def _lineas_traslado(concepto: Concepto, codigo: str) -> list:
+    return [
+        linea
+        for linea in (getattr(concepto, "impuestos", None) or [])
+        if str(getattr(linea, "tipo", "") or "").strip().lower() == "traslado"
+        and _codigo_impuesto(linea) == codigo
+    ]
 
 
 def _suma_desglose(concepto: Concepto, tipo: str, codigo: str) -> Decimal:
@@ -84,35 +99,48 @@ def _suma_desglose(concepto: Concepto, tipo: str, codigo: str) -> Decimal:
     return sumar(*(_esperado_linea(concepto, linea) for linea in lineas))
 
 
+def _datos_hallazgo_linea(tipo: str, codigo: str) -> tuple[str, str, str]:
+    if tipo == "retencion":
+        return (
+            "FISCAL_RET_DESGLOSE",
+            f"retención de {codigo}",
+            "solicitar sustitución: la retención por concepto no coincide con su base y tasa",
+        )
+    if codigo == "IVA":
+        return ("FISCAL_IVA_DESGLOSE", "IVA trasladado", "solicitar sustitución con desglose")
+    if codigo == "IEPS":
+        return ("FISCAL_IEPS_DESGLOSE", "IEPS trasladado", "solicitar sustitución con desglose")
+    return ("FISCAL_IMPUESTO_DESGLOSE", f"impuesto {codigo}", "revisar el desglose de impuestos declarado")
+
+
 def _hallazgos_desglose(concepto: Concepto) -> list[Hallazgo]:
-    """Marca líneas declaradas cuya base por tasa o cuota no da su importe."""
+    """Marca líneas declaradas incompletas o cuya base por tasa o cuota no da su importe."""
     out: list[Hallazgo] = []
     for linea in (getattr(concepto, "impuestos", None) or []):
         factor = str(getattr(linea, "tipo_factor", "") or "").strip().lower()
+        tipo = str(getattr(linea, "tipo", "") or "").strip().lower()
+        codigo = _codigo_impuesto(linea)
+        codigo_hallazgo, etiqueta, accion = _datos_hallazgo_linea(tipo, codigo)
+        tasa = getattr(linea, "tasa_o_cuota", None)
         importe = getattr(linea, "importe", None)
+        if factor in ("tasa", "cuota") and (tasa is None or importe is None):
+            out.append(
+                Hallazgo(
+                    codigo_hallazgo,
+                    "BLOQUEO",
+                    f"El desglose declarado de {etiqueta} en '{concepto.descripcion[:60]}' no indica tasa o cuota e importe completos.",
+                    "tasa o cuota e importe",
+                    "faltante",
+                    "proveedor",
+                    accion,
+                )
+            )
+            continue
         if factor == "exento" or importe is None:
             continue
         esperado = _esperado_linea(concepto, linea)
         if abs(esperado - q(importe)) <= TOLERANCIA:
             continue
-        tipo = str(getattr(linea, "tipo", "") or "").strip().lower()
-        codigo = _codigo_impuesto(linea)
-        if tipo == "retencion":
-            codigo_hallazgo = "FISCAL_RET_DESGLOSE"
-            etiqueta = f"retención de {codigo}"
-            accion = "solicitar sustitución: la retención por concepto no coincide con su base y tasa"
-        elif codigo == "IVA":
-            codigo_hallazgo = "FISCAL_IVA_DESGLOSE"
-            etiqueta = "IVA trasladado"
-            accion = "solicitar sustitución con desglose"
-        elif codigo == "IEPS":
-            codigo_hallazgo = "FISCAL_IEPS_DESGLOSE"
-            etiqueta = "IEPS trasladado"
-            accion = "solicitar sustitución con desglose"
-        else:
-            codigo_hallazgo = "FISCAL_IMPUESTO_DESGLOSE"
-            etiqueta = f"impuesto {codigo}"
-            accion = "revisar el desglose de impuestos declarado"
         out.append(
             Hallazgo(
                 codigo_hallazgo,
@@ -125,6 +153,56 @@ def _hallazgos_desglose(concepto: Concepto) -> list[Hallazgo]:
             )
         )
     return out
+
+
+def _ieps_trasladado_declarado(concepto: Concepto) -> Decimal:
+    total = Decimal("0")
+    for linea in _lineas_traslado(concepto, "IEPS"):
+        importe = getattr(linea, "importe", None)
+        if importe is not None:
+            total += q(importe)
+        else:
+            total += _esperado_linea(concepto, linea)
+    return q(total)
+
+
+def _iva_desde_desglose(concepto: Concepto) -> tuple[Decimal, list[Hallazgo]]:
+    """IVA esperado contrastando la base declarada con el concepto.
+
+    La base del IVA trasladado debe ser el importe del concepto menos su
+    descuento, más el IEPS trasladado del mismo concepto. Si la base declarada
+    no corresponde, se marca FISCAL_IVA_DESGLOSE aunque base por tasa dé el
+    importe; con una sola línea de IVA el esperado se calcula sobre la base
+    correcta para que la comparación de cabecera tampoco se apague.
+    """
+    lineas = _lineas_traslado(concepto, "IVA")
+    if not lineas:
+        return Decimal("0.00"), []
+    base_concepto = q(concepto.importe)
+    base_esperada = q(base_concepto + _ieps_trasladado_declarado(concepto))
+    suma_bases = sumar(
+        *(q(getattr(linea, "base", None) or Decimal("0")) for linea in lineas)
+    )
+    hallazgos: list[Hallazgo] = []
+    if abs(suma_bases - base_esperada) <= TOLERANCIA:
+        total = sumar(*(_esperado_linea(concepto, linea) for linea in lineas))
+        return q(total), hallazgos
+    hallazgos.append(
+        Hallazgo(
+            "FISCAL_IVA_DESGLOSE",
+            "BLOQUEO",
+            f"La base declarada del IVA trasladado en '{concepto.descripcion[:60]}' no corresponde al importe del concepto menos su descuento más el IEPS trasladado.",
+            m(base_esperada),
+            m(suma_bases),
+            "proveedor",
+            "solicitar sustitución con desglose",
+        )
+    )
+    if len(lineas) == 1:
+        total = _esperado_con_base(base_esperada, concepto, lineas[0])
+    else:
+        total = sumar(*(_esperado_linea(concepto, linea) for linea in lineas))
+    return q(total), hallazgos
 
 
 def calcular(factura: Factura) -> tuple[Totales, list[Hallazgo]]:
@@ -157,11 +235,13 @@ def calcular(factura: Factura) -> tuple[Totales, list[Hallazgo]]:
         descuento += concepto.descuento
         if getattr(concepto, "impuestos", None):
             # El XML declara base, factor y tasa/cuota por concepto. El motor
-            # contrasta contra eso: así el IVA de un bien con IEPS se calcula
-            # sobre la base declarada y una base o importe mal declarado se
-            # sigue marcando.
-            iva += _suma_desglose(concepto, "traslado", "IVA")
+            # contrasta la base del IVA contra el importe del concepto (menos
+            # descuento, más IEPS trasladado) y las líneas contra su base por
+            # tasa o cuota; una base o importe mal declarado se sigue marcando.
+            iva_concepto, hallazgos_iva = _iva_desde_desglose(concepto)
+            iva += iva_concepto
             ieps += _suma_desglose(concepto, "traslado", "IEPS")
+            hallazgos.extend(hallazgos_iva)
             hallazgos.extend(_hallazgos_desglose(concepto))
         else:
             iva += concepto.iva

@@ -15,7 +15,7 @@ import sys
 
 sys.stdout.reconfigure(encoding="utf-8")
 
-from conceptos import huella_concepto, normalizar_concepto, planificar_reconciliacion
+from conceptos import huella_concepto, normalizar_concepto, planificar_reconciliacion, sincronizar_conceptos
 
 FALLOS: list[str] = []
 
@@ -51,6 +51,34 @@ def existentes() -> list[dict]:
         {**concepto("Concepto C"), "id": 3},
         {**concepto("Concepto D"), "id": 4},
     ]
+
+
+class _CursorFalso:
+    def __init__(self, filas=None, una=None):
+        self._filas = filas or []
+        self._una = una
+
+    def fetchall(self):
+        return self._filas
+
+    def fetchone(self):
+        return self._una
+
+
+class _EjecutorFalso:
+    """Simula la conexión de ingesta (tuplas) o la del puente (dict_row)."""
+
+    def __init__(self, como_dict: bool, concepto_id: int = 77):
+        self.como_dict = como_dict
+        self.concepto_id = concepto_id
+        self.inserts: list[tuple[str, tuple | None]] = []
+
+    def execute(self, sql: str, params=None):
+        self.inserts.append((sql, params))
+        if "INSERT INTO conceptos" in sql:
+            fila = {"id": self.concepto_id} if self.como_dict else (self.concepto_id,)
+            return _CursorFalso(una=fila)
+        return _CursorFalso()
 
 
 def main() -> None:
@@ -119,6 +147,28 @@ def main() -> None:
     h1 = huella_concepto(normalizar_concepto(concepto("A", tasa_ieps="0.08")))
     h2 = huella_concepto(normalizar_concepto(concepto("A", tasa_ieps="0")))
     revisar(h1 != h2, "la tasa de IEPS forma parte de la huella de contenido")
+
+    print("Sincronización con cursor de tuplas y con dict_row")
+    for como_dict in (False, True):
+        ejecutor = _EjecutorFalso(como_dict, concepto_id=77)
+        nuevo = concepto("Concepto nuevo", impuestos=[{
+            "tipo": "traslado", "impuesto": "002", "base": "250.00",
+            "tipo_factor": "Tasa", "tasa_o_cuota": "0.16", "importe": "40.00",
+        }])
+        resultado = sincronizar_conceptos(
+            ejecutor,
+            "11111111-1111-1111-1111-111111111111",
+            "22222222-2222-2222-2222-222222222222",
+            [nuevo],
+        )
+        insert_concepto = [p for s, p in ejecutor.inserts if "INSERT INTO conceptos" in s]
+        insert_impuesto = [p for s, p in ejecutor.inserts if "INSERT INTO concepto_impuestos" in s]
+        revisar(
+            resultado["insertados"] == 1 and resultado["impuestos"] == 1
+            and len(insert_concepto) == 1 and len(insert_impuesto) == 1
+            and insert_impuesto[0][2] == 77,
+            f"un concepto nuevo guarda su desglose con el id devuelto ({'dict_row' if como_dict else 'tuplas'})",
+        )
 
     print()
     if FALLOS:

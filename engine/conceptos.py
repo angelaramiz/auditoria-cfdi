@@ -105,6 +105,10 @@ def normalizar_impuesto(valor: Any) -> dict[str, Any]:
     else:
         tasa = _decimal_opcional(leer("tasa_o_cuota"), "tasa_o_cuota")
         importe = _decimal_opcional(leer("importe"), "importe")
+        if tasa is None or importe is None:
+            raise ValueError(
+                f"El impuesto del concepto con factor {factor} debe indicar tasa_o_cuota e importe."
+            )
     return {
         "tipo": tipo,
         "impuesto": impuesto,
@@ -392,7 +396,7 @@ def sincronizar_conceptos(ejecutor, tenant_id, factura_id, conceptos: list[Any])
         )
     for item in plan["insertar"]:
         c = item["concepto"]
-        concepto_id = ejecutor.execute(
+        fila_concepto = ejecutor.execute(
             """
             INSERT INTO conceptos (
                 tenant_id, factura_id, clave_prod_serv, clave_unidad, objeto_imp,
@@ -416,7 +420,11 @@ def sincronizar_conceptos(ejecutor, tenant_id, factura_id, conceptos: list[Any])
                 c["tasa_ieps"],
                 c["importe"],
             ),
-        ).fetchone()[0]
+        ).fetchone()
+        if fila_concepto is None:
+            raise ValueError("No se obtuvo el id del concepto insertado.")
+        # La ingesta usa cursor de tuplas y el puente una conexión dict_row.
+        concepto_id = int(_campo(fila_concepto, "id", 0))
         impuestos_sincronizados += _sincronizar_impuestos(
             ejecutor, tenant_id, factura_id, concepto_id, c["impuestos"]
         )

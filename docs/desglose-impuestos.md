@@ -18,14 +18,20 @@ reservada; esta migración no toca migraciones anteriores ni producción.
   ejemplo `001` ISR, `002` IVA, `003` IEPS), `base numeric(24,6)`,
   `tipo_factor` (`Tasa`, `Cuota` o `Exento`), `tasa_o_cuota numeric(24,6)` e
   `importe numeric(24,6)`.
-- `Exento` guarda `tasa_o_cuota` e `importe` en `NULL`, nunca cero. Un
-  concepto puede tener varios renglones, incluso del mismo impuesto.
-- RLS forzado por `tenant_actual()` con política `aislamiento_tenant` y
-  permisos para `rol_app`, igual que las demás tablas de negocio.
+- `Exento` guarda `tasa_o_cuota` e `importe` en `NULL`, nunca cero. Una
+  línea `Tasa` o `Cuota` exige `tasa_o_cuota` e `importe` no nulos (CHECK en la
+  base y validación al normalizar). Un concepto puede tener varios renglones,
+  incluso del mismo impuesto.
+- Llaves foráneas compuestas `(tenant_id, factura_id)` hacia `facturas` y
+  `(tenant_id, factura_id, concepto_id)` hacia `conceptos`, con índices únicos
+  de respaldo: un renglón no puede apuntar a un concepto de otra empresa ni de
+  otra factura. RLS forzado por `tenant_actual()` con política
+  `aislamiento_tenant` y permisos para `rol_app`.
 
-Reversión: `DROP TABLE IF EXISTS concepto_impuestos;` y
-`ALTER TABLE facturas DROP COLUMN IF EXISTS desglose_impuestos;`, además de
-borrar la fila de control de la 043.
+Reversión: `DROP TABLE IF EXISTS concepto_impuestos;`,
+`ALTER TABLE facturas DROP COLUMN IF EXISTS desglose_impuestos;`, borrar los
+índices `conceptos_tenant_factura_id_id_uidx` y `facturas_tenant_id_id_uidx`,
+además de borrar la fila de control de la 043.
 
 ## Ingesta y puente
 
@@ -38,19 +44,32 @@ borrar la fila de control de la 043.
   desglose nuevo en la huella, para que las bases anteriores a la 043 conserven
   ids y clasificaciones al recargar el XML. Después sincroniza
   `concepto_impuestos` conservando los ids de renglones idénticos, sin duplicar
-  al recargar el mismo XML, y todo dentro de la misma transacción.
+  al recargar el mismo XML, y todo dentro de la misma transacción. Lee el id
+  devuelto por `RETURNING` tanto si la conexión entrega tuplas (ingesta) como
+  diccionarios `dict_row` (puente), así que un concepto nuevo también funciona
+  por el puente.
 - El paquete de Auditoría a Contabilidad (`puente.paquete_auditoria`) incluye
   `desglose_impuestos` por factura y `impuestos` por concepto cuando la factura
   tiene desglose. `importar_paquete_auditoria` guarda el desglose por el mismo
-  camino. Un paquete viejo sin desglose deja la factura marcada
-  `desglose_impuestos=false` y no inventa renglones.
+  camino. Un paquete viejo sin desglose deja una factura nueva en
+  `desglose_impuestos=false` y no inventa renglones; si la factura ya tenía
+  desglose, conserva la marca `true`, sus renglones y sus ids (no degrada el
+  detalle ni la comparación de retenciones).
 
 ## Comparación del motor
 
 `motor_fiscal.calcular` usa el desglose declarado cuando existe:
 
 - Cada línea con `TipoFactor=Tasa` se espera como `base * tasa`; con `Cuota`,
-  como `cantidad * cuota`; `Exento` vale cero.
+  como `cantidad * cuota`; `Exento` vale cero. Una línea `Tasa` o `Cuota` sin
+  tasa/cuota o sin importe también se marca (`FISCAL_*_DESGLOSE`).
+- La base declarada del IVA trasladado debe corresponder al importe del
+  concepto menos su descuento, más el IEPS trasladado del mismo concepto. Si no
+  corresponde se marca `FISCAL_IVA_DESGLOSE` aunque `base * tasa` dé el importe
+  declarado; con una sola línea de IVA el esperado se calcula sobre la base
+  correcta y por eso también siguen marcándose `FISCAL_IVA` y `FISCAL_TOTAL`
+  cuando la cabecera no cuadra. Un descuento de 100 sobre 1,000 con base 900
+  no se marca; un concepto de 1,000 con base de IVA 900 sí.
 - El IVA trasladado esperado es la suma de las líneas de IVA del concepto. Por
   eso un concepto con IEPS calcula el IVA sobre la base declarada que ya lo
   incluye (1,000.00 + IEPS 8% = base IVA 1,080.00; IVA 16% = 172.80; total

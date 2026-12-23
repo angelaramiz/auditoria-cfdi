@@ -866,11 +866,34 @@ def probar_integracion() -> None:
             reordenado_desglose = [base_desglose[3], base_desglose[1], base_desglose[0], base_desglose[2]]
             puente.importar_paquete_auditoria(con, cont_tenant, paquete_conceptos(reordenado_desglose, uuid_desglose_puente, con_impuestos=True))
             revisar(impuestos_bridge(con, uuid_desglose_puente) == impuestos_iniciales_puente, "por el puente, cambiar el orden conserva los renglones de impuestos")
+            puente.importar_paquete_auditoria(con, cont_tenant, paquete_conceptos(base_desglose, uuid_desglose_puente))
+            marca_despues_viejo = con.execute(
+                "SELECT desglose_impuestos FROM facturas WHERE uuid_cfdi = %s AND tenant_id = %s",
+                (uuid_desglose_puente, cont_tenant),
+            ).fetchone()["desglose_impuestos"]
+            revisar(
+                marca_despues_viejo is True
+                and impuestos_bridge(con, uuid_desglose_puente) == impuestos_iniciales_puente
+                and {f["descripcion"]: int(f["id"]) for f in conceptos_bridge(con, uuid_desglose_puente)} == ids_desglose,
+                "por el puente, un paquete viejo sobre una factura con desglose conserva renglones, ids y la marca true",
+            )
             puente.importar_paquete_auditoria(con, cont_tenant, paquete_conceptos([concepto_paquete("Viejo A"), concepto_paquete("Viejo B")], uuid_puente_viejo))
             marca_vieja = con.execute("SELECT desglose_impuestos FROM facturas WHERE uuid_cfdi = %s", (uuid_puente_viejo,)).fetchone()["desglose_impuestos"]
             revisar(marca_vieja is False and impuestos_bridge(con, uuid_puente_viejo) == [], "por el puente, un paquete viejo sin desglose se marca sin desglose y no inventa renglones")
             impuestos_antes_error_puente = impuestos_bridge(con, uuid_desglose_puente)
             con.commit()
+        estado, detalle_tras_viejo = _http("GET", url_cont + f"/api/v1/facturas/{uuid_desglose_puente}", token=tok_cont_admin)
+        revisar(
+            estado == 200 and (detalle_tras_viejo or {}).get("desglose_impuestos") is True
+            and len((detalle_tras_viejo or {}).get("conceptos") or []) == 4
+            and all(c.get("impuestos") for c in ((detalle_tras_viejo or {}).get("conceptos") or [])),
+            "tras el paquete viejo el detalle sigue mostrando el desglose por concepto",
+        )
+        revisar(
+            estado == 200
+            and {"cabecera", "concepto", "diferencia", "coincide"} <= set(((detalle_tras_viejo or {}).get("retenciones") or {}).keys()),
+            "tras el paquete viejo el detalle sigue mostrando la comparación de retenciones",
+        )
         con_error = psycopg.connect(cont_dsn, row_factory=dict_row)
         try:
             con_error.execute("SET ROLE rol_app")
