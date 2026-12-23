@@ -312,6 +312,12 @@ def probar_unidad() -> None:
     agregar_caso("avisos objeto", lambda c: c["libro"].__setitem__("avisos", {}))
     agregar_caso("cuadre lista", lambda c: c["libro"].__setitem__("cuadre", []))
     agregar_caso("falta empresa", lambda c: c.pop("empresa"))
+    agregar_caso("empresa_rfc del periodo de otra empresa", lambda c: c["libro"]["periodo"].__setitem__("empresa_rfc", "XAXX010101000"))
+    agregar_caso("empresa_rfc del periodo vacío", lambda c: c["libro"]["periodo"].__setitem__("empresa_rfc", "   "))
+    agregar_caso("fechas de otro mes", lambda c: c["libro"]["periodo"].update({"desde": "2026-10-01", "hasta": "2026-10-31"}))
+    agregar_caso("hasta no es fin de mes", lambda c: c["libro"]["periodo"].__setitem__("hasta", "2026-11-29"))
+    agregar_caso("fecha inexistente", lambda c: c["libro"]["periodo"].__setitem__("desde", "2026-11-31"))
+    agregar_caso("fecha sin formato ISO", lambda c: c["libro"]["periodo"].__setitem__("desde", "01/11/2026"))
     agregar_caso("hash mayúsculas", lambda c: c["procedencia"].__setitem__("hash_entradas", "A" * 64))
     for nombre, caso in casos_invalidos:
         try:

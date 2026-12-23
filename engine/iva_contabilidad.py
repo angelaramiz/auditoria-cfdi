@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 import cola_contable
@@ -29,6 +29,7 @@ LOGGER = logging.getLogger(__name__)
 SERVICIO_REMOTO = "auditoria"
 HEXADECIMALES = set("0123456789abcdef")
 DECIMAL_2 = re.compile(r"^-?\d+\.\d{2}$")
+FECHA_ISO = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def _hash_valido(valor: Any) -> bool:
@@ -302,10 +303,28 @@ def _validar_remoto(respuesta: Any, anio: int, mes: int, empresa_rfc: str) -> tu
         raise ErrorIvaContabilidad("Auditoría devolvió un periodo inválido en el Libro de IVA.")
     if periodo.get("anio") != anio or periodo.get("mes") != mes:
         raise ErrorIvaContabilidad("Auditoría devolvió el Libro de IVA de otro periodo.")
-    if not isinstance(periodo.get("desde"), str) or not isinstance(periodo.get("hasta"), str):
+    desde_texto, hasta_texto = periodo.get("desde"), periodo.get("hasta")
+    if (
+        not isinstance(desde_texto, str)
+        or not isinstance(hasta_texto, str)
+        or not FECHA_ISO.match(desde_texto)
+        or not FECHA_ISO.match(hasta_texto)
+    ):
         raise ErrorIvaContabilidad("Auditoría devolvió fechas de periodo inválidas en el Libro de IVA.")
-    if not isinstance(periodo.get("empresa_rfc"), str) or not periodo.get("empresa_rfc"):
+    try:
+        desde = date.fromisoformat(desde_texto)
+        hasta = date.fromisoformat(hasta_texto)
+    except ValueError as error:
+        raise ErrorIvaContabilidad("Auditoría devolvió fechas de periodo inválidas en el Libro de IVA.") from error
+    esperado_desde = date(anio, mes, 1)
+    esperado_hasta = date(anio + (1 if mes == 12 else 0), 1 if mes == 12 else mes + 1, 1) - timedelta(days=1)
+    if desde != esperado_desde or hasta != esperado_hasta:
+        raise ErrorIvaContabilidad("Auditoría devolvió el Libro de IVA de otro periodo.")
+    rfc_periodo = periodo.get("empresa_rfc")
+    if not isinstance(rfc_periodo, str) or not rfc_periodo.strip():
         raise ErrorIvaContabilidad("Auditoría devolvió el RFC de empresa inválido en el Libro de IVA.")
+    if rfc_periodo.strip().upper() != str(empresa_rfc).strip().upper():
+        raise ErrorIvaContabilidad("Auditoría devolvió el Libro de IVA de otra empresa.")
     empresa = respuesta.get("empresa")
     if not isinstance(empresa, dict) or not isinstance(empresa.get("rfc"), str):
         raise ErrorIvaContabilidad("Auditoría no devolvió la empresa del Libro de IVA.")
