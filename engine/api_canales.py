@@ -14,6 +14,7 @@ import hmac
 import json
 import os
 import secrets
+import sys
 import threading
 import time
 from collections import deque
@@ -532,6 +533,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             return []
 
         with conexion(sesion["tenant_id"]) as con:
+            inicio_log = time.perf_counter()
             buzon = con.execute(
                 "SELECT id, nombre FROM canales_config WHERE id = %s AND tipo = 'imap'",
                 (config_id,),
@@ -553,6 +555,11 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                 "SELECT count(*) AS n FROM correo_mensajes WHERE config_id = %s",
                 (str(buzon["id"]),),
             ).fetchone()["n"]
+        print(
+            f"GET /api/v1/canales/correo/{config_id}/mensajes filas={len(filas)} total={total} "
+            f"limite={limite} duracion_ms={(time.perf_counter() - inicio_log) * 1000:.1f}",
+            file=sys.stderr, flush=True,
+        )
         return {
             "buzon": {"id": str(buzon["id"]), "nombre": buzon["nombre"]},
             "total": int(total or 0),
