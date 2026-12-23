@@ -1,9 +1,9 @@
 {
-  "version": "0.2-borrador-interno",
+  "version": "0.3-borrador-interno",
   "fecha": "2026-12-23",
   "base": "158c492 (backend 0.38.0)",
   "estado": "borrador-interno-no-validado",
-  "advertencia": "Borrador interno armado a partir de los 43 casos sinteticos del simulador base. No usa CFDI reales ni de clientes y no ha sido validado por un fiscalista. No certifica la exactitud del resultado fiscal. 43/43 con 0 FP y 0 FN es solo base de regresion interna.",
+  "advertencia": "Borrador interno armado a partir de los 43 casos sinteticos del simulador base. No usa CFDI reales ni de clientes y no ha sido validado por un fiscalista. No certifica la exactitud del resultado fiscal. 43/43 con 0 FP y 0 FN es solo base de regresion interna; cualquier cambio de esperados requiere revision explicita del fiscalista.",
   "criterio_propuesto": {
     "falsos_negativos_bloqueos_fiscales_y_vigencia": 0,
     "tasa_fp_inicial_max": "0.10",
@@ -25,7 +25,7 @@
           "pagos.pagado_interno": "1160.00"
         }
       },
-      "fundamento": "CFF art. 29 y 29-A (CFDI); Anexo 20 CFDI 4.0 (estructura, timbre y desglose). La OC y el pago son controles internos de conciliación, no requisitos del SAT.",
+      "fundamento": "CFF arts. 29 y 29-A fr. I (RFC del emisor), IV (RFC del receptor) y V (conceptos); Anexo 20 CFDI 4.0 (estructura, timbre y desglose). La OC y el pago son controles internos de conciliación, no requisitos del SAT.",
       "requiere_validacion_fiscalista": false
     },
     {
@@ -91,7 +91,7 @@
         ],
         "evidencia": {}
       },
-      "fundamento": "CFF art. 29-A y Anexo 20 CFDI 4.0: Timbre Fiscal Digital con UUID de 32 caracteres hexadecimales. Límite del caso: G1 solo revisa longitud menor a 8 (gates.py:49).",
+      "fundamento": "CFF art. 29-A y Anexo 20 CFDI 4.0: Timbre Fiscal Digital con UUID de 32 caracteres hexadecimales (TimbreFiscalDigital@UUID). Límite del caso: G1 solo revisa longitud menor a 8 (gates.py:49).",
       "limites": "G1 solo revisa que el UUID tenga longitud menor a 8 (gates.py:49); no valida formato completo.",
       "requiere_validacion_fiscalista": true
     },
@@ -112,7 +112,7 @@
         ],
         "evidencia": {}
       },
-      "fundamento": "CFF art. 29-A (total del comprobante) y Anexo 20 CFDI 4.0. Validar con fiscalista el tratamiento de operaciones sin contraprestación.",
+      "fundamento": "CFF art. 29-A y Anexo 20 CFDI 4.0 (Total, SubTotal e impuestos del comprobante). Validar con fiscalista el tratamiento de operaciones sin contraprestación.",
       "requiere_validacion_fiscalista": false
     },
     {
@@ -132,7 +132,7 @@
         ],
         "evidencia": {}
       },
-      "fundamento": "CFF art. 29-A y reglas del SAT sobre cancelación de CFDI (estatus del comprobante). Límite: el motor confía en el estatus local mientras no haya consulta real al SAT.",
+      "fundamento": "CFF art. 29-A y reglas de cancelación del SAT en la RMF vigente (estatus del comprobante); el número de regla no se verificó en esta revisión y queda para el fiscalista. Límite: el motor confía en el estatus local mientras no haya consulta real al SAT.",
       "requiere_validacion_fiscalista": false
     },
     {
@@ -157,7 +157,7 @@
         ],
         "evidencia": {}
       },
-      "fundamento": "LIVA art. 1 (tasa 16%), art. 5-D (acreditamiento) y CFF art. 29-A (IVA trasladado); Anexo 20 CFDI 4.0 (Traslados, Base e Importe).",
+      "fundamento": "LIVA art. 1 (tasa 16%) y Anexo 20 CFDI 4.0 (Traslados, Base e Importe). El art. 5-D de la LIVA regula el cálculo y pago mensual del IVA y solo se cita como contexto del acreditamiento; el descuadre es del CFDI.",
       "requiere_validacion_fiscalista": false
     },
     {
@@ -177,7 +177,7 @@
         ],
         "evidencia": {}
       },
-      "fundamento": "LIVA arts. 1, 2 y 2-A (tasa 16%, 8% en región fronteriza y 0%); Anexo 20 CFDI 4.0 (TasaOCuota).",
+      "fundamento": "LIVA art. 1 (tasa general 16%) y art. 2-A (tasa 0%); Anexo 20 CFDI 4.0 (TasaOCuota). El art. 2 de la LIVA está derogado (DOF 11-12-2013) y no se cita; la tasa de 8% en región fronteriza no se localizó en los artículos consultados y queda para validación del fiscalista.",
       "requiere_validacion_fiscalista": false
     },
     {
@@ -197,7 +197,7 @@
         ],
         "evidencia": {}
       },
-      "fundamento": "CFF art. 29-A (descuento) y Anexo 20 CFDI 4.0 (Descuento por concepto y total).",
+      "fundamento": "Anexo 20 CFDI 4.0 (Descuento por concepto y total del comprobante). El CFF art. 29-A solo menciona el descuento en un supuesto de la fr. VI; no lo fija como requisito general.",
       "requiere_validacion_fiscalista": false
     },
     {
@@ -281,7 +281,11 @@
             "causante": "proveedor"
           }
         ],
-        "evidencia": {}
+        "evidencia": {
+          "pagos.coincide_rep": "True",
+          "pagos.pagado_interno": "23000.00",
+          "pagos.pagado_rep": "23000.00"
+        }
       },
       "fundamento": "Guía de llenado del Complemento para Recepción de Pagos (Anexo 20): ImpSaldoAnt de cada parcialidad debe empatar con el ImpSaldoInsoluto anterior; validar con fiscalista.",
       "requiere_validacion_fiscalista": false
@@ -326,7 +330,11 @@
             "causante": "proveedor"
           }
         ],
-        "evidencia": {}
+        "evidencia": {
+          "oc.diferencia": "0.00",
+          "oc.tolerancia": "0.00",
+          "pagos.pagado_interno": "116.00"
+        }
       },
       "fundamento": "Regla interna de Setup (CONC_TIPO_CAMBIO_DISTINTO): no es un incumplimiento fiscal. La Guía de llenado del CFDI 4.0 (Anexo 20) admite TipoCambio FIX dentro de un porcentaje de c_Moneda; presentar solo como control interno.",
       "naturaleza": "regla_interna_setup",
@@ -348,7 +356,11 @@
             "causante": "proveedor"
           }
         ],
-        "evidencia": {}
+        "evidencia": {
+          "pagos.coincide_rep": "True",
+          "pagos.pagado_interno": "116.00",
+          "pagos.pagado_rep": "116.00"
+        }
       },
       "fundamento": "Guía de llenado del Complemento para Recepción de Pagos (Anexo 20): MontoTotalPagos en USD convertido a pesos con TipoCambioP; un centavo abajo bloquea según política interna.",
       "requiere_validacion_fiscalista": false
@@ -379,7 +391,7 @@
       "categoria": "integridad",
       "descripcion": "Factura con fecha futura",
       "resultado_id": "D03",
-      "fundamento": "CFF art. 29 y 29-A (fecha de expedición); Anexo 20 CFDI 4.0 (Fecha con hora y zona). La fecha no debe ser futura respecto de la emisión; validar tolerancia de reloj con fiscalista.",
+      "fundamento": "CFF art. 29-A y Anexo 20 CFDI 4.0 (Fecha de expedición con hora y zona; no debe ser posterior al momento de emisión). Validar la tolerancia de reloj con fiscalista.",
       "esperado": {
         "estado": "EXCEPCION",
         "hallazgos": [
@@ -399,7 +411,7 @@
       "categoria": "integridad",
       "descripcion": "RFC del receptor incompleto",
       "resultado_id": "D05",
-      "fundamento": "CFF art. 29-A fr. I y Anexo 20 CFDI 4.0: RFC del receptor con estructura de 12 o 13 caracteres. El caso solo prueba un RFC truncado.",
+      "fundamento": "CFF art. 29-A fr. IV (RFC del receptor) y Anexo 20 CFDI 4.0: RFC del receptor con estructura de 12 o 13 caracteres. El caso solo prueba un RFC truncado.",
       "esperado": {
         "estado": "EXCEPCION",
         "hallazgos": [
@@ -419,7 +431,7 @@
       "categoria": "fiscal",
       "descripcion": "Total sumado de más",
       "resultado_id": "D09",
-      "fundamento": "CFF art. 29-A (total del comprobante) y Anexo 20 CFDI 4.0: Total = SubTotal - Descuento + impuestos trasladados - impuestos retenidos.",
+      "fundamento": "CFF art. 29-A y Anexo 20 CFDI 4.0: Total = SubTotal - Descuento + impuestos trasladados - impuestos retenidos.",
       "esperado": {
         "estado": "EXCEPCION",
         "hallazgos": [
@@ -439,7 +451,7 @@
       "categoria": "fiscal",
       "descripcion": "Factura sin conceptos",
       "resultado_id": "D10",
-      "fundamento": "CFF art. 29-A fr. I (conceptos) y Anexo 20 CFDI 4.0 (Conceptos obligatorios del comprobante).",
+      "fundamento": "CFF art. 29-A fr. V (conceptos: cantidad, unidad de medida, descripción, valor unitario e importe) y Anexo 20 CFDI 4.0 (Conceptos obligatorios del comprobante).",
       "esperado": {
         "estado": "EXCEPCION",
         "hallazgos": [
@@ -474,7 +486,7 @@
       "categoria": "fiscal",
       "descripcion": "Dólares con tipo de cambio 1",
       "resultado_id": "D11",
-      "fundamento": "CFF art. 29-A y Anexo 20 CFDI 4.0 (TipoCambio para moneda extranjera); la referencia de mercado es la del Banco de México o la del día de emisión. Validar criterio con fiscalista.",
+      "fundamento": "CFF art. 29-A y Anexo 20 CFDI 4.0 (TipoCambio obligatorio en moneda extranjera); guía de llenado del CFDI 4.0: se registra el tipo de cambio FIX del día de emisión publicado por el Banco de México. Validar criterio con fiscalista.",
       "esperado": {
         "estado": "EXCEPCION",
         "hallazgos": [
@@ -577,7 +589,7 @@
       "categoria": "complementos",
       "descripcion": "REP que declara otro monto total",
       "resultado_id": "D20",
-      "fundamento": "Guía de llenado del Complemento para Recepción de Pagos (Anexo 20): MontoTotalPagos = suma de Monto por TipoCambioP de los documentos relacionados; congruencia con ImpPagado.",
+      "fundamento": "Guía de llenado del Complemento para Recepción de Pagos (Anexo 20): MontoTotalPagos = suma de Monto por TipoCambioP de cada nodo Pago (no por documento relacionado), con congruencia contra ImpPagado.",
       "esperado": {
         "estado": "EXCEPCION",
         "hallazgos": [
@@ -609,8 +621,10 @@
         ],
         "evidencia": {
           "oc.diferencia": "20.00",
-          "oc.tolerancia": "20.00",
-          "oc.excede": "False"
+          "oc.excede": "False",
+          "oc.monto_factura": "1020.00",
+          "oc.monto_oc": "1000.00",
+          "oc.tolerancia": "20.00"
         }
       },
       "requiere_validacion_fiscalista": false
@@ -633,8 +647,10 @@
         ],
         "evidencia": {
           "oc.diferencia": "20.01",
-          "oc.tolerancia": "20.00",
-          "oc.excede": "True"
+          "oc.excede": "True",
+          "oc.monto_factura": "1020.00",
+          "oc.monto_oc": "999.99",
+          "oc.tolerancia": "20.00"
         }
       },
       "requiere_validacion_fiscalista": false
@@ -657,8 +673,8 @@
         ],
         "evidencia": {
           "oc.diferencia": "0.01",
-          "oc.tolerancia": "0.00",
-          "oc.excede": "True"
+          "oc.excede": "True",
+          "oc.tolerancia": "0.00"
         }
       },
       "requiere_validacion_fiscalista": false
@@ -681,8 +697,8 @@
         ],
         "evidencia": {
           "oc.diferencia": "0.50",
-          "oc.tolerancia": "0.50",
-          "oc.excede": "False"
+          "oc.excede": "False",
+          "oc.tolerancia": "0.50"
         }
       },
       "requiere_validacion_fiscalista": false
@@ -705,8 +721,8 @@
         ],
         "evidencia": {
           "oc.diferencia": "0.51",
-          "oc.tolerancia": "0.50",
-          "oc.excede": "True"
+          "oc.excede": "True",
+          "oc.tolerancia": "0.50"
         }
       },
       "requiere_validacion_fiscalista": false
@@ -742,8 +758,13 @@
         "estado": "LISTO",
         "hallazgos": [],
         "evidencia": {
-          "oc.monto_oc": "116.00",
           "oc.diferencia": "0.00",
+          "oc.moneda": "USD",
+          "oc.monto_oc": "116.00",
+          "oc.tolerancia": "0.00",
+          "pagos.moneda_factura": "USD",
+          "pagos.pagado_interno": "116.00",
+          "pagos.sobrepago": "False",
           "pagos.total_factura": "116.00"
         }
       },
@@ -760,9 +781,12 @@
         "estado": "LISTO",
         "hallazgos": [],
         "evidencia": {
+          "oc.diferencia": "0.00",
           "oc.moneda": "MXN",
+          "oc.monto_factura": "2146.00",
           "oc.monto_oc": "2146.00",
-          "oc.diferencia": "0.00"
+          "oc.tolerancia": "0.00",
+          "pagos.pagado_interno": "116.00"
         }
       },
       "requiere_validacion_fiscalista": false
@@ -785,8 +809,11 @@
         ],
         "evidencia": {
           "oc.diferencia": "-54.00",
-          "oc.tolerancia": "0.00",
-          "oc.excede": "True"
+          "oc.excede": "True",
+          "oc.moneda": "MXN",
+          "oc.monto_factura": "2146.00",
+          "oc.monto_oc": "2200.00",
+          "oc.tolerancia": "0.00"
         }
       },
       "requiere_validacion_fiscalista": false
@@ -808,9 +835,10 @@
           }
         ],
         "evidencia": {
+          "pagos.moneda_factura": "USD",
+          "pagos.pagado_interno": "116.00",
           "pagos.sobrepago": "True",
-          "pagos.total_factura": "116.00",
-          "pagos.pagado_interno": "116.00"
+          "pagos.total_factura": "116.00"
         }
       },
       "requiere_validacion_fiscalista": false
@@ -833,6 +861,7 @@
         ],
         "evidencia": {
           "pagos.moneda_factura": "USD",
+          "pagos.pagado_interno": "116.00",
           "pagos.total_factura": "116.00"
         }
       },
@@ -855,8 +884,9 @@
           }
         ],
         "evidencia": {
-          "pagos.total_factura": "1160.00",
-          "pagos.pagado_interno": "1000.00"
+          "pagos.pagado_interno": "1000.00",
+          "pagos.sobrepago": "False",
+          "pagos.total_factura": "1160.00"
         }
       },
       "requiere_validacion_fiscalista": false
@@ -878,9 +908,9 @@
           }
         ],
         "evidencia": {
+          "pagos.coincide_rep": "False",
           "pagos.pagado_interno": "10000.00",
-          "pagos.pagado_rep": "9000.00",
-          "pagos.coincide_rep": "False"
+          "pagos.pagado_rep": "9000.00"
         }
       },
       "requiere_validacion_fiscalista": false
@@ -902,9 +932,9 @@
           }
         ],
         "evidencia": {
+          "pagos.coincide_rep": "True",
           "pagos.pagado_interno": "10000.00",
-          "pagos.pagado_rep": "10000.00",
-          "pagos.coincide_rep": "True"
+          "pagos.pagado_rep": "10000.00"
         }
       },
       "requiere_validacion_fiscalista": false
@@ -920,8 +950,11 @@
         "estado": "LISTO",
         "hallazgos": [],
         "evidencia": {
-          "pagos.pagado_rep": "116.00",
-          "pagos.coincide_rep": "True"
+          "oc.diferencia": "0.00",
+          "pagos.coincide_rep": "True",
+          "pagos.moneda_factura": "USD",
+          "pagos.pagado_interno": "116.00",
+          "pagos.pagado_rep": "116.00"
         }
       },
       "requiere_validacion_fiscalista": false
@@ -979,6 +1012,7 @@
   ],
   "semilla_base": 0,
   "alcance": "Solo el tablero base de 43 casos (sin semilla o semilla 0). Las semillas 7, 19 y 42 no se evalúan con este manifiesto: sus importes absolutos y cantidad de casos cambian.",
+  "nota_evidencia": "esperado.evidencia incluye todas las claves de la definicion escrita a mano del simulador; en algunos casos agrega claves adicionales que el simulador tambien declara y que no contradicen esa definicion.",
   "revision_fiscalista": [
     {
       "caso": "S-002",

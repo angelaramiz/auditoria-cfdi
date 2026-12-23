@@ -9,7 +9,7 @@ por regla y por puerta.
 Es un borrador interno: no sustituye la validación de un fiscalista ni
 certifica la exactitud del resultado fiscal. No usa base de datos ni red.
 
-17/17 con 0 FP y 0 FN es solo línea base de regresión: los casos salen del
+43/43 con 0 FP y 0 FN es solo línea base de regresión: los casos salen del
 mismo simulador y las respuestas esperadas las escribió el proyecto, así que
 no mide exactitud fiscal. Los huecos declarados en ``no_cubiertos`` aparecen
 siempre en el reporte (JSON y texto) y no cuentan como acierto ni como FN.
@@ -22,6 +22,7 @@ Uso:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -39,6 +40,37 @@ PUERTA_POR_PREFIJO = {
     "PRE": "G6",
 }
 PUERTAS = ("INGESTA", "G1", "G2", "G3", "G4", "G5", "G6", "OTRA")
+# Tablero base (semilla 0): los 43 casos del manifiesto aprobado, con su
+# resultado_id fijo. Si falta uno, cambia el emparejamiento o se agrega otro,
+# el calificador falla cerrado.
+CASOS_BASE: dict[str, str] = {
+    "S-001": "C01", "S-002": "C02", "S-003": "C03", "S-004": "C04",
+    "S-005": "D01", "S-006": "D04", "S-007": "D06", "S-008": "D07",
+    "S-009": "D08", "S-010": "D12", "S-011": "D15", "S-012": "D17",
+    "S-013": "D18", "S-014": "P03", "S-015": "D21", "S-016": "M05",
+    "S-017": "P06", "S-018": "D02", "S-019": "D03", "S-020": "D05",
+    "S-021": "D09", "S-022": "D10", "S-023": "D11", "S-024": "D13",
+    "S-025": "D14", "S-026": "D16", "S-027": "D19", "S-028": "D20",
+    "S-029": "T01", "S-030": "T02", "S-031": "T03", "S-032": "T04",
+    "S-033": "T05", "S-034": "T06", "S-035": "M01", "S-036": "M02",
+    "S-037": "M03", "S-038": "M04", "S-039": "M06", "S-040": "P01",
+    "S-041": "P02", "S-042": "P04", "S-043": "P05",
+}
+# Lista fija de los 12 huecos aprobados. Sustituir un tema por otro es error.
+TEMAS_NO_CUBIERTOS: tuple[str, ...] = (
+    "nomina", "traslado", "efos_69b", "cancelado_sin_consulta_sat",
+    "duplicados_globales", "retenciones_no_profesionales",
+    "moneda_extranjera_iva_resultados", "no_deducibles_isr",
+    "complementos_distintos_pago", "estatus_sat_real_y_efirma",
+    "notas_credito_otro_mes", "iva_tasa_cero",
+)
+# Exclusiones aprobadas: ninguna. Cualquier caso excluido es error.
+EXCLUSIONES_APROBADAS: dict[str, str] = {}
+# Huella canónica de estado, hallazgos (código, gravedad, causante) y
+# evidencia de los 43 esperados. Un cambio exige actualizarla a propósito
+# tras revisión explícita (y del fiscalista cuando esté asignado).
+HUELLA_ESPERADOS = "296c64907289b3a876570895d2ab4c2eb142787f9b948e7ac4186eeb6cbfafc6"
+GRAVEDADES_VALIDAS = ("BLOQUEO", "ALERTA", "INFO")
 ADVERTENCIA = (
     "Borrador interno sin validar por fiscalista. 43/43 con 0 FP y 0 FN es "
     "base de regresión, pero no mide exactitud fiscal: los casos salen del "
@@ -67,6 +99,25 @@ def puerta_de(codigo: str) -> str:
     return PUERTA_POR_PREFIJO.get(prefijo, "OTRA")
 
 
+def huella_esperados(manifiesto: dict) -> str:
+    """sha256 canónico de id, resultado_id y esperado de cada caso."""
+    casos = manifiesto.get("casos") if isinstance(manifiesto, dict) else []
+    if not isinstance(casos, list):
+        casos = []
+    piezas = []
+    for caso in casos:
+        if not isinstance(caso, dict):
+            continue
+        piezas.append({
+            "id": caso.get("id"),
+            "resultado_id": caso.get("resultado_id"),
+            "esperado": caso.get("esperado"),
+        })
+    piezas.sort(key=lambda x: str(x.get("id") or ""))
+    texto = json.dumps(piezas, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(texto.encode("utf-8")).hexdigest()
+
+
 def _leer_json(ruta: str | Path) -> dict:
     try:
         with open(ruta, encoding="utf-8") as archivo:
@@ -80,36 +131,48 @@ def _leer_json(ruta: str | Path) -> dict:
     return datos
 
 
-def _hallazgos_actuales(caso: dict) -> list[dict]:
+def _hallazgos_actuales(caso: dict) -> tuple[list[dict], list[str]]:
     """Normaliza los hallazgos observados de un caso de resultado.
 
     Acepta ``hallazgos`` (lista de objetos), ``avisos`` (formato del simulador)
-    o ``hallados`` (lista de códigos sueltos). No descarta duplicados: el
-    calificador debe verlos y reprobar el caso.
+    o ``hallados`` (lista de códigos sueltos). No descarta duplicados ni
+    entradas sin ``codigo``: devuelve también la lista de entradas inválidas
+    para que el calificador las reporte como error en lugar de ignorarlas.
     """
+    invalidos: list[str] = []
     if isinstance(caso.get("hallazgos"), list):
         salida = []
-        for h in caso["hallazgos"]:
-            if isinstance(h, dict) and h.get("codigo"):
+        for indice, h in enumerate(caso["hallazgos"]):
+            if isinstance(h, dict) and str(h.get("codigo") or "").strip():
                 salida.append({
                     "codigo": str(h["codigo"]),
                     "gravedad": h.get("gravedad"),
                     "causante": h.get("causante") or h.get("actor"),
                 })
-        return salida
+            else:
+                invalidos.append(f"hallazgos[{indice}] sin codigo")
+        return salida, invalidos
     if isinstance(caso.get("avisos"), list):
         salida = []
-        for a in caso["avisos"]:
-            if isinstance(a, dict) and a.get("codigo"):
+        for indice, a in enumerate(caso["avisos"]):
+            if isinstance(a, dict) and str(a.get("codigo") or "").strip():
                 salida.append({
                     "codigo": str(a["codigo"]),
                     "gravedad": a.get("gravedad"),
                     "causante": a.get("actor") or a.get("causante"),
                 })
-        return salida
+            else:
+                invalidos.append(f"avisos[{indice}] sin codigo")
+        return salida, invalidos
     if isinstance(caso.get("hallados"), list):
-        return [{"codigo": str(c), "gravedad": None, "causante": None} for c in caso["hallados"]]
-    return []
+        salida = []
+        for indice, c in enumerate(caso["hallados"]):
+            if isinstance(c, (str, int)) and str(c).strip():
+                salida.append({"codigo": str(c), "gravedad": None, "causante": None})
+            else:
+                invalidos.append(f"hallados[{indice}] sin codigo")
+        return salida, invalidos
+    return [], invalidos
 
 
 def _buscar_resultado(resultados: dict, caso_manifiesto: dict) -> dict | None:
@@ -146,6 +209,7 @@ def _validar_entrada(manifiesto: dict, resultados: dict) -> tuple[list[str], lis
 
     ids: set[str] = set()
     resultado_ids: set[str] = set()
+    mapa_casos: dict[str, str] = {}
     for indice, caso in enumerate(casos):
         if not isinstance(caso, dict):
             errores.append(f"caso #{indice + 1}: debe ser un objeto JSON")
@@ -164,6 +228,8 @@ def _validar_entrada(manifiesto: dict, resultados: dict) -> tuple[list[str], lis
             errores.append(f"resultado_id duplicado en manifiesto: {rid}")
         else:
             resultado_ids.add(rid)
+        if cid and rid:
+            mapa_casos[cid] = rid
         cobertura = caso.get("cobertura")
         if cobertura == "no_cubierto":
             errores.append(
@@ -175,6 +241,11 @@ def _validar_entrada(manifiesto: dict, resultados: dict) -> tuple[list[str], lis
                 errores.append(f"caso {cid or '#' + str(indice + 1)}: excluido sin motivo_exclusion")
             else:
                 excluidos.append({"id": cid, "resultado_id": rid, "motivo": motivo})
+            if cid not in EXCLUSIONES_APROBADAS:
+                errores.append(
+                    f"caso {cid or '#' + str(indice + 1)}: excluido no permitido en el tablero base "
+                    "(no hay exclusiones aprobadas)"
+                )
         elif cobertura not in (None, "evaluado"):
             errores.append(f"caso {cid or '#' + str(indice + 1)}: cobertura desconocida {cobertura!r}")
         esperado = caso.get("esperado")
@@ -196,22 +267,61 @@ def _validar_entrada(manifiesto: dict, resultados: dict) -> tuple[list[str], lis
             if codigo in vistos:
                 errores.append(f"hallazgo esperado duplicado en {cid or '#' + str(indice + 1)}: {codigo}")
             vistos.add(codigo)
+            if str(h.get("gravedad") or "") not in GRAVEDADES_VALIDAS:
+                errores.append(
+                    f"caso {cid or '#' + str(indice + 1)}: hallazgo esperado {codigo} sin gravedad valida"
+                )
+            if not str(h.get("causante") or "").strip():
+                errores.append(
+                    f"caso {cid or '#' + str(indice + 1)}: hallazgo esperado {codigo} sin causante"
+                )
+
+    # El tablero base es fijo: los 43 casos con su resultado_id, sin faltantes,
+    # cambios de emparejamiento ni casos extra.
+    for cid_base, rid_base in CASOS_BASE.items():
+        if cid_base not in ids:
+            errores.append(f"falta el caso base {cid_base} ({rid_base}) en el manifiesto")
+        elif mapa_casos.get(cid_base) != rid_base:
+            errores.append(
+                f"caso base {cid_base}: resultado_id {mapa_casos.get(cid_base)!r}, se esperaba {rid_base!r}"
+            )
+    extras_manifiesto = sorted(ids - set(CASOS_BASE))
+    if extras_manifiesto:
+        errores.append("casos fuera del tablero base: " + ", ".join(extras_manifiesto))
+    if len(casos) != len(CASOS_BASE):
+        errores.append(f"el manifiesto debe tener exactamente {len(CASOS_BASE)} casos; tiene {len(casos)}")
+
+    huella = huella_esperados(manifiesto)
+    if huella != HUELLA_ESPERADOS:
+        errores.append(
+            "huella de esperados distinta de la aprobada "
+            f"({huella} != {HUELLA_ESPERADOS}): cualquier cambio de esperados requiere revision explicita"
+        )
 
     no_cub = manifiesto.get("no_cubiertos")
-    if not isinstance(no_cub, list) or len(no_cub) < 12:
-        errores.append("no_cubiertos: el manifiesto debe declarar al menos 12 huecos con tema y motivo")
-    else:
-        temas: set[str] = set()
-        for indice, item in enumerate(no_cub):
-            if not isinstance(item, dict) or not str(item.get("tema") or "").strip():
-                errores.append(f"no_cubiertos #{indice + 1}: falta tema")
-                continue
-            if not str(item.get("motivo") or "").strip():
-                errores.append(f"no_cubiertos {item.get('tema')}: falta motivo")
-            tema = str(item.get("tema")).strip()
-            if tema in temas:
-                errores.append(f"no_cubiertos: tema duplicado {tema}")
-            temas.add(tema)
+    if not isinstance(no_cub, list) or len(no_cub) != len(TEMAS_NO_CUBIERTOS):
+        errores.append(
+            f"no_cubiertos: el manifiesto debe declarar exactamente {len(TEMAS_NO_CUBIERTOS)} huecos con tema y motivo"
+        )
+        if not isinstance(no_cub, list):
+            no_cub = []
+    temas: set[str] = set()
+    for indice, item in enumerate(no_cub):
+        if not isinstance(item, dict) or not str(item.get("tema") or "").strip():
+            errores.append(f"no_cubiertos #{indice + 1}: falta tema")
+            continue
+        if not str(item.get("motivo") or "").strip():
+            errores.append(f"no_cubiertos {item.get('tema')}: falta motivo")
+        tema = str(item.get("tema")).strip()
+        if tema in temas:
+            errores.append(f"no_cubiertos: tema duplicado {tema}")
+        temas.add(tema)
+    faltan_temas = sorted(set(TEMAS_NO_CUBIERTOS) - temas)
+    sobran_temas = sorted(temas - set(TEMAS_NO_CUBIERTOS))
+    if faltan_temas:
+        errores.append("no_cubiertos: faltan temas aprobados: " + ", ".join(faltan_temas))
+    if sobran_temas:
+        errores.append("no_cubiertos: temas no aprobados: " + ", ".join(sobran_temas))
 
     res_casos = resultados.get("casos")
     if not isinstance(res_casos, list):
@@ -260,6 +370,7 @@ def evaluar(manifiesto: dict, resultados: dict) -> dict:
     evidencias_fallidas = 0
     discrepancias_metadatos = 0
     duplicados_observados = 0
+    hallazgos_sin_codigo = 0
     controles_limpios = 0
     controles_con_bloqueo_inventado = 0
     excepciones_esperadas = 0
@@ -299,13 +410,19 @@ def evaluar(manifiesto: dict, resultados: dict) -> dict:
             actuales: list[dict] = []
             estado_actual = None
             evidencia_actual: dict = {}
+            invalidos: list[str] = []
         else:
-            actuales = _hallazgos_actuales(resultado)
+            actuales, invalidos = _hallazgos_actuales(resultado)
             estado_actual = resultado.get("estado")
             evidencia_actual = resultado.get("evidencia", {}) or {}
             if not isinstance(evidencia_actual, dict):
                 evidencia_actual = {}
                 caso_errores.append(f"{cid}: evidencia del resultado no es objeto")
+        for invalido in invalidos:
+            hallazgos_sin_codigo += 1
+            mensaje = f"{cid}: hallazgo observado sin codigo ({invalido})"
+            caso_errores.append(mensaje)
+            errores.append(mensaje)
 
         # Duplicados esperados u observados: no se colapsan en silencio.
         cuentas_esperadas: dict[str, int] = {}
@@ -345,26 +462,18 @@ def evaluar(manifiesto: dict, resultados: dict) -> dict:
         for codigo in acertados:
             esp = esperados_por_codigo[codigo]
             act = actuales_por_codigo[codigo]
-            if esp.get("gravedad"):
-                actual_g = act.get("gravedad")
-                if not actual_g:
-                    discrepancias.append(
-                        f"{codigo}: gravedad ausente, se esperaba {esp['gravedad']}"
-                    )
-                elif esp["gravedad"] != actual_g:
-                    discrepancias.append(
-                        f"{codigo}: gravedad {actual_g}, se esperaba {esp['gravedad']}"
-                    )
-            if esp.get("causante"):
-                actual_c = act.get("causante")
-                if not actual_c:
-                    discrepancias.append(
-                        f"{codigo}: causante ausente, se esperaba {esp['causante']}"
-                    )
-                elif esp["causante"] != actual_c:
-                    discrepancias.append(
-                        f"{codigo}: causante {actual_c}, se esperaba {esp['causante']}"
-                    )
+            esp_g = esp.get("gravedad")
+            actual_g = act.get("gravedad")
+            if not actual_g:
+                discrepancias.append(f"{codigo}: gravedad ausente, se esperaba {esp_g}")
+            elif esp_g != actual_g:
+                discrepancias.append(f"{codigo}: gravedad {actual_g}, se esperaba {esp_g}")
+            esp_c = esp.get("causante")
+            actual_c = act.get("causante")
+            if not actual_c:
+                discrepancias.append(f"{codigo}: causante ausente, se esperaba {esp_c}")
+            elif esp_c != actual_c:
+                discrepancias.append(f"{codigo}: causante {actual_c}, se esperaba {esp_c}")
 
         evidencia_fallas = []
         for clave, valor in evidencia_esperada.items():
@@ -435,7 +544,8 @@ def evaluar(manifiesto: dict, resultados: dict) -> dict:
             "errores": caso_errores,
             "ok": estado_ok and not faltantes and not sobrantes
                   and not evidencia_fallas and not discrepancias
-                  and not duplicados_caso and not duplicados_esperados,
+                  and not duplicados_caso and not duplicados_esperados
+                  and not invalidos,
         })
 
     casos_evaluados = len(casos_reporte)
@@ -462,6 +572,7 @@ def evaluar(manifiesto: dict, resultados: dict) -> dict:
         and evidencias_fallidas == 0
         and discrepancias_metadatos == 0
         and duplicados_observados == 0
+        and hallazgos_sin_codigo == 0
     )
 
     return {
@@ -471,6 +582,8 @@ def evaluar(manifiesto: dict, resultados: dict) -> dict:
             "estado": manifiesto.get("estado"),
             "base": manifiesto.get("base"),
             "semilla_base": manifiesto.get("semilla_base", 0),
+            "huella_esperados": huella_esperados(manifiesto),
+            "huella_esperados_aprobada": HUELLA_ESPERADOS,
         },
         "semilla_resultados": resultados.get("semilla"),
         "resumen": {
@@ -482,6 +595,7 @@ def evaluar(manifiesto: dict, resultados: dict) -> dict:
             "evidencias_fallidas": evidencias_fallidas,
             "discrepancias_metadatos": discrepancias_metadatos,
             "duplicados_observados": duplicados_observados,
+            "hallazgos_sin_codigo": hallazgos_sin_codigo,
             "faltantes_sin_resultado": faltantes_resultado,
             "hallazgos_esperados": totales["esperados"],
             "hallazgos_detectados": totales["detectados"],
@@ -519,6 +633,8 @@ def formatear_reporte(reporte: dict) -> str:
         "los casos salen del mismo simulador y las respuestas esperadas las escribió el proyecto.",
         "Este manifiesto es solo para el tablero base (semilla 0); no cubre las semillas 7, 19 ni 42.",
         f"Manifiesto: {reporte['manifiesto'].get('version')} · {reporte['manifiesto'].get('estado')}",
+        f"Huella de esperados (sha256): {reporte['manifiesto'].get('huella_esperados')} · "
+        f"aprobada: {reporte['manifiesto'].get('huella_esperados_aprobada')}",
         f"Casos evaluados: {r['casos_evaluados']} · OK: {r['casos_ok']}",
         (
             f"Hallazgos: esperados {r['hallazgos_esperados']} · detectados {r['hallazgos_detectados']} · "

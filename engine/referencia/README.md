@@ -8,7 +8,7 @@ la exactitud del resultado.** El inventario de reglas, códigos y huecos está e
 
 ## Archivos
 
-- `manifiesto_v0.json` (versión `0.2-borrador-interno`): los 43 casos
+- `manifiesto_v0.json` (versión `0.3-borrador-interno`): los 43 casos
   sintéticos del tablero base (controles, integridad, vigencia, fiscal,
   conciliación, complementos, categorización, tolerancias, moneda, setup y
   pagos), cada uno con `fundamento`, más 12 huecos declarados como
@@ -50,10 +50,14 @@ calificador lo repite en cada reporte para que nadie lo lea como validación
 fiscal; falta un fiscalista y CFDI reales autorizados.
 
 El calificador **falla cerrado**: manifiesto vacío, ids o `resultado_id`
-repetidos, `cobertura: "no_cubierto"` dentro de un caso, hallazgos observados
-duplicados, resultados duplicados o extra, gravedad o causante ausentes,
-evidencia o metadatos distintos, y `no_cubiertos` ausente o con menos de 12
-huecos dejan `cumple_criterio_interno` en falso, reportan el error y devuelven
-código distinto de 0. Un caso excluido se declara con `cobertura: "excluido"` y
-`motivo_exclusion`, y se lista en `no_evaluados` del reporte. Los 12 no
+repetidos, falta de alguno de los 43 casos base, un caso excluido (no hay
+exclusiones aprobadas), `cobertura: "no_cubierto"` dentro de un caso, huella
+de esperados distinta de la aprobada, hallazgos observados duplicados o sin
+`codigo`, resultados duplicados o extra, hallazgo esperado sin gravedad o
+causante, evidencia o metadatos distintos, y `no_cubiertos` ausente o con
+temas distintos de la lista fija de 12 dejan `cumple_criterio_interno` en
+falso, reportan el error y devuelven código distinto de 0. Los 12 no
 cubiertos se listan siempre en JSON y texto.
+
+`scripts/verificar.py` corre además el simulador base y este calificador como
+paso explícito `referencia_fiscal`.

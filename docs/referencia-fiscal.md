@@ -15,7 +15,7 @@ cambio rompa lo ya acordado, no para afirmar que el motor acierta contra la
 realidad. La exactitud solo se podrá medir con CFDI reales autorizados y un
 fiscalista que valide los esperados.
 
-**Alcance:** el manifiesto v0.2 es solo para el tablero base (semilla 0, 43
+**Alcance:** el manifiesto v0.3 es solo para el tablero base (semilla 0, 43
 casos). Las semillas 7, 19 y 42 no se evalúan con él: cambian importes
 absolutos de evidencia y cantidad de casos, y el calificador solo avisa cuando
 recibe una semilla distinta de 0.
@@ -212,7 +212,7 @@ se cuentan como acierto mientras no haya una regla validada.
 ### 4.1 Estructura
 
 - `engine/referencia/manifiesto_v0.json`: manifiesto de casos, versión
-  `0.2-borrador-interno`, con los **43 casos base** del simulador declarados y
+  `0.3-borrador-interno`, con los **43 casos base** del simulador declarados y
   evaluados uno a uno. Cada caso tiene `id`, `origen` (`sintetico`),
   `categoria`, `descripcion`, `resultado_id` (para empatar con la salida del
   simulador), `fundamento` (ley, artículo o guía para que lo valide el
@@ -221,7 +221,13 @@ se cuentan como acierto mientras no haya una regla validada.
   centavo). Los casos que requieren mirada especial llevan `nota_fiscalista`,
   `limites` o `naturaleza`.
 - `no_cubiertos`: 12 huecos que no se evalúan ni cuentan como acierto; el
-  calificador exige la lista mínima de 12 con tema y motivo.
+  calificador exige la lista fija de 12 temas aprobados, cada uno con motivo,
+  y falla si un tema falta, sobra, se repite o se sustituye.
+- La evidencia de cada esperado contiene todas las claves de la definición
+  escrita a mano del simulador; cuando agrega claves adicionales que el
+  simulador también declara, están anotadas como tales y no contradicen la
+  definición. Las pruebas comparan estado, códigos y evidencia contra esa
+  definición.
 - `revision_fiscalista`: lista de puntos que el fiscalista debe validar
   (casos S-002, S-004, S-005, S-012 y S-016, y todos los esperados con
   nombre/rol, fecha y criterio).
@@ -270,9 +276,18 @@ esto ocurre, `resumen.cumple_criterio_interno` queda en `false`, la lista
 
 - manifiesto `{}` o sin casos, o caso sin `id` o `resultado_id`;
 - `id` de caso o `resultado_id` repetido en el manifiesto;
+- falta alguno de los 43 casos base con su `resultado_id` fijo, sobra un caso
+  o cambia el emparejamiento (lista fija `CASOS_BASE` en el calificador);
 - `cobertura: "no_cubierto"` dentro de `casos` (los huecos solo van en
-  `no_cubiertos`); un caso excluido debe usar `cobertura: "excluido"` con
-  `motivo_exclusion` y se lista en `no_evaluados` del reporte;
+  `no_cubiertos`); ningún caso puede excluirse: no hay exclusiones aprobadas y
+  un `cobertura: "excluido"` con o sin motivo es error;
+- la huella sha256 canónica de los 43 esperados (`HUELLA_ESPERADOS`, sobre
+  `id`, `resultado_id`, estado, hallazgos con gravedad y causante, y
+  evidencia) no coincide con la aprobada; cualquier cambio de esperados exige
+  actualizarla a propósito tras revisión explícita y del fiscalista cuando
+  esté asignado;
+- un hallazgo observado sin `codigo`, o un hallazgo esperado sin `gravedad`
+  válida o sin `causante`;
 - hallazgo esperado repetido en un mismo caso, o hallazgo observado repetido
   (aunque una copia venga como ALERTA), que además se lista en
   `duplicados_observados` del caso;
@@ -282,7 +297,8 @@ esto ocurre, `resumen.cumple_criterio_interno` queda en `false`, la lista
 - gravedad o causante ausente o distinto en un hallazgo observado;
 - evidencia numérica distinta aunque sea un centavo, estado incorrecto o
   cualquier FP, incluso una ALERTA en un control limpio;
-- `no_cubiertos` ausente, con menos de 12 huecos, sin tema o sin motivo;
+- `no_cubiertos` ausente, con cantidad distinta de 12, con un tema no
+  aprobado (lista fija `TEMAS_NO_CUBIERTOS`), sin tema o sin motivo;
 - JSON mal formado o estructura inválida: error controlado con mensaje, sin
   traza de Python, y salida 1.
 
@@ -335,8 +351,10 @@ correctos, sin errores ni avisos pendientes que oculten un fallo.
 2. Ampliar el manifiesto a ~50 casos (meta inicial) con XML sintéticos
    propios, no solo referencias al simulador actual.
 3. Validación del fiscalista caso por caso (nombre/rol, fecha y criterio).
-4. Integrar el calificador a `scripts/verificar.py` cuando el conjunto esté
-   validado.
+4. El calificador ya corre como paso explícito de `scripts/verificar.py`
+   (simulador base + `referencia_eval.py`); cuando el conjunto tenga validación
+   del fiscalista, ese paso pasa a ser bloqueante de publicación sin la
+   etiqueta de borrador.
 
 ## 5. Cómo correr el borrador
 
@@ -347,3 +365,7 @@ python referencia_eval.py --manifiesto referencia/manifiesto_v0.json \
   --resultados /tmp/simulacion.json
 python pruebas_referencia_eval.py
 ```
+
+En la raíz del repo, `python scripts/verificar.py` incluye además el paso
+explícito `referencia_fiscal` (simulador base y calificador contra el
+manifiesto).

@@ -8,6 +8,8 @@ Uso (desde la raíz del repo, con el Python del proyecto):
 
 Por omisión:
   * ejecuta `engine/pruebas.py` y todos los `engine/pruebas_*.py` en orden;
+  * corre el simulador base y el calificador de referencia fiscal
+    (`engine/referencia_eval.py`) contra `engine/referencia/manifiesto_v0.json`;
   * usa la base local de `.env` (o DATABASE_URL si ya está definida);
   * ejecuta en `escritorio/` los chequeos `npm run typecheck`, `npm run test:ota`,
     `npm run test:seguridad` y `npm run build` cuando existen las dependencias
@@ -140,6 +142,44 @@ def main(argv: list[str] | None = None) -> int:
         if not ok:
             cola = [linea for linea in salida.splitlines() if linea.strip()][-25:]
             for linea in cola:
+                print(f"    {linea}")
+
+    # Calificador de referencia fiscal (paso 8): simulador base + manifiesto.
+    if not opciones.solo and (RAIZ / "engine" / "referencia" / "manifiesto_v0.json").exists():
+        print("\nReferencia fiscal")
+        print("  referencia_fiscal ...", end=" ", flush=True)
+        simulacion = logs / "referencia_simulacion.json"
+        ok_sim, dur_sim, salida_sim = _ejecutar(
+            "referencia_simulador",
+            [sys.executable, str(RAIZ / "engine" / "simulador.py"), "--json", str(simulacion)],
+            cwd=RAIZ / "engine",
+            entorno=entorno,
+            timeout=opciones.timeout,
+            logs=logs,
+        )
+        if ok_sim:
+            ok_ref, duracion, salida = _ejecutar(
+                "referencia_fiscal",
+                [
+                    sys.executable,
+                    str(RAIZ / "engine" / "referencia_eval.py"),
+                    "--manifiesto",
+                    str(RAIZ / "engine" / "referencia" / "manifiesto_v0.json"),
+                    "--resultados",
+                    str(simulacion),
+                ],
+                cwd=RAIZ / "engine",
+                entorno=entorno,
+                timeout=opciones.timeout,
+                logs=logs,
+            )
+            duracion += dur_sim
+        else:
+            ok_ref, duracion, salida = False, dur_sim, salida_sim
+        resultados.append(("referencia_fiscal", ok_ref, duracion))
+        print(f"{'OK' if ok_ref else 'FALLA'} ({duracion:.1f}s)", flush=True)
+        if not ok_ref:
+            for linea in [l for l in salida.splitlines() if l.strip()][-25:]:
                 print(f"    {linea}")
 
     pasos_escritorio: list[tuple[str, list[str]]] = []

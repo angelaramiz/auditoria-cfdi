@@ -7,7 +7,11 @@ Se comprueba que el calificador mida de verdad y falle cerrado:
 - hallazgos observados duplicados, resultados duplicados, resultados extra,
   metadatos ausentes o evidencia desviada => error, caso fallido y criterio
   interno en falso;
-- si se borra la lista mínima de ``no_cubiertos`` => error;
+- si falta un caso base, se excluye un caso, se cambia un tema de
+  ``no_cubiertos`` o se altera un esperado sin actualizar la huella aprobada
+  => error;
+- un hallazgo observado sin código o un esperado sin gravedad o causante
+  => error;
 - JSON mal formado o estructura inválida => error controlado sin traza;
 - el manifiesto cubre los 43 casos base del simulador y declara la semilla 0;
 - el reporte incluye siempre los 12 no cubiertos y la advertencia de que
@@ -28,8 +32,17 @@ from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8")
 
-from referencia_eval import evaluar, formatear_reporte, main as calificador_main, puerta_de
-from simulador import correr, exportar
+from referencia_eval import (
+    CASOS_BASE,
+    HUELLA_ESPERADOS,
+    TEMAS_NO_CUBIERTOS,
+    evaluar,
+    formatear_reporte,
+    huella_esperados,
+    main as calificador_main,
+    puerta_de,
+)
+from simulador import construir_casos, correr, exportar
 
 RAIZ = Path(__file__).resolve().parent
 MANIFIESTO = RAIZ / "referencia" / "manifiesto_v0.json"
@@ -102,6 +115,30 @@ def test_borrador_contra_simulador() -> None:
     revisar(all(c.get("fundamento") for c in manifiesto["casos"]), "cada caso debe declarar su fundamento")
     revisar(reporte["por_regla"].get("INT_RFC_EMISOR", {}).get("tp") == 1, "las reglas antes sin caso ahora se evalúan")
 
+    # La huella aprobada y la lista fija de casos/temas coinciden.
+    revisar(huella_esperados(manifiesto) == HUELLA_ESPERADOS, "la huella de esperados debe coincidir con la aprobada")
+    revisar(len(CASOS_BASE) == 43, "la lista fija debe tener los 43 casos base")
+    revisar([c["tema"] for c in manifiesto["no_cubiertos"]] == list(TEMAS_NO_CUBIERTOS), "los 12 temas no cubiertos deben ser los aprobados")
+
+    # N8: estado y codigos coinciden con la definicion escrita a mano del
+    # simulador, y la evidencia contiene todas las claves de esa definicion.
+    por_resultado = {c.id: c for c in construir_casos()}
+    revisar(len(por_resultado) == 43, "el simulador base debe definir 43 casos")
+    for caso in manifiesto["casos"]:
+        defs = por_resultado[caso["resultado_id"]]
+        esperado = caso["esperado"]
+        revisar(esperado["estado"] == defs.esperado_estado, f"{caso['id']}: estado distinto a la definicion del simulador")
+        revisar(
+            sorted(h["codigo"] for h in esperado["hallazgos"]) == sorted(defs.esperados),
+            f"{caso['id']}: codigos distintos a la definicion del simulador",
+        )
+        evidencia = esperado.get("evidencia", {})
+        for clave, valor in defs.evidencia_esperada.items():
+            revisar(
+                evidencia.get(clave) == valor,
+                f"{caso['id']}: falta o difiere la evidencia {clave} de la definicion escrita a mano del simulador",
+            )
+
     # Advertencia y no cubiertos siempre presentes en JSON y texto.
     temas_manifiesto = [x["tema"] for x in manifiesto["no_cubiertos"]]
     temas_reporte = [x["tema"] for x in reporte["no_cubiertos"]]
@@ -163,20 +200,126 @@ def test_a1_falla_cerrado_manifiesto() -> None:
     revisar(rc != 0, "main debe salir distinto de 0 con cobertura no_cubierto en un caso")
 
 
-def test_excluido_con_motivo_se_lista() -> None:
+def test_n2_excluido_no_permitido() -> None:
     manifiesto, resultados = _cargar()
     c = _caso_manifiesto(manifiesto, "S-041")
     c["cobertura"] = "excluido"
     c["motivo_exclusion"] = "Ejemplo de exclusión documentada para probar el reporte"
+    _falla(manifiesto, resultados, "excluido con motivo en el tablero base")
     reporte = evaluar(manifiesto, resultados)
     revisar(reporte["resumen"]["casos_evaluados"] == 42, "un excluido no se evalúa")
     revisar(reporte["resumen"]["no_evaluados"] == 1, "el resumen debe contar un no evaluado")
     revisar(any(x["id"] == "S-041" for x in reporte["no_evaluados"]), "el excluido debe aparecer en no_evaluados")
     revisar("S-041" in formatear_reporte(reporte), "el texto debe listar el no evaluado con su motivo")
-    revisar(not any("S-041" in e for e in reporte["errores"]), "un excluido con motivo no es error")
+    revisar(any("excluido no permitido" in e for e in reporte["errores"]), "un excluido debe reportar error")
+    rc, _, _ = _codigo_salida(manifiesto, resultados)
+    revisar(rc != 0, "main debe salir distinto de 0 con un caso excluido")
     sin_motivo = copy.deepcopy(manifiesto)
     _caso_manifiesto(sin_motivo, "S-041").pop("motivo_exclusion", None)
     _falla(sin_motivo, resultados, "excluido sin motivo_exclusion")
+
+    # N2: S-008 excluido con motivo y D07 sin FISCAL_IVA tampoco pasa.
+    manifiesto2, resultados2 = _cargar()
+    m = _caso_manifiesto(manifiesto2, "S-008")
+    m["cobertura"] = "excluido"
+    m["motivo_exclusion"] = "motivo cualquiera"
+    _caso(resultados2, "D07")["avisos"] = [
+        a for a in _caso(resultados2, "D07")["avisos"] if a["codigo"] != "FISCAL_IVA"
+    ]
+    _falla(manifiesto2, resultados2, "N2: excluir S-008 para ocultar FN")
+    rc, _, _ = _codigo_salida(manifiesto2, resultados2)
+    revisar(rc != 0, "N2: main debe salir distinto de 0")
+
+
+def test_n1_lista_fija_casos_base() -> None:
+    manifiesto, resultados = _cargar()
+    # Quitar S-010 y su resultado D12 antes pasaba con 42/42.
+    sin_s010 = copy.deepcopy(manifiesto)
+    sin_s010["casos"] = [c for c in sin_s010["casos"] if c["id"] != "S-010"]
+    res_sin_d12 = copy.deepcopy(resultados)
+    res_sin_d12["casos"] = [c for c in res_sin_d12["casos"] if c["id"] != "D12"]
+    _falla(sin_s010, res_sin_d12, "N1: quitar S-010 y D12")
+    reporte = evaluar(sin_s010, res_sin_d12)
+    revisar(any("falta el caso base S-010" in e for e in reporte["errores"]), "N1: debe decir que falta S-010")
+    rc, _, _ = _codigo_salida(sin_s010, res_sin_d12)
+    revisar(rc != 0, "N1: main debe salir distinto de 0 si falta un caso base")
+    # Cambiar el emparejamiento de un caso base.
+    cambiado = copy.deepcopy(manifiesto)
+    _caso_manifiesto(cambiado, "S-010")["resultado_id"] = "D09"
+    _falla(cambiado, resultados, "N1: cambiar resultado_id de S-010")
+    rc, _, _ = _codigo_salida(cambiado, resultados)
+    revisar(rc != 0, "N1: main debe salir distinto de 0 con emparejamiento cambiado")
+
+
+def test_n3_temas_no_cubiertos_fijos() -> None:
+    manifiesto, resultados = _cargar()
+    cambiado = copy.deepcopy(manifiesto)
+    for item in cambiado["no_cubiertos"]:
+        if item["tema"] == "traslado":
+            item["tema"] = "tema_inventado"
+    _falla(cambiado, resultados, "N3: tema real sustituido")
+    reporte = evaluar(cambiado, resultados)
+    revisar(any("faltan temas aprobados" in e and "traslado" in e for e in reporte["errores"]), "N3: debe reportar el tema faltante")
+    revisar(any("temas no aprobados" in e and "tema_inventado" in e for e in reporte["errores"]), "N3: debe reportar el tema no aprobado")
+    rc, _, _ = _codigo_salida(cambiado, resultados)
+    revisar(rc != 0, "N3: main debe salir distinto de 0 con tema no aprobado")
+
+
+def test_n4_huella_esperados_inmutable() -> None:
+    manifiesto, resultados = _cargar()
+    revisar(huella_esperados(manifiesto) == HUELLA_ESPERADOS, "N4: la huella base coincide con la aprobada")
+    # Ajustar el esperado de S-008 al resultado erróneo (sin FISCAL_IVA).
+    alterado = copy.deepcopy(manifiesto)
+    e = _caso_manifiesto(alterado, "S-008")["esperado"]
+    e["hallazgos"] = [h for h in e["hallazgos"] if h["codigo"] != "FISCAL_IVA"]
+    revisar(huella_esperados(alterado) != HUELLA_ESPERADOS, "N4: alterar un esperado cambia la huella")
+    res = copy.deepcopy(resultados)
+    _caso(res, "D07")["avisos"] = [a for a in _caso(res, "D07")["avisos"] if a["codigo"] != "FISCAL_IVA"]
+    _falla(alterado, res, "N4: esperado ajustado al resultado erróneo")
+    reporte = evaluar(alterado, res)
+    revisar(any("huella de esperados" in err for err in reporte["errores"]), "N4: debe reportar huella distinta")
+    rc, _, _ = _codigo_salida(alterado, res)
+    revisar(rc != 0, "N4: main debe salir distinto de 0 con esperado alterado")
+    # Ajustar un control limpio para tapar un bloqueo inventado.
+    alterado2 = copy.deepcopy(manifiesto)
+    e2 = _caso_manifiesto(alterado2, "S-001")["esperado"]
+    e2["estado"] = "EXCEPCION"
+    e2["hallazgos"] = [{"codigo": "FISCAL_TOTAL", "gravedad": "BLOQUEO", "causante": "proveedor"}]
+    res2 = copy.deepcopy(resultados)
+    c01 = _caso(res2, "C01")
+    c01["avisos"].append({"codigo": "FISCAL_TOTAL", "gravedad": "BLOQUEO", "actor": "proveedor"})
+    c01["estado"] = "EXCEPCION"
+    _falla(alterado2, res2, "N4: esperado de control ajustado a bloqueo inventado")
+    rc, _, _ = _codigo_salida(alterado2, res2)
+    revisar(rc != 0, "N4: main debe salir distinto de 0 con control alterado")
+
+
+def test_n6_hallazgo_observado_sin_codigo() -> None:
+    manifiesto, resultados = _cargar()
+    _caso(resultados, "D07")["avisos"].append({"gravedad": "BLOQUEO", "actor": "proveedor"})
+    _falla(manifiesto, resultados, "N6: hallazgo observado sin codigo")
+    reporte = evaluar(manifiesto, resultados)
+    revisar(reporte["resumen"]["hallazgos_sin_codigo"] == 1, "N6: debe contar el hallazgo sin codigo")
+    s008 = next(c for c in reporte["casos"] if c["id"] == "S-008")
+    revisar(s008["ok"] is False, "N6: el caso con hallazgo sin codigo debe fallar")
+    revisar(any("sin codigo" in e for e in reporte["errores"]), "N6: debe reportar hallazgo sin codigo")
+    rc, _, _ = _codigo_salida(manifiesto, resultados)
+    revisar(rc != 0, "N6: main debe salir distinto de 0")
+
+
+def test_n7_esperado_sin_gravedad_o_causante() -> None:
+    manifiesto, resultados = _cargar()
+    h = _caso_manifiesto(manifiesto, "S-007")["esperado"]["hallazgos"][0]
+    h.pop("gravedad")
+    h.pop("causante")
+    _falla(manifiesto, resultados, "N7: esperado sin gravedad ni causante")
+    reporte = evaluar(manifiesto, resultados)
+    revisar(any("sin gravedad valida" in e for e in reporte["errores"]), "N7: debe reportar gravedad esperada ausente")
+    revisar(any("sin causante" in e for e in reporte["errores"]), "N7: debe reportar causante esperado ausente")
+    rc, _, _ = _codigo_salida(manifiesto, resultados)
+    revisar(rc != 0, "N7: main debe salir distinto de 0")
+    # Sin tocar el resultado, el esperado incompleto ya es error.
+    _falla(manifiesto, resultados, "N7: esperado incompleto")
 
 
 def test_m1_duplicados_hallazgos() -> None:
@@ -426,7 +569,12 @@ def test_puertas_y_no_cubiertos() -> None:
 def main() -> int:
     test_borrador_contra_simulador()
     test_a1_falla_cerrado_manifiesto()
-    test_excluido_con_motivo_se_lista()
+    test_n2_excluido_no_permitido()
+    test_n1_lista_fija_casos_base()
+    test_n3_temas_no_cubiertos_fijos()
+    test_n4_huella_esperados_inmutable()
+    test_n6_hallazgo_observado_sin_codigo()
+    test_n7_esperado_sin_gravedad_o_causante()
     test_m1_duplicados_hallazgos()
     test_m2_resultados_duplicados()
     test_m3_metadatos_ausentes()
