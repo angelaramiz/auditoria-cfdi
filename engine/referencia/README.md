@@ -8,9 +8,12 @@ la exactitud del resultado.** El inventario de reglas, códigos y huecos está e
 
 ## Archivos
 
-- `manifiesto_v0.json`: 17 casos sintéticos de muestra (controles, integridad,
-  vigencia, fiscal, conciliación, complementos, categorización y moneda) más
-  12 huecos declarados como `no_cubiertos`.
+- `manifiesto_v0.json` (versión `0.2-borrador-interno`): los 43 casos
+  sintéticos del tablero base (controles, integridad, vigencia, fiscal,
+  conciliación, complementos, categorización, tolerancias, moneda, setup y
+  pagos), cada uno con `fundamento`, más 12 huecos declarados como
+  `no_cubiertos`, notas para fiscalista y `semilla_base: 0`. Es solo para el
+  tablero base: las semillas 7, 19 y 42 no se evalúan con este manifiesto.
 - `../referencia_eval.py`: calificador de FP/FN por caso, regla y puerta.
 - `../pruebas_referencia_eval.py`: pruebas del calificador.
 
@@ -19,8 +22,11 @@ la exactitud del resultado.** El inventario de reglas, códigos y huecos está e
 1. Preferir datos sintéticos propios o anonimizados con autorización explícita
    de Angel. Nunca datos de clientes sin permiso.
 2. Agregar el caso con `id`, `origen`, `categoria`, `descripcion`,
-   `resultado_id` y `esperado` (`estado`, `hallazgos` con `codigo`, `gravedad`
-   y `causante`, y `evidencia` opcional con cifras exactas).
+   `resultado_id`, `fundamento` (ley, artículo o guía) y `esperado` (`estado`,
+   `hallazgos` con `codigo`, `gravedad` y `causante`, y `evidencia` opcional
+   con cifras exactas). Si requiere revisión especial, agregar
+   `nota_fiscalista`, `limites` o `naturaleza`, y el punto en
+   `revision_fiscalista`.
 3. El esperado lo valida un fiscalista (nombre/rol, fecha y criterio) antes de
    quitar la etiqueta de borrador interno.
 4. Correr el simulador y el calificador:
@@ -38,7 +44,16 @@ aparece y no se esperaba es un falso positivo (FP). Los huecos de
 `no_cubiertos` no se cuentan como acierto ni como FN, pero se listan siempre
 en el resultado (JSON con `tema` y `motivo`, y texto del calificador).
 
-**17/17 con 0 FP y 0 FN es base de regresión, no exactitud fiscal:** los casos
+**43/43 con 0 FP y 0 FN es base de regresión, no exactitud fiscal:** los casos
 salen del mismo simulador y los esperados los escribió el proyecto. El
 calificador lo repite en cada reporte para que nadie lo lea como validación
 fiscal; falta un fiscalista y CFDI reales autorizados.
+
+El calificador **falla cerrado**: manifiesto vacío, ids o `resultado_id`
+repetidos, `cobertura: "no_cubierto"` dentro de un caso, hallazgos observados
+duplicados, resultados duplicados o extra, gravedad o causante ausentes,
+evidencia o metadatos distintos, y `no_cubiertos` ausente o con menos de 12
+huecos dejan `cumple_criterio_interno` en falso, reportan el error y devuelven
+código distinto de 0. Un caso excluido se declara con `cobertura: "excluido"` y
+`motivo_exclusion`, y se lista en `no_evaluados` del reporte. Los 12 no
+cubiertos se listan siempre en JSON y texto.

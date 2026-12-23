@@ -8,12 +8,17 @@ borrador interno. No están validados por un fiscalista, no usan CFDI reales ni
 de clientes y **no certifican** la exactitud del resultado fiscal. El tablero
 de 43 casos del simulador sigue siendo una prueba de regresión interna.
 
-**Qué significa 17/17 con 0 FP y 0 FN:** es una línea base de regresión, **no
-una medida de exactitud fiscal**. Los 17 casos salen del mismo simulador y las
+**Qué significa 43/43 con 0 FP y 0 FN:** es una línea base de regresión, **no
+una medida de exactitud fiscal**. Los 43 casos salen del mismo simulador y las
 respuestas esperadas las escribió este proyecto; sirven para detectar que un
 cambio rompa lo ya acordado, no para afirmar que el motor acierta contra la
 realidad. La exactitud solo se podrá medir con CFDI reales autorizados y un
 fiscalista que valide los esperados.
+
+**Alcance:** el manifiesto v0.2 es solo para el tablero base (semilla 0, 43
+casos). Las semillas 7, 19 y 42 no se evalúan con él: cambian importes
+absolutos de evidencia y cantidad de casos, y el calificador solo avisa cuando
+recibe una semilla distinta de 0.
 
 ## 1. Cómo se produce un resultado
 
@@ -206,24 +211,44 @@ se cuentan como acierto mientras no haya una regla validada.
 
 ### 4.1 Estructura
 
-- `engine/referencia/manifiesto_v0.json`: manifiesto de casos. Cada caso tiene
-  `id`, `origen` (`sintetico`), `categoria`, `descripcion`, `resultado_id`
-  (para empatar con la salida actual del simulador), `esperado.estado`,
-  `esperado.hallazgos` (lista de `{codigo, gravedad, causante}`) y
-  `esperado.evidencia` opcional (cifras exactas al centavo).
-- `no_cubiertos`: lista de huecos que no se evalúan ni cuentan como acierto.
+- `engine/referencia/manifiesto_v0.json`: manifiesto de casos, versión
+  `0.2-borrador-interno`, con los **43 casos base** del simulador declarados y
+  evaluados uno a uno. Cada caso tiene `id`, `origen` (`sintetico`),
+  `categoria`, `descripcion`, `resultado_id` (para empatar con la salida del
+  simulador), `fundamento` (ley, artículo o guía para que lo valide el
+  fiscalista), `esperado.estado`, `esperado.hallazgos` (lista de `{codigo,
+  gravedad, causante}`) y `esperado.evidencia` opcional (cifras exactas al
+  centavo). Los casos que requieren mirada especial llevan `nota_fiscalista`,
+  `limites` o `naturaleza`.
+- `no_cubiertos`: 12 huecos que no se evalúan ni cuentan como acierto; el
+  calificador exige la lista mínima de 12 con tema y motivo.
+- `revision_fiscalista`: lista de puntos que el fiscalista debe validar
+  (casos S-002, S-004, S-005, S-012 y S-016, y todos los esperados con
+  nombre/rol, fecha y criterio).
 - `engine/referencia_eval.py`: calificador de falsos positivos (FP) y falsos
   negativos (FN) por caso, por regla y por puerta. Lee el manifiesto y una
   salida JSON del simulador (`python simulador.py --json salida.json`), o el
   mismo formato con casos y hallazgos. No usa base de datos ni red.
-- `engine/pruebas_referencia_eval.py`: pruebas del calificador (detecta un FN,
-  un FN de bloqueo fiscal, un FP, un estado incorrecto y evidencia desviada).
+- `engine/pruebas_referencia_eval.py`: pruebas del calificador; una prueba por
+  mutación: manifiesto vacío, caso faltante o duplicado, resultado_id
+  duplicado, cobertura no_cubierto en un caso, hallazgo duplicado (esperado u
+  observado), resultado duplicado, resultado extra, gravedad o causante
+  ausente, metadatos distintos, evidencia desviada, FP de alerta, FN fiscal,
+  no_cubiertos ausente o incompleto y JSON mal formado o con estructura
+  inválida.
 
 ### 4.2 Qué mide el calificador
 
 - Por caso: estado esperado contra observado; códigos esperados contra
-  hallados; evidencia numérica cuando el manifiesto la declara.
-- Por regla (código): verdaderos positivos, FP y FN.
+  hallados; gravedad y causante; evidencia numérica cuando el manifiesto la
+  declara.
+- Por regla (código): verdaderos positivos, FP y FN. Con los 43 casos base
+  quedan cubiertas también las reglas antes sin caso, como `INT_RFC_EMISOR`,
+  `INT_FECHA_FUTURA`, `INT_RFC_RECEPTOR`, `FISCAL_SIN_CONCEPTOS`,
+  `FISCAL_TIPO_CAMBIO`, `CONC_SIN_OC`, `CONC_OC_NO_APROBADA`, `CONC_SOBREPAGO`,
+  `REP_PADRE_PUE`, `CONC_TOLERANCIA`, `CONC_TIPO_GASTO_NO_CONFIGURADO`,
+  `CONC_MONEDA_INVALIDA`, `CONC_PUE_PAGO_PARCIAL`, `CONC_PAGO_NO_COINCIDE` y
+  `REP_PARCIALIDAD`.
 - Por puerta: la misma cuenta agrupada por prefijo (`INT` → G1, `VIG` → G2,
   `FISCAL` → G3, `CONC`/`REP` → G4, `CAT` → G5, `PRE` → G6, `XML`/`DOC` →
   ingesta).
@@ -234,10 +259,37 @@ se cuentan como acierto mientras no haya una regla validada.
 - Los 12 huecos de `no_cubiertos` aparecen siempre en el resultado, tanto en
   el reporte JSON (lista `no_cubiertos` con `tema` y `motivo`, más su conteo
   en `resumen`) como en la salida de texto, aunque haya FP, FN o casos sin
-  resultado. El reporte también lleva la advertencia de que 17/17 con 0 FP y
+  resultado. El reporte también lleva la advertencia de que 43/43 con 0 FP y
   0 FN es base de regresión y no mide exactitud fiscal.
 
-### 4.3 Criterio de aceptación propuesto (a confirmar por el fiscalista)
+### 4.3 Reglas de falla cerrada del calificador
+
+El calificador no da por bueno un resultado incompleto o ambiguo; si algo de
+esto ocurre, `resumen.cumple_criterio_interno` queda en `false`, la lista
+`errores` lo explica y el programa sale con código distinto de 0:
+
+- manifiesto `{}` o sin casos, o caso sin `id` o `resultado_id`;
+- `id` de caso o `resultado_id` repetido en el manifiesto;
+- `cobertura: "no_cubierto"` dentro de `casos` (los huecos solo van en
+  `no_cubiertos`); un caso excluido debe usar `cobertura: "excluido"` con
+  `motivo_exclusion` y se lista en `no_evaluados` del reporte;
+- hallazgo esperado repetido en un mismo caso, o hallazgo observado repetido
+  (aunque una copia venga como ALERTA), que además se lista en
+  `duplicados_observados` del caso;
+- resultado repetido en la salida del motor (se reporta el id duplicado) o
+  resultado cuyo id no existe en el manifiesto, listado en
+  `resultados_extra`;
+- gravedad o causante ausente o distinto en un hallazgo observado;
+- evidencia numérica distinta aunque sea un centavo, estado incorrecto o
+  cualquier FP, incluso una ALERTA en un control limpio;
+- `no_cubiertos` ausente, con menos de 12 huecos, sin tema o sin motivo;
+- JSON mal formado o estructura inválida: error controlado con mensaje, sin
+  traza de Python, y salida 1.
+
+El criterio interno es estricto: solo pasa con todos los casos evaluados y
+correctos, sin errores ni avisos pendientes que oculten un fallo.
+
+### 4.4 Criterio de aceptación propuesto (a confirmar por el fiscalista)
 
 - `0` falsos negativos en bloqueos fiscales y de vigencia.
 - Falsos positivos `< 10%` al inicio y `< 3%` después.
@@ -247,7 +299,37 @@ se cuentan como acierto mientras no haya una regla validada.
 - Mientras no haya fiscalista ni fuente de CFDI reales definida, el reporte se
   etiqueta **borrador interno** y no se declara «confiable».
 
-### 4.4 Pendientes para cerrar el v1
+### 4.5 Límites y puntos para el fiscalista
+
+- **S-002 (C02, honorarios con retenciones):** el emisor `NDI150203K21` tiene
+  RFC de 12 (persona moral). La retención de ISR 10% y de IVA 2/3 corresponde a
+  servicios profesionales de persona física pagados por persona moral (LISR
+  art. 106; LIVA art. 1-A fr. II a; RLIVA art. 3 fr. I a). El motor solo
+  revisa retenciones cuando el emisor tiene 13 caracteres
+  (`motor_fiscal.py:179`). El esperado no se cambia por cuenta propia.
+- **S-004 (C04, nota de crédito):** el UUID relacionado `…0099` no existe en
+  el contexto; el motor solo exige que haya un UUID relacionado
+  (`motor_fiscal.py:584-586`). Límite del caso.
+- **S-005 (D01, UUID inválido):** G1 solo revisa longitud menor a 8
+  (`gates.py:49`); no valida el formato completo del UUID. Límite del caso.
+- **S-012 (D17, PUE sin pago):** queda `LISTO` con alerta
+  `CONC_PUE_SIN_PAGO`; confirmar si el tratamiento fiscal es correcto.
+- **S-016 (M05, tipo de cambio distinto):** `CONC_TIPO_CAMBIO_DISTINTO` es una
+  regla interna de Setup. La Guía de llenado del CFDI 4.0 (Anexo 20) admite el
+  tipo de cambio FIX dentro de un porcentaje de `c_Moneda`; no presentarlo como
+  incumplimiento fiscal.
+- **Traslados y nómina:** el motor trata traslados como factura (posible falso
+  positivo con total 0) y la nómina solo genera el aviso `INFO XML_NOMINA`; son
+  huecos declarados como no cubiertos y el fiscalista debe validar su
+  tratamiento.
+- **Semillas:** el manifiesto solo evalúa el tablero base (semilla 0). Con
+  semillas 7, 19 y 42 los importes absolutos y la cantidad de casos cambian,
+  así que el resultado del calificador es solo para el tablero base.
+- **Todos los esperados** necesitan, antes de quitar la etiqueta de borrador,
+  nombre y rol del fiscalista, fecha y criterio de validación por caso. Cada
+  caso ya trae su `fundamento` como propuesta para esa revisión.
+
+### 4.6 Pendientes para cerrar el v1
 
 1. Que Angel defina la fuente de CFDI reales y el fiscalista validador.
 2. Ampliar el manifiesto a ~50 casos (meta inicial) con XML sintéticos
