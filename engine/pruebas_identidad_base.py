@@ -22,6 +22,7 @@ import pathlib
 import re
 import sys
 import urllib.parse
+from datetime import datetime, timedelta, timezone
 
 sys.stdout.reconfigure(encoding="utf-8")
 
@@ -70,6 +71,7 @@ import identidad  # noqa: E402
 import seguridad as S  # noqa: E402
 from api import VERSION, aplicacion  # noqa: E402
 from autenticador_prueba import AutenticadorFalso  # noqa: E402
+from webauthn import b64url  # noqa: E402
 
 RFC = "IDE260101AA1"
 CUENTA_EMAIL = "ana.base@prueba.mx"
@@ -139,6 +141,34 @@ def main() -> int:
     )
     revisar(cliente.post("/api/v1/cuenta/sesiones", json={"email": CUENTA_EMAIL, "password": "incorrecta"}).status_code == 401, "contraseña incorrecta da 401")
     revisar(cliente.post("/api/v1/cuenta/sesiones", json={"email": "nadie@prueba.mx", "password": PWD}).status_code == 401, "correo inexistente da el mismo 401 genérico")
+    r = cliente.post("/api/v1/cuenta/sesiones", json={"email": CUENTA_EMAIL, "password": PWD, "recordar": True})
+    revisar(r.status_code == 201 and r.json().get("persistente") is True, "el login con «recordar» crea una sesión persistente de la cuenta")
+    token_persistente = r.json()["token"]
+    revisar(
+        datetime.fromisoformat(r.json()["expira_en"]) > datetime.now(timezone.utc) + timedelta(days=29),
+        "la sesión persistente vence a 30 días de inactividad",
+    )
+    with identidad.conexion() as con:
+        con.execute(
+            "UPDATE cuentas_sesiones SET expira_en = now() + interval '1 day' WHERE token_hash = %s",
+            (S.huella_token(token_persistente),),
+        )
+    revisar(cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_persistente)).status_code == 200, "la sesión persistente sigue activa antes de vencer")
+    with identidad.conexion() as con:
+        fila = con.execute(
+            "SELECT expira_en, persistente FROM cuentas_sesiones WHERE token_hash = %s",
+            (S.huella_token(token_persistente),),
+        ).fetchone()
+    revisar(
+        fila["persistente"] is True and fila["expira_en"] > datetime.now(timezone.utc) + timedelta(days=29),
+        "cada uso renueva la sesión persistente (sesión deslizante)",
+    )
+    r = cliente.post("/api/v1/cuenta/sesiones", json={"email": CUENTA_EMAIL, "password": PWD})
+    revisar(
+        r.status_code == 201 and r.json().get("persistente") is False
+        and datetime.fromisoformat(r.json()["expira_en"]) <= datetime.now(timezone.utc) + timedelta(hours=13),
+        "sin «recordar» la sesión conserva su vigencia corta",
+    )
 
     print("2. Configuración de autenticación: MFA y passkeys")
     inicio = cliente.post("/api/v1/cuenta/mfa/iniciar", headers=cabecera(token_ana))
@@ -163,6 +193,10 @@ def main() -> int:
     auth_browser = AutenticadorFalso(rp_id="localhost", origen="http://localhost:8080")
     reg = cliente.post("/api/v1/cuenta/yo/passkeys/registro", headers=cabecera(token_ana))
     revisar(reg.status_code == 200 and reg.json()["publicKey"]["rp"]["id"] == "localhost", "se emite desafío para registrar passkey de la cuenta")
+    revisar(
+        reg.json()["publicKey"]["authenticatorSelection"].get("residentKey") == "required",
+        "el registro pide passkey descubrible (residentKey required)",
+    )
     r = cliente.post(
         "/api/v1/cuenta/yo/passkeys/registro/confirmar",
         json={"nombre": "Este navegador", "credential": auth_browser.registro(reg.json()["desafio"])},
@@ -179,6 +213,43 @@ def main() -> int:
         "el login con passkey entrega una sesión completa",
     )
     revisar(cliente.post("/api/v1/cuenta/sesiones/passkey/desafio", json={"email": "nadie@prueba.mx"}).status_code == 401, "passkey para correo inexistente da 401 genérico")
+
+    des = cliente.post("/api/v1/cuenta/sesiones/passkey/desafio", json={})
+    opciones = des.json().get("publicKey", {}) if des.status_code == 200 else {}
+    revisar(
+        des.status_code == 200 and des.json().get("descubrible") is True and not opciones.get("allowCredentials"),
+        "sin correo se emite desafío descubrible (sin lista de credenciales)",
+    )
+    r = cliente.post(
+        "/api/v1/cuenta/sesiones/passkey",
+        json={"credential": auth_browser.afirmacion(des.json()["desafio"]), "recordar": True},
+    )
+    revisar(
+        r.status_code == 201 and r.json().get("persistente") is True and r.json().get("requiere_configurar_segundo_factor") is False,
+        "se entra solo con la passkey, sin correo ni contraseña, con sesión persistente",
+    )
+    revisar(
+        cliente.post(
+            "/api/v1/cuenta/sesiones/passkey",
+            json={"credential": auth_browser.afirmacion(des.json()["desafio"])},
+        ).status_code == 401,
+        "el desafío descubrible es de un solo uso",
+    )
+    des = cliente.post("/api/v1/cuenta/sesiones/passkey/desafio")
+    revisar(des.status_code == 200 and des.json().get("descubrible") is True, "el desafío descubrible también se emite sin cuerpo")
+    mal = auth_browser.afirmacion(des.json()["desafio"], user_handle=b64url(b"otra-cuenta"))
+    revisar(
+        cliente.post("/api/v1/cuenta/sesiones/passkey", json={"credential": mal}).status_code == 401,
+        "una passkey con userHandle de otra cuenta se rechaza",
+    )
+    r = cliente.post(
+        "/api/v1/cuenta/sesiones/passkey",
+        json={"credential": auth_browser.afirmacion(des.json()["desafio"], user_handle=b64url(str(yo["cuenta"]["id"]).encode("utf-8")))},
+    )
+    revisar(
+        r.status_code == 201 and r.json().get("token") and r.json().get("persistente") is False,
+        "la passkey descubrible entra con su userHandle correcto y sin «recordar» no persiste",
+    )
 
     print("3. Dispositivo de confianza antes de instalar servicios")
     r = cliente.post("/api/v1/cuenta/dispositivos", json={"nombre": "Teléfono de Ana", "plataforma": "Android"}, headers=cabecera(token_ana))

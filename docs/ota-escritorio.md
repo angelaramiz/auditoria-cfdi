@@ -1,7 +1,7 @@
 ﻿# Actualización OTA del escritorio
 
 Botón **Actualización OTA** de las apps de escritorio **Auditoría CFDI** y
-**Contabilidad CFDI** (versión `0.6.9`, backend `0.37.0`). La app consulta el
+**Contabilidad CFDI** (versión `0.6.9`, backend `0.38.0`). La app consulta el
 canal del servidor, descarga el instalador o portable publicado en GitHub
 Releases, verifica su SHA-256 y aplica la actualización sin reinstalar a mano.
 
@@ -152,7 +152,7 @@ Actions estaba bloqueado por facturación; el workflow se retiró.
    SHA-256. Si la verificación de la release falla, intenta borrar la release
    incompleta y no toca el canal. Se niega a usar un repositorio privado o una
    release que ya exista.
-7. Verifica Render (`/salud` en `0.37.0` o superior) y que el endpoint OTA
+7. Verifica Render (`/salud` en `0.38.0` o superior) y que el endpoint OTA
    devuelva `hay_actualizacion: true` para la versión anterior y `false` para
    la nueva. Los escritorios abiertos muestran la versión nueva en menos de un
    minuto (o al volver a enfocar la ventana).

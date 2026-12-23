@@ -208,7 +208,17 @@
     await conectarEventos(gen);
   }
 
-  async function api(ruta, opciones = {}) {
+  let renovandoEmpresa = false;
+
+  function textoErrorPasskey(error) {
+    const nombre = error && error.name ? error.name : "";
+    if (nombre === "NotAllowedError" || nombre === "AbortError") return "No se confirmó la passkey en este dispositivo. Intenta de nuevo o entra con correo y contraseña.";
+    if (nombre === "InvalidStateError") return "Esta passkey ya está registrada en este dispositivo.";
+    if (nombre === "SecurityError") return "Este dominio no permite passkeys. Abre la PWA por HTTPS o localhost.";
+    return error && error.message ? error.message : String(error);
+  }
+
+  async function api(ruta, opciones = {}, reintento = true) {
     const headers = { ...(opciones.headers || {}) };
     if (opciones.body && typeof opciones.body === "string") headers["Content-Type"] = "application/json";
     const publica = ruta.startsWith("/api/v1/cuenta/sesiones") || ruta.startsWith("/api/v1/cuenta/vinculaciones") || ruta.startsWith("/api/v1/cuenta/escritorio/solicitudes/");
@@ -225,9 +235,29 @@
           estado.cuenta = null; estado.yo = null; estado.acceso = null; estado.accesos = [];
           estado.solicitudesMoviles = []; estado.ignoradas = {}; estado.aprobandoMovil = ""; estado.errorMovil = null;
           if (typeof detenerTiempoReal === "function") detenerTiempoReal();
-          estado.pantalla = "login"; estado.error = "Tu sesión expiró. Vuelve a entrar.";
+          estado.pantalla = "login"; estado.error = "Tu sesión expiró. Vuelve a entrar con tu passkey o contraseña.";
           render();
-        } else if (!estado.cuentaToken) {
+        } else if (estado.cuentaToken) {
+          // La sesión de empresa vence antes que la de la cuenta: se canjea otra
+          // con la sesión persistente y se repite la llamada una sola vez.
+          const rfc = (estado.acceso && estado.acceso.empresa && estado.acceso.empresa.rfc) || localStorage.getItem(CLAVE_EMPRESA) || "";
+          if (reintento && rfc && !renovandoEmpresa) {
+            renovandoEmpresa = true;
+            try {
+              await canjearEmpresa(rfc, false);
+              return await api(ruta, opciones, false);
+            } catch (e) {
+              if (!estado.cuentaToken) throw e;
+            } finally {
+              renovandoEmpresa = false;
+            }
+          }
+          if (!estado.cuentaToken) {
+            estado.token = ""; localStorage.removeItem(CLAVE_TOKEN); estado.yo = null;
+            estado.pantalla = "login"; estado.error = "Tu sesión expiró. Vuelve a entrar.";
+            render();
+          }
+        } else {
           estado.token = ""; localStorage.removeItem(CLAVE_TOKEN); estado.yo = null;
           estado.pantalla = "login"; estado.error = "Tu sesión expiró. Vuelve a entrar.";
           render();
@@ -283,11 +313,12 @@
 
   async function firmarPasskey(publicKey) {
     if (!biometriaDisponible()) throw new Error("Este navegador no permite passkeys.");
-    const opciones = {
-      ...publicKey,
-      challenge: b64urlABytes(publicKey.challenge),
-      allowCredentials: (publicKey.allowCredentials || []).map((c) => ({ ...c, id: b64urlABytes(c.id) })),
-    };
+    const opciones = { ...publicKey, challenge: b64urlABytes(publicKey.challenge) };
+    if (publicKey.allowCredentials && publicKey.allowCredentials.length) {
+      opciones.allowCredentials = publicKey.allowCredentials.map((c) => ({ ...c, id: b64urlABytes(c.id) }));
+    } else {
+      delete opciones.allowCredentials;
+    }
     const cred = await navigator.credentials.get({ publicKey: opciones });
     if (!cred) throw new Error("No se firmó con la passkey.");
     return {
@@ -305,6 +336,7 @@
 
   // ------------------------------------------------------------- vistas -----
   function vistaLogin() {
+    const biom = biometriaDisponible();
     return `
       <div class="login-fondo">
         <div class="login-panel">
@@ -312,6 +344,11 @@
           <h1>Aprobaciones</h1>
           <p class="bajada">Llave de acceso para autorizar operaciones sensibles${estado.servicio ? ` · <span class="servicio">${esc(estado.servicio)}</span>` : ""}.</p>
           <div id="login-error">${avisoHtml("error", estado.error)}</div>
+          ${biom ? `
+            <button type="button" class="boton boton-primario boton-ancho boton-passkey" data-accion="passkey-login">Entrar con passkey</button>
+            <p class="biometria-nota" style="margin:8px 0 0;text-align:center">Usa la huella, el rostro o el PIN de este dispositivo. No hace falta escribir tu correo.</p>
+            <p class="separador-login"><span>o entra con correo y contraseña</span></p>
+          ` : ""}
           <form id="form-login" novalidate>
             <label class="campo"><span>Correo de tu cuenta base</span>
               <input name="email" type="email" autocapitalize="none" autocomplete="username" placeholder="ana@empresa.mx" required>
@@ -322,10 +359,10 @@
             <label class="campo"><span>Código de tu app autenticadora (si tienes MFA)</span>
               <input name="codigo" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="123456">
             </label>
-            <button class="boton boton-primario boton-ancho" type="submit">Entrar</button>
+            <label class="campo-casilla"><input name="recordar" type="checkbox" checked><span>Mantener la sesión iniciada en este dispositivo</span></label>
+            <button class="boton ${biom ? "boton-borde" : "boton-primario"} boton-ancho" type="submit">Entrar con correo</button>
           </form>
-          ${biometriaDisponible() ? '<p style="margin:12px 0 0"><button type="button" class="boton boton-petroleo boton-ancho" data-accion="passkey-login">Entrar con biometría o passkey</button></p>' : ""}
-          <p class="pie-login">Entra con tu <strong>cuenta base</strong> (sin RFC). Si un técnico te dio un enlace para vincular este teléfono, ábrelo directamente en este dispositivo. Tu cuenta la crea Soporte o tú desde <strong>Mi cuenta</strong>; aquí puedes activar tu MFA y registrar la biometría.</p>
+          <p class="pie-login">Entra con tu <strong>cuenta base</strong> (sin RFC). La primera vez usa correo y contraseña; después puedes entrar solo con tu passkey. Si un técnico te dio un enlace para vincular este teléfono, ábrelo directamente en este dispositivo.</p>
         </div>
       </div>`;
   }
@@ -730,27 +767,27 @@
     estado.passkeys = estado.cuenta.passkeys || [];
   }
 
-  async function cargarDatos() {
-    estado.yo = await api("/api/v1/yo");
+  async function cargarDatos(reintento = true) {
+    estado.yo = await api("/api/v1/yo", {}, reintento);
     if (usaCuentaBase()) {
       await cargarCuentaBase();
       estado.acceso = (estado.cuenta.accesos || []).find((a) => a.empresa.rfc === estado.yo.empresa.rfc) || { empresa: estado.yo.empresa, rol: estado.yo.usuario.rol };
     } else {
-      estado.passkeys = (await api("/api/v1/yo/passkeys")).passkeys || [];
+      estado.passkeys = (await api("/api/v1/yo/passkeys", {}, reintento)).passkeys || [];
     }
     if (estado.yo.usuario.rol === "administrador") {
-      estado.pendientes = await api("/api/v1/aprobaciones/pendientes");
+      estado.pendientes = await api("/api/v1/aprobaciones/pendientes", {}, reintento);
     } else {
       estado.pendientes = { solicitudes_agente: [], autorizaciones: [] };
     }
   }
 
-  async function canjearEmpresa(rfc) {
+  async function canjearEmpresa(rfc, reintento = true) {
     const ses = await api("/api/v1/cuenta/acceso", { method: "POST", body: JSON.stringify({ empresa: rfc }) });
     estado.token = ses.token;
     localStorage.setItem(CLAVE_TOKEN, ses.token);
     localStorage.setItem(CLAVE_EMPRESA, rfc);
-    await cargarDatos();
+    await cargarDatos(reintento);
     estado.acceso = null;
     estado.pantalla = "app";
   }
@@ -851,7 +888,7 @@
   });
 
   async function manejarError(e, form) {
-    const texto = e && e.message ? e.message : String(e);
+    const texto = textoErrorPasskey(e);
     if (form && form.id === "form-login") {
       estado.error = texto;
       const el = document.getElementById("login-error");
@@ -870,6 +907,7 @@
       const cuerpo = {
         email: String(datos.get("email") || "").trim(),
         password: String(datos.get("password") || ""),
+        recordar: datos.get("recordar") === "on",
       };
       const codigo = String(datos.get("codigo") || "").trim();
       if (codigo) cuerpo.codigo = codigo;
@@ -973,14 +1011,33 @@
       if (accion === "passkey-login") {
         const form = document.getElementById("form-login");
         const email = form ? String(new FormData(form).get("email") || "").trim() : "";
-        if (!email) throw new Error("Escribe tu correo arriba para usar tu passkey.");
-        boton.disabled = true;
-        const des = await api("/api/v1/cuenta/sesiones/passkey/desafio", { method: "POST", body: JSON.stringify({ email }) });
-        const credential = await firmarPasskey(des.publicKey);
-        const r = await api("/api/v1/cuenta/sesiones/passkey", { method: "POST", body: JSON.stringify({ email, credential }) });
-        estado.cuentaToken = r.token; localStorage.setItem(CLAVE_CUENTA, r.token);
+        const casilla = form ? form.querySelector('input[name="recordar"]') : null;
+        const recordar = casilla ? casilla.checked : true;
+        const textoBoton = boton.textContent;
         estado.error = "";
-        await iniciarConCuenta(); render(); return;
+        const cajaError = document.getElementById("login-error");
+        if (cajaError) cajaError.innerHTML = "";
+        boton.disabled = true;
+        boton.textContent = "Esperando tu passkey…";
+        try {
+          // Sin correo se pide una passkey descubrible: el dispositivo muestra
+          // sus passkeys y el servidor identifica la cuenta por la credencial.
+          const des = await api("/api/v1/cuenta/sesiones/passkey/desafio", { method: "POST", body: JSON.stringify(email ? { email } : {}) });
+          const credential = await firmarPasskey(des.publicKey);
+          const cuerpo = { credential, recordar };
+          if (email) cuerpo.email = email;
+          const r = await api("/api/v1/cuenta/sesiones/passkey", { method: "POST", body: JSON.stringify(cuerpo) });
+          estado.cuentaToken = r.token; localStorage.setItem(CLAVE_CUENTA, r.token);
+          estado.error = "";
+          await iniciarConCuenta(); render(); return;
+        } catch (e) {
+          boton.disabled = false;
+          boton.textContent = textoBoton;
+          estado.error = textoErrorPasskey(e);
+          const el = document.getElementById("login-error");
+          if (el) el.innerHTML = avisoHtml("error", estado.error);
+          return;
+        }
       }
       if (accion === "pedir-notificaciones") {
         await pedirNotificaciones(); return;
@@ -1115,9 +1172,10 @@
         render(); return;
       }
     } catch (e) {
-      if (estado.vinculo) estado.vinculo.error = e && e.message ? e.message : String(e);
-      estado.error = e && e.message ? e.message : String(e);
-      toast(estado.error, "error");
+      const texto = textoErrorPasskey(e);
+      if (estado.vinculo) estado.vinculo.error = texto;
+      estado.error = texto;
+      toast(texto, "error");
       render();
     }
   });

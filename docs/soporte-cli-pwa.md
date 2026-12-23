@@ -20,6 +20,7 @@ datos de empresa y es compartida por Auditoría CFDI y Contabilidad CFDI.
         │                                               │
         ▼                                               ▼
   Escritorio / PWA: login con correo, contraseña y segundo factor
+  (la PWA también entra solo con passkey, sin correo ni contraseña)
   → /api/v1/cuenta/accesos → elige empresa → /api/v1/cuenta/acceso
   → sesión de empresa (los endpoints y RLS existentes no cambian)
 ```
@@ -36,8 +37,8 @@ comparten la instancia `auditoria-db`, así que la derivación también coincide
 | Tabla | Para qué |
 |---|---|
 | `cuentas` | Personas: correo, nombre, hash de contraseña, MFA TOTP, bloqueo por intentos |
-| `cuentas_sesiones` | Sesiones opacas de la cuenta base (solo hash SHA-256) |
-| `cuentas_desafios` | Desafíos WebAuthn de un solo uso (registro, acceso, vinculación, aprobación) |
+| `cuentas_sesiones` | Sesiones opacas de la cuenta base (solo hash SHA-256); `persistente` marca las que se renuevan con la actividad (30 días de inactividad por omisión, `AUDITORIA_SESION_PERSISTENTE_DIAS`) |
+| `cuentas_desafios` | Desafíos WebAuthn de un solo uso (registro, acceso con o sin correo, vinculación, aprobación); los de acceso descubrible llevan `cuenta_id` nulo y se ligan a la cuenta al verificar la credencial |
 | `cuentas_dispositivos` | Teléfonos/dispositivos de confianza y si cubren los servicios habilitados |
 | `cuentas_credenciales` | Passkeys de la cuenta (una por dominio/servicio; también del navegador y la passkey de una PC recordada) |
 | `cuentas_vinculaciones` | Códigos de un solo uso para vincular el teléfono (vencen en 15 minutos) |
@@ -52,9 +53,18 @@ Rutas principales de `/api/v1/cuenta` (las sirve cualquiera de los dos
 servicios; la sesión base se manda como `Authorization: Bearer <token>`):
 
 - **Registro y acceso:** `POST /registro` (correo, nombre, contraseña; sin
-  empresa), `POST /sesiones` (correo, contraseña y `codigo` TOTP o `passkey`),
-  `POST /sesiones/passkey/desafio`, `POST /sesiones/passkey`,
+  empresa), `POST /sesiones` (correo, contraseña y `codigo` TOTP o `passkey`;
+  `recordar: true` para sesión persistente), `POST /sesiones/passkey/desafio`
+  (con `email` o vacío para passkey descubrible), `POST /sesiones/passkey`
+  (sin `email` entra solo con la passkey y valida el `userHandle`; con
+  `email` usa el flujo ligado a esa cuenta; ambos aceptan `recordar`),
   `DELETE /sesiones/actual`, `GET/PATCH /yo`, `POST /yo/password`.
+  La migración `004_sesion_persistente_passkey.sql` agrega
+  `cuentas_sesiones.persistente`, permite `cuenta_id` nulo en
+  `cuentas_desafios` y crea el índice de desafíos descubribles. Las passkeys
+  nuevas se registran con `residentKey: "required"` y
+  `userVerification: "required"` para que el dispositivo pueda elegirlas sin
+  correo; las ya registradas siguen funcionando con el flujo por correo.
 - **Autenticación:** `POST /mfa/iniciar` (devuelve `secreto`, `otpauth` y
   `qr_svg`), `/mfa/activar`, `/mfa/desactivar`;
   `GET /yo/passkeys`, `POST /yo/passkeys/registro` y `/registro/confirmar`,
@@ -217,8 +227,18 @@ Flujo:
    passkey** crea la passkey del dominio (WebAuthn ES256), marca el dispositivo
    como vinculado y deja la sesión base iniciada. Si hay dos servicios
    instalados se abren los dos enlaces en el mismo teléfono.
-2. **Entrar:** correo de la cuenta base, contraseña y código TOTP (o
-   **Entrar con biometría o passkey**). Ya no se pide RFC de empresa.
+2. **Entrar:** primero el botón **Entrar con passkey**, que pide la huella, el
+   rostro o el PIN del dispositivo y no necesita escribir correo ni contraseña
+   (passkey descubrible: el servidor identifica la cuenta por la credencial y
+   valida el `userHandle`). Debajo queda el formulario con correo de la cuenta
+   base, contraseña y código TOTP/MFA, con la casilla **Mantener la sesión
+   iniciada en este dispositivo** marcada por omisión. La sesión persistente se
+   guarda en el teléfono y se renueva con cada uso (30 días de inactividad por
+   omisión); la sesión de empresa se vuelve a canjear sola si vence. **Salir**
+   revoca la sesión. Ya no se pide RFC de empresa. Si la passkey registrada es
+   anterior a la versión `0.38.0` y el dispositivo no la ofrece sin correo,
+   escribe el correo y pulsa el mismo botón para usar el flujo ligado a esa
+   cuenta.
 3. **Elegir empresa:** la PWA consulta `/api/v1/cuenta/accesos`; si hay una
    sola empresa operativa entra directo, si hay varias muestra tarjetas, y si
    no hay ninguna explica que falta terminar el setup. Canjea la sesión base

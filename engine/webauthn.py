@@ -75,8 +75,8 @@ def opciones_registro(
         "attestation": "none",
         "authenticatorSelection": {
             "authenticatorAttachment": "platform",
-            "residentKey": "preferred",
-            "userVerification": "preferred",
+            "residentKey": "required",
+            "userVerification": "required",
         },
         "excludeCredentials": [
             {"type": "public-key", "id": c["credential_id"]} for c in (credenciales or [])
@@ -85,15 +85,18 @@ def opciones_registro(
 
 
 def opciones_autenticacion(desafio: str, credenciales: list[dict] | None = None) -> dict:
-    return {
+    """Opciones de aserción; sin lista de credenciales se acepta cualquier passkey descubrible."""
+    opciones = {
         "challenge": desafio,
         "rpId": rp_id(),
         "timeout": 300000,
-        "userVerification": "preferred",
-        "allowCredentials": [
-            {"type": "public-key", "id": c["credential_id"]} for c in (credenciales or [])
-        ],
+        "userVerification": "required",
     }
+    if credenciales is not None:
+        opciones["allowCredentials"] = [
+            {"type": "public-key", "id": c["credential_id"]} for c in credenciales
+        ]
+    return opciones
 
 
 def _client_data(crudo_b64: str, tipo_esperado: str, desafio: str) -> tuple[dict, bytes]:

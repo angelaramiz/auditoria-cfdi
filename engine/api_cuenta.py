@@ -89,15 +89,17 @@ class SesionEntrada(BaseModel):
     password: str = Field(max_length=256)
     codigo: str | None = Field(default=None, max_length=16)
     passkey: dict[str, Any] | None = None
+    recordar: bool = False
 
 
 class PasskeyAccesoEntrada(BaseModel):
-    email: str = Field(max_length=320)
+    email: str | None = Field(default=None, max_length=320)
     credential: dict[str, Any]
+    recordar: bool = False
 
 
-class EmailEntrada(BaseModel):
-    email: str = Field(max_length=320)
+class PasskeyDesafioEntrada(BaseModel):
+    email: str | None = Field(default=None, max_length=320)
 
 
 class CodigoEntrada(BaseModel):
@@ -224,6 +226,7 @@ def crear_router() -> APIRouter:
         return {
             "token": sesion["token"],
             "expira_en": sesion["expira_en"],
+            "persistente": bool(sesion.get("persistente")),
             "cuenta": identidad.cuenta_publica(cuenta),
             "requiere_configurar_segundo_factor": not segundo_factor,
         }
@@ -283,16 +286,19 @@ def crear_router() -> APIRouter:
                     con, entrada.email, entrada.password, codigo=entrada.codigo, passkey=entrada.passkey, servicio=srv
                 )
                 completa = cuenta.get("metodo") in ("totp", "passkey")
-                sesion = identidad.crear_sesion_cuenta(con, str(cuenta["id"]), segundo_factor=completa)
+                sesion = identidad.crear_sesion_cuenta(
+                    con, str(cuenta["id"]), segundo_factor=completa, persistente=bool(entrada.recordar)
+                )
         except identidad.ErrorIdentidad as error:
             raise HTTPException(status_code=error.status, detail=error.mensaje) from error
         return _respuesta_sesion(cuenta, sesion, segundo_factor=completa)
 
     @router.post("/sesiones/passkey/desafio")
-    def desafio_acceso_passkey(entrada: EmailEntrada) -> dict:
+    def desafio_acceso_passkey(entrada: PasskeyDesafioEntrada | None = None) -> dict:
+        """Desafío de acceso: con correo pide esa cuenta; sin correo acepta la passkey que elija el dispositivo."""
         try:
             with identidad.conexion() as con:
-                return identidad.desafio_acceso_passkey(con, entrada.email, servicio())
+                return identidad.desafio_acceso_passkey(con, entrada.email if entrada else None, servicio())
         except identidad.ErrorIdentidad as error:
             raise HTTPException(status_code=error.status, detail=error.mensaje) from error
 
@@ -302,7 +308,9 @@ def crear_router() -> APIRouter:
         try:
             with identidad.conexion() as con:
                 cuenta = identidad.acceso_con_passkey(con, entrada.email, srv, entrada.credential)
-                sesion = identidad.crear_sesion_cuenta(con, str(cuenta["id"]), segundo_factor=True)
+                sesion = identidad.crear_sesion_cuenta(
+                    con, str(cuenta["id"]), segundo_factor=True, persistente=bool(entrada.recordar)
+                )
         except identidad.ErrorIdentidad as error:
             raise HTTPException(status_code=error.status, detail=error.mensaje) from error
         return _respuesta_sesion(cuenta, sesion, segundo_factor=True)

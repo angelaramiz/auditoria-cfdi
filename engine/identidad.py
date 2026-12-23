@@ -179,6 +179,14 @@ def _dias_recordar() -> int:
     return max(1, min(dias, 365))
 
 
+def _dias_sesion_persistente() -> int:
+    try:
+        dias = int(os.environ.get("AUDITORIA_SESION_PERSISTENTE_DIAS", "30"))
+    except ValueError:
+        dias = 30
+    return max(1, min(dias, 365))
+
+
 def url_servicio(servicio: str) -> str:
     """URL pública de un servicio (para armar los enlaces de vinculación)."""
     valor = (os.environ.get(f"AUDITORIA_URL_{servicio.upper()}") or "").strip()
@@ -360,17 +368,44 @@ def cambiar_password_cuenta(con, cuenta_id: str, actual: str, nueva: str, *, con
     registrar_evento(con, "password_cambiada", cuenta_id=cuenta_id)
 
 
-def crear_sesion_cuenta(con, cuenta_id: str, *, horas: int | None = None, segundo_factor: bool = True) -> dict:
+def crear_sesion_cuenta(
+    con,
+    cuenta_id: str,
+    *,
+    horas: int | None = None,
+    segundo_factor: bool = True,
+    persistente: bool = False,
+) -> dict:
+    """Crea una sesión opaca de la cuenta base.
+
+    Con ``persistente=True`` vence tras varios días de inactividad (no a las
+    horas fijas) y ``cuenta_por_token`` vuelve a extender el plazo con cada uso.
+    """
     token = secrets.token_urlsafe(32)
-    fila = con.execute(
-        """
-        INSERT INTO cuentas_sesiones (cuenta_id, token_hash, expira_en, segundo_factor)
-        VALUES (%s, %s, now() + make_interval(hours => %s), %s)
-        RETURNING id, expira_en
-        """,
-        (cuenta_id, huella_token(token), horas or _horas_sesion(), bool(segundo_factor)),
-    ).fetchone()
-    return {"token": token, "expira_en": fila["expira_en"].isoformat(), "sesion_id": str(fila["id"])}
+    if persistente:
+        fila = con.execute(
+            """
+            INSERT INTO cuentas_sesiones (cuenta_id, token_hash, expira_en, segundo_factor, persistente)
+            VALUES (%s, %s, now() + make_interval(days => %s), %s, true)
+            RETURNING id, expira_en, persistente
+            """,
+            (cuenta_id, huella_token(token), _dias_sesion_persistente(), bool(segundo_factor)),
+        ).fetchone()
+    else:
+        fila = con.execute(
+            """
+            INSERT INTO cuentas_sesiones (cuenta_id, token_hash, expira_en, segundo_factor, persistente)
+            VALUES (%s, %s, now() + make_interval(hours => %s), %s, false)
+            RETURNING id, expira_en, persistente
+            """,
+            (cuenta_id, huella_token(token), horas or _horas_sesion(), bool(segundo_factor)),
+        ).fetchone()
+    return {
+        "token": token,
+        "expira_en": fila["expira_en"].isoformat(),
+        "sesion_id": str(fila["id"]),
+        "persistente": bool(fila["persistente"]),
+    }
 
 
 def marcar_sesion_segundo_factor(con, sesion_id: str) -> None:
@@ -384,14 +419,19 @@ def cuenta_por_token(con, token: str) -> dict | None:
     fila = con.execute(
         """
         UPDATE cuentas_sesiones s
-           SET ultima_actividad = now()
+           SET ultima_actividad = now(),
+               expira_en = CASE
+                   WHEN s.persistente THEN GREATEST(s.expira_en, now() + make_interval(days => %s))
+                   ELSE s.expira_en
+               END
           FROM cuentas c
          WHERE s.token_hash = %s AND s.cuenta_id = c.id
            AND s.revocada_en IS NULL AND s.expira_en > now() AND c.activo
         RETURNING c.*, s.id AS sesion_id, s.expira_en AS sesion_expira_en,
-                  s.segundo_factor AS sesion_segundo_factor
+                  s.segundo_factor AS sesion_segundo_factor,
+                  s.persistente AS sesion_persistente
         """,
-        (huella_token(token),),
+        (_dias_sesion_persistente(), huella_token(token)),
     ).fetchone()
     return fila
 
@@ -411,7 +451,16 @@ def _credenciales_activas(con, cuenta_id: str, servicio: str | None = None) -> l
     return con.execute(consulta, tuple(parametros)).fetchall()
 
 
-def _verificar_passkey_con_desafio(con, cuenta: dict, passkey: dict, *, servicio: str, proposito: str, referencia: str | None = None) -> str:
+def _verificar_passkey_con_desafio(
+    con,
+    cuenta: dict,
+    passkey: dict,
+    *,
+    servicio: str,
+    proposito: str,
+    referencia: str | None = None,
+    permitir_descubierto: bool = False,
+) -> str:
     """Verifica una aserción WebAuthn de la cuenta contra un desafío guardado. Devuelve el id de la credencial."""
     credencial_id = passkey.get("id") or passkey.get("rawId") if isinstance(passkey, dict) else None
     if not isinstance(credencial_id, str) or not credencial_id:
@@ -425,10 +474,11 @@ def _verificar_passkey_con_desafio(con, cuenta: dict, passkey: dict, *, servicio
     desafio_cliente = W.desafio_de_credential(passkey)
     if not desafio_cliente:
         raise ErrorIdentidad("La passkey no trae un desafío válido.", 400)
+    filtro_cuenta = "(cuenta_id = %s OR cuenta_id IS NULL)" if permitir_descubierto else "cuenta_id = %s"
     fila = con.execute(
-        """
+        f"""
         SELECT id, challenge FROM cuentas_desafios
-        WHERE cuenta_id = %s AND servicio = %s AND proposito = %s AND challenge = %s
+        WHERE {filtro_cuenta} AND servicio = %s AND proposito = %s AND challenge = %s
           AND usado_en IS NULL AND expira_en > now()
           AND (referencia = %s OR (referencia IS NULL AND %s::text IS NULL))
         ORDER BY creado_en DESC LIMIT 1 FOR UPDATE
@@ -499,9 +549,24 @@ def autenticar_cuenta(con, email: str, password: str, *, codigo: str | None = No
     return {**cuenta, "metodo": metodo}
 
 
-def desafio_acceso_passkey(con, email: str, servicio: str) -> dict:
+def desafio_acceso_passkey(con, email: str | None, servicio: str) -> dict:
     email = (email or "").strip().lower()
-    generico = "No se pudo iniciar con passkey. Usa tu contraseña."
+    generico = "No se pudo iniciar con passkey. Entra con correo y contraseña."
+    if not email:
+        # Sin correo: el autenticador del dispositivo elige una passkey
+        # descubrible y el servidor identifica la cuenta al verificar la firma.
+        con.execute(
+            "DELETE FROM cuentas_desafios WHERE cuenta_id IS NULL AND (usado_en IS NOT NULL OR expira_en < now())"
+        )
+        desafio = nuevo_desafio_webauthn()
+        con.execute(
+            """
+            INSERT INTO cuentas_desafios (cuenta_id, servicio, proposito, challenge, expira_en)
+            VALUES (NULL, %s, 'acceso', %s, now() + interval '5 minutes')
+            """,
+            (servicio, desafio),
+        )
+        return {"desafio": desafio, "descubrible": True, "publicKey": W.opciones_autenticacion(desafio)}
     cuenta = con.execute("SELECT * FROM cuentas WHERE email = %s AND activo", (email,)).fetchone()
     credenciales = _credenciales_activas(con, str(cuenta["id"]), servicio) if cuenta else []
     if not cuenta or not credenciales:
@@ -518,17 +583,48 @@ def desafio_acceso_passkey(con, email: str, servicio: str) -> dict:
     return {"desafio": desafio, "publicKey": opciones}
 
 
-def acceso_con_passkey(con, email: str, servicio: str, credential: dict) -> dict:
+def acceso_con_passkey(con, email: str | None, servicio: str, credential: dict) -> dict:
     email = (email or "").strip().lower()
-    generico = "Correo o passkey incorrectos."
-    cuenta = con.execute("SELECT * FROM cuentas WHERE email = %s AND activo", (email,)).fetchone()
-    if not cuenta:
-        raise ErrorIdentidad(generico, 401)
-    try:
-        _verificar_passkey_con_desafio(con, cuenta, credential, servicio=servicio, proposito="acceso")
-    except ErrorIdentidad as error:
-        con.rollback()
-        raise ErrorIdentidad(generico, 401) from error
+    generico = "No se pudo iniciar con passkey. Entra con correo y contraseña."
+    if not email:
+        credencial_id = credential.get("id") or credential.get("rawId") if isinstance(credential, dict) else None
+        if not isinstance(credencial_id, str) or not credencial_id:
+            raise ErrorIdentidad(generico, 401)
+        fila = con.execute(
+            """
+            SELECT c.cuenta_id
+              FROM cuentas_credenciales c
+              JOIN cuentas cu ON cu.id = c.cuenta_id
+             WHERE c.credential_id = %s AND c.servicio = %s
+               AND c.revocado_en IS NULL AND cu.activo
+            """,
+            (credencial_id, servicio),
+        ).fetchone()
+        if not fila:
+            raise ErrorIdentidad(generico, 401)
+        cuenta = con.execute("SELECT * FROM cuentas WHERE id = %s", (str(fila["cuenta_id"]),)).fetchone()
+        if not cuenta:
+            raise ErrorIdentidad(generico, 401)
+        respuesta = credential.get("response") if isinstance(credential.get("response"), dict) else {}
+        user_handle = respuesta.get("userHandle")
+        if user_handle and user_handle != W.b64url(str(cuenta["id"]).encode("utf-8")):
+            raise ErrorIdentidad(generico, 401)
+        try:
+            _verificar_passkey_con_desafio(
+                con, cuenta, credential, servicio=servicio, proposito="acceso", permitir_descubierto=True
+            )
+        except ErrorIdentidad as error:
+            con.rollback()
+            raise ErrorIdentidad(generico, 401) from error
+    else:
+        cuenta = con.execute("SELECT * FROM cuentas WHERE email = %s AND activo", (email,)).fetchone()
+        if not cuenta:
+            raise ErrorIdentidad(generico, 401)
+        try:
+            _verificar_passkey_con_desafio(con, cuenta, credential, servicio=servicio, proposito="acceso")
+        except ErrorIdentidad as error:
+            con.rollback()
+            raise ErrorIdentidad(generico, 401) from error
     registrar_evento(con, "sesion_iniciada", cuenta_id=str(cuenta["id"]), servicio=servicio, detalle={"metodo": "passkey"})
     return {**cuenta, "metodo": "passkey"}
 

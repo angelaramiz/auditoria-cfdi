@@ -41,7 +41,7 @@ code { font-family: "Cascadia Code", Consolas, monospace; font-size: 0.86em; }
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  padding: 24px 18px 36px;
+  padding: 18px 18px 24px;
   background:
     radial-gradient(circle at 18% 12%, rgba(233, 216, 180, 0.3), transparent 44%),
     linear-gradient(155deg, var(--ciruela-oscuro), var(--ciruela) 52%, var(--petroleo));
@@ -61,7 +61,7 @@ code { font-family: "Cascadia Code", Consolas, monospace; font-size: 0.86em; }
 }
 .login-logo img { width: 44px; height: 44px; border-radius: 10px; }
 .login-panel h1 { margin: 0 0 4px; font-size: 24px; color: var(--ciruela-oscuro); }
-.login-panel .bajada { margin: 0 0 20px; color: var(--texto-suave); font-size: 14px; }
+.login-panel .bajada { margin: 0 0 16px; color: var(--texto-suave); font-size: 14px; }
 .login-panel .servicio { color: var(--petroleo); font-weight: 600; }
 
 .campo { display: block; margin-bottom: 14px; }
@@ -92,6 +92,11 @@ code { font-family: "Cascadia Code", Consolas, monospace; font-size: 0.86em; }
 .aviso-info { background: #f2f6f8; border-color: #cfdde4; color: #274553; }
 .aviso-alerta { background: #fdf6e8; border-color: #ecd6a4; color: var(--alerta); }
 .pie-login { margin: 16px 0 0; font-size: 12.5px; color: var(--texto-suave); text-align: center; }
+.boton-passkey { min-height: 52px; font-size: 16px; }
+.separador-login { display: flex; align-items: center; gap: 10px; margin: 16px 0 14px; color: var(--texto-suave); font-size: 12.5px; text-align: center; }
+.separador-login::before, .separador-login::after { content: ""; flex: 1; height: 1px; background: var(--borde); }
+.campo-casilla { display: flex; align-items: flex-start; gap: 8px; margin: 2px 0 14px; font-size: 13px; color: var(--texto-suave); cursor: pointer; }
+.campo-casilla input { width: 18px; height: 18px; margin: 1px 0 0; accent-color: var(--petroleo); flex: none; }
 
 /* --- App ------------------------------------------------------------------ */
 .cabecera {

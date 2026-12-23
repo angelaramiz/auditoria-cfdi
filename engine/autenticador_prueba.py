@@ -60,7 +60,7 @@ class AutenticadorFalso:
             },
         }
 
-    def afirmacion(self, desafio: str) -> dict:
+    def afirmacion(self, desafio: str, user_handle: str | None = None) -> dict:
         self.contador += 1
         auth_data = (
             hashlib.sha256(self.rp_id.encode("utf-8")).digest()
@@ -70,13 +70,16 @@ class AutenticadorFalso:
         client_data = self._client_data("webauthn.get", desafio)
         firma = self.privada.sign(auth_data + hashlib.sha256(client_data).digest(), ec.ECDSA(hashes.SHA256()))
         cred = b64url(self.credential_id)
+        respuesta = {
+            "clientDataJSON": b64url(client_data),
+            "authenticatorData": b64url(auth_data),
+            "signature": b64url(firma),
+        }
+        if user_handle is not None:
+            respuesta["userHandle"] = user_handle
         return {
             "id": cred,
             "rawId": cred,
             "type": "public-key",
-            "response": {
-                "clientDataJSON": b64url(client_data),
-                "authenticatorData": b64url(auth_data),
-                "signature": b64url(firma),
-            },
+            "response": respuesta,
         }

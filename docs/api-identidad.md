@@ -47,7 +47,9 @@ Documentación interactiva en `http://127.0.0.1:8000/docs`.
 | `POST /api/v1/autorizaciones/{id}/aprobar` | Otro administrador | Segundo factor (TOTP o passkey) para acciones de cuatro ojos |
 | `POST /api/v1/autorizaciones/{id}/token` | Solicitante | Emite el token temporal de un solo uso |
 | `GET /api/v1/cuenta/escritorio/*` | Público según ruta | Solicitudes de la PWA y de la ventana de passkey: info, desafío, confirmación y resultado |
-| `POST /api/v1/cuenta/sesiones` | Público | Login de cuenta base; la respuesta trae `requiere_configurar_segundo_factor` cuando la sesión solo sirve para activar MFA o registrar/confirmar una passkey |
+| `POST /api/v1/cuenta/sesiones` | Público | Login de cuenta base; acepta `recordar: true` para una sesión persistente que se renueva con el uso (`AUDITORIA_SESION_PERSISTENTE_DIAS`, 30 días de inactividad por omisión); la respuesta trae `persistente`, `expira_en` y `requiere_configurar_segundo_factor` cuando la sesión solo sirve para activar MFA o registrar/confirmar una passkey |
+| `POST /api/v1/cuenta/sesiones/passkey/desafio` | Público | Desafío WebAuthn de acceso. Con `email` limita a las passkeys de esa cuenta (`allowCredentials`); con cuerpo vacío o sin `email` emite un desafío descubrible (`descubrible: true`, sin `allowCredentials`) para que el dispositivo elija la passkey |
+| `POST /api/v1/cuenta/sesiones/passkey` | Público | Entra con la aserción de la passkey. Sin `email` identifica la cuenta por la credencial descubrible y valida `userHandle` si viene; con `email` usa el flujo ligado a esa cuenta. Acepta `recordar: true` para sesión persistente |
 | `POST /api/v1/cuenta/escritorio/solicitud-movil` | Público | Pide la passkey de un móvil de confianza desde el login con solo el correo (sin contraseña); responde igual si la cuenta no existe o no tiene móvil de confianza, no revela el nombre y limita a 10 solicitudes por cuenta y servicio cada 10 minutos |
 | `POST /api/v1/cuenta/escritorio/autorizar-movil` | Sesión de cuenta (también la de alta) | Crea la sesión recordada del equipo y una solicitud de acceso con la passkey de un móvil/dispositivo de confianza; devuelve enlace `/aprobaciones/?escritorio=...`, QR y token recordado |
 | `POST /api/v1/cuenta/eventos/pase` | Sesión de cuenta completa | Pase temporal (10 min, en memoria) para abrir el canal SSE de la cuenta en este servicio |
@@ -99,6 +101,14 @@ Documentación interactiva en `http://127.0.0.1:8000/docs`.
 - Passkeys WebAuthn ES256 como step-up alterno al TOTP: registro con
   atestación `none`, desafío de un solo uso de 5 minutos, validación de origen,
   `rpIdHash`, firma y contador. El desafío queda atado a la autorización exacta.
+  Las passkeys descubribles piden `residentKey: "required"` y
+  `userVerification: "required"`; el acceso sin correo identifica la cuenta por
+  la credencial registrada, comprueba el `userHandle` si el autenticador lo
+  envía y consume el desafío una sola vez.
+- Las sesiones de cuenta con `persistente: true` (las que guarda la PWA) se
+  renuevan con cada uso hasta `AUDITORIA_SESION_PERSISTENTE_DIAS` días de
+  inactividad; sin esa marca conservan `AUDITORIA_SESION_HORAS`. Cerrar sesión
+  las revoca de inmediato y cambiar la contraseña revoca las demás.
 - RLS activado y forzado en usuarios, sesiones, autorizaciones, bitácora,
   passkeys, desafíos y recuperaciones; sin empresa en la sesión no se devuelve
   ninguna fila.
@@ -114,6 +124,8 @@ Documentación interactiva en `http://127.0.0.1:8000/docs`.
 | `AUDITORIA_WEBAUTHN_ORIGENES` | Orígenes permitidos separados por coma | `http://localhost:5173`, `http://localhost:8000` y sus `127.0.0.1` |
 | `AUDITORIA_MAX_INTENTOS` | Intentos fallidos antes del bloqueo | 5 |
 | `AUDITORIA_BLOQUEO_MIN` | Minutos de bloqueo | 15 |
+| `AUDITORIA_SESION_HORAS` | Vigencia de sesiones normales de la cuenta base (1 a 168) | 12 |
+| `AUDITORIA_SESION_PERSISTENTE_DIAS` | Días de inactividad que dura una sesión persistente de la PWA (1 a 365) | 30 |
 
 La criptografía híbrida está probada en `cripto.py` y `pruebas_cripto.py`:
 sobres versionados con `alg` y `kid`, y firmas Ed25519 + ML-DSA-65 para la

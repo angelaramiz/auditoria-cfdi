@@ -94,12 +94,13 @@ test("PWA de aprobaciones: la solicitud de login llega en tiempo real y se aprue
     } as any)) as { authenticatorId: string };
     expect(agregado.authenticatorId).toBeTruthy();
 
-    // 2. Login en la PWA (correo, contraseña y código TOTP).
+    // 2. Login en la PWA (correo, contraseña y código TOTP) con sesión persistente.
     await page.goto(BASE + "/aprobaciones/");
+    await expect(page.getByLabel("Mantener la sesión iniciada en este dispositivo")).toBeChecked();
     await page.getByLabel("Correo de tu cuenta base").fill(email);
     await page.getByLabel("Contraseña").fill(password);
     await page.getByLabel(/Código de tu app autenticadora/).fill(codigoTotp(secretoMfa));
-    await page.getByRole("button", { name: "Entrar", exact: true }).click();
+    await page.getByRole("button", { name: "Entrar con correo", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Hola, Ana PWA" })).toBeVisible({ timeout: 15000 });
     await expect(page.getByText("Este servicio aún no está habilitado para tu cuenta")).toBeVisible();
 
@@ -114,6 +115,22 @@ test("PWA de aprobaciones: la solicitud de login llega en tiempo real y se aprue
     await page.getByRole("button", { name: "Vincular con biometría o passkey" }).click();
     await expect(page.getByText("Teléfono vinculado como dispositivo de confianza.")).toBeVisible({ timeout: 15000 });
     await expect(page.getByRole("heading", { name: "Hola, Ana PWA" })).toBeVisible({ timeout: 15000 });
+
+    // 3b. La sesión es persistente: al recargar la PWA entra directo, sin correo ni contraseña.
+    await page.reload();
+    await expect(page.getByRole("heading", { name: "Hola, Ana PWA" })).toBeVisible({ timeout: 15000 });
+    await expect(page.getByLabel("Correo de tu cuenta base")).toHaveCount(0);
+
+    // 3c. Sin sesión guardada, se entra solo con la passkey descubrible, sin escribir correo ni contraseña.
+    await page.evaluate(() => localStorage.clear());
+    await page.reload();
+    await expect(page.getByRole("button", { name: "Entrar con passkey" })).toBeVisible({ timeout: 10000 });
+    await expect(page.getByLabel("Correo de tu cuenta base")).toHaveValue("");
+    await page.getByRole("button", { name: "Entrar con passkey" }).click();
+    await expect(page.getByRole("heading", { name: "Hola, Ana PWA" })).toBeVisible({ timeout: 15000 });
+    await expect(page.getByLabel("Contraseña")).toHaveCount(0);
+    const tokenGuardado = await page.evaluate(() => localStorage.getItem("aprobaciones_cuenta_token"));
+    expect(tokenGuardado).toBeTruthy();
 
     // 4. El escritorio pide la passkey del móvil escribiendo solo el correo (flujo sin QR).
     const solicitud = await api("/api/v1/cuenta/escritorio/solicitud-movil", {
