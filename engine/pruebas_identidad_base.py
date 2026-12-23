@@ -133,7 +133,7 @@ def main() -> int:
     revisar(cliente.post("/api/v1/cuenta/registro", json={"email": "corta@prueba.mx", "nombre": "X", "password": "123"}).status_code in (400, 422), "contraseña corta se rechaza")
     yo = cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_ana)).json()
     revisar(yo["cuenta"]["mfa_activo"] is False and yo["servicios"] == [] and yo["accesos"] == [] and yo["dispositivos"] == [], "la cuenta nueva no tiene servicios, empresas ni dispositivos")
-    revisar(cliente.get("/api/v1/cuenta/yo").status_code == 401, "sin sesión base no se ve la cuenta")
+    revisar(TestClient(aplicacion).get("/api/v1/cuenta/yo").status_code == 401, "sin sesión base no se ve la cuenta")
     r = cliente.post("/api/v1/cuenta/sesiones", json={"email": CUENTA_EMAIL, "password": PWD})
     revisar(r.status_code == 201 and r.json()["token"], "inicio de sesión base con correo y contraseña")
     revisar(
