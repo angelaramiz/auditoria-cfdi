@@ -228,8 +228,8 @@ npm run empaquetar         # release/auditoria y release/contabilidad
 
 | Servicio | URL | Versión / servicio en `/salud` | Base |
 |---|---|---|---|
-| Auditoría | https://auditoria-cfdi.onrender.com | `0.37.0` · `auditoria` | base lógica `auditoria` + `identidad` en el proyecto Supabase `auditoria-cfdi` (`us-west-2`, session pooler IPv4) |
-| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.37.0` · `contabilidad` | base lógica `contabilidad` + `identidad` (bases lógicas separadas en el mismo proyecto Supabase; `identidad` es compartida) |
+| Auditoría | https://auditoria-cfdi.onrender.com | `0.38.0` · `auditoria` | base lógica `auditoria` + `identidad` en el proyecto Supabase `auditoria-cfdi` (`us-west-2`, session pooler IPv4) |
+| Contabilidad | https://contabilidad-cfdi.onrender.com | `0.38.0` · `contabilidad` | base lógica `contabilidad` + `identidad` (bases lógicas separadas en el mismo proyecto Supabase; `identidad` es compartida) |
 
 - **21 dic 2026, migración de base a Supabase (escritorio 0.6.2):** las tres
   bases lógicas de producción (`auditoria`, `contabilidad` e `identidad`) viven
@@ -250,6 +250,30 @@ npm run empaquetar         # release/auditoria y release/contabilidad
   o justificación, filtros y totales). Sin cambios de backend ni migraciones.
   E2E de Auditoría 4/4 y Contabilidad 2/2 en verde; publicado por OTA como
   `escritorio-v0.6.3`.
+- **22 dic 2026, backend 0.38.0 (escritorio sigue 0.6.9, sin OTA):** la PWA de
+  aprobaciones entra solo con la passkey del dispositivo sin escribir correo ni
+  contraseña y mantiene la sesión iniciada. `POST
+  /api/v1/cuenta/sesiones/passkey/desafio` sin `email` (o con cuerpo vacío)
+  emite un desafío descubrible (`descubrible: true`, sin `allowCredentials`) y
+  `POST /api/v1/cuenta/sesiones/passkey` identifica la cuenta por la credencial
+  registrada, valida el `userHandle` si viene y consume el desafío una sola vez;
+  las passkeys nuevas se registran con `residentKey` y `userVerification`
+  `required` (las anteriores siguen entrando con correo y passkey). La
+  migración de identidad `004_sesion_persistente_passkey.sql` agrega
+  `cuentas_sesiones.persistente` y permite `cuenta_id` nulo en
+  `cuentas_desafios`; `POST /api/v1/cuenta/sesiones` y `/sesiones/passkey`
+  aceptan `recordar: true` para una sesión que se renueva con cada uso (30 días
+  de inactividad por omisión, `AUDITORIA_SESION_PERSISTENTE_DIAS`). La PWA
+  muestra primero **Entrar con passkey**, debajo el formulario con **Mantener la
+  sesión iniciada en este dispositivo** marcada por omisión, reintenta el canje
+  de la sesión de empresa si vence y sube el service worker a
+  `aprobaciones-v6`. Pruebas: `pruebas_identidad_base.py`,
+  `pruebas_recordar_escritorio.py` y `pruebas_soporte_agente.py`; E2E PWA 1/1,
+  Auditoría 7/7 y Contabilidad 2/2; `scripts/verificar.py` 39/40 (solo la falla
+  de entorno conocida de `pruebas_correo.py`). Desplegado en Render (`/salud`
+  en 0.38.0 con worker vivo en ambos servicios; migración 004 aplicada en la
+  base `identidad` de Supabase y desafío descubrible verificado en
+  producción). Sin OTA porque el escritorio no cambió.
 - **22 dic 2026, backend 0.37.0 (escritorio 0.6.9):** conciliación bancaria
   manual asistida. `GET /api/v1/banco/documentos` devuelve facturas
   PUE/PPD/canceladas (con `elegible` y su motivo) y REP con todos sus detalles,
