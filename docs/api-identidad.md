@@ -129,6 +129,15 @@ Documentación interactiva en `http://127.0.0.1:8000/docs`.
   cuenta puede revisar sus sesiones activas y cerrar todas. Las sesiones
   anteriores a la migración `005` no tienen ese vínculo y siguen venciendo por
   inactividad y por la vida máxima absoluta.
+- La PWA `/aprobaciones/` ya no guarda tokens en `localStorage`: la sesión de
+  la cuenta viaja en una cookie `HttpOnly`, `SameSite=Strict` y `Secure` en
+  HTTPS limitada a `/api/v1/cuenta`; el token de empresa vive solo en memoria
+  y se renueva con la cookie al recargar. `/aprobaciones/` responde con
+  `Content-Security-Policy` estricta (`script-src 'self'`, `frame-ancestors
+  'none'`, `base-uri 'none'`, `object-src 'none'`; los estilos en línea del
+  propio HTML requieren `style-src 'self' 'unsafe-inline'`), además de
+  `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` y
+  `Referrer-Policy: no-referrer`.
 - RLS activado y forzado en usuarios, sesiones, autorizaciones, bitácora,
   passkeys, desafíos y recuperaciones; sin empresa en la sesión no se devuelve
   ninguna fila.

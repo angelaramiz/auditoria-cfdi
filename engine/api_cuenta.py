@@ -19,13 +19,14 @@ import asyncio
 import json
 import os
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from typing import Any, Iterator
 
 import psycopg
 from psycopg.rows import dict_row
 
 try:
-    from fastapi import APIRouter, Depends, Header, HTTPException, Request
+    from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
     from fastapi.responses import StreamingResponse
     from pydantic import BaseModel, Field
 except ImportError as error:  # pragma: no cover
@@ -38,6 +39,46 @@ from seguridad import huella_token, nuevo_token
 from servicio import NOMBRES, servicio_actual
 
 DSN_POR_OMISION = "postgresql://auditoria:auditoria@localhost:5433/auditoria"
+
+# Cookie HttpOnly de la PWA de aprobaciones: el token de la cuenta no se
+# guarda en localStorage. Solo se manda a las rutas /api/v1/cuenta.
+COOKIE_SESION = "aprobaciones_sesion"
+RUTA_COOKIE = "/api/v1/cuenta"
+
+
+def _es_https(request: Request) -> bool:
+    proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    return request.url.scheme == "https" or proto == "https"
+
+
+def _poner_cookie_sesion(response: Response, request: Request, sesion: dict) -> None:
+    opciones = {
+        "key": COOKIE_SESION,
+        "value": sesion["token"],
+        "httponly": True,
+        "secure": _es_https(request),
+        "samesite": "strict",
+        "path": RUTA_COOKIE,
+    }
+    if sesion.get("persistente"):
+        try:
+            restan = int((datetime.fromisoformat(sesion["expira_en"]) - datetime.now(timezone.utc)).total_seconds())
+        except (TypeError, ValueError):
+            restan = 0
+        opciones["max_age"] = max(60, min(restan, 366 * 24 * 3600))
+    response.set_cookie(**opciones)
+
+
+def _borrar_cookie_sesion(response: Response, request: Request) -> None:
+    response.set_cookie(
+        key=COOKIE_SESION,
+        value="",
+        max_age=0,
+        httponly=True,
+        secure=_es_https(request),
+        samesite="strict",
+        path=RUTA_COOKIE,
+    )
 
 
 def _dsn() -> str:
@@ -188,6 +229,16 @@ def _bearer(authorization: str | None) -> str:
     return token
 
 
+def _token_de_sesion(request: Request, authorization: str | None) -> str:
+    """Bearer para escritorio/API; cookie HttpOnly para la PWA de aprobaciones."""
+    if authorization:
+        return _bearer(authorization)
+    token = request.cookies.get(COOKIE_SESION)
+    if token:
+        return token
+    raise HTTPException(status_code=401, detail="Sesión de cuenta requerida.")
+
+
 def crear_router() -> APIRouter:
     router = APIRouter(prefix="/api/v1/cuenta", tags=["cuenta"])
 
@@ -209,7 +260,7 @@ def crear_router() -> APIRouter:
     }
 
     def sesion_cuenta(request: Request, authorization: str | None = Header(default=None)) -> dict:
-        token = _bearer(authorization)
+        token = _token_de_sesion(request, authorization)
         with identidad.conexion() as con:
             fila = identidad.cuenta_por_token(con, token)
             if fila and not fila.get("sesion_segundo_factor"):
@@ -269,7 +320,7 @@ def crear_router() -> APIRouter:
 
     # --- registro y sesiones -------------------------------------------------
     @router.post("/registro", status_code=201)
-    def registrar(entrada: RegistroEntrada) -> dict:
+    def registrar(entrada: RegistroEntrada, request: Request, response: Response) -> dict:
         rfc_servicio = servicio()
         try:
             with identidad.conexion() as con:
@@ -279,6 +330,7 @@ def crear_router() -> APIRouter:
             raise HTTPException(status_code=error.status, detail=error.mensaje) from error
         except psycopg.errors.UniqueViolation as error:
             raise HTTPException(status_code=409, detail="Ya existe una cuenta con ese correo.") from error
+        _poner_cookie_sesion(response, request, sesion)
         return {
             "token": sesion["token"],
             "expira_en": sesion["expira_en"],
@@ -288,7 +340,7 @@ def crear_router() -> APIRouter:
         }
 
     @router.post("/sesiones", status_code=201)
-    def iniciar_sesion(entrada: SesionEntrada) -> dict:
+    def iniciar_sesion(entrada: SesionEntrada, request: Request, response: Response) -> dict:
         srv = servicio()
         try:
             with identidad.conexion() as con:
@@ -306,6 +358,7 @@ def crear_router() -> APIRouter:
                 )
         except identidad.ErrorIdentidad as error:
             raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+        _poner_cookie_sesion(response, request, sesion)
         return _respuesta_sesion(cuenta, sesion, segundo_factor=completa)
 
     @router.post("/sesiones/passkey/desafio")
@@ -318,7 +371,7 @@ def crear_router() -> APIRouter:
             raise HTTPException(status_code=error.status, detail=error.mensaje) from error
 
     @router.post("/sesiones/passkey", status_code=201)
-    def acceso_passkey(entrada: PasskeyAccesoEntrada) -> dict:
+    def acceso_passkey(entrada: PasskeyAccesoEntrada, request: Request, response: Response) -> dict:
         srv = servicio()
         try:
             with identidad.conexion() as con:
@@ -333,12 +386,14 @@ def crear_router() -> APIRouter:
                 )
         except identidad.ErrorIdentidad as error:
             raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+        _poner_cookie_sesion(response, request, sesion)
         return _respuesta_sesion(cuenta, sesion, segundo_factor=True)
 
     @router.delete("/sesiones/actual")
-    def cerrar_sesion(sesion: dict = Depends(sesion_cuenta)) -> dict:
+    def cerrar_sesion(request: Request, response: Response, sesion: dict = Depends(sesion_cuenta)) -> dict:
         with identidad.conexion() as con:
             identidad.cerrar_sesion_cuenta(con, sesion["token"])
+        _borrar_cookie_sesion(response, request)
         return {"ok": True}
 
     @router.get("/sesiones")
@@ -351,10 +406,11 @@ def crear_router() -> APIRouter:
             }
 
     @router.delete("/sesiones")
-    def cerrar_todas_sesiones(sesion: dict = Depends(sesion_cuenta)) -> dict:
+    def cerrar_todas_sesiones(request: Request, response: Response, sesion: dict = Depends(sesion_cuenta)) -> dict:
         """Cierra todas las sesiones activas de la cuenta, incluida la actual."""
         with identidad.conexion() as con:
             cerradas = identidad.cerrar_todas_sesiones_cuenta(con, str(sesion["id"]))
+        _borrar_cookie_sesion(response, request)
         return {"ok": True, "cerradas": cerradas}
 
     # --- perfil, contraseña, MFA y passkeys ---------------------------------
@@ -511,7 +567,7 @@ def crear_router() -> APIRouter:
             raise HTTPException(status_code=error.status, detail=error.mensaje) from error
 
     @router.post("/vinculaciones/{codigo}/confirmar", status_code=201)
-    def confirmar_vinculacion(codigo: str, entrada: VinculacionConfirmarEntrada) -> dict:
+    def confirmar_vinculacion(codigo: str, entrada: VinculacionConfirmarEntrada, request: Request, response: Response) -> dict:
         try:
             with identidad.conexion() as con:
                 datos = identidad.confirmar_vinculacion(
@@ -522,6 +578,7 @@ def crear_router() -> APIRouter:
             raise HTTPException(status_code=error.status, detail=error.mensaje) from error
         except psycopg.errors.UniqueViolation as error:
             raise HTTPException(status_code=409, detail="Esta passkey ya está registrada.") from error
+        _poner_cookie_sesion(response, request, sesion)
         return {
             "token": sesion["token"],
             "expira_en": sesion["expira_en"],

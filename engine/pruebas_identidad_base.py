@@ -229,6 +229,35 @@ def main() -> int:
         "M1: renovar por uso no rebasa la vida máxima absoluta desde la creación",
     )
 
+    print("2d. M3: sesión de la PWA en cookie HttpOnly, sin tokens en localStorage")
+    cli_cookie = TestClient(aplicacion)
+    r = cli_cookie.post(
+        "/api/v1/cuenta/sesiones",
+        json={"email": CUENTA_EMAIL, "password": PWD, "codigo": S.codigo_totp(secreto_ana), "recordar": True},
+    )
+    set_cookie = r.headers.get("set-cookie", "")
+    revisar(
+        r.status_code == 201 and "aprobaciones_sesion=" in set_cookie,
+        "M3: el login de la PWA entrega la sesión en una cookie",
+    )
+    revisar(
+        "httponly" in set_cookie.lower() and "samesite=strict" in set_cookie.lower(),
+        "M3: la cookie de sesión es HttpOnly y SameSite=Strict",
+    )
+    revisar(r.json().get("token"), "M3: la API sigue devolviendo el token para el escritorio")
+    revisar(
+        cli_cookie.get("/api/v1/cuenta/yo").status_code == 200,
+        "M3: la cookie HttpOnly autentica la PWA sin que JavaScript lea el token",
+    )
+    revisar(
+        cli_cookie.delete("/api/v1/cuenta/sesiones/actual").status_code == 200,
+        "M3: cerrar sesión desde la PWA funciona con la cookie",
+    )
+    revisar(
+        cli_cookie.get("/api/v1/cuenta/yo").status_code == 401,
+        "M3: al cerrar sesión se borra la cookie y ya no autentica",
+    )
+
     r = cliente.post("/api/v1/cuenta/mfa/desactivar", json={"codigo": S.codigo_totp(secreto_ana)}, headers=cabecera(token_ana))
     revisar(r.status_code == 409, "no se puede desactivar MFA sin tener otra passkey como segundo factor")
 
@@ -645,6 +674,24 @@ def main() -> int:
     print("9. Archivos estáticos y cierre")
     r = cliente.get("/cuenta/")
     revisar(r.status_code == 200 and "Mi cuenta" in r.text, "/cuenta/ sirve la página de la cuenta base")
+    r = cliente.get("/aprobaciones/")
+    csp = r.headers.get("content-security-policy", "")
+    revisar(
+        r.status_code == 200 and "default-src 'self'" in csp and "script-src 'self'" in csp
+        and "frame-ancestors 'none'" in csp,
+        "M3: /aprobaciones/ envía una CSP estricta",
+    )
+    revisar(
+        r.headers.get("x-content-type-options") == "nosniff" and r.headers.get("x-frame-options") == "DENY",
+        "M3: /aprobaciones/ envía X-Content-Type-Options y X-Frame-Options",
+    )
+    app_js = cliente.get("/aprobaciones/app.js").text
+    revisar(
+        "localStorage.setItem(CLAVE_CUENTA" not in app_js
+        and 'localStorage.setItem("aprobaciones_cuenta_token"' not in app_js
+        and 'localStorage.setItem("aprobaciones_token"' not in app_js,
+        "M3: app.js de la PWA no guarda tokens en localStorage",
+    )
     r = cliente.get("/soporte/app.js")
     revisar(r.status_code == 200 and 'cache: opciones.cache || "no-store"' in r.text and 'accion === "actualizar"' in r.text, "/soporte/ consulta sin caché y ofrece Actualizar datos")
     revisar('id="form-vincular-empresa"' in r.text and 'Vincular empresa existente' in r.text, "/soporte/ permite vincular una empresa ya creada a la cuenta")
