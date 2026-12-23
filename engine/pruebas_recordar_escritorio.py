@@ -167,8 +167,8 @@ def main() -> int:
     )
     r = cliente.get("/aprobaciones/sw.js")
     revisar(
-        r.status_code == 200 and "aprobaciones-v7" in r.text and "notificationclick" in r.text,
-        "el service worker de la PWA sube a aprobaciones-v7 y atiende el toque de la notificación",
+        r.status_code == 200 and "aprobaciones-v8" in r.text and "notificationclick" in r.text,
+        "el service worker de la PWA sube a aprobaciones-v8 y atiende el toque de la notificación",
     )
 
     print("3. Registrar la passkey de esta PC con un ticket de un solo uso")

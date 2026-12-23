@@ -399,7 +399,7 @@
         poner(null, ""); render(); return;
       }
       if (accion === "passkey-borrar") {
-        if (!window.confirm("¿Borrar la passkey «" + boton.dataset.nombre + "»? Esta acción cerrará también las sesiones de contraseña y TOTP de la cuenta, incluida la actual si entraste así; los demás equipos tendrán que volver a entrar.")) return;
+        if (!window.confirm("¿Borrar la passkey «" + boton.dataset.nombre + "»? Se cerrarán las sesiones ligadas a ella y las de contraseña y TOTP de la cuenta (incluida la actual si entraste así); las sesiones abiertas con otra passkey siguen activas.")) return;
         await api("/api/v1/cuenta/yo/passkeys/" + encodeURIComponent(boton.dataset.id), { method: "DELETE" });
         poner("ok", "Passkey borrada."); await cargar(); render(); return;
       }
@@ -416,7 +416,7 @@
         estado.vinculo = r; poner("ok", "Enlace generado para completar la vinculación en " + (NOMBRES[boton.dataset.servicio] || boton.dataset.servicio) + "."); await cargar(); render(); return;
       }
       if (accion === "revocar-dispositivo") {
-        if (!window.confirm("¿Revocar el dispositivo «" + boton.dataset.nombre + "»? Sus passkeys dejarán de servir para aprobar. Esta acción cerrará las sesiones ligadas al dispositivo y también las de contraseña y TOTP de la cuenta, incluida la actual si entraste así; los demás equipos tendrán que volver a entrar.")) return;
+        if (!window.confirm("¿Revocar el dispositivo «" + boton.dataset.nombre + "»? Sus passkeys dejarán de servir para aprobar. Se cerrarán las sesiones ligadas a él y las de contraseña y TOTP de la cuenta (incluida la actual si entraste así); las sesiones abiertas con otra passkey siguen activas.")) return;
         await api("/api/v1/cuenta/dispositivos/" + encodeURIComponent(boton.dataset.id), { method: "DELETE" });
         poner("ok", "Dispositivo revocado."); await cargar(); render(); return;
       }
