@@ -413,6 +413,21 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                 estado = cola_contable.estado_resultados(con, sesion["tenant_id"], anio, mes)
         except contabilidad.ErrorContabilidad as error:
             raise _cortar(error) from error
+        if estado["pendientes"]["filas"]:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "El periodo está incompleto: hay "
+                    f"{len(estado['pendientes']['filas'])} renglón(es) pendiente(s) por "
+                    f"{estado['pendientes']['importe']}. Las pólizas están incompletas, no se contabilizan "
+                    "ni se exportan ni se cierran hasta responder las dudas."
+                ),
+            )
+        if not estado["cuadre"]["cuadra"]:
+            raise HTTPException(
+                status_code=409,
+                detail="El estado de resultados no cuadra contra las facturas; no se exportan pólizas ni balanza.",
+            )
         if tipo == "polizas":
             filas = resultados.generar_polizas(estado)
             columnas = resultados.COLUMNAS_POLIZAS
@@ -432,6 +447,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             "tipo": tipo,
             "periodo": estado["periodo"],
             "completo": estado["completo"],
+            "polizas": estado["polizas"],
             "cola_en_cero": estado["estado_clasificacion"]["cola_en_cero"],
             "cuadre": estado["cuadre"],
             "columnas": columnas,

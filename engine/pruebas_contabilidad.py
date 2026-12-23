@@ -281,6 +281,10 @@ def probar_unidad() -> None:
     ]
     estado = resultados.armar_estado(items_estado, cuentas, reglas_estado, {}, meta_estado, [], {})
     revisar(estado["estado"] == "borrador" and estado["completo"] is False, "con un pendiente el estado es borrador")
+    revisar(
+        estado["polizas"] == {"completa": False, "etiqueta": "incompleta, no contabilizar", "exportable": False},
+        "con un pendiente las pólizas se marcan incompletas, no contabilizar y no exportables",
+    )
     revisar(estado["ingresos"]["total"] == "1500.00" and estado["gastos"]["total"] == "1400.00", "ingresos 1,500.00 y gastos 1,400.00 (notas de crédito restan)")
     revisar(estado["utilidad_bruta"] == "1500.00" and estado["utilidad_operativa"] == "100.00" and estado["resultado"] == "100.00", "utilidad bruta 1,500.00 y operativa 100.00")
     revisar(estado["pendientes"]["importe"] == "300.00" and estado["pendientes"]["recibidas_importe"] == "300.00" and estado["pendientes"]["emitidas_importe"] == "0.00", "lo pendiente se separa sin repartirse a ciegas")
@@ -318,6 +322,10 @@ def probar_unidad() -> None:
     override = {("f5", "5"): {"cuenta_id": "c-gas", "justificacion": "Revisado con el área", "pregunta_id": "q-1"}}
     completo = resultados.armar_estado(items_estado, cuentas, reglas_estado, override, meta_estado, [], {})
     revisar(completo["estado"] == "completo" and completo["completo"] is True and completo["pendientes"]["filas"] == [] and completo["cuadre"]["cuadra"] is True, "con la respuesta manual el estado queda completo y cuadrado")
+    revisar(
+        completo["polizas"] == {"completa": True, "etiqueta": "completa", "exportable": True},
+        "sin pendientes y con cuadre las pólizas quedan completas y exportables",
+    )
     revisar(completo["gastos"]["total"] == "1700.00" and completo["utilidad_operativa"] == "-200.00" and completo["resultado"] == "-200.00", "gastos 1,700.00 y resultado -200.00 tras clasificar el pendiente")
     revisar(completo["conteos"]["manuales"] == 1 and completo["conteos"]["por_regla"] == 4 and completo["conteos"]["pendientes"] == 0, "conteos: 4 por regla, 1 manual, 0 pendientes")
     fila_manual = completo["gastos"]["cuentas"][0]["filas"][-1]
@@ -551,6 +559,20 @@ def probar_con_base() -> None:
         revisar(inicial["cuadre"]["base_total"] == "39960.00" and inicial["cuadre"]["base_facturas"] == "39960.00" and inicial["cuadre"]["cuadra"] is True and inicial["cuadre"]["facturas_incluidas"] == 10 and inicial["cuadre"]["facturas_excluidas"] == 1, "el cuadre inicial: base 39,960.00, 10 facturas incluidas y 1 excluida")
         revisar(inicial["excluidas"] == [{"factura_uuid": UUID_05, "fecha": "2026-11-23", "tipo": "I", "moneda": "USD", "motivo": "moneda extranjera (USD); el estado solo procesa MXN"}], "la factura en dólares queda excluida con su motivo")
         revisar(inicial["estado_clasificacion"]["pendientes"] == 10 and inicial["estado_clasificacion"]["cola_en_cero"] is False and inicial["resultado"] == "0.00", "sin clasificar: cola abierta, resultado en cero y estado borrador")
+        revisar(
+            inicial["polizas"] == {"completa": False, "etiqueta": "incompleta, no contabilizar", "exportable": False},
+            "el estado expone las pólizas como incompletas, no contabilizar",
+        )
+        for tipo_export in ("polizas", "balanza"):
+            r_borrador = cliente.get(
+                "/api/v1/contabilidad/exportacion",
+                params={"anio": 2026, "mes": 11, "tipo": tipo_export, "formato": "json"},
+                headers=cab(tok_admin),
+            )
+            revisar(
+                r_borrador.status_code == 409 and "incompleta" in r_borrador.text and "no se contabilizan" in r_borrador.text,
+                f"con dudas pendientes la exportación de {tipo_export} responde 409 y explica que las pólizas están incompletas",
+            )
         revisar(cliente.get("/api/v1/contabilidad/estado-resultados", params={"anio": 2026, "mes": 11}).status_code == 401, "sin sesión el estado de resultados responde 401")
         revisar(cliente.get("/api/v1/contabilidad/alertas", params={"anio": 2026, "mes": 11}).status_code == 401, "sin sesión las alertas responden 401")
         revisar(get_json("/api/v1/contabilidad/estado-resultados", tok_admin, {"anio": 2026, "mes": 13}).status_code in (400, 422), "un mes inválido se rechaza")

@@ -368,9 +368,12 @@ que recuerda que son señales para revisar, no dictámenes. Cada alerta trae `id
 
 ### Pólizas de resultados (`tipo=polizas`)
 
-Una fila por renglón clasificado (y también por renglón pendiente, con cuenta
-`SIN-CLASIFICAR` y `origen_clasificacion: "sin_clasificar"` si la cola aún no
-está en cero). Columnas:
+Una fila por renglón clasificado. Mientras haya dudas pendientes las pólizas
+están **incompletas, no contabilizar**: el estado lo expone en
+`polizas.etiqueta` y la exportación (pólizas y balanza) responde 409 con el
+importe y número de pendientes; primero hay que responder la cola. Si ya no hay
+pendientes, la exportación incluye una fila por renglón clasificado (sin
+`SIN-CLASIFICAR`). Columnas:
 
 `cuenta_codigo, cuenta_nombre, tipo_cuenta, fecha, tipo_cfdi, ambito,
 factura_uuid, contraparte_rfc, contraparte_nombre, item_clave, clave_prod_serv,
@@ -381,6 +384,15 @@ descripcion, debe, haber, origen_clasificacion, regla, justificacion`
   debe y los ingresos al haber; las notas de crédito y los ajustes negativos
   invierten la naturaleza. Los pendientes usan el ámbito (emitida = ingreso,
   recibida = costo o gasto) para decidir su lado.
+- En el borrador con pendientes, `generar_polizas` y la balanza listan los
+  renglones sin clasificar con `SIN-CLASIFICAR` para mostrar qué falta; esa
+  salida es intermedia y no se exporta ni se contabiliza (la API responde 409).
+- Las pólizas terminadas son de resultados, de un solo lado por renglón: no
+  incluyen asientos de IVA acreditable o pendiente de pago, retenciones ni
+  proveedor, ni cuentas de balance. Por eso su debe y haber no tienen por qué
+  ser iguales; la diferencia neta es el resultado del mes. Una póliza de doble
+  entrada con esas cuentas requiere definir el catálogo y el criterio contable
+  en otra entrega.
 - `origen_clasificacion` es `regla`, `manual` o `sin_clasificar`. La columna
   `regla` resume la regla como `tipo:patron (prioridad N)`; la columna
   `justificacion` lleva la nota escrita del fiscalista. Así cada renglón de la
@@ -404,8 +416,9 @@ renglón; su diferencia neta es el resultado del mes.
 
 - `formato=csv` (por omisión): descarga `text/csv; charset=utf-8` con BOM para
   Excel, comillas mínimas, saltos `\n` y nombre
-  `polizas_AAAA_MM.csv` o `balanza_AAAA_MM.csv`.
-- `formato=json`: `{"tipo", "periodo", "completo", "cola_en_cero", "cuadre",
+  `polizas_AAAA_MM.csv` o `balanza_AAAA_MM.csv`. Con pendientes o sin cuadre
+  contra facturas responde 409 y no descarga.
+- `formato=json`: `{"tipo", "periodo", "completo", "polizas", "cola_en_cero", "cuadre",
   "columnas", "filas", "totales", "pendientes": {"importe", "filas"}}`. En
   pólizas, `totales` trae `filas`, `debe` y `haber`; en balanza, `cuentas`,
   `debe`, `haber`, `saldo_deudor` y `saldo_acreedor`.
