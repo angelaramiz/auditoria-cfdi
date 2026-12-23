@@ -96,6 +96,7 @@ Documentación interactiva en `http://127.0.0.1:8000/docs`.
   cuando se pierde el teléfono o el único factor la hace Soporte con
   `POST /api/v1/soporte/cuentas/{id}/segundo-factor/restablecer`, que revoca
   passkeys, dispositivos, TOTP y sesiones y deja la cuenta lista para un alta
+  (un `id` que no es UUID responde 404, no 500)
   inicial nueva; queda en la bitácora de identidad.
 - Contraseñas con scrypt, sal aleatoria por usuario y comparación en tiempo
   constante. Tras 5 intentos fallidos la cuenta se bloquea 15 minutos (429).
@@ -125,17 +126,19 @@ Documentación interactiva en `http://127.0.0.1:8000/docs`.
   desde su creación (90 por omisión): al llegar a ella la sesión responde 401
   aunque se haya usado hace poco y hay que volver a entrar con la passkey.
   Cerrar sesión las revoca de inmediato y cambiar la contraseña revoca las demás.
-- Las sesiones creadas al entrar con una passkey quedan ligadas a su
-  dispositivo y credencial (`cuentas_sesiones.dispositivo_id` y
-  `credencial_id`). Revocar el dispositivo o borrar la passkey cierra de
-  inmediato las sesiones abiertas con ellos, incluida la persistente. La
-  cuenta puede revisar sus sesiones activas y cerrar todas. Las sesiones
-  anteriores a la migración `005` no tienen ese vínculo y siguen venciendo por
-  inactividad y por la vida máxima absoluta.
-- La PWA `/aprobaciones/` ya no guarda tokens en `localStorage`: la sesión de
-  la cuenta viaja en una cookie `HttpOnly`, `SameSite=Strict` y `Secure` en
-  HTTPS limitada a `/api/v1/cuenta`; el token de empresa vive solo en memoria
-  y se renueva con la cookie al recargar. `/aprobaciones/` responde con
+- Las sesiones creadas al entrar con una passkey, al vincular el teléfono y
+  las del escritorio aprobadas por el móvil quedan ligadas a su dispositivo y
+  credencial (`cuentas_sesiones.dispositivo_id` y `credencial_id`; en las
+  solicitudes de escritorio la migración `005` guarda quién las aprobó).
+  Revocar el dispositivo o borrar la passkey cierra de inmediato las sesiones
+  abiertas con ellos, incluida la persistente. La cuenta puede revisar sus
+  sesiones activas y cerrar todas. Las sesiones anteriores a la migración
+  `005` no tienen ese vínculo; no se cierran al migrar, pero se revocan en
+  cuanto la cuenta revoca cualquier passkey o dispositivo.
+- Ni `/aprobaciones/` ni `/cuenta/` guardan tokens en `localStorage`: la
+  sesión de la cuenta viaja en una cookie `HttpOnly`, `SameSite=Strict` y
+  `Secure` en HTTPS limitada a `/api/v1/cuenta`; el token de empresa vive solo
+  en memoria y se renueva con la cookie al recargar. Ambas rutas responden con
   `Content-Security-Policy` estricta (`script-src 'self'`, `frame-ancestors
   'none'`, `base-uri 'none'`, `object-src 'none'`; los estilos en línea del
   propio HTML requieren `style-src 'self' 'unsafe-inline'`), además de
