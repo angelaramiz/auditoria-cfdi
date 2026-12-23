@@ -1,0 +1,1340 @@
+{
+  "version": "0.1-borrador-interno",
+  "fecha": "2026-12-23",
+  "descripcion": "Escenarios sinteticos del Libro de IVA (engine/iva.py) para evaluar por mes causado, acreditable, pendiente de acreditar y pendiente de causar, con invariantes de suma y no negatividad. No usa CFDI reales ni de clientes; no cambia el calculo del libro.",
+  "advertencia": "Solo se evaluan los escenarios con activo=true. Los escenarios activo=false quedan documentados y pendientes del fiscalista o de un cambio de calculo en otra entrega; el evaluador los lista como no activados y no los cuenta como acierto ni fallo.",
+  "empresa_contraparte_por_omision": {
+    "rfc": "PRO260101AA1",
+    "nombre": "Contraparte sintetica"
+  },
+  "escenarios": [
+    {
+      "id": "LIBRO-2A",
+      "caso_plan": "2 (PPD recibida, dos pagos)",
+      "activo": true,
+      "estado_criterio": "norma_clara_regresion_actual",
+      "descripcion": "PPD recibida 20000.00 + IVA 3200.00 = 23200.00 del 10-nov-2026; pago de 10000.00 el 25-nov y de 13200.00 el 15-dic.",
+      "nota_criterio": "LIVA art. 5 fr. III: el IVA acreditable de una PPD se acredita en el mes del pago, en proporcion a lo pagado. El libro ya lo hace; la suma de parcialidades no deja centavos sueltos.",
+      "empresa": {
+        "rfc": "LIB260101A01",
+        "nombre": "Empresa sintetica libro 2A"
+      },
+      "contraparte": {
+        "rfc": "PRO260101AA1",
+        "nombre": "Proveedor sintetico libro"
+      },
+      "facturas": [
+        {
+          "uuid_cfdi": "d14a54fb-5a70-5024-8eff-a5cd268e6f4f",
+          "rol": "recibida",
+          "tipo": "I",
+          "fecha": "2026-11-10",
+          "metodo_pago": "PPD",
+          "forma_pago": "99",
+          "moneda": "MXN",
+          "tipo_cambio": "1",
+          "subtotal": "20000.00",
+          "descuento": "0.00",
+          "iva_trasladado": "3200.00",
+          "iva_retenido": "0.00",
+          "isr_retenido": "0.00",
+          "ieps": "0.00",
+          "total": "23200.00",
+          "estatus_sat": "vigente",
+          "uuid_relacionado": null,
+          "conceptos": [
+            {
+              "clave_prod_serv": "81111500",
+              "descripcion": "Servicio sintetico de prueba",
+              "cantidad": "1",
+              "valor_unitario": "20000.00",
+              "descuento": "0.00",
+              "tasa_iva": "0.1600",
+              "iva_exento": false,
+              "tasa_ieps": "0.0000",
+              "importe": "20000.00"
+            }
+          ]
+        }
+      ],
+      "pagos": [
+        {
+          "uuid_rep": "bcc6f8b3-4fb1-5b9a-aca6-bead07bb6f1c",
+          "rfc_emisor": "PRO260101AA1",
+          "rfc_receptor": "LIB260101A01",
+          "fecha_pago": "2026-11-25",
+          "forma_pago": "03",
+          "moneda": "MXN",
+          "tipo_cambio": "1",
+          "monto_total": "10000.00",
+          "doctos": [
+            {
+              "uuid_factura": "d14a54fb-5a70-5024-8eff-a5cd268e6f4f",
+              "moneda_dr": "MXN",
+              "equivalencia": "1",
+              "num_parcialidad": 1,
+              "imp_pagado": "10000.00",
+              "saldo_anterior": "23200.00",
+              "saldo_insoluto": "13200.00"
+            }
+          ]
+        },
+        {
+          "uuid_rep": "f16da04e-ef7c-5a67-b144-c743f874d0ec",
+          "rfc_emisor": "PRO260101AA1",
+          "rfc_receptor": "LIB260101A01",
+          "fecha_pago": "2026-12-15",
+          "forma_pago": "03",
+          "moneda": "MXN",
+          "tipo_cambio": "1",
+          "monto_total": "13200.00",
+          "doctos": [
+            {
+              "uuid_factura": "d14a54fb-5a70-5024-8eff-a5cd268e6f4f",
+              "moneda_dr": "MXN",
+              "equivalencia": "1",
+              "num_parcialidad": 2,
+              "imp_pagado": "13200.00",
+              "saldo_anterior": "13200.00",
+              "saldo_insoluto": "0.00"
+            }
+          ]
+        }
+      ],
+      "esperado_por_mes": {
+        "2026-11": {
+          "causado_iva": "0.00",
+          "causado_base": "0.00",
+          "acreditable_iva": "1379.31",
+          "base_acreditable": "8620.69",
+          "pendiente_iva": "1820.69",
+          "pendiente_causar_iva": "0.00"
+        },
+        "2026-12": {
+          "causado_iva": "0.00",
+          "causado_base": "0.00",
+          "acreditable_iva": "1820.69",
+          "base_acreditable": "11379.31",
+          "pendiente_iva": "0.00",
+          "pendiente_causar_iva": "0.00"
+        }
+      }
+    },
+    {
+      "id": "LIBRO-2B",
+      "caso_plan": "2 (PPD recibida, tres pagos con centavos)",
+      "activo": true,
+      "estado_criterio": "norma_clara_regresion_actual",
+      "descripcion": "PPD recibida 20000.00 + IVA 3200.00 = 23200.00 del 10-nov-2026; pagos de 7733.33 el 20-nov, 7733.33 el 10-dic y 7733.34 el 10-ene-2027.",
+      "nota_criterio": "LIVA art. 5 fr. III: reparto por pago con acumulado y mayor residuo; los tres pagos suman el IVA total al centavo (1066.67, 1066.66, 1066.67).",
+      "empresa": {
+        "rfc": "LIB260101A02",
+        "nombre": "Empresa sintetica libro 2B"
+      },
+      "contraparte": {
+        "rfc": "PRO260101AA1",
+        "nombre": "Proveedor sintetico libro"
+      },
+      "facturas": [
+        {
+          "uuid_cfdi": "0d22f2ba-37b3-5c14-b4ca-aa43bfe1ac49",
+          "rol": "recibida",
+          "tipo": "I",
+          "fecha": "2026-11-10",
+          "metodo_pago": "PPD",
+          "forma_pago": "99",
+          "moneda": "MXN",
+          "tipo_cambio": "1",
+          "subtotal": "20000.00",
+          "descuento": "0.00",
+          "iva_trasladado": "3200.00",
+          "iva_retenido": "0.00",
+          "isr_retenido": "0.00",
+          "ieps": "0.00",
+          "total": "23200.00",
+          "estatus_sat": "vigente",
+          "uuid_relacionado": null,
+          "conceptos": [
+            {
+              "clave_prod_serv": "81111500",
+              "descripcion": "Servicio sintetico de prueba",
+              "cantidad": "1",
+              "valor_unitario": "20000.00",
+              "descuento": "0.00",
+              "tasa_iva": "0.1600",
+              "iva_exento": false,
+              "tasa_ieps": "0.0000",
+              "importe": "20000.00"
+            }
+          ]
+        }
+      ],
+      "pagos": [
+        {
+          "uuid_rep": "2ba31cea-7b51-55c3-a76d-1c4c5edff803",
+          "rfc_emisor": "PRO260101AA1",
+          "rfc_receptor": "LIB260101A02",
+          "fecha_pago": "2026-11-20",
+          "forma_pago": "03",
+          "moneda": "MXN",
+          "tipo_cambio": "1",
+          "monto_total": "7733.33",
+          "doctos": [
+            {
+              "uuid_factura": "0d22f2ba-37b3-5c14-b4ca-aa43bfe1ac49",
+              "moneda_dr": "MXN",
+              "equivalencia": "1",
+              "num_parcialidad": 1,
+              "imp_pagado": "7733.33",
+              "saldo_anterior": "23200.00",
+              "saldo_insoluto": "15466.67"
+            }
+          ]
+        },
+        {
+          "uuid_rep": "cce9c733-d871-50c1-8008-d12eb6362cee",
+          "rfc_emisor": "PRO260101AA1",
+          "rfc_receptor": "LIB260101A02",
+          "fecha_pago": "2026-12-10",
+          "forma_pago": "03",
+          "moneda": "MXN",
+          "tipo_cambio": "1",
+          "monto_total": "7733.33",
+          "doctos": [
+            {
+              "uuid_factura": "0d22f2ba-37b3-5c14-b4ca-aa43bfe1ac49",
+              "moneda_dr": "MXN",
+              "equivalencia": "1",
+              "num_parcialidad": 2,
+              "imp_pagado": "7733.33",
+              "saldo_anterior": "15466.67",
+              "saldo_insoluto": "7733.34"
+            }
+          ]
+        },
+        {
+          "uuid_rep": "aea7f3d0-2d43-5377-a4b6-0048446c45e6",
+          "rfc_emisor": "PRO260101AA1",
+          "rfc_receptor": "LIB260101A02",
+          "fecha_pago": "2027-01-10",
+          "forma_pago": "03",
+          "moneda": "MXN",
+          "tipo_cambio": "1",
+          "monto_total": "7733.34",
+          "doctos": [
+            {
+              "uuid_factura": "0d22f2ba-37b3-5c14-b4ca-aa43bfe1ac49",
+              "moneda_dr": "MXN",
+              "equivalencia": "1",
+              "num_parcialidad": 3,
+              "imp_pagado": "7733.34",
+              "saldo_anterior": "7733.34",
+              "saldo_insoluto": "0.00"
+            }
+          ]
+        }
+      ],
+      "esperado_por_mes": {
+        "2026-11": {
+          "causado_iva": "0.00",
+          "causado_base": "0.00",
+          "acreditable_iva": "1066.67",
+          "base_acreditable": "6666.66",
+          "pendiente_iva": "2133.33",
+          "pendiente_causar_iva": "0.00"
+        },
+        "2026-12": {
+          "causado_iva": "0.00",
+          "causado_base": "0.00",
+          "acreditable_iva": "1066.66",
+          "base_acreditable": "6666.67",
+          "pendiente_iva": "1066.67",
+          "pendiente_causar_iva": "0.00"
+        },
+        "2027-01": {
+          "causado_iva": "0.00",
+          "causado_base": "0.00",
+          "acreditable_iva": "1066.67",
+          "base_acreditable": "6666.67",
+          "pendiente_iva": "0.00",
+          "pendiente_causar_iva": "0.00"
+        }
+      }
+    },
+    {
+      "id": "LIBRO-NC-PPD3",
+      "caso_plan": "NC-PPD3 (nota posterior al pago total)",
+      "activo": true,
+      "estado_criterio": "norma_clara_regresion_actual",
+      "descripcion": "PPD recibida 5000.00 + IVA 800.00 = 5800.00 del 10-nov-2026, pagada completa el 25-nov-2026; nota de credito recibida 1000.00 + IVA 160.00 = 1160.00 del 05-dic-2026 relacionada.",
+      "nota_criterio": "LIVA art. 7, segundo parrafo: el receptor disminuye el IVA restituido en el mes en que recibe el descuento o devolucion. Por eso noviembre acredita 800.00 y diciembre resta -160.00; el pendiente queda en 0.00.",
+      "empresa": {
+        "rfc": "LIB260101A03",
+        "nombre": "Empresa sintetica libro NC3"
+      },
+      "contraparte": {
+        "rfc": "PRO260101AA1",
+        "nombre": "Proveedor sintetico libro"
+      },
+      "facturas": [
+        {
+          "uuid_cfdi": "cb069d5c-3b70-5ca3-8328-422c0c2630b0",
+          "rol": "recibida",
+          "tipo": "I",
+          "fecha": "2026-11-10",
+          "metodo_pago": "PPD",
+          "forma_pago": "99",
+          "moneda": "MXN",
+          "tipo_cambio": "1",
+          "subtotal": "5000.00",
+          "descuento": "0.00",
+          "iva_trasladado": "800.00",
+          "iva_retenido": "0.00",
+          "isr_retenido": "0.00",
+          "ieps": "0.00",
+          "total": "5800.00",
+          "estatus_sat": "vigente",
+          "uuid_relacionado": null,
+          "conceptos": [
+            {
+              "clave_prod_serv": "81111500",
+              "descripcion": "Servicio sintetico de prueba",
+              "cantidad": "1",
+              "valor_unitario": "5000.00",
+              "descuento": "0.00",
+              "tasa_iva": "0.1600",
+              "iva_exento": false,
+              "tasa_ieps": "0.0000",
+              "importe": "5000.00"
+            }
+          ]
+        },
+        {
+          "uuid_cfdi": "ff6f298e-1a06-5821-8c63-490530815340",
+          "rol": "recibida",
+          "tipo": "E",
+          "fecha": "2026-12-05",
+          "metodo_pago": "PUE",
+          "forma_pago": "03",
+          "moneda": "MXN",
+          "tipo_cambio": "1",
+          "subtotal": "1000.00",
+          "descuento": "0.00",
+          "iva_trasladado": "160.00",
+          "iva_retenido": "0.00",
+          "isr_retenido": "0.00",
+          "ieps": "0.00",
+          "total": "1160.00",
+          "estatus_sat": "vigente",
+          "uuid_relacionado": "cb069d5c-3b70-5ca3-8328-422c0c2630b0",
+          "conceptos": [
+            {
+              "clave_prod_serv": "81111500",
+              "descripcion": "Servicio sintetico de prueba",
+              "cantidad": "1",
+              "valor_unitario": "1000.00",
+              "descuento": "0.00",
+              "tasa_iva": "0.1600",
+              "iva_exento": false,
+              "tasa_ieps": "0.0000",
+              "importe": "1000.00"
+            }
+          ]
+        }
+      ],
+      "pagos": [
+        {
+          "uuid_rep": "9f88261c-24e0-5f93-a05e-d82278abd983",
+          "rfc_emisor": "PRO260101AA1",
+          "rfc_receptor": "LIB260101A03",
+          "fecha_pago": "2026-11-25",
+          "forma_pago": "03",
+          "moneda": "MXN",
+          "tipo_cambio": "1",
+          "monto_total": "5800.00",
+          "doctos": [
+            {
+              "uuid_factura": "cb069d5c-3b70-5ca3-8328-422c0c2630b0",
+              "moneda_dr": "MXN",
+              "equivalencia": "1",
+              "num_parcialidad": 1,
+              "imp_pagado": "5800.00",
+              "saldo_anterior": "5800.00",
+              "saldo_insoluto": "0.00"
+            }
+          ]
+        }
+      ],
+      "esperado_por_mes": {
+        "2026-11": {
+          "causado_iva": "0.00",
+          "causado_base": "0.00",
+          "acreditable_iva": "800.00",
+          "base_acreditable": "5000.00",
+          "pendiente_iva": "0.00",
+          "pendiente_causar_iva": "0.00"
+        },
+        "2026-12": {
+          "causado_iva": "0.00",
+          "causado_base": "0.00",
+          "acreditable_iva": "-160.00",
+          "base_acreditable": "-1000.00",
+          "pendiente_iva": "0.00",
+          "pendiente_causar_iva": "0.00"
+        }
+      }
+    },
+    {
+      "id": "LIBRO-3",
+      "caso_plan": "3 (PUE de noviembre pagada en diciembre)",
+      "activo": false,
+      "estado_criterio": "pendiente_fiscalista",
+      "descripcion": "PUE recibida 1000.00 + IVA 160.00 = 1160.00 del 10-nov-2026; pago el 05-dic-2026.",
+      "nota_criterio": "Pendiente del fiscalista: hoy el libro acredita en el mes de la factura (noviembre 160.00). El esperado de este escenario es el propuesto si el libro sigue el pago efectivo (noviembre 0.00; diciembre 160.00). No se activa ni se cambia el calculo hasta el criterio.",
+      "comportamiento_actual": {
+        "2026-11": {
+          "acreditable_iva": "160.00"
+        },
+        "2026-12": {
+          "acreditable_iva": "0.00"
+        }
+      },
+      "empresa": {
+        "rfc": "LIB260101A04",
+        "nombre": "Empresa sintetica libro 3"
+      },
+      "contraparte": {
+        "rfc": "PRO260101AA1",
+        "nombre": "Proveedor sintetico libro"
+      },
+      "facturas": [
+        {
+          "uuid_cfdi": "cb8de154-0713-565a-9ec1-4f7d4044aa32",
+          "rol": "recibida",
+          "tipo": "I",
+          "fecha": "2026-11-10",
+          "metodo_pago": "PUE",
+          "forma_pago": "03",
+          "moneda": "MXN",
+          "tipo_cambio": "1",
+          "subtotal": "1000.00",
+          "descuento": "0.00",
+          "iva_trasladado": "160.00",
+          "iva_retenido": "0.00",
+          "isr_retenido": "0.00",
+          "ieps": "0.00",
+          "total": "1160.00",
+          "estatus_sat": "vigente",
+          "uuid_relacionado": null,
+          "conceptos": [
+            {
+              "clave_prod_serv": "81111500",
+              "descripcion": "Servicio sintetico de prueba",
+              "cantidad": "1",
+              "valor_unitario": "1000.00",
+              "descuento": "0.00",
+              "tasa_iva": "0.1600",
+              "iva_exento": false,
+              "tasa_ieps": "0.0000",
+              "importe": "1000.00"
+            }
+          ]
+        }
+      ],
+      "pagos": [],
+      "esperado_por_mes": {
+        "2026-11": {
+          "causado_iva": "0.00",
+          "causado_base": "0.00",
+          "acreditable_iva": "0.00",
+          "base_acreditable": "0.00",
+          "pendiente_iva": "0.00",
+          "pendiente_causar_iva": "0.00"
+        },
+        "2026-12": {
+          "causado_iva": "0.00",
+          "causado_base": "0.00",
+          "acreditable_iva": "160.00",
+          "base_acreditable": "1000.00",
+          "pendiente_iva": "0.00",
+          "pendiente_causar_iva": "0.00"
+        }
+      }
+    },
+    {
+      "id": "LIBRO-PPD-E1",
+      "caso_plan": "PPD-E1 (PPD emitida, causado al cobro)",
+      "activo": false,
+      "estado_criterio": "pendiente_fiscalista_y_cambio_de_calculo",
+      "descripcion": "PPD emitida 2000.00 + IVA 320.00 = 2320.00 del 10-nov-2026; sin cobro en noviembre.",
+      "nota_criterio": "LIVA art. 1-B: la PPD emitida causa IVA al cobrarse efectivamente; propuesto causar en proporcion al cobro y mostrar pendiente de causar. Hoy el libro causa en el mes de la factura; no se activa ni se cambia el calculo.",
+      "comportamiento_actual": {
+        "2026-11": {
+          "causado_iva": "320.00"
+        }
+      },
+      "empresa": {
+        "rfc": "LIB260101A05",
+        "nombre": "Empresa sintetica libro PPD-E1"
+      },
+      "contraparte": {
+        "rfc": "PRO260101AA1",
+        "nombre": "Cliente sintetico libro"
+      },
+      "facturas": [
+        {
+          "uuid_cfdi": "1b8c0109-a195-58b2-b9f8-f364b15bffbb",
+          "rol": "emitida",
+          "tipo": "I",
+          "fecha": "2026-11-10",
+          "metodo_pago": "PPD",
+          "forma_pago": "99",
+          "moneda": "MXN",
+          "tipo_cambio": "1",
+          "subtotal": "2000.00",
+          "descuento": "0.00",
+          "iva_trasladado": "320.00",
+          "iva_retenido": "0.00",
+          "isr_retenido": "0.00",
+          "ieps": "0.00",
+          "total": "2320.00",
+          "estatus_sat": "vigente",
+          "uuid_relacionado": null,
+          "conceptos": [
+            {
+              "clave_prod_serv": "81111500",
+              "descripcion": "Servicio sintetico de prueba",
+              "cantidad": "1",
+              "valor_unitario": "2000.00",
+              "descuento": "0.00",
+              "tasa_iva": "0.1600",
+              "iva_exento": false,
+              "tasa_ieps": "0.0000",
+              "importe": "2000.00"
+            }
+          ]
+        }
+      ],
+      "pagos": [],
+      "esperado_por_mes": {
+        "2026-11": {
+          "causado_iva": "0.00",
+          "causado_base": "0.00",
+          "acreditable_iva": "0.00",
+          "base_acreditable": "0.00",
+          "pendiente_iva": "0.00",
+          "pendiente_causar_iva": "320.00"
+        }
+      }
+    },
+    {
+      "id": "LIBRO-PPD-E2",
+      "caso_plan": "PPD-E2 (PPD emitida, causado al cobro)",
+      "activo": false,
+      "estado_criterio": "pendiente_fiscalista_y_cambio_de_calculo",
+      "descripcion": "La misma PPD emitida con cobro total de 2320.00 el 25-nov-2026.",
+      "nota_criterio": "LIVA art. 1-B: la PPD emitida causa IVA al cobrarse efectivamente; propuesto causar en proporcion al cobro y mostrar pendiente de causar. Hoy el libro causa en el mes de la factura; no se activa ni se cambia el calculo.",
+      "comportamiento_actual": {
+        "2026-11": {
+          "causado_iva": "320.00"
+        }
+      },
+      "empresa": {
+        "rfc": "LIB260101A06",
+        "nombre": "Empresa sintetica libro PPD-E2"
+      },
+      "contraparte": {
+        "rfc": "PRO260101AA1",
+        "nombre": "Cliente sintetico libro"
+      },
+      "facturas": [
+        {
+          "uuid_cfdi": "0cd0fe15-d231-538f-9217-b76e86a3c1b6",
+          "rol": "emitida",
+          "tipo": "I",
+          "fecha": "2026-11-10",
+          "metodo_pago": "PPD",
+          "forma_pago": "99",
+          "moneda": "MXN",
+          "tipo_cambio": "1",
+          "subtotal": "2000.00",
+          "descuento": "0.00",
+          "iva_trasladado": "320.00",
+          "iva_retenido": "0.00",
+          "isr_retenido": "0.00",
+          "ieps": "0.00",
+          "total": "2320.00",
+          "estatus_sat": "vigente",
+          "uuid_relacionado": null,
+          "conceptos": [
+            {
+              "clave_prod_serv": "81111500",
+              "descripcion": "Servicio sintetico de prueba",
+              "cantidad": "1",
+              "valor_unitario": "2000.00",
+              "descuento": "0.00",
+              "tasa_iva": "0.1600",
+              "iva_exento": false,
+              "tasa_ieps": "0.0000",
+              "importe": "2000.00"
+            }
+          ]
+        }
+      ],
+      "pagos": [
+        {
+          "uuid_rep": "e057b6fe-6047-5574-909a-73b3dce5ed0b",
+          "rfc_emisor": "LIB260101A06",
+          "rfc_receptor": "PRO260101AA1",
+          "fecha_pago": "2026-11-25",
+          "forma_pago": "03",
+          "moneda": "MXN",
+          "tipo_cambio": "1",
+          "monto_total": "2320.00",
+          "doctos": [
+            {
+              "uuid_factura": "0cd0fe15-d231-538f-9217-b76e86a3c1b6",
+              "moneda_dr": "MXN",
+              "equivalencia": "1",
+              "num_parcialidad": 1,
+              "imp_pagado": "2320.00",
+              "saldo_anterior": "2320.00",
+              "saldo_insoluto": "0.00"
+            }
+          ]
+        }
+      ],
+      "esperado_por_mes": {
+        "2026-11": {
+          "causado_iva": "320.00",
+          "causado_base": "0.00",
+          "acreditable_iva": "0.00",
+          "base_acreditable": "0.00",
+          "pendiente_iva": "0.00",
+          "pendiente_causar_iva": "0.00"
+        }
+      }
+    },
+    {
+      "id": "LIBRO-PPD-E3",
+      "caso_plan": "PPD-E3 (PPD emitida, causado al cobro)",
+      "activo": false,
+      "estado_criterio": "pendiente_fiscalista_y_cambio_de_calculo",
+      "descripcion": "La misma PPD emitida con cobros de 1160.00 el 25-nov-2026 y 1160.00 el 10-dic-2026.",
+      "nota_criterio": "LIVA art. 1-B: la PPD emitida causa IVA al cobrarse efectivamente; propuesto causar en proporcion al cobro y mostrar pendiente de causar. Hoy el libro causa en el mes de la factura; no se activa ni se cambia el calculo.",
+      "comportamiento_actual": {
+        "2026-11": {
+          "causado_iva": "320.00"
+        }
+      },
+      "empresa": {
+        "rfc": "LIB260101A07",
+        "nombre": "Empresa sintetica libro PPD-E3"
+      },
+      "contraparte": {
+        "rfc": "PRO260101AA1",
+        "nombre": "Cliente sintetico libro"
+      },
+      "facturas": [
+        {
+          "uuid_cfdi": "dfd79dbb-5b33-569d-b209-6938b4872bf2",
+          "rol": "emitida",
+          "tipo": "I",
+          "fecha": "2026-11-10",
+          "metodo_pago": "PPD",
+          "forma_pago": "99",
+          "moneda": "MXN",
+          "tipo_cambio": "1",
+          "subtotal": "2000.00",
+          "descuento": "0.00",
+          "iva_trasladado": "320.00",
+          "iva_retenido": "0.00",
+          "isr_retenido": "0.00",
+          "ieps": "0.00",
+          "total": "2320.00",
+          "estatus_sat": "vigente",
+          "uuid_relacionado": null,
+          "conceptos": [
+            {
+              "clave_prod_serv": "81111500",
+              "descripcion": "Servicio sintetico de prueba",
+              "cantidad": "1",
+              "valor_unitario": "2000.00",
+              "descuento": "0.00",
+              "tasa_iva": "0.1600",
+              "iva_exento": false,
+              "tasa_ieps": "0.0000",
+              "importe": "2000.00"
+            }
+          ]
+        }
+      ],
+      "pagos": [
+        {
+          "uuid_rep": "bdbc251a-371c-5377-9e74-babfbe27ac6f",
+          "rfc_emisor": "LIB260101A07",
+          "rfc_receptor": "PRO260101AA1",
+          "fecha_pago": "2026-11-25",
+          "forma_pago": "03",
+          "moneda": "MXN",
+          "tipo_cambio": "1",
+          "monto_total": "1160.00",
+          "doctos": [
+            {
+              "uuid_factura": "dfd79dbb-5b33-569d-b209-6938b4872bf2",
+              "moneda_dr": "MXN",
+              "equivalencia": "1",
+              "num_parcialidad": 1,
+              "imp_pagado": "1160.00",
+              "saldo_anterior": "2320.00",
+              "saldo_insoluto": "1160.00"
+            }
+          ]
+        },
+        {
+          "uuid_rep": "4fc73d24-22bc-51b6-b2c4-8259789c1319",
+          "rfc_emisor": "LIB260101A07",
+          "rfc_receptor": "PRO260101AA1",
+          "fecha_pago": "2026-12-10",
+          "forma_pago": "03",
+          "moneda": "MXN",
+          "tipo_cambio": "1",
+          "monto_total": "1160.00",
+          "doctos": [
+            {
+              "uuid_factura": "dfd79dbb-5b33-569d-b209-6938b4872bf2",
+              "moneda_dr": "MXN",
+              "equivalencia": "1",
+              "num_parcialidad": 2,
+              "imp_pagado": "1160.00",
+              "saldo_anterior": "1160.00",
+              "saldo_insoluto": "0.00"
+            }
+          ]
+        }
+      ],
+      "esperado_por_mes": {
+        "2026-11": {
+          "causado_iva": "160.00",
+          "causado_base": "0.00",
+          "acreditable_iva": "0.00",
+          "base_acreditable": "0.00",
+          "pendiente_iva": "0.00",
+          "pendiente_causar_iva": "160.00"
+        },
+        "2026-12": {
+          "causado_iva": "160.00",
+          "causado_base": "0.00",
+          "acreditable_iva": "0.00",
+          "base_acreditable": "0.00",
+          "pendiente_iva": "0.00",
+          "pendiente_causar_iva": "0.00"
+        }
+      }
+    },
+    {
+      "id": "LIBRO-PPD-E4",
+      "caso_plan": "PPD-E4 (PPD emitida, causado al cobro)",
+      "activo": false,
+      "estado_criterio": "pendiente_fiscalista_y_cambio_de_calculo",
+      "descripcion": "La misma PPD emitida con cobro total de 2320.00 el 10-dic-2026.",
+      "nota_criterio": "LIVA art. 1-B: la PPD emitida causa IVA al cobrarse efectivamente; propuesto causar en proporcion al cobro y mostrar pendiente de causar. Hoy el libro causa en el mes de la factura; no se activa ni se cambia el calculo.",
+      "comportamiento_actual": {
+        "2026-11": {
+          "causado_iva": "320.00"
+        }
+      },
+      "empresa": {
+        "rfc": "LIB260101A08",
+        "nombre": "Empresa sintetica libro PPD-E4"
+      },
+      "contraparte": {
+        "rfc": "PRO260101AA1",
+        "nombre": "Cliente sintetico libro"
+      },
+      "facturas": [
+        {
+          "uuid_cfdi": "ebed179a-8cbb-5b99-8638-967c87482471",
+          "rol": "emitida",
+          "tipo": "I",
+          "fecha": "2026-11-10",
+          "metodo_pago": "PPD",
+          "forma_pago": "99",
+          "moneda": "MXN",
+          "tipo_cambio": "1",
+          "subtotal": "2000.00",
+          "descuento": "0.00",
+          "iva_trasladado": "320.00",
+          "iva_retenido": "0.00",
+          "isr_retenido": "0.00",
+          "ieps": "0.00",
+          "total": "2320.00",
+          "estatus_sat": "vigente",
+          "uuid_relacionado": null,
+          "conceptos": [
+            {
+              "clave_prod_serv": "81111500",
+              "descripcion": "Servicio sintetico de prueba",
+              "cantidad": "1",
+              "valor_unitario": "2000.00",
+              "descuento": "0.00",
+              "tasa_iva": "0.1600",
+              "iva_exento": false,
+              "tasa_ieps": "0.0000",
+              "importe": "2000.00"
+            }
+          ]
+        }
+      ],
+      "pagos": [
+        {
+          "uuid_rep": "8857a14c-075b-59a6-bc90-8568298132e2",
+          "rfc_emisor": "LIB260101A08",
+          "rfc_receptor": "PRO260101AA1",
+          "fecha_pago": "2026-12-10",
+          "forma_pago": "03",
+          "moneda": "MXN",
+          "tipo_cambio": "1",
+          "monto_total": "2320.00",
+          "doctos": [
+            {
+              "uuid_factura": "ebed179a-8cbb-5b99-8638-967c87482471",
+              "moneda_dr": "MXN",
+              "equivalencia": "1",
+              "num_parcialidad": 1,
+              "imp_pagado": "2320.00",
+              "saldo_anterior": "2320.00",
+              "saldo_insoluto": "0.00"
+            }
+          ]
+        }
+      ],
+      "esperado_por_mes": {
+        "2026-11": {
+          "causado_iva": "0.00",
+          "causado_base": "0.00",
+          "acreditable_iva": "0.00",
+          "base_acreditable": "0.00",
+          "pendiente_iva": "0.00",
+          "pendiente_causar_iva": "320.00"
+        },
+        "2026-12": {
+          "causado_iva": "320.00",
+          "causado_base": "0.00",
+          "acreditable_iva": "0.00",
+          "base_acreditable": "0.00",
+          "pendiente_iva": "0.00",
+          "pendiente_causar_iva": "0.00"
+        }
+      }
+    },
+    {
+      "id": "LIBRO-PPD-E5",
+      "caso_plan": "PPD-E5 (PPD emitida, causado al cobro)",
+      "activo": false,
+      "estado_criterio": "pendiente_fiscalista_y_cambio_de_calculo",
+      "descripcion": "PPD emitida de 2320.00 con tres cobros con centavos: 773.33 el 20-nov, 773.33 el 10-dic y 773.34 el 10-ene-2027.",
+      "nota_criterio": "LIVA art. 1-B: la PPD emitida causa IVA al cobrarse efectivamente; propuesto causar en proporcion al cobro y mostrar pendiente de causar. Hoy el libro causa en el mes de la factura; no se activa ni se cambia el calculo.",
+      "comportamiento_actual": {
+        "2026-11": {
+          "causado_iva": "320.00"
+        }
+      },
+      "empresa": {
+        "rfc": "LIB260101A09",
+        "nombre": "Empresa sintetica libro PPD-E5"
+      },
+      "contraparte": {
+        "rfc": "PRO260101AA1",
+        "nombre": "Cliente sintetico libro"
+      },
+      "facturas": [
+        {
+          "uuid_cfdi": "c6a969bc-0d6d-57c0-a819-05e0580bd05f",
+          "rol": "emitida",
+          "tipo": "I",
+          "fecha": "2026-11-10",
+          "metodo_pago": "PPD",
+          "forma_pago": "99",
+          "moneda": "MXN",
+          "tipo_cambio": "1",
+          "subtotal": "2000.00",
+          "descuento": "0.00",
+          "iva_trasladado": "320.00",
+          "iva_retenido": "0.00",
+          "isr_retenido": "0.00",
+          "ieps": "0.00",
+          "total": "2320.00",
+          "estatus_sat": "vigente",
+          "uuid_relacionado": null,
+          "conceptos": [
+            {
+              "clave_prod_serv": "81111500",
+              "descripcion": "Servicio sintetico de prueba",
+              "cantidad": "1",
+              "valor_unitario": "2000.00",
+              "descuento": "0.00",
+              "tasa_iva": "0.1600",
+              "iva_exento": false,
+              "tasa_ieps": "0.0000",
+              "importe": "2000.00"
+            }
+          ]
+        }
+      ],
+      "pagos": [
+        {
+          "uuid_rep": "4fec3b57-cd65-5bd3-9d1b-a00f20757efd",
+          "rfc_emisor": "LIB260101A09",
+          "rfc_receptor": "PRO260101AA1",
+          "fecha_pago": "2026-11-20",
+          "forma_pago": "03",
+          "moneda": "MXN",
+          "tipo_cambio": "1",
+          "monto_total": "773.33",
+          "doctos": [
+            {
+              "uuid_factura": "c6a969bc-0d6d-57c0-a819-05e0580bd05f",
+              "moneda_dr": "MXN",
+              "equivalencia": "1",
+              "num_parcialidad": 1,
+              "imp_pagado": "773.33",
+              "saldo_anterior": "2320.00",
+              "saldo_insoluto": "1546.67"
+            }
+          ]
+        },
+        {
+          "uuid_rep": "68b7d7cf-2185-5bd1-96f8-5c3f9b543bd3",
+          "rfc_emisor": "LIB260101A09",
+          "rfc_receptor": "PRO260101AA1",
+          "fecha_pago": "2026-12-10",
+          "forma_pago": "03",
+          "moneda": "MXN",
+          "tipo_cambio": "1",
+          "monto_total": "773.33",
+          "doctos": [
+            {
+              "uuid_factura": "c6a969bc-0d6d-57c0-a819-05e0580bd05f",
+              "moneda_dr": "MXN",
+              "equivalencia": "1",
+              "num_parcialidad": 2,
+              "imp_pagado": "773.33",
+              "saldo_anterior": "1546.67",
+              "saldo_insoluto": "773.34"
+            }
+          ]
+        },
+        {
+          "uuid_rep": "ff6bcf49-f90a-5d40-b1a6-7074cc65aec3",
+          "rfc_emisor": "LIB260101A09",
+          "rfc_receptor": "PRO260101AA1",
+          "fecha_pago": "2027-01-10",
+          "forma_pago": "03",
+          "moneda": "MXN",
+          "tipo_cambio": "1",
+          "monto_total": "773.34",
+          "doctos": [
+            {
+              "uuid_factura": "c6a969bc-0d6d-57c0-a819-05e0580bd05f",
+              "moneda_dr": "MXN",
+              "equivalencia": "1",
+              "num_parcialidad": 3,
+              "imp_pagado": "773.34",
+              "saldo_anterior": "773.34",
+              "saldo_insoluto": "0.00"
+            }
+          ]
+        }
+      ],
+      "esperado_por_mes": {
+        "2026-11": {
+          "causado_iva": "106.67",
+          "causado_base": "0.00",
+          "acreditable_iva": "0.00",
+          "base_acreditable": "0.00",
+          "pendiente_iva": "0.00",
+          "pendiente_causar_iva": "213.33"
+        },
+        "2026-12": {
+          "causado_iva": "106.66",
+          "causado_base": "0.00",
+          "acreditable_iva": "0.00",
+          "base_acreditable": "0.00",
+          "pendiente_iva": "0.00",
+          "pendiente_causar_iva": "106.67"
+        },
+        "2027-01": {
+          "causado_iva": "106.67",
+          "causado_base": "0.00",
+          "acreditable_iva": "0.00",
+          "base_acreditable": "0.00",
+          "pendiente_iva": "0.00",
+          "pendiente_causar_iva": "0.00"
+        }
+      }
+    },
+    {
+      "id": "LIBRO-NC-PPD1",
+      "caso_plan": "NC-PPD1 (nota sobre PPD recibida)",
+      "activo": false,
+      "estado_criterio": "pendiente_fiscalista_supuesto_saldo",
+      "descripcion": "PPD 5800.00 del 10-nov-2026; nota 1160.00 del 15-nov-2026; pago 4640.00 el 25-nov-2026.",
+      "nota_criterio": "El resultado propuesto supone que el fiscalista confirma que la nota reduce el saldo insoluto desde su fecha (el mismo supuesto que NC-PPD2). Hoy el libro resta la nota en su mes y reparte el pago sobre el total original; no se activa ni se cambia el calculo. NC-PPD2 fija nota el 05-dic y pago el 10-dic (nota antes del pago).",
+      "comportamiento_actual": {
+        "nota": "ver informe v0.4; hoy NC-PPD1 480.00/160.00, NC-PPD2 dic 480.00/160.00, NC-PPD4 160.00/480.00"
+      },
+      "empresa": {
+        "rfc": "LIB260101A11",
+        "nombre": "Empresa sintetica libro NC-PPD1"
+      },
+      "contraparte": {
+        "rfc": "PRO260101AA1",
+        "nombre": "Proveedor sintetico libro"
+      },
+      "facturas": [
+        {
+          "uuid_cfdi": "5a9c8a11-0cba-59f7-858b-45e2f0847694",
+          "rol": "recibida",
+          "tipo": "I",
+          "fecha": "2026-11-10",
+          "metodo_pago": "PPD",
+          "forma_pago": "99",
+          "moneda": "MXN",
+          "tipo_cambio": "1",
+          "subtotal": "5000.00",
+          "descuento": "0.00",
+          "iva_trasladado": "800.00",
+          "iva_retenido": "0.00",
+          "isr_retenido": "0.00",
+          "ieps": "0.00",
+          "total": "5800.00",
+          "estatus_sat": "vigente",
+          "uuid_relacionado": null,
+          "conceptos": [
+            {
+              "clave_prod_serv": "81111500",
+              "descripcion": "Servicio sintetico de prueba",
+              "cantidad": "1",
+              "valor_unitario": "5000.00",
+              "descuento": "0.00",
+              "tasa_iva": "0.1600",
+              "iva_exento": false,
+              "tasa_ieps": "0.0000",
+              "importe": "5000.00"
+            }
+          ]
+        },
+        {
+          "uuid_cfdi": "e7b6ddb7-746c-5df6-b6ca-85154f26492b",
+          "rol": "recibida",
+          "tipo": "E",
+          "fecha": "2026-11-15",
+          "metodo_pago": "PUE",
+          "forma_pago": "03",
+          "moneda": "MXN",
+          "tipo_cambio": "1",
+          "subtotal": "1000.00",
+          "descuento": "0.00",
+          "iva_trasladado": "160.00",
+          "iva_retenido": "0.00",
+          "isr_retenido": "0.00",
+          "ieps": "0.00",
+          "total": "1160.00",
+          "estatus_sat": "vigente",
+          "uuid_relacionado": "5a9c8a11-0cba-59f7-858b-45e2f0847694",
+          "conceptos": [
+            {
+              "clave_prod_serv": "81111500",
+              "descripcion": "Servicio sintetico de prueba",
+              "cantidad": "1",
+              "valor_unitario": "1000.00",
+              "descuento": "0.00",
+              "tasa_iva": "0.1600",
+              "iva_exento": false,
+              "tasa_ieps": "0.0000",
+              "importe": "1000.00"
+            }
+          ]
+        }
+      ],
+      "pagos": [
+        {
+          "uuid_rep": "c96a7be9-747a-5a99-a379-21d5ec83e5b7",
+          "rfc_emisor": "PRO260101AA1",
+          "rfc_receptor": "LIB260101A11",
+          "fecha_pago": "2026-11-25",
+          "forma_pago": "03",
+          "moneda": "MXN",
+          "tipo_cambio": "1",
+          "monto_total": "4640.00",
+          "doctos": [
+            {
+              "uuid_factura": "5a9c8a11-0cba-59f7-858b-45e2f0847694",
+              "moneda_dr": "MXN",
+              "equivalencia": "1",
+              "num_parcialidad": 1,
+              "imp_pagado": "4640.00",
+              "saldo_anterior": "4640.00",
+              "saldo_insoluto": "0.00"
+            }
+          ]
+        }
+      ],
+      "esperado_por_mes": {
+        "2026-11": {
+          "causado_iva": "0.00",
+          "causado_base": "0.00",
+          "acreditable_iva": "640.00",
+          "base_acreditable": "4000.00",
+          "pendiente_iva": "0.00",
+          "pendiente_causar_iva": "0.00"
+        }
+      }
+    },
+    {
+      "id": "LIBRO-NC-PPD2",
+      "caso_plan": "NC-PPD2 (nota sobre PPD recibida)",
+      "activo": false,
+      "estado_criterio": "pendiente_fiscalista_supuesto_saldo",
+      "descripcion": "PPD 5800.00 del 10-nov-2026; nota 1160.00 del 05-dic-2026 (antes del pago); pago 4640.00 el 10-dic-2026.",
+      "nota_criterio": "El resultado propuesto supone que el fiscalista confirma que la nota reduce el saldo insoluto desde su fecha (el mismo supuesto que NC-PPD2). Hoy el libro resta la nota en su mes y reparte el pago sobre el total original; no se activa ni se cambia el calculo. NC-PPD2 fija nota el 05-dic y pago el 10-dic (nota antes del pago).",
+      "comportamiento_actual": {
+        "nota": "ver informe v0.4; hoy NC-PPD1 480.00/160.00, NC-PPD2 dic 480.00/160.00, NC-PPD4 160.00/480.00"
+      },
+      "empresa": {
+        "rfc": "LIB260101A12",
+        "nombre": "Empresa sintetica libro NC-PPD2"
+      },
+      "contraparte": {
+        "rfc": "PRO260101AA1",
+        "nombre": "Proveedor sintetico libro"
+      },
+      "facturas": [
+        {
+          "uuid_cfdi": "af4a9de9-cfa5-5f15-8f4c-8e04b0ca3578",
+          "rol": "recibida",
+          "tipo": "I",
+          "fecha": "2026-11-10",
+          "metodo_pago": "PPD",
+          "forma_pago": "99",
+          "moneda": "MXN",
+          "tipo_cambio": "1",
+          "subtotal": "5000.00",
+          "descuento": "0.00",
+          "iva_trasladado": "800.00",
+          "iva_retenido": "0.00",
+          "isr_retenido": "0.00",
+          "ieps": "0.00",
+          "total": "5800.00",
+          "estatus_sat": "vigente",
+          "uuid_relacionado": null,
+          "conceptos": [
+            {
+              "clave_prod_serv": "81111500",
+              "descripcion": "Servicio sintetico de prueba",
+              "cantidad": "1",
+              "valor_unitario": "5000.00",
+              "descuento": "0.00",
+              "tasa_iva": "0.1600",
+              "iva_exento": false,
+              "tasa_ieps": "0.0000",
+              "importe": "5000.00"
+            }
+          ]
+        },
+        {
+          "uuid_cfdi": "e69ff83f-70ac-5e24-b5ff-ead7fbbea44d",
+          "rol": "recibida",
+          "tipo": "E",
+          "fecha": "2026-12-05",
+          "metodo_pago": "PUE",
+          "forma_pago": "03",
+          "moneda": "MXN",
+          "tipo_cambio": "1",
+          "subtotal": "1000.00",
+          "descuento": "0.00",
+          "iva_trasladado": "160.00",
+          "iva_retenido": "0.00",
+          "isr_retenido": "0.00",
+          "ieps": "0.00",
+          "total": "1160.00",
+          "estatus_sat": "vigente",
+          "uuid_relacionado": "af4a9de9-cfa5-5f15-8f4c-8e04b0ca3578",
+          "conceptos": [
+            {
+              "clave_prod_serv": "81111500",
+              "descripcion": "Servicio sintetico de prueba",
+              "cantidad": "1",
+              "valor_unitario": "1000.00",
+              "descuento": "0.00",
+              "tasa_iva": "0.1600",
+              "iva_exento": false,
+              "tasa_ieps": "0.0000",
+              "importe": "1000.00"
+            }
+          ]
+        }
+      ],
+      "pagos": [
+        {
+          "uuid_rep": "9b468aee-881f-5c61-b005-bd492790574a",
+          "rfc_emisor": "PRO260101AA1",
+          "rfc_receptor": "LIB260101A12",
+          "fecha_pago": "2026-12-10",
+          "forma_pago": "03",
+          "moneda": "MXN",
+          "tipo_cambio": "1",
+          "monto_total": "4640.00",
+          "doctos": [
+            {
+              "uuid_factura": "af4a9de9-cfa5-5f15-8f4c-8e04b0ca3578",
+              "moneda_dr": "MXN",
+              "equivalencia": "1",
+              "num_parcialidad": 1,
+              "imp_pagado": "4640.00",
+              "saldo_anterior": "4640.00",
+              "saldo_insoluto": "0.00"
+            }
+          ]
+        }
+      ],
+      "esperado_por_mes": {
+        "2026-11": {
+          "causado_iva": "0.00",
+          "causado_base": "0.00",
+          "acreditable_iva": "0.00",
+          "base_acreditable": "0.00",
+          "pendiente_iva": "640.00",
+          "pendiente_causar_iva": "0.00"
+        },
+        "2026-12": {
+          "causado_iva": "0.00",
+          "causado_base": "0.00",
+          "acreditable_iva": "640.00",
+          "base_acreditable": "4000.00",
+          "pendiente_iva": "0.00",
+          "pendiente_causar_iva": "0.00"
+        }
+      }
+    },
+    {
+      "id": "LIBRO-NC-PPD4",
+      "caso_plan": "NC-PPD4 (nota sobre PPD recibida)",
+      "activo": false,
+      "estado_criterio": "pendiente_fiscalista_supuesto_saldo",
+      "descripcion": "PPD 5800.00 del 10-nov-2026; nota 1160.00 del 15-nov-2026; pago parcial 2320.00 el 25-nov-2026.",
+      "nota_criterio": "El resultado propuesto supone que el fiscalista confirma que la nota reduce el saldo insoluto desde su fecha (el mismo supuesto que NC-PPD2). Hoy el libro resta la nota en su mes y reparte el pago sobre el total original; no se activa ni se cambia el calculo. NC-PPD2 fija nota el 05-dic y pago el 10-dic (nota antes del pago).",
+      "comportamiento_actual": {
+        "nota": "ver informe v0.4; hoy NC-PPD1 480.00/160.00, NC-PPD2 dic 480.00/160.00, NC-PPD4 160.00/480.00"
+      },
+      "empresa": {
+        "rfc": "LIB260101A13",
+        "nombre": "Empresa sintetica libro NC-PPD4"
+      },
+      "contraparte": {
+        "rfc": "PRO260101AA1",
+        "nombre": "Proveedor sintetico libro"
+      },
+      "facturas": [
+        {
+          "uuid_cfdi": "920b121e-e748-5d08-96ee-be4465cfd10d",
+          "rol": "recibida",
+          "tipo": "I",
+          "fecha": "2026-11-10",
+          "metodo_pago": "PPD",
+          "forma_pago": "99",
+          "moneda": "MXN",
+          "tipo_cambio": "1",
+          "subtotal": "5000.00",
+          "descuento": "0.00",
+          "iva_trasladado": "800.00",
+          "iva_retenido": "0.00",
+          "isr_retenido": "0.00",
+          "ieps": "0.00",
+          "total": "5800.00",
+          "estatus_sat": "vigente",
+          "uuid_relacionado": null,
+          "conceptos": [
+            {
+              "clave_prod_serv": "81111500",
+              "descripcion": "Servicio sintetico de prueba",
+              "cantidad": "1",
+              "valor_unitario": "5000.00",
+              "descuento": "0.00",
+              "tasa_iva": "0.1600",
+              "iva_exento": false,
+              "tasa_ieps": "0.0000",
+              "importe": "5000.00"
+            }
+          ]
+        },
+        {
+          "uuid_cfdi": "68dcaf4a-79d9-5484-b799-c279d462ebe3",
+          "rol": "recibida",
+          "tipo": "E",
+          "fecha": "2026-11-15",
+          "metodo_pago": "PUE",
+          "forma_pago": "03",
+          "moneda": "MXN",
+          "tipo_cambio": "1",
+          "subtotal": "1000.00",
+          "descuento": "0.00",
+          "iva_trasladado": "160.00",
+          "iva_retenido": "0.00",
+          "isr_retenido": "0.00",
+          "ieps": "0.00",
+          "total": "1160.00",
+          "estatus_sat": "vigente",
+          "uuid_relacionado": "920b121e-e748-5d08-96ee-be4465cfd10d",
+          "conceptos": [
+            {
+              "clave_prod_serv": "81111500",
+              "descripcion": "Servicio sintetico de prueba",
+              "cantidad": "1",
+              "valor_unitario": "1000.00",
+              "descuento": "0.00",
+              "tasa_iva": "0.1600",
+              "iva_exento": false,
+              "tasa_ieps": "0.0000",
+              "importe": "1000.00"
+            }
+          ]
+        }
+      ],
+      "pagos": [
+        {
+          "uuid_rep": "26bae9cb-305a-5362-ace3-839d2fe40f6c",
+          "rfc_emisor": "PRO260101AA1",
+          "rfc_receptor": "LIB260101A13",
+          "fecha_pago": "2026-11-25",
+          "forma_pago": "03",
+          "moneda": "MXN",
+          "tipo_cambio": "1",
+          "monto_total": "2320.00",
+          "doctos": [
+            {
+              "uuid_factura": "920b121e-e748-5d08-96ee-be4465cfd10d",
+              "moneda_dr": "MXN",
+              "equivalencia": "1",
+              "num_parcialidad": 1,
+              "imp_pagado": "2320.00",
+              "saldo_anterior": "4640.00",
+              "saldo_insoluto": "2320.00"
+            }
+          ]
+        }
+      ],
+      "esperado_por_mes": {
+        "2026-11": {
+          "causado_iva": "0.00",
+          "causado_base": "0.00",
+          "acreditable_iva": "320.00",
+          "base_acreditable": "2000.00",
+          "pendiente_iva": "320.00",
+          "pendiente_causar_iva": "0.00"
+        }
+      }
+    }
+  ]
+}
