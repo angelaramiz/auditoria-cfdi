@@ -972,6 +972,37 @@ def _comparar_mes_iva(
     )
 
 
+def _con_aviso_pue(resultado: dict[str, Any], libro: dict, uuid: str) -> dict[str, Any]:
+    """Si el libro avisa que un PUE se pagó o cobró en otro mes, no lo confirma.
+
+    Los importes siguen coincidiendo con el XML, pero el periodo está en
+    discusión: el hecho queda consistente con el aviso visible, no confirmado.
+    """
+    aviso = next(
+        (
+            a for a in libro.get("avisos", [])
+            if a.get("factura_uuid") == uuid and a.get("tipo") == "pue_pago_otro_mes"
+        ),
+        None,
+    )
+    if aviso is None or resultado.get("veredicto") != "confirmado":
+        return resultado
+    resultado["veredicto"] = "consistente"
+    resultado["motivo"] = (
+        f"{resultado.get('motivo') or ''} Aviso del libro: {aviso.get('mensaje')} "
+        "El libro coincide en importes pero el periodo no se confirma hasta que el fiscalista lo decida."
+    ).strip()
+    resultado["evidencia"] = [
+        *resultado.get("evidencia", []),
+        {
+            "fuente": "banco",
+            "valor": f"Movimiento del {aviso.get('fecha_pago')}",
+            "referencia": aviso.get("mensaje"),
+        },
+    ]
+    return resultado
+
+
 def _hecho_iva_libro(con, tenant_id, factura, factura_xml, empresa_rfc: str | None, cache: dict | None = None) -> dict[str, Any] | None:
     """Contrasta el IVA de la factura con el libro de IVA del mes donde se registra."""
     import iva as modulo_iva
@@ -1039,9 +1070,13 @@ def _hecho_iva_libro(con, tenant_id, factura, factura_xml, empresa_rfc: str | No
                 f"{_fmt_dinero(Decimal(base_decl_c) / 100)} e IVA {_fmt_dinero(Decimal(iva_decl_c) / 100)} ({moneda}).",
                 [evidencia_xml, {"fuente": "iva_libro", "valor": "0 filas", "referencia": f"Libro de IVA causado {mes:02d}/{anio}"}],
             )
-        return _comparar_mes_iva(
-            etiqueta, "causado", suma_base_c, suma_iva_c, base_decl_c, iva_decl_c, filas,
-            evidencia_xml, f"Libro de IVA causado {mes:02d}/{anio}", moneda,
+        return _con_aviso_pue(
+            _comparar_mes_iva(
+                etiqueta, "causado", suma_base_c, suma_iva_c, base_decl_c, iva_decl_c, filas,
+                evidencia_xml, f"Libro de IVA causado {mes:02d}/{anio}", moneda,
+            ),
+            libro,
+            uuid,
         )
 
     # Recibidas PUE y notas de crédito: IVA acreditable o no acreditable del mes de la factura.
@@ -1061,9 +1096,13 @@ def _hecho_iva_libro(con, tenant_id, factura, factura_xml, empresa_rfc: str | No
                 f"{_fmt_dinero(Decimal(iva_decl_c) / 100)} ({moneda}).",
                 [evidencia_xml, {"fuente": "iva_libro", "valor": "0 filas", "referencia": f"Libro de IVA acreditable {mes:02d}/{anio}"}],
             )
-        return _comparar_mes_iva(
-            etiqueta, "acreditable/no acreditable", suma_base_c, suma_iva_c, base_decl_c, iva_decl_c, filas,
-            evidencia_xml, f"Libro de IVA acreditable {mes:02d}/{anio}", moneda,
+        return _con_aviso_pue(
+            _comparar_mes_iva(
+                etiqueta, "acreditable/no acreditable", suma_base_c, suma_iva_c, base_decl_c, iva_decl_c, filas,
+                evidencia_xml, f"Libro de IVA acreditable {mes:02d}/{anio}", moneda,
+            ),
+            libro,
+            uuid,
         )
 
     # Recibidas PPD: el IVA se registra conforme a los pagos (REP) de cada mes.

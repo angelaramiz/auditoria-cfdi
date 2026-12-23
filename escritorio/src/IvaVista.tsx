@@ -37,6 +37,16 @@ type LibroIva = {
   pendiente_ppd: Array<{ factura_uuid?: string; uuid?: string; [k: string]: unknown }>;
   pendiente_ppd_iva: string;
   excluidas: Array<{ factura_uuid?: string; motivo?: string; [k: string]: unknown }>;
+  avisos?: Array<{
+    tipo: string;
+    factura_uuid: string;
+    direccion?: string;
+    fecha_factura?: string;
+    fecha_pago?: string;
+    fecha_corte?: string;
+    total?: string;
+    mensaje?: string;
+  }>;
   cuadre: {
     cuadra: boolean;
     diferencias: string;
@@ -187,8 +197,21 @@ export default function IvaVista({
             <p className="nota espacio-arriba">
               Periodo {dosDigitos(libro.periodo.mes)}/{libro.periodo.anio} ({libro.periodo.desde} a {libro.periodo.hasta}) · empresa {libro.periodo.empresa_rfc}.
               Pagos PPD con respaldo bancario: {libro.cuadre.ppd_pagos_con_respaldo_bancario ?? 0}; sin respaldo: {libro.cuadre.ppd_pagos_sin_respaldo_bancario ?? 0}.
-              Excluidas: {libro.excluidas.length}; pendientes PPD: {libro.pendiente_ppd.length}.
+              Excluidas: {libro.excluidas.length}; pendientes PPD: {libro.pendiente_ppd.length}; avisos: {libro.avisos?.length ?? 0}.
             </p>
+            {(libro.avisos?.length ?? 0) > 0 && (
+              <div className="aviso aviso-info espacio-arriba" role="status">
+                <strong>Avisos del libro de IVA</strong>
+                <ul>
+                  {libro.avisos!.map((a, i) => (
+                    <li key={`${a.tipo}-${a.factura_uuid}-${i}`}>
+                      {a.mensaje || a.tipo}
+                      {a.fecha_pago ? ` Fecha del movimiento: ${a.fecha_pago}.` : ""}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
           </>
         )}
       </section>

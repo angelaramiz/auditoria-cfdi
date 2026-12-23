@@ -104,3 +104,48 @@ recibidas 405-443 y reparto/pendiente PPD 445-575; usar
 `facturas.uuid_relacionado` ya existe. **Decisión del fiscalista:** mes en que
 surte efecto la nota y si reduce la base del pago desde la fecha de la nota o
 desde la factura original; el mes exacto de cada caso se ajusta a su criterio.
+
+### C. PUE pagada o cobrada en otro mes y PUE sin pago conciliado
+
+**Origen:** respuesta de `grokbot` a `c-my0cozwh-c5b9` (tarea `c-my0cwwbd-a40e`).
+**Hoy (158c492):** el causado y el acreditable PUE entran por la fecha de
+emisión (`engine/iva.py:373-403` y `:405-443`). El respaldo bancario del libro
+solo lee conciliaciones de REP (`engine/iva.py:275-306`), no las de facturas
+PUE conciliadas contra movimientos (`conciliaciones_bancarias.tipo_objetivo =
+'factura'`). La Fuente de verdad sí confirma el respaldo con la fecha del
+movimiento, y daba el libro del mes por confirmado aunque el pago conciliado
+fuera de otro mes. La marca manual de tratamiento solo cambia a no acreditable
+en el mismo mes; no mueve periodo ni registra fecha de pago.
+
+**Criterio propuesto (pendiente del fiscalista):** LIVA art. 1-B y art. 5
+fr. III. Los casos (a), (d) y (e) son limitación del cálculo frente al pago
+efectivo y además podrían señalar una forma de pago incorrecta en el CFDI;
+(b) es aceptable con aviso. El cambio de periodo (mover la factura al mes del
+pago conciliado con bitácora) no se implementa hasta tener el criterio del
+fiscalista.
+
+| Caso | Datos sintéticos | Resultado propuesto | Hoy | Aviso implementado |
+|---|---|---|---|---|
+| (a) | Recibida PUE del 10-nov-2026; pago conciliado en banco el 15-dic-2026. | Noviembre: 0.00; diciembre: IVA acreditable 160.00. | Noviembre: 160.00. | `pue_pago_otro_mes`, fecha de pago 15-dic-2026, importe e IVA; no mueve importes. |
+| (b) | Recibida PUE del 11-nov-2026; sin pago conciliado. | Noviembre: 160.00 si se presume pagada; si no, pendiente. | Noviembre: 160.00. | `pue_sin_pago_conciliado` al cierre con la fecha de corte; no mueve importes. |
+| (c) | Recibida PUE del 12-nov-2026; pago conciliado el 13-nov-2026 (control). | Noviembre: 160.00. | Noviembre: 160.00. | Sin aviso: el pago conciliado es del mismo mes. |
+| (d) | Recibida PUE del 12-oct-2026; pago conciliado el 16-nov-2026. | Octubre: 0.00; noviembre: 160.00. | Octubre: 160.00. | `pue_pago_otro_mes`, fecha de pago 16-nov-2026; no mueve importes. |
+| (e) | Emitida PUE del 13-nov-2026; cobro conciliado el 16-dic-2026. | Noviembre: 0.00; diciembre: causado 160.00. | Noviembre: 160.00. | `pue_pago_otro_mes`, dirección cobro, fecha 16-dic-2026; no mueve importes. |
+
+**Implementado en esta entrega (sin mover importes):**
+- `GET /api/v1/iva/libro` devuelve `avisos` con `pue_pago_otro_mes` (fecha del
+  movimiento conciliado) y `pue_sin_pago_conciliado` (fecha de corte del mes),
+  para PUE recibidas y emitidas en MXN. La pantalla del libro los muestra.
+- En Fuente de verdad, el hecho `iva_libro` de una PUE con pago o cobro
+  conciliado en otro mes queda `consistente` en lugar de `confirmado`, con el
+  aviso y la fecha visibles; no se acusa contradicción.
+- El cambio de periodo, la bitácora de un movimiento de mes y la marca manual
+  con fecha de pago quedan como propuesta hasta la decisión del fiscalista.
+  Requerirían tocar `engine/iva.py` (causado y acreditable PUE), una migración
+  para bitácora/fecha de pago si se registra manualmente, `api_iva.py`,
+  `docs/libro-iva.md` y pruebas de integración.
+
+**Archivos afectados por los avisos:** `engine/iva.py`, `engine/verdad.py`,
+`engine/pruebas_iva.py`, `engine/pruebas_verdad.py`,
+`escritorio/src/IvaVista.tsx`, `docs/libro-iva.md` y este plan. No requiere
+migración: las conciliaciones de factura PUE ya guardan movimiento y fecha.

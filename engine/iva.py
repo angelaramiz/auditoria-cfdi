@@ -326,6 +326,65 @@ def _asignacion_acumulada(
     )
 
 
+def _avisos_pue(candidatas: list[dict], movimientos_por_factura: dict[str, list[dict]], fin: date) -> list[dict]:
+    """Avisos de PUE pagadas o cobradas en otro mes y de PUE sin pago conciliado al cierre.
+
+    No mueve importes del libro: solo señala el hecho con la fecha del movimiento
+    bancario conciliado para que el fiscalista decida el periodo.
+    """
+    avisos: list[dict] = []
+    for candidata in candidatas:
+        factura = candidata["factura"]
+        direccion = candidata["direccion"]
+        bloque = candidata["bloque"]
+        uuid = factura["uuid_cfdi"]
+        fecha_factura = factura["fecha"]
+        movimientos = movimientos_por_factura.get(str(factura["id"]), [])
+        comun = {
+            "factura_uuid": uuid,
+            "direccion": direccion,
+            "bloque": bloque,
+            "fecha_factura": fecha_factura.isoformat(),
+            "rfc_contraparte": candidata["rfc_contraparte"],
+            "nombre_contraparte": candidata.get("nombre_contraparte"),
+            "base": _fmt(_cargos(Decimal(factura["subtotal"]) - Decimal(factura["descuento"]))),
+            "iva": _fmt(_cargos(Decimal(factura["iva_trasladado"]))),
+            "total": _fmt(_cargos(Decimal(factura["total"]))),
+        }
+        if not movimientos:
+            avisos.append({
+                **comun,
+                "tipo": "pue_sin_pago_conciliado",
+                "fecha_corte": fin.isoformat(),
+                "mensaje": (
+                    f"Factura PUE {'emitida' if direccion == 'cobro' else 'recibida'} del {fecha_factura.isoformat()} "
+                    f"por {comun['total']}: sin {'cobro' if direccion == 'cobro' else 'pago'} conciliado en banco "
+                    f"al cierre del {fin.isoformat()}. El libro la registra en el mes de la factura."
+                ),
+            })
+            continue
+        otro_mes = [
+            m for m in movimientos
+            if (m["fecha"].year, m["fecha"].month) != (fecha_factura.year, fecha_factura.month)
+        ]
+        if not otro_mes:
+            continue
+        fechas = sorted({m["fecha"].isoformat() for m in otro_mes})
+        avisos.append({
+            **comun,
+            "tipo": "pue_pago_otro_mes",
+            "fecha_pago": fechas[0],
+            "fechas_pago": fechas,
+            "mensaje": (
+                f"Factura PUE {'emitida' if direccion == 'cobro' else 'recibida'} del {fecha_factura.isoformat()} "
+                f"por {comun['total']}: {'cobro' if direccion == 'cobro' else 'pago'} conciliado en banco del "
+                f"{', '.join(fechas)} (otro mes). El libro la registra en el mes de la factura y no mueve importes; "
+                "el cambio de periodo queda pendiente del criterio del fiscalista."
+            ),
+        })
+    return avisos
+
+
 def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
     """Arma el libro de IVA del mes para la empresa dada."""
     inicio, fin = _intervalo_mes(anio, mes)
@@ -383,10 +442,16 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
     causado_rows: list[dict] = []
     causado_esperado_iva = 0
     facturas_causado = 0
+    pue_candidatas: list[dict] = []
     for factura in emitidas:
         if factura["moneda"] != "MXN":
             excluir(factura, f"moneda extranjera ({factura['moneda']}); el libro solo procesa MXN")
             continue
+        if factura["tipo"] == "I" and factura["metodo_pago"] == "PUE":
+            pue_candidatas.append({
+                "factura": factura, "direccion": "cobro", "bloque": "causado",
+                "rfc_contraparte": factura["rfc_receptor"], "nombre_contraparte": None,
+            })
         esquema = _esquema_factura(factura, conceptos_emitidas.get(factura["id"], []))
         anotar_no_cuadre(factura, esquema)
         signo = 1 if factura["tipo"] == "I" else -1
@@ -425,6 +490,11 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
         es_nota = factura["tipo"] == "E"
         if not es_nota and factura["metodo_pago"] != "PUE":
             continue  # los PPD se acreditan cuando se pagan
+        if not es_nota and factura["metodo_pago"] == "PUE":
+            pue_candidatas.append({
+                "factura": factura, "direccion": "pago", "bloque": "acreditable",
+                "rfc_contraparte": factura["rfc_emisor"], "nombre_contraparte": factura["nombre_emisor"],
+            })
         esquema = _esquema_factura(factura, conceptos_recibidas.get(factura["id"], []))
         anotar_no_cuadre(factura, esquema)
         signo = -1 if es_nota else 1
@@ -570,6 +640,24 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
                     "tratamiento": tratamiento,
                 })
 
+    movimientos_pue: dict[str, list[dict]] = {}
+    if pue_candidatas:
+        ids_pue = [f["factura"]["id"] for f in pue_candidatas]
+        for movimiento in con.execute(
+            """
+            SELECT c.objetivo_id, c.conciliado_en, c.origen, c.diferencia,
+                   m.id AS movimiento_id, m.fecha, m.tipo, m.importe, m.moneda,
+                   m.referencia, m.descripcion
+              FROM conciliaciones_bancarias c
+              JOIN movimientos_bancarios m ON m.id = c.movimiento_id
+             WHERE c.tipo_objetivo = 'factura' AND c.objetivo_id = ANY(%s)
+             ORDER BY c.objetivo_id, m.fecha, m.id
+            """,
+            (ids_pue,),
+        ).fetchall():
+            movimientos_pue.setdefault(str(movimiento["objetivo_id"]), []).append(dict(movimiento))
+    avisos_pue = _avisos_pue(pue_candidatas, movimientos_pue, fin)
+
     causado = _resumen(causado_rows)
     acreditable = _resumen(acreditable_rows)
     no_acreditable = _resumen(no_acreditable_rows)
@@ -611,5 +699,6 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
         "pendiente_ppd": pendiente_ppd,
         "pendiente_ppd_iva": _fmt(pendiente_total),
         "excluidas": list(excluidas.values()),
+        "avisos": avisos_pue,
         "cuadre": cuadre,
     }

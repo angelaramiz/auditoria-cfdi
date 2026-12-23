@@ -105,6 +105,39 @@ def probar_unidad() -> None:
     except ValueError:
         revisar(True, "rechaza mes 13")
 
+    print("Avisos de PUE en otro mes y sin pago conciliado")
+    factura_pue = {
+        "id": "f-pue", "uuid_cfdi": "u-pue", "fecha": date(2026, 11, 10),
+        "subtotal": Decimal("1000.00"), "descuento": Decimal("0.00"),
+        "iva_trasladado": Decimal("160.00"), "total": Decimal("1160.00"),
+    }
+    candidata = {
+        "factura": factura_pue, "direccion": "pago", "bloque": "acreditable",
+        "rfc_contraparte": "NDI150203K21", "nombre_contraparte": "NDI",
+    }
+    avisos_otro = iva._avisos_pue(
+        [candidata], {"f-pue": [{"fecha": date(2026, 12, 15)}]}, date(2026, 11, 30)
+    )
+    revisar(
+        len(avisos_otro) == 1
+        and avisos_otro[0]["tipo"] == "pue_pago_otro_mes"
+        and avisos_otro[0]["fecha_pago"] == "2026-12-15"
+        and avisos_otro[0]["total"] == "1160.00"
+        and avisos_otro[0]["iva"] == "160.00",
+        "PUE con pago conciliado en otro mes avisa con fecha e importes",
+    )
+    avisos_sin = iva._avisos_pue([candidata], {}, date(2026, 11, 30))
+    revisar(
+        len(avisos_sin) == 1
+        and avisos_sin[0]["tipo"] == "pue_sin_pago_conciliado"
+        and avisos_sin[0]["fecha_corte"] == "2026-11-30",
+        "PUE sin pago conciliado al cierre avisa con la fecha de corte",
+    )
+    avisos_mismo = iva._avisos_pue(
+        [candidata], {"f-pue": [{"fecha": date(2026, 11, 13)}]}, date(2026, 11, 30)
+    )
+    revisar(avisos_mismo == [], "PUE con pago conciliado en el mismo mes no genera aviso")
+
 
 def probar_con_base() -> None:
     dsn = _dsn()
@@ -307,6 +340,77 @@ def probar_con_base() -> None:
         revisar(cliente.delete(f"/api/v1/iva/facturas/{UUID_09}/tratamiento", headers=cab(tok_fiscal)).status_code == 200, "se restablece el tratamiento de la factura PPD")
         libro_final = libro(tok_admin)
         revisar(libro_final["acreditable"]["total_iva"] == "4138.97" and libro_final["pendiente_ppd_iva"] == "1931.03", "el libro vuelve a sus totales originales")
+
+        print("Avisos de PUE en otro mes y sin pago conciliado")
+        libro_avisos = libro(tok_admin)
+        avisos_rec = {a["factura_uuid"]: a for a in libro_avisos["avisos"] if a["tipo"] == "pue_sin_pago_conciliado"}
+        revisar(
+            UUID_01 in avisos_rec and avisos_rec[UUID_01]["fecha_corte"] == "2026-11-30"
+            and avisos_rec[UUID_01]["total"] == "1160.00",
+            "una PUE recibida sin pago conciliado aparece en avisos con fecha de corte",
+        )
+        libro_emi_avisos = libro(tok_emi)
+        avisos_emi = [a for a in libro_emi_avisos["avisos"] if a["tipo"] == "pue_sin_pago_conciliado"]
+        revisar(
+            any(a["factura_uuid"].startswith("11111111") and a["direccion"] == "cobro" for a in avisos_emi),
+            "una PUE emitida sin cobro conciliado aparece en avisos",
+        )
+        import uuid as uuid_mod
+        with psycopg.connect(dsn, autocommit=True) as con:
+            fact_rec = con.execute(
+                "SELECT id FROM facturas WHERE tenant_id = %s AND uuid_cfdi = %s", (rec_id, UUID_01)
+            ).fetchone()
+            fact_emi = con.execute(
+                "SELECT id FROM facturas WHERE tenant_id = %s AND uuid_cfdi = %s",
+                (emi_id, "11111111-1111-1111-1111-111111111111"),
+            ).fetchone()
+            for tenant, factura, fecha_mov in (
+                (rec_id, fact_rec, "2026-12-15"),
+                (emi_id, fact_emi, "2026-12-16"),
+            ):
+                cuenta_id = str(uuid_mod.uuid4())
+                extracto_id = str(uuid_mod.uuid4())
+                movimiento_id = str(uuid_mod.uuid4())
+                con.execute(
+                    "INSERT INTO cuentas_bancarias (id, tenant_id, banco, nombre, cuenta) VALUES (%s, %s, 'BBVA', 'Prueba', '0123456789')",
+                    (cuenta_id, tenant),
+                )
+                con.execute(
+                    "INSERT INTO extractos_bancarios (id, tenant_id, cuenta_id, archivo, sha256, periodo_desde, periodo_hasta) "
+                    "VALUES (%s, %s, %s, 'prueba.csv', %s, '2026-12-01', '2026-12-31')",
+                    (extracto_id, tenant, cuenta_id, uuid_mod.uuid4().hex + uuid_mod.uuid4().hex),
+                )
+                con.execute(
+                    "INSERT INTO movimientos_bancarios (id, tenant_id, cuenta_id, extracto_id, fecha, tipo, importe, moneda, descripcion, referencia, huella) "
+                    "VALUES (%s, %s, %s, %s, %s, 'cargo', 1160.00, 'MXN', 'PAGO PRUEBA', 'REF-PUE', %s)",
+                    (movimiento_id, tenant, cuenta_id, extracto_id, fecha_mov, uuid_mod.uuid4().hex + uuid_mod.uuid4().hex),
+                )
+                con.execute(
+                    "INSERT INTO conciliaciones_bancarias (tenant_id, movimiento_id, tipo_objetivo, objetivo_id, origen, importe_objetivo, diferencia) "
+                    "VALUES (%s, %s, 'factura', %s, 'manual', 1160.00, 0.00)",
+                    (tenant, movimiento_id, factura["id"]),
+                )
+        libro_mov = libro(tok_admin)
+        aviso_mov = next((a for a in libro_mov["avisos"] if a["factura_uuid"] == UUID_01), None)
+        revisar(
+            aviso_mov is not None and aviso_mov["tipo"] == "pue_pago_otro_mes"
+            and aviso_mov["fecha_pago"] == "2026-12-15"
+            and libro_mov["acreditable"]["total_iva"] == "4138.97",
+            "PUE recibida pagada en diciembre avisa con fecha y no mueve el IVA de noviembre",
+        )
+        libro_emi_mov = libro(tok_emi)
+        aviso_emi = next(
+            (a for a in libro_emi_mov["avisos"] if a["factura_uuid"].startswith("11111111")), None
+        )
+        revisar(
+            aviso_emi is not None and aviso_emi["tipo"] == "pue_pago_otro_mes"
+            and aviso_emi["fecha_pago"] == "2026-12-16"
+            and libro_emi_mov["causado"]["total_iva"] == "4630.00",
+            "PUE emitida cobrada en diciembre avisa con fecha y no mueve el causado de noviembre",
+        )
+        for tabla in ("conciliaciones_bancarias", "movimientos_bancarios", "extractos_bancarios", "cuentas_bancarias"):
+            with psycopg.connect(dsn, autocommit=True) as con:
+                con.execute(f"DELETE FROM {tabla} WHERE tenant_id IN (%s, %s)", (rec_id, emi_id))
 
         print("Bitácora de tratamientos")
         eventos = cliente.get("/api/v1/bitacora", params={"limite": 400}, headers=cab(tok_admin)).json()["eventos"]
