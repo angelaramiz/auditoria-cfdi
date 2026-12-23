@@ -56,6 +56,25 @@ type FilaCuentaHoja = {
 
 type BloqueEstado = { cuentas: CuentaEstado[]; total: string };
 
+type DiferenciaCierre = {
+  tipo?: string;
+  factura_uuid?: string;
+  item_clave?: string;
+  descripcion?: string | null;
+  antes?: string | null;
+  ahora?: string | null;
+  cuenta_antes?: string | null;
+  cuenta_ahora?: string | null;
+  importe?: string | null;
+  importe_antes?: string | null;
+  importe_ahora?: string | null;
+  periodo_foto?: string;
+  periodo_actual?: string;
+  bloque?: string;
+  grupo?: string;
+  campo?: string;
+};
+
 type EstadoResultados = {
   periodo: { anio: number; mes: number; desde: string; hasta: string; empresa_rfc: string; empresa_nombre: string };
   estado?: string;
@@ -67,10 +86,16 @@ type EstadoResultados = {
   fecha?: string | null;
   hash?: string | null;
   numero_diferencias?: number;
+  diferencias?: DiferenciaCierre[];
+  diferencias_iva?: DiferenciaCierre[];
+  avisos_iva?: string[];
   estado_cierre?: string;
   borrador?: boolean;
   aviso_iva?: string | null;
   libro_iva_incluido?: boolean;
+  iva_incluido?: boolean;
+  iva_etiqueta?: string | null;
+  iva_motivo?: string | null;
   catalogo?: { cuentas: number; activas: number };
   ingresos: BloqueEstado;
   costos: BloqueEstado;
@@ -240,6 +265,11 @@ export default function ContabilidadVista({
   const [cuentas, setCuentas] = useState<CuentaContable[]>([]);
   const [cargando, setCargando] = useState(false);
   const [preparando, setPreparando] = useState(false);
+  const [cerrando, setCerrando] = useState(false);
+  const [reabriendo, setReabriendo] = useState(false);
+  const [confirmarSinIva, setConfirmarSinIva] = useState(false);
+  const [motivoSinIva, setMotivoSinIva] = useState("");
+  const [motivoReapertura, setMotivoReapertura] = useState("");
   const [mensaje, setMensaje] = useState("");
   const [mensajeTipo, setMensajeTipo] = useState<"info" | "error">("info");
   const [version, setVersion] = useState(0);
@@ -330,6 +360,56 @@ export default function ContabilidadVista({
       informar(mensajeDe(e), "error");
     } finally {
       setPreparando(false);
+    }
+  }
+
+  async function cerrarMes() {
+    setCerrando(true);
+    setMensaje("");
+    try {
+      const cuerpo = confirmarSinIva
+        ? { sin_iva: true, motivo_sin_iva: motivoSinIva.trim() || "Cierre sin IVA confirmado desde la pantalla." }
+        : {};
+      const datos = await pedir<{ version: number }>(
+        servidor, token, `/api/v1/contabilidad/periodos/${anio}/${mes}/cerrar`, {
+          method: "POST",
+          body: JSON.stringify(cuerpo),
+        },
+      );
+      informar(`Mes cerrado: versión ${datos.version} guardada con su foto inmutable.`);
+      setConfirmarSinIva(false);
+      setMotivoSinIva("");
+      setVersion((v) => v + 1);
+    } catch (e) {
+      informar(mensajeDe(e), "error");
+    } finally {
+      setCerrando(false);
+    }
+  }
+
+  async function reabrirMes() {
+    const motivo = motivoReapertura.trim();
+    if (!motivo) {
+      informar("Escribe el motivo de la reapertura.", "error");
+      return;
+    }
+    setReabriendo(true);
+    setMensaje("");
+    try {
+      const datos = await pedir<{ version_reabierta?: number }>(
+        servidor, token, `/api/v1/contabilidad/periodos/${anio}/${mes}/reabrir`, {
+          method: "POST",
+          body: JSON.stringify({ motivo }),
+        },
+      );
+      const versionTexto = datos.version_reabierta ? ` la versión ${datos.version_reabierta} se conserva y` : "";
+      informar(`Mes reabierto:${versionTexto} el periodo queda como borrador.`);
+      setMotivoReapertura("");
+      setVersion((v) => v + 1);
+    } catch (e) {
+      informar(mensajeDe(e), "error");
+    } finally {
+      setReabriendo(false);
     }
   }
 
@@ -593,6 +673,10 @@ export default function ContabilidadVista({
     },
   ];
 
+  const diferenciasCierre = estado?.diferencias || [];
+  const diferenciasIva = estado?.diferencias_iva || [];
+  const avisosIva = estado?.avisos_iva || [];
+
   return (
     <>
       <div className="grupo-chips espacio-abajo">
@@ -721,10 +805,14 @@ export default function ContabilidadVista({
           <div className="acciones-fila">
             {estado && (
               <>
+                <span className={estado.completo ? "chip chip-ok" : "chip chip-warn"}>{estado.completo ? "Estado completo" : "Borrador con pendientes"}</span>
                 {estado.cerrado ? (
                   <span className="chip chip-ok">Cerrado v{estado.version}{estado.usuario ? ` · ${estado.usuario}` : ""}{estado.fecha ? ` · ${estado.fecha}` : ""}</span>
                 ) : (
                   <span className="chip chip-warn">Borrador</span>
+                )}
+                {estado.cerrado && estado.iva_incluido === false && (
+                  <span className="chip chip-warn">IVA no incluido</span>
                 )}
                 {!!estado.numero_diferencias && (
                   <span className="chip chip-warn">{estado.numero_diferencias} diferencia(s) contra la foto</span>
@@ -738,13 +826,61 @@ export default function ContabilidadVista({
             <button className="boton boton-secundario" onClick={() => void exportarCsv("balanza")} disabled={exportando !== ""}>
               {exportando === "balanza" ? "Descargando." : "Balanza CSV"}
             </button>
-            {puedeEditar && (
+            {estado && puedeEditar && !estado.cerrado && (
+              <>
+                <label className="campo-check">
+                  <input
+                    type="checkbox"
+                    checked={confirmarSinIva}
+                    onChange={(e) => setConfirmarSinIva(e.target.checked)}
+                    disabled={cerrando}
+                  />
+                  Confirmar cierre sin IVA si falta el Libro
+                </label>
+                {confirmarSinIva && (
+                  <label>
+                    Motivo sin IVA
+                    <input
+                      value={motivoSinIva}
+                      onChange={(e) => setMotivoSinIva(e.target.value)}
+                      placeholder="Ej. Libro de IVA no disponible"
+                      disabled={cerrando}
+                    />
+                  </label>
+                )}
+                <button className="boton boton-primario" onClick={() => void cerrarMes()} disabled={cerrando}>
+                  {cerrando ? "Cerrando." : "Cerrar mes"}
+                </button>
+              </>
+            )}
+            {estado && puedeEditar && estado.cerrado && (
+              <>
+                <label>
+                  Motivo de reapertura
+                  <input
+                    value={motivoReapertura}
+                    onChange={(e) => setMotivoReapertura(e.target.value)}
+                    placeholder="Ej. Reclasificar un gasto"
+                    disabled={reabriendo}
+                  />
+                </label>
+                <button className="boton boton-secundario" onClick={() => void reabrirMes()} disabled={reabriendo}>
+                  {reabriendo ? "Reabriendo." : "Reabrir mes"}
+                </button>
+              </>
+            )}
+            {puedeEditar && !estado?.cerrado && (
               <button className="boton boton-primario" onClick={() => void prepararPeriodo()} disabled={preparando}>
                 {preparando ? "Preparando." : "Preparar periodo"}
               </button>
             )}
           </div>
         </div>
+        {estado?.cerrado && (
+          <p className="nota">
+            Mes cerrado en la versión {estado.version}{estado.fecha ? ` (${estado.fecha})` : ""}. Las cifras, pólizas, exportaciones, Libro de IVA, alertas y paquete del puente salen de la foto; para clasificar o preparar de nuevo hay que reabrirlo con motivo.
+          </p>
+        )}
         {mensaje && <div className={mensajeTipo === "error" ? "aviso aviso-error" : "aviso aviso-info"}>{mensaje}</div>}
         {cargando && !estado && <div className="vacio"><strong>Cargando estado de resultados.</strong></div>}
         {estado && (
@@ -769,6 +905,54 @@ export default function ContabilidadVista({
           </>
         )}
       </section>
+
+      {estado?.cerrado && ((estado.numero_diferencias || 0) > 0 || avisosIva.length > 0) && (
+        <section className="panel separado">
+          <div className="filtros">
+            <h3 className="subtitulo">Diferencias y avisos del cierre</h3>
+            <span className={(estado.numero_diferencias || 0) > 0 ? "chip chip-warn" : "chip chip-muted"}>
+              {estado.numero_diferencias || 0} diferencia(s) contra la foto
+            </span>
+          </div>
+          {avisosIva.map((aviso, i) => (
+            <div key={`aviso-iva-${i}`} className="aviso aviso-info">{aviso}</div>
+          ))}
+          {diferenciasCierre.length > 0 && (
+            <div className="tabla-envoltura">
+              <table className="tabla tabla-compacta">
+                <thead>
+                  <tr>
+                    <th>Tipo</th><th>Factura</th><th>Renglón</th><th>Descripción</th>
+                    <th>Antes</th><th>Ahora</th><th className="der">Importe</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {diferenciasCierre.map((d, i) => (
+                    <tr key={`dif-${i}`}>
+                      <td>{d.tipo || "-"}</td>
+                      <td className="mono" title={d.factura_uuid || ""}>{d.factura_uuid || "-"}</td>
+                      <td>{d.item_clave || "-"}</td>
+                      <td>{d.descripcion || "-"}</td>
+                      <td>{d.antes || d.cuenta_antes || "-"}{d.importe_antes ? ` · ${d.importe_antes}` : ""}</td>
+                      <td>{d.ahora || d.cuenta_ahora || "-"}{d.importe_ahora ? ` · ${d.importe_ahora}` : ""}</td>
+                      <td className="der">{d.importe || "-"}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          {diferenciasIva.length > 0 && (
+            <ul>
+              {diferenciasIva.map((d, i) => (
+                <li key={`dif-iva-${i}`}>
+                  IVA {d.bloque || ""}{d.grupo ? ` tasa ${d.grupo}` : ""} · {d.campo || "cambio"}: {d.antes ?? "-"} → {d.ahora ?? "-"}
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
 
       {estado && (
         <section className="panel separado">

@@ -67,6 +67,14 @@ texto. Al consultar una versión se recalcula y se expone `hash_verificado`.
   `registrado_por`, `registrado_por_id` y `registrado_en`. En CSV las columnas
   nuevas van solo al final: `registrado_por`, `registrado_en` después de
   `justificacion`.
+- **Pantalla:** en Estado de resultados el administrador o fiscalista ve
+  **Cerrar mes** (con casilla explícita «Confirmar cierre sin IVA si falta el
+  Libro» y motivo opcional) mientras está en borrador, y **Reabrir mes** con
+  motivo obligatorio cuando está cerrado; los avisos de error muestran el
+  motivo del `409`. El chip indica `Estado completo` o `Borrador con
+  pendientes` y, además, `Cerrado vN`, `IVA no incluido` o `Borrador`; si hay
+  cambios contra la foto o avisos de IVA aparece el panel **Diferencias y
+  avisos del cierre**.
 - **Atomicidad y concurrencia:** el cierre corre en una transacción; si algo
   falla no deja foto ni estado a medias. El estado del periodo se bloquea con
   `FOR UPDATE`, de modo que dos cierres simultáneos dejan uno solo (el otro
@@ -112,6 +120,12 @@ Reversión documentada al pie de la migración (elimina las fotos).
 
 ## Pruebas
 
+Método TDD + E2E de la entrega: primero se escribió la prueba E2E del flujo
+de usuario (commit de prueba `6d6e72a`, que falla contra la pantalla anterior
+porque aún no existían los botones ni el panel de avisos), después la
+implementación mínima en pantalla y al final se conservaron las pruebas
+unitarias y de integración de la foto, versiones y diferencias.
+
 - `engine/pruebas_cierre_mes.py` (unitaria, corre sin PostgreSQL): JSON
   canónico, hash reproducible, campos nuevos de cierre y detección de cambios
   del Libro de IVA por total y por tasa.
@@ -126,6 +140,17 @@ Reversión documentada al pie de la migración (elimina las fotos).
 - `engine/pruebas_puente.py` conserva sus pruebas de puente y añade los campos
   de cierre al paquete de Contabilidad cuando aplique; las pruebas de IVA con
   ambos servicios pueden cerrar con Libro real al estar conectados.
+- `escritorio/e2e/contabilidad.spec.ts`: E2E de Electron del flujo de cierre.
+  El administrador ve el mes como Borrador, intenta cerrar sin Libro y la
+  pantalla muestra el `409` de IVA sin mover el estado; confirma el cierre sin
+  IVA y ve `Cerrado v1`, el chip `IVA no incluido` y el aviso de que la foto no
+  incluye el Libro; consulta las pólizas del mes cerrado desde la foto con las
+  columnas `Clasificó` y `Cuándo`; intenta reabrir sin motivo y la pantalla lo
+  exige; reabre con motivo, ve Borrador, intenta cerrar sin confirmar y vuelve
+  a recibir `409`, y al confirmar cierra la versión 2 con `Cerrado v2`. El
+  capturista no ve los botones de cerrar ni reabrir. La pantalla también
+  muestra el panel **Diferencias y avisos del cierre** cuando el cálculo vivo
+  difiere de la foto o cuando el cierre se hizo sin IVA.
 
-No se ejecutaron aquí las pruebas con PostgreSQL/API ni Node por faltar esas
-dependencias en esta VM; quedan para `grokbot`.
+No se ejecutaron aquí las pruebas con PostgreSQL/API ni Node/Electron por
+faltar esas dependencias en esta VM; quedan para `grokbot`.

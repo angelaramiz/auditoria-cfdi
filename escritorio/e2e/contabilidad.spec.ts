@@ -398,7 +398,7 @@ test("contabilidad: login, carga con e.firma/XML, cola de dudas, clasificación,
     await expect(panel.locator(".hoja-barra-estado")).toContainText("Celda G1");
     await expect(panel.locator(".hoja-barra-estado")).toContainText("1000.00");
     await panel.getByRole("button", { name: "Copiar hoja" }).click();
-    await expect(panel.locator(".hoja-barra-estado")).toContainText("Hoja copiada: 1 fila(s) × 10 columna(s)");
+    await expect(panel.locator(".hoja-barra-estado")).toContainText("Hoja copiada: 1 fila(s) × 12 columna(s)");
   });
 
   await test.step("el puente de Contabilidad muestra su par Auditoría y genera tokens", async () => {
