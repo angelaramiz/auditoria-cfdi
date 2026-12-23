@@ -292,6 +292,9 @@ export default function CorreoEntranteVista({ servidor, token, rol, recarga }: P
     }
     const control = new AbortController();
     peticionMensajesRef.current = control;
+    // Al cambiar de buzón no se muestran los correos del anterior mientras carga.
+    setMensajes([]);
+    setTotalMensajes(0);
     let vencido = false;
     const limite = window.setTimeout(() => {
       vencido = true;

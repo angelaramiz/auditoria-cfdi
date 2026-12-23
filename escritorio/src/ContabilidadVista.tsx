@@ -60,7 +60,7 @@ type EstadoResultados = {
   periodo: { anio: number; mes: number; desde: string; hasta: string; empresa_rfc: string; empresa_nombre: string };
   estado?: string;
   completo: boolean;
-  polizas?: { completa: boolean; etiqueta: string; exportable: boolean };
+  polizas?: { completa: boolean; etiqueta: string; exportable: boolean; contabilizable?: boolean };
   catalogo?: { cuentas: number; activas: number };
   ingresos: BloqueEstado;
   costos: BloqueEstado;
@@ -116,6 +116,7 @@ type PolizasRespuesta = {
   tipo: string;
   periodo: { anio: number; mes: number; desde: string; hasta: string; empresa_rfc?: string; empresa_nombre?: string };
   completo: boolean;
+  polizas?: { completa: boolean; etiqueta: string; exportable: boolean; contabilizable?: boolean };
   cola_en_cero: boolean;
   cuadre: EstadoResultados["cuadre"];
   columnas: string[];
@@ -289,6 +290,9 @@ export default function ContabilidadVista({
   useEffect(() => {
     if (pestana !== "polizas") return;
     let activo = true;
+    setPolizas(null);
+    setMensaje("");
+    setMensajeTipo("info");
     setCargandoPolizas(true);
     pedir<PolizasRespuesta>(
       servidor, token, `/api/v1/contabilidad/exportacion?anio=${anio}&mes=${mes}&tipo=polizas&formato=json`,
@@ -296,7 +300,11 @@ export default function ContabilidadVista({
       .then((r) => {
         if (activo) setPolizas(r);
       })
-      .catch((e) => activo && informar(mensajeDe(e), "error"))
+      .catch((e) => {
+        if (!activo) return;
+        setPolizas(null);
+        informar(mensajeDe(e), "error");
+      })
       .finally(() => activo && setCargandoPolizas(false));
     return () => {
       activo = false;
@@ -683,7 +691,7 @@ export default function ContabilidadVista({
                 )}
               </div>
               <p className="nota espacio-arriba">
-                Periodo {dosDigitos(polizas.periodo.mes)}/{polizas.periodo.anio} ({polizas.periodo.desde} a {polizas.periodo.hasta}) · {polizas.completo ? "estado completa" : "incompleta, no contabilizar"} · {polizas.cuadre.cuadra ? "cuadre al centavo" : "cuadre con diferencia"}.
+                Periodo {dosDigitos(polizas.periodo.mes)}/{polizas.periodo.anio} ({polizas.periodo.desde} a {polizas.periodo.hasta}) · {polizas.completo ? (polizas.polizas?.etiqueta || "clasificación completa (póliza de resultados, un solo lado)") : "incompleta, no contabilizar"} · {polizas.cuadre.cuadra ? "cuadre al centavo" : "cuadre con diferencia"}.
                 {polizas.completo
                   ? " Es una póliza de resultados de una sola parte (sin cuentas de balance, IVA, retenciones ni proveedores); el cruce bancario se consulta en Auditoría CFDI."
                   : " Responde las dudas pendientes para completar la clasificación; mientras tanto no se exporta ni se contabiliza."}

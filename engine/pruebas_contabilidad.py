@@ -282,7 +282,7 @@ def probar_unidad() -> None:
     estado = resultados.armar_estado(items_estado, cuentas, reglas_estado, {}, meta_estado, [], {})
     revisar(estado["estado"] == "borrador" and estado["completo"] is False, "con un pendiente el estado es borrador")
     revisar(
-        estado["polizas"] == {"completa": False, "etiqueta": "incompleta, no contabilizar", "exportable": False},
+        estado["polizas"] == {"completa": False, "etiqueta": "incompleta, no contabilizar", "exportable": False, "contabilizable": False, "alcance": "resultados_un_solo_lado"},
         "con un pendiente las pólizas se marcan incompletas, no contabilizar y no exportables",
     )
     revisar(estado["ingresos"]["total"] == "1500.00" and estado["gastos"]["total"] == "1400.00", "ingresos 1,500.00 y gastos 1,400.00 (notas de crédito restan)")
@@ -323,7 +323,7 @@ def probar_unidad() -> None:
     completo = resultados.armar_estado(items_estado, cuentas, reglas_estado, override, meta_estado, [], {})
     revisar(completo["estado"] == "completo" and completo["completo"] is True and completo["pendientes"]["filas"] == [] and completo["cuadre"]["cuadra"] is True, "con la respuesta manual el estado queda completo y cuadrado")
     revisar(
-        completo["polizas"] == {"completa": True, "etiqueta": "completa", "exportable": True},
+        completo["polizas"] == {"completa": True, "etiqueta": "clasificación completa (póliza de resultados, un solo lado)", "exportable": True, "contabilizable": False, "alcance": "resultados_un_solo_lado"},
         "sin pendientes y con cuadre las pólizas quedan completas y exportables",
     )
     revisar(completo["gastos"]["total"] == "1700.00" and completo["utilidad_operativa"] == "-200.00" and completo["resultado"] == "-200.00", "gastos 1,700.00 y resultado -200.00 tras clasificar el pendiente")
@@ -560,7 +560,7 @@ def probar_con_base() -> None:
         revisar(inicial["excluidas"] == [{"factura_uuid": UUID_05, "fecha": "2026-11-23", "tipo": "I", "moneda": "USD", "motivo": "moneda extranjera (USD); el estado solo procesa MXN"}], "la factura en dólares queda excluida con su motivo")
         revisar(inicial["estado_clasificacion"]["pendientes"] == 10 and inicial["estado_clasificacion"]["cola_en_cero"] is False and inicial["resultado"] == "0.00", "sin clasificar: cola abierta, resultado en cero y estado borrador")
         revisar(
-            inicial["polizas"] == {"completa": False, "etiqueta": "incompleta, no contabilizar", "exportable": False},
+            inicial["polizas"] == {"completa": False, "etiqueta": "incompleta, no contabilizar", "exportable": False, "contabilizable": False, "alcance": "resultados_un_solo_lado"},
             "el estado expone las pólizas como incompletas, no contabilizar",
         )
         for tipo_export in ("polizas", "balanza"):

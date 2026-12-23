@@ -373,7 +373,11 @@ están **incompletas, no contabilizar**: el estado lo expone en
 `polizas.etiqueta` y la exportación (pólizas y balanza) responde 409 con el
 importe y número de pendientes; primero hay que responder la cola. Si ya no hay
 pendientes, la exportación incluye una fila por renglón clasificado (sin
-`SIN-CLASIFICAR`). Columnas:
+`SIN-CLASIFICAR`) y el estado expone `polizas.etiqueta` como
+«clasificación completa (póliza de resultados, un solo lado)», con
+`polizas.contabilizable: false` y `polizas.alcance:
+"resultados_un_solo_lado"`: la clasificación está completa, pero la póliza de
+resultados de un solo lado no es una póliza contable de doble entrada. Columnas:
 
 `cuenta_codigo, cuenta_nombre, tipo_cuenta, fecha, tipo_cfdi, ambito,
 factura_uuid, contraparte_rfc, contraparte_nombre, item_clave, clave_prod_serv,
