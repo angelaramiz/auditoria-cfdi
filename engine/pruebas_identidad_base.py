@@ -293,7 +293,24 @@ def main() -> int:
         "la passkey descubrible entra con su userHandle correcto y sin «recordar» no persiste",
     )
 
-    print("2b. A1: cuenta con passkey y sin TOTP no entra solo con contraseña ni registra factores")
+    print("2b. M2: revocar passkey o dispositivo cierra sus sesiones y se pueden cerrar todas")
+    des = cliente.post("/api/v1/cuenta/sesiones/passkey/desafio", json={"email": CUENTA_EMAIL})
+    r = cliente.post(
+        "/api/v1/cuenta/sesiones/passkey",
+        json={"email": CUENTA_EMAIL, "credential": auth_browser.afirmacion(des.json()["desafio"]), "recordar": True},
+    )
+    revisar(r.status_code == 201 and r.json().get("persistente") is True, "M2: se abre una sesión persistente con la passkey de Ana")
+    token_pk_ana = r.json()["token"]
+    passkeys_ana = cliente.get("/api/v1/cuenta/yo/passkeys", headers=cabecera(token_ana)).json()["passkeys"]
+    pk_ana = next(p for p in passkeys_ana if p["nombre"] == "Este navegador")
+    r = cliente.delete(f"/api/v1/cuenta/yo/passkeys/{pk_ana['id']}", headers=cabecera(token_ana))
+    revisar(r.status_code == 200, "M2: Ana borra la passkey de su navegador")
+    revisar(
+        cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_pk_ana)).status_code == 401,
+        "M2: revocar una passkey cierra la sesión creada con ella",
+    )
+
+    print("2c. A1: cuenta con passkey y sin TOTP no entra solo con contraseña ni registra factores")
     r = cliente.post("/api/v1/cuenta/registro", json={"email": PASSKEY_EMAIL, "nombre": "Passkey Solo", "password": PWD})
     revisar(
         r.status_code == 201 and r.json().get("requiere_configurar_segundo_factor") is True,
@@ -348,6 +365,25 @@ def main() -> int:
         r.status_code == 201 and r.json().get("requiere_configurar_segundo_factor") is False,
         "A1: la misma cuenta con su passkey entra normal",
     )
+    token_pk_login = r.json()["token"]
+    sesiones_pk = cliente.get("/api/v1/cuenta/sesiones", headers=cabecera(token_pk_login)).json().get("sesiones", [])
+    revisar(
+        any(s["actual"] for s in sesiones_pk) and len(sesiones_pk) >= 2,
+        "M2: la cuenta lista sus sesiones activas y marca la actual",
+    )
+    r = cliente.delete("/api/v1/cuenta/sesiones", headers=cabecera(token_pk_login))
+    revisar(r.status_code == 200 and r.json().get("cerradas", 0) >= 2, "M2: cerrar todas las sesiones revoca las activas")
+    revisar(
+        cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_pk_login)).status_code == 401,
+        "M2: la sesión actual también queda cerrada al cerrar todas",
+    )
+    des = cliente.post("/api/v1/cuenta/sesiones/passkey/desafio", json={"email": PASSKEY_EMAIL})
+    r = cliente.post(
+        "/api/v1/cuenta/sesiones/passkey",
+        json={"email": PASSKEY_EMAIL, "credential": auth_solo.afirmacion(des.json()["desafio"])},
+    )
+    revisar(r.status_code == 201 and r.json().get("token"), "A1/M2: la cuenta con passkey puede abrir otra sesión con su passkey")
+    token_pk_para_reset = r.json()["token"]
 
     print("3. Dispositivo de confianza antes de instalar servicios")
     r = cliente.post("/api/v1/cuenta/dispositivos", json={"nombre": "Teléfono de Ana", "plataforma": "Android"}, headers=cabecera(token_ana))
@@ -389,7 +425,7 @@ def main() -> int:
         "A1/Soporte: restablecer el segundo factor revoca la passkey y las sesiones de la cuenta",
     )
     revisar(
-        cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_pk)).status_code == 401,
+        cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_pk_para_reset)).status_code == 401,
         "A1/Soporte: las sesiones abiertas de la cuenta quedan revocadas",
     )
     r = cliente.post("/api/v1/cuenta/sesiones", json={"email": PASSKEY_EMAIL, "password": PWD})
@@ -577,8 +613,23 @@ def main() -> int:
     revisar(r.status_code == 400, "una passkey de otro servicio no aprueba en este")
 
     print("8. Revocación del dispositivo, pausa y desvinculación")
+    des = cliente.post("/api/v1/cuenta/sesiones/passkey/desafio", json={"email": OTRA_EMAIL})
+    r = cliente.post(
+        "/api/v1/cuenta/sesiones/passkey",
+        json={"email": OTRA_EMAIL, "credential": telefono_luis.afirmacion(des.json()["desafio"]), "recordar": True},
+    )
+    revisar(r.status_code == 201 and r.json().get("persistente") is True, "M2: Luis abre una sesión persistente con la passkey de su teléfono")
+    token_luis_disp = r.json()["token"]
+    revisar(
+        cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_luis_disp)).status_code == 200,
+        "M2: la sesión ligada al dispositivo funciona antes de revocarlo",
+    )
     disp_id = detalle["dispositivos"][0]["id"]
     revisar(cliente.delete(f"/api/v1/soporte/cuentas/{luis_id}/dispositivos/{disp_id}", headers=cabecera(tok_soporte)).status_code == 200, "Soporte revoca el dispositivo de confianza")
+    revisar(
+        cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_luis_disp)).status_code == 401,
+        "M2: revocar el dispositivo cierra la sesión abierta en él",
+    )
     detalle = cliente.get(f"/api/v1/soporte/cuentas/{luis_id}", headers=cabecera(tok_soporte)).json()
     revisar(detalle["dispositivos"] == [] and detalle["checklist"]["pasos"]["dispositivo_confiable"]["ok"] is False, "sin dispositivo el checklist vuelve a quedar incompleto")
     r = cliente.post(f"/api/v1/soporte/cuentas/{luis_id}/servicios/auditoria/pausar", headers=cabecera(tok_soporte))

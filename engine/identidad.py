@@ -443,31 +443,37 @@ def crear_sesion_cuenta(
     horas: int | None = None,
     segundo_factor: bool = True,
     persistente: bool = False,
+    dispositivo_id: str | None = None,
+    credencial_id: str | None = None,
 ) -> dict:
     """Crea una sesión opaca de la cuenta base.
 
     Con ``persistente=True`` vence tras varios días de inactividad (no a las
-    horas fijas) y ``cuenta_por_token`` vuelve a extender el plazo con cada uso.
+    horas fijas) y ``cuenta_por_token`` vuelve a extender el plazo con cada uso,
+    sin rebasar la vida máxima absoluta. Si la sesión nace de una passkey, se
+    liga a su dispositivo y credencial para que revocarlos cierre la sesión.
     """
     token = secrets.token_urlsafe(32)
     if persistente:
         dias_inactividad = min(_dias_sesion_persistente(), _dias_sesion_persistente_max())
         fila = con.execute(
             """
-            INSERT INTO cuentas_sesiones (cuenta_id, token_hash, expira_en, segundo_factor, persistente)
-            VALUES (%s, %s, now() + make_interval(days => %s), %s, true)
+            INSERT INTO cuentas_sesiones
+                (cuenta_id, token_hash, expira_en, segundo_factor, persistente, dispositivo_id, credencial_id)
+            VALUES (%s, %s, now() + make_interval(days => %s), %s, true, %s, %s)
             RETURNING id, expira_en, persistente
             """,
-            (cuenta_id, huella_token(token), dias_inactividad, bool(segundo_factor)),
+            (cuenta_id, huella_token(token), dias_inactividad, bool(segundo_factor), dispositivo_id, credencial_id),
         ).fetchone()
     else:
         fila = con.execute(
             """
-            INSERT INTO cuentas_sesiones (cuenta_id, token_hash, expira_en, segundo_factor, persistente)
-            VALUES (%s, %s, now() + make_interval(hours => %s), %s, false)
+            INSERT INTO cuentas_sesiones
+                (cuenta_id, token_hash, expira_en, segundo_factor, persistente, dispositivo_id, credencial_id)
+            VALUES (%s, %s, now() + make_interval(hours => %s), %s, false, %s, %s)
             RETURNING id, expira_en, persistente
             """,
-            (cuenta_id, huella_token(token), horas or _horas_sesion(), bool(segundo_factor)),
+            (cuenta_id, huella_token(token), horas or _horas_sesion(), bool(segundo_factor), dispositivo_id, credencial_id),
         ).fetchone()
     return {
         "token": token,
@@ -511,6 +517,50 @@ def cuenta_por_token(con, token: str) -> dict | None:
 
 def cerrar_sesion_cuenta(con, token: str) -> None:
     con.execute("UPDATE cuentas_sesiones SET revocada_en = now() WHERE token_hash = %s AND revocada_en IS NULL", (huella_token(token),))
+
+
+def listar_sesiones_cuenta(con, cuenta_id: str, *, sesion_actual_id: str | None = None) -> list[dict]:
+    """Sesiones activas de la cuenta (sin tokens), para que la persona las revise."""
+    filas = con.execute(
+        """
+        SELECT s.id, s.creada_en, s.expira_en, s.ultima_actividad, s.persistente,
+               s.dispositivo_id, d.nombre AS dispositivo_nombre
+          FROM cuentas_sesiones s
+          LEFT JOIN cuentas_dispositivos d ON d.id = s.dispositivo_id
+         WHERE s.cuenta_id = %s AND s.revocada_en IS NULL AND s.expira_en > now()
+         ORDER BY s.ultima_actividad DESC
+        """,
+        (cuenta_id,),
+    ).fetchall()
+    return [
+        {
+            "id": str(f["id"]),
+            "actual": bool(sesion_actual_id and str(f["id"]) == str(sesion_actual_id)),
+            "creada_en": f["creada_en"].isoformat(),
+            "expira_en": f["expira_en"].isoformat(),
+            "ultima_actividad": f["ultima_actividad"].isoformat(),
+            "persistente": bool(f["persistente"]),
+            "dispositivo_id": str(f["dispositivo_id"]) if f["dispositivo_id"] else None,
+            "dispositivo": f["dispositivo_nombre"],
+        }
+        for f in filas
+    ]
+
+
+def cerrar_todas_sesiones_cuenta(con, cuenta_id: str, *, conservar_sesion_id: str | None = None) -> int:
+    """Revoca las sesiones activas de la cuenta; devuelve cuántas cerró."""
+    if conservar_sesion_id:
+        resultado = con.execute(
+            "UPDATE cuentas_sesiones SET revocada_en = now() "
+            "WHERE cuenta_id = %s AND revocada_en IS NULL AND id <> %s",
+            (cuenta_id, str(conservar_sesion_id)),
+        )
+    else:
+        resultado = con.execute(
+            "UPDATE cuentas_sesiones SET revocada_en = now() WHERE cuenta_id = %s AND revocada_en IS NULL",
+            (cuenta_id,),
+        )
+    return int(resultado.rowcount or 0)
 
 
 # --- autenticación de la cuenta --------------------------------------------
@@ -612,11 +662,17 @@ def autenticar_cuenta(con, email: str, password: str, *, codigo: str | None = No
         raise ErrorIdentidad(f"Demasiados intentos. Intenta de nuevo en {restan} minuto(s).", 429)
     valido = verificar_password(password or "", cuenta["password_hash"])
     metodo = "password"
+    credencial_id: str | None = None
+    dispositivo_id: str | None = None
     requiere_segundo = tiene_segundo_factor(con, str(cuenta["id"]))
     if valido and requiere_segundo:
         if passkey is not None:
             try:
-                _verificar_passkey_con_desafio(con, cuenta, passkey, servicio=servicio, proposito="acceso")
+                credencial_id = _verificar_passkey_con_desafio(con, cuenta, passkey, servicio=servicio, proposito="acceso")
+                fila_credencial = con.execute(
+                    "SELECT dispositivo_id FROM cuentas_credenciales WHERE id = %s", (credencial_id,)
+                ).fetchone()
+                dispositivo_id = str(fila_credencial["dispositivo_id"]) if fila_credencial and fila_credencial["dispositivo_id"] else None
                 metodo = "passkey"
             except ErrorIdentidad:
                 valido = False
@@ -649,7 +705,7 @@ def autenticar_cuenta(con, email: str, password: str, *, codigo: str | None = No
         raise ErrorIdentidad(generico, 401)
     con.execute("UPDATE cuentas SET intentos_fallidos = 0, bloqueado_hasta = NULL WHERE id = %s", (cuenta["id"],))
     registrar_evento(con, "sesion_iniciada", cuenta_id=str(cuenta["id"]), servicio=servicio, detalle={"metodo": metodo})
-    return {**cuenta, "metodo": metodo}
+    return {**cuenta, "metodo": metodo, "credencial_id": credencial_id, "dispositivo_id": dispositivo_id}
 
 
 def desafio_acceso_passkey(con, email: str | None, servicio: str) -> dict:
@@ -713,7 +769,7 @@ def acceso_con_passkey(con, email: str | None, servicio: str, credential: dict) 
         if user_handle and user_handle != W.b64url(str(cuenta["id"]).encode("utf-8")):
             raise ErrorIdentidad(generico, 401)
         try:
-            _verificar_passkey_con_desafio(
+            credencial_id = _verificar_passkey_con_desafio(
                 con, cuenta, credential, servicio=servicio, proposito="acceso", permitir_descubierto=True
             )
         except ErrorIdentidad as error:
@@ -724,12 +780,16 @@ def acceso_con_passkey(con, email: str | None, servicio: str, credential: dict) 
         if not cuenta:
             raise ErrorIdentidad(generico, 401)
         try:
-            _verificar_passkey_con_desafio(con, cuenta, credential, servicio=servicio, proposito="acceso")
+            credencial_id = _verificar_passkey_con_desafio(con, cuenta, credential, servicio=servicio, proposito="acceso")
         except ErrorIdentidad as error:
             con.rollback()
             raise ErrorIdentidad(generico, 401) from error
+    fila_credencial = con.execute(
+        "SELECT dispositivo_id FROM cuentas_credenciales WHERE id = %s", (credencial_id,)
+    ).fetchone()
+    dispositivo_id = str(fila_credencial["dispositivo_id"]) if fila_credencial and fila_credencial["dispositivo_id"] else None
     registrar_evento(con, "sesion_iniciada", cuenta_id=str(cuenta["id"]), servicio=servicio, detalle={"metodo": "passkey"})
-    return {**cuenta, "metodo": "passkey"}
+    return {**cuenta, "metodo": "passkey", "credencial_id": credencial_id, "dispositivo_id": dispositivo_id}
 
 
 # --- MFA de la cuenta -------------------------------------------------------
@@ -893,6 +953,11 @@ def borrar_credencial(con, cuenta_id: str, credencial_id: str) -> None:
     ).fetchone()
     if not fila:
         raise ErrorIdentidad("Passkey o dispositivo no encontrado.", 404)
+    con.execute(
+        "UPDATE cuentas_sesiones SET revocada_en = now() "
+        "WHERE cuenta_id = %s AND credencial_id = %s AND revocada_en IS NULL",
+        (cuenta_id, fila["id"]),
+    )
     if fila["dispositivo_id"]:
         _recalcular_confiable(con, cuenta_id)
     registrar_evento(con, "credencial_revocada", cuenta_id=cuenta_id, servicio=fila["servicio"], detalle={"nombre": fila["nombre"]})
@@ -905,6 +970,11 @@ def borrar_credencial(con, cuenta_id: str, credencial_id: str) -> None:
             con.execute(
                 "UPDATE cuentas_dispositivos SET estado = 'revocado', confiable = false, revocado_en = now() WHERE id = %s AND cuenta_id = %s",
                 (fila["dispositivo_id"], cuenta_id),
+            )
+            con.execute(
+                "UPDATE cuentas_sesiones SET revocada_en = now() "
+                "WHERE cuenta_id = %s AND dispositivo_id = %s AND revocada_en IS NULL",
+                (cuenta_id, fila["dispositivo_id"]),
             )
 
 
@@ -1182,6 +1252,11 @@ def revocar_dispositivo(con, cuenta_id: str, dispositivo_id: str) -> None:
     con.execute(
         "UPDATE cuentas_dispositivos SET estado = 'revocado', confiable = false, revocado_en = now() WHERE id = %s",
         (dispositivo_id,),
+    )
+    con.execute(
+        "UPDATE cuentas_sesiones SET revocada_en = now() "
+        "WHERE cuenta_id = %s AND dispositivo_id = %s AND revocada_en IS NULL",
+        (cuenta_id, dispositivo_id),
     )
     registrar_evento(con, "dispositivo_revocado", cuenta_id=cuenta_id, detalle={"dispositivo_id": dispositivo_id, "nombre": fila["nombre"]})
 

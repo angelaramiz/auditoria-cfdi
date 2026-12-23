@@ -50,6 +50,8 @@ Documentación interactiva en `http://127.0.0.1:8000/docs`.
 | `POST /api/v1/cuenta/sesiones` | Público | Login de cuenta base; acepta `recordar: true` para una sesión persistente que se renueva con el uso (`AUDITORIA_SESION_PERSISTENTE_DIAS`, 30 días de inactividad por omisión); la respuesta trae `persistente`, `expira_en` y `requiere_configurar_segundo_factor` cuando la sesión solo sirve para activar MFA o registrar/confirmar una passkey (solo ocurre si la cuenta aún no tiene ningún factor; con TOTP activo o alguna passkey vigente, la contraseña sola da 401) |
 | `POST /api/v1/cuenta/sesiones/passkey/desafio` | Público | Desafío WebAuthn de acceso. Con `email` limita a las passkeys de esa cuenta (`allowCredentials`); con cuerpo vacío o sin `email` emite un desafío descubrible (`descubrible: true`, sin `allowCredentials`) para que el dispositivo elija la passkey |
 | `POST /api/v1/cuenta/sesiones/passkey` | Público | Entra con la aserción de la passkey. Sin `email` identifica la cuenta por la credencial descubrible y valida `userHandle` si viene; con `email` usa el flujo ligado a esa cuenta. Acepta `recordar: true` para sesión persistente |
+| `GET /api/v1/cuenta/sesiones` | Sesión de cuenta completa | Lista las sesiones activas de la cuenta (fecha de creación, vencimiento, última actividad, si es persistente, dispositivo y cuál es la actual), sin tokens |
+| `DELETE /api/v1/cuenta/sesiones` | Sesión de cuenta completa | Cierra todas las sesiones activas de la cuenta, incluida la actual |
 | `POST /api/v1/cuenta/escritorio/solicitud-movil` | Público | Pide la passkey de un móvil de confianza desde el login con solo el correo (sin contraseña); responde igual si la cuenta no existe o no tiene móvil de confianza, no revela el nombre y limita a 10 solicitudes por cuenta y servicio cada 10 minutos |
 | `POST /api/v1/cuenta/escritorio/autorizar-movil` | Sesión de cuenta (también la de alta) | Crea la sesión recordada del equipo y una solicitud de acceso con la passkey de un móvil/dispositivo de confianza; devuelve enlace `/aprobaciones/?escritorio=...`, QR y token recordado |
 | `POST /api/v1/cuenta/eventos/pase` | Sesión de cuenta completa | Pase temporal (10 min, en memoria) para abrir el canal SSE de la cuenta en este servicio |
@@ -120,6 +122,13 @@ Documentación interactiva en `http://127.0.0.1:8000/docs`.
   desde su creación (90 por omisión): al llegar a ella la sesión responde 401
   aunque se haya usado hace poco y hay que volver a entrar con la passkey.
   Cerrar sesión las revoca de inmediato y cambiar la contraseña revoca las demás.
+- Las sesiones creadas al entrar con una passkey quedan ligadas a su
+  dispositivo y credencial (`cuentas_sesiones.dispositivo_id` y
+  `credencial_id`). Revocar el dispositivo o borrar la passkey cierra de
+  inmediato las sesiones abiertas con ellos, incluida la persistente. La
+  cuenta puede revisar sus sesiones activas y cerrar todas. Las sesiones
+  anteriores a la migración `005` no tienen ese vínculo y siguen venciendo por
+  inactividad y por la vida máxima absoluta.
 - RLS activado y forzado en usuarios, sesiones, autorizaciones, bitácora,
   passkeys, desafíos y recuperaciones; sin empresa en la sesión no se devuelve
   ninguna fila.

@@ -297,7 +297,12 @@ def crear_router() -> APIRouter:
                 )
                 completa = cuenta.get("metodo") in ("totp", "passkey")
                 sesion = identidad.crear_sesion_cuenta(
-                    con, str(cuenta["id"]), segundo_factor=completa, persistente=bool(entrada.recordar)
+                    con,
+                    str(cuenta["id"]),
+                    segundo_factor=completa,
+                    persistente=bool(entrada.recordar),
+                    dispositivo_id=cuenta.get("dispositivo_id"),
+                    credencial_id=cuenta.get("credencial_id"),
                 )
         except identidad.ErrorIdentidad as error:
             raise HTTPException(status_code=error.status, detail=error.mensaje) from error
@@ -319,7 +324,12 @@ def crear_router() -> APIRouter:
             with identidad.conexion() as con:
                 cuenta = identidad.acceso_con_passkey(con, entrada.email, srv, entrada.credential)
                 sesion = identidad.crear_sesion_cuenta(
-                    con, str(cuenta["id"]), segundo_factor=True, persistente=bool(entrada.recordar)
+                    con,
+                    str(cuenta["id"]),
+                    segundo_factor=True,
+                    persistente=bool(entrada.recordar),
+                    dispositivo_id=cuenta.get("dispositivo_id"),
+                    credencial_id=cuenta.get("credencial_id"),
                 )
         except identidad.ErrorIdentidad as error:
             raise HTTPException(status_code=error.status, detail=error.mensaje) from error
@@ -330,6 +340,22 @@ def crear_router() -> APIRouter:
         with identidad.conexion() as con:
             identidad.cerrar_sesion_cuenta(con, sesion["token"])
         return {"ok": True}
+
+    @router.get("/sesiones")
+    def listar_sesiones(sesion: dict = Depends(sesion_cuenta)) -> dict:
+        with identidad.conexion() as con:
+            return {
+                "sesiones": identidad.listar_sesiones_cuenta(
+                    con, str(sesion["id"]), sesion_actual_id=str(sesion["sesion_id"])
+                )
+            }
+
+    @router.delete("/sesiones")
+    def cerrar_todas_sesiones(sesion: dict = Depends(sesion_cuenta)) -> dict:
+        """Cierra todas las sesiones activas de la cuenta, incluida la actual."""
+        with identidad.conexion() as con:
+            cerradas = identidad.cerrar_todas_sesiones_cuenta(con, str(sesion["id"]))
+        return {"ok": True, "cerradas": cerradas}
 
     # --- perfil, contraseña, MFA y passkeys ---------------------------------
     @router.get("/yo")
