@@ -110,7 +110,10 @@ Documentación interactiva en `http://127.0.0.1:8000/docs`.
   híbrida post-cuántica (X25519 + ML-KEM-768 + AES-256-GCM, ver `cripto.py`).
 - Passkeys WebAuthn ES256 como step-up alterno al TOTP: registro con
   atestación `none`, desafío de un solo uso de 5 minutos, validación de origen,
-  `rpIdHash`, firma y contador. El desafío queda atado a la autorización exacta.
+  `rpIdHash`, firma y contador. El servidor exige que el autenticador confirme
+  presencia (`UP`) **y verificación del usuario (`UV`: PIN, huella o rostro)**
+  tanto al registrar como al autenticar; una passkey con `UP=1` y `UV=0` se
+  rechaza. El desafío queda atado a la autorización exacta.
   Las passkeys descubribles piden `residentKey: "required"` y
   `userVerification: "required"`; el acceso sin correo identifica la cuenta por
   la credencial registrada, comprueba el `userHandle` si el autenticador lo
