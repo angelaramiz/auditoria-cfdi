@@ -407,6 +407,7 @@ export default function CorreoEntranteVista({ servidor, token, rol, recarga }: P
       await pedir(servidor, token, "/api/v1/canales/configuracion", {
         method: "PUT",
         body: JSON.stringify({
+          ...(editando ? { id: editando.id } : {}),
           tipo: "imap",
           nombre: form.nombre.trim(),
           config,

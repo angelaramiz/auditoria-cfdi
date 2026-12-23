@@ -34,7 +34,12 @@ from fractions import Fraction
 from dinero import CERO, q
 
 CENTAVO_ENTERO = Decimal("0.01")
-GRUPOS_BASE = ("16%", "8%", "0%", "exento", "sin_desglose", "ajuste_cabecera")
+GRUPOS_BASE = ("16%", "8%", "0%", "exento", "no_objeto", "sin_desglose", "ajuste_cabecera")
+
+
+def _estatus_cancelado(estatus: object) -> bool:
+    """Acepta las formas ``cancelada`` y ``cancelado`` (y variantes con espacio)."""
+    return str(estatus or "").strip().lower().startswith("cancelad")
 
 
 def _cargos(valor: Decimal) -> int:
@@ -85,6 +90,8 @@ def _intervalo_mes(anio: int, mes: int) -> tuple[date, date]:
 
 
 def _grupo(concepto: dict) -> tuple[str, bool]:
+    if str(concepto.get("objeto_imp") or "").strip() == "01":
+        return "no_objeto", False
     if concepto["iva_exento"]:
         return "exento", False
     tasa = Decimal(concepto["tasa_iva"])
@@ -122,7 +129,8 @@ def _esquema_factura(factura: dict, conceptos: list[dict]) -> dict:
     for concepto in conceptos:
         base = q(Decimal(concepto["importe"]))
         tasa = Decimal(concepto["tasa_iva"])
-        iva = CERO if concepto["iva_exento"] else q(base * tasa)
+        no_objeto = str(concepto.get("objeto_imp") or "").strip() == "01"
+        iva = CERO if (concepto["iva_exento"] or no_objeto) else q(base * tasa)
         grupo, tasa_rara = _grupo(concepto)
         filas.append({
             "grupo": grupo,
@@ -240,8 +248,8 @@ def _conceptos_por_factura(con, ids: list) -> dict:
         return {}
     filas = con.execute(
         """
-        SELECT id, factura_id, clave_prod_serv, descripcion, cantidad, valor_unitario,
-               descuento, tasa_iva, iva_exento, tasa_ieps, importe
+        SELECT id, factura_id, clave_prod_serv, clave_unidad, objeto_imp, descripcion,
+               cantidad, valor_unitario, descuento, tasa_iva, iva_exento, tasa_ieps, importe
           FROM conceptos WHERE factura_id = ANY(%s) ORDER BY factura_id, id
         """,
         (list(ids),),
@@ -441,6 +449,7 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
                 "fecha": factura["fecha"].isoformat(),
                 "tipo": factura["tipo"],
                 "moneda": factura["moneda"],
+                "importe": format(q(Decimal(factura["total"])), "f"),
                 "motivo": motivo,
             },
         )
@@ -455,7 +464,7 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
     emitidas = con.execute(
         _SQL_FACTURA
         + """
-         WHERE rfc_emisor = %s AND tipo IN ('I', 'E') AND estatus_sat <> 'cancelada'
+         WHERE rfc_emisor = %s AND tipo IN ('I', 'E')
            AND fecha BETWEEN %s AND %s
          ORDER BY fecha, uuid_cfdi
         """,
@@ -467,6 +476,9 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
     facturas_causado = 0
     pue_candidatas: list[dict] = []
     for factura in emitidas:
+        if _estatus_cancelado(factura["estatus_sat"]):
+            excluir(factura, "factura cancelada ante el SAT")
+            continue
         if factura["moneda"] != "MXN":
             excluir(factura, f"moneda extranjera ({factura['moneda']}); el libro solo procesa MXN")
             continue
@@ -493,7 +505,7 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
     recibidas_mes = con.execute(
         _SQL_FACTURA
         + """
-         WHERE rfc_receptor = %s AND tipo IN ('I', 'E') AND estatus_sat <> 'cancelada'
+         WHERE rfc_receptor = %s AND tipo IN ('I', 'E')
            AND fecha BETWEEN %s AND %s
          ORDER BY fecha, uuid_cfdi
         """,
@@ -507,6 +519,9 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
     libro_pue_iva = 0
     facturas_pue = 0
     for factura in recibidas_mes:
+        if _estatus_cancelado(factura["estatus_sat"]):
+            excluir(factura, "factura cancelada ante el SAT")
+            continue
         if factura["moneda"] != "MXN":
             excluir(factura, f"moneda extranjera ({factura['moneda']}); el libro solo procesa MXN")
             continue
@@ -539,7 +554,7 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
         _SQL_FACTURA
         + """
          WHERE rfc_receptor = %s AND tipo = 'I' AND metodo_pago = 'PPD'
-           AND estatus_sat <> 'cancelada' AND fecha <= %s
+           AND fecha <= %s
          ORDER BY fecha, uuid_cfdi
         """,
         (rfc, fin),
@@ -569,6 +584,10 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
     pendiente_ppd: list[dict] = []
     for factura in ppd_facturas:
         uuid = factura["uuid_cfdi"]
+        if _estatus_cancelado(factura["estatus_sat"]):
+            if inicio <= factura["fecha"] <= fin:
+                excluir(factura, "factura cancelada ante el SAT")
+            continue
         pagos = pagos_por_factura.get(uuid, [])
         if factura["moneda"] != "MXN":
             excluir(factura, f"moneda extranjera ({factura['moneda']}); el libro solo procesa MXN")

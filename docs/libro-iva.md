@@ -31,11 +31,11 @@ tratamiento queda en la bitácora como `iva_tratamiento_cambiado` o
 | Acreditable PPD | Se acredita en el mes del pago del complemento (REP), en proporción al importe pagado |
 | Pagos parciales | Se usa un acumulado por factura y reparto por mayor residuo: la suma de pagos nunca deriva centavos y al pagar todo se acredita exactamente el IVA de la factura |
 | Pendiente PPD | Las facturas PPD con IVA aún no acreditado aparecen en `pendiente_ppd` con lo pagado y lo que falta; no se acreditan dos veces en meses posteriores |
-| Tasa | Se agrupa por 16%, 8%, 0% y exento. Cualquier otra tasa se agrupa con su porcentaje y se marca `revisar: true` |
+| Tasa | Se agrupa por 16%, 8%, 0%, exento y no objeto (`ObjetoImp 01`). Cualquier otra tasa se agrupa con su porcentaje y se marca `revisar: true` |
 | Sin conceptos | La factura se reporta en el grupo `sin_desglose` con su cabecera y se marca para revisar |
 | Diferencia cabecera vs conceptos | Se agrega una fila `ajuste_cabecera` por la diferencia exacta para que el libro cuadre con lo declarado; la factura queda listada en `cuadre.conceptos_no_cuadran` |
 | Moneda extranjera | Por ahora se excluye con motivo visible en `excluidas`; no se inventan tipos de cambio |
-| Canceladas | `estatus_sat = 'cancelada'` no entra al libro |
+| Canceladas | `estatus_sat` que empieza con «cancelad» (`cancelada` o `cancelado`) no suma en el libro; se lista en `excluidas` con motivo «factura cancelada ante el SAT» |
 | No acreditable | El tratamiento es por factura; en PUE mueve sus filas y en PPD sus pagos proporcionales al bloque `no_acreditable` con el motivo capturado |
 | Avisos de PUE en otro mes | Si una factura PUE recibida o emitida tiene un pago o cobro conciliado en banco en un mes distinto al de la factura, se lista en `avisos` del **mes de la factura** (no del mes del pago) con tipo `pue_pago_otro_mes`, fecha del movimiento, `importe_movimiento`, `diferencia` y `coincide_monto`; no se mueven importes ni periodo |
 | Avisos de PUE sin respaldo | Una factura PUE del mes sin pago o cobro conciliado en banco al cierre se lista con tipo `pue_sin_pago_conciliado` y la fecha de corte **solo si el mes tiene movimientos bancarios cargados**. Si la empresa no tiene banco cargado, no se emite el aviso; no se mueve el libro |

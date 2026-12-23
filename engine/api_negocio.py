@@ -17,6 +17,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
 import almacen
+import verdad
 
 NOMBRES_GATE = {
     "G1": "Integridad",
@@ -319,20 +320,52 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
                             "actualizado_en": _iso(h["actualizado_en"]),
                         }
                     )
-                gates = [
-                    {
+                consulta_sat = con.execute(
+                    """
+                    SELECT estado, consultado_en,
+                           GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (now() - consultado_en)) / 86400))::int AS edad_dias
+                      FROM sat_estatus_cfdi
+                     WHERE uuid_cfdi = %s AND consultado_en IS NOT NULL
+                     ORDER BY consultado_en DESC, id DESC
+                     LIMIT 1
+                    """,
+                    (f["uuid_cfdi"],),
+                ).fetchone()
+                limite_estatus = verdad.dias_vigencia_estatus()
+                consulta_reciente = bool(
+                    consulta_sat and int(consulta_sat["edad_dias"] or 0) <= limite_estatus
+                )
+                estado_consulta = str(consulta_sat["estado"] or "").strip().lower() if consulta_sat else ""
+                estado_local = str(f["estatus_sat"] or "").strip().lower()
+                gates = []
+                for codigo, nombre in sorted(NOMBRES_GATE.items()):
+                    hallazgos_gate = por_gate.get(codigo, [])
+                    if any(x["gravedad"] == "BLOQUEO" for x in hallazgos_gate):
+                        estado_gate = "FALLA"
+                    elif codigo == "G2":
+                        # Una cancelación o no encontrado conocido falla aunque la
+                        # consulta esté vencida o no haya consulta; la caducidad
+                        # solo convierte en Sin verificar un estatus vigente.
+                        if estado_local != "vigente" or (consulta_sat and estado_consulta != "vigente"):
+                            estado_gate = "FALLA"
+                        elif not consulta_sat or not consulta_reciente:
+                            estado_gate = "SIN_VERIFICAR"
+                        else:
+                            estado_gate = "PASA"
+                    else:
+                        estado_gate = "PASA"
+                    gates.append({
                         "codigo": codigo,
                         "nombre": nombre,
-                        "estado": "FALLA" if any(x["gravedad"] == "BLOQUEO" for x in por_gate.get(codigo, [])) else "PASA",
-                        "hallazgos": por_gate.get(codigo, []),
-                    }
-                    for codigo, nombre in sorted(NOMBRES_GATE.items())
-                ]
+                        "estado": estado_gate,
+                        "hallazgos": hallazgos_gate,
+                    })
                 auditoria = {
                     "id": str(f["auditoria_id"]),
                     "estado": f["estado_auditoria"],
                     "cuenta": f["cuenta"],
                     "ejecutada_en": _iso(f["ejecutada_en"]),
+                    "verificado_sat_en": _iso(consulta_sat["consultado_en"]) if consulta_sat else None,
                     "gates": gates,
                 }
             importaciones = con.execute(

@@ -1501,11 +1501,13 @@ function DetalleDrawer({
               </p>
               <div className="puertas">
                 {detalle.auditoria.gates.map((gate) => (
-                  <div key={gate.codigo} className={`puerta ${gate.estado === "FALLA" ? "puerta-falla" : "puerta-pasa"}`}>
+                  <div key={gate.codigo} className={`puerta ${gate.estado === "FALLA" ? "puerta-falla" : gate.estado === "SIN_VERIFICAR" ? "puerta-sin-verificar" : "puerta-pasa"}`}>
                     <div className="puerta-cabecera">
                       <span className="puerta-codigo">{gate.codigo}</span>
                       <strong>{gate.nombre}</strong>
-                      <span className={gate.estado === "FALLA" ? "chip chip-bad" : "chip chip-ok"}>{gate.estado}</span>
+                      <span className={gate.estado === "FALLA" ? "chip chip-bad" : gate.estado === "SIN_VERIFICAR" ? "chip chip-warn" : "chip chip-ok"}>
+                        {gate.estado === "SIN_VERIFICAR" ? "Sin verificar" : gate.estado}
+                      </span>
                     </div>
                     {gate.hallazgos.length === 0 ? (
                       <div className="puerta-vacia">Sin hallazgos en esta puerta.</div>
@@ -2199,53 +2201,69 @@ export default function App() {
               </div>
             )}
             <div className="trabajos">
-              {trabajos.map((t) => (
-                <article key={t.id} className="trabajo-card">
-                  <div className="trabajo-fila">
-                    <div>
-                      <strong>{t.parametros.nombre_original || "Archivo"}</strong>
-                      <span className="subtexto"> · {fechaHora(t.creado_en)}</span>
+              {trabajos.map((t) => {
+                const esRevisionCorreo = t.tipo === "correo" || Boolean(t.resultado?.correo_config_id);
+                const tituloTrabajo = esRevisionCorreo
+                  ? `Revisión de correo · ${t.resultado?.nombre || "buzón"}`
+                  : t.parametros.nombre_original || "Archivo";
+                return (
+                  <article key={t.id} className="trabajo-card">
+                    <div className="trabajo-fila">
+                      <div>
+                        <strong>{tituloTrabajo}</strong>
+                        <span className="subtexto"> · {fechaHora(t.creado_en)}</span>
+                      </div>
+                      <span className={claseEstado(t.estado)}>{t.estado}</span>
                     </div>
-                    <span className={claseEstado(t.estado)}>{t.estado}</span>
-                  </div>
-                  {(t.estado === "pendiente" || t.estado === "procesando") && (
-                    <div className="barra"><div className="barra-relleno" style={{ width: `${Math.max(6, t.progreso)}%` }} /></div>
-                  )}
-                  {t.estado === "terminado" && t.resultado && (
-                    <div className="trabajo-resultado">
-                      <span><strong>{t.resultado.facturas_guardadas}</strong> factura(s)</span>
-                      {ES_AUDITORIA ? (
-                        <>
-                          <span><strong>{t.resultado.auditorias_guardadas}</strong> auditoría(s)</span>
-                          <span><strong>{t.resultado.hallazgos_guardados}</strong> hallazgo(s)</span>
-                        </>
-                      ) : (
-                        (t.resultado.contabilidad || []).slice(0, 2).map((p) => (
-                          <span key={`${p.anio}-${p.mes}`}>
-                            <strong>{p.preguntas_abiertas ?? 0}</strong> duda(s) · <strong>{p.pendientes ?? 0}</strong> pendiente(s) · {String(p.mes).padStart(2, "0")}/{p.anio}
-                          </span>
-                        ))
-                      )}
-                      {t.resultado.omitidos?.length > 0 && <span className="chip chip-warn">{t.resultado.omitidos.length} omitido(s)</span>}
-                      {t.resultado.facturas_guardadas > 0 && (
-                        <button
-                          className="boton boton-secundario"
-                          onClick={() => {
-                            setVista(ES_AUDITORIA ? "facturas" : "contabilidad");
-                            setRecarga((r) => r + 1);
-                          }}
-                        >
-                          {ES_AUDITORIA ? "Ver en bandeja →" : "Ver resultados →"}
-                        </button>
-                      )}
-                    </div>
-                  )}
-                  {t.estado === "fallido" && <div className="aviso aviso-error">{t.error || "El trabajo falló sin detalle."}</div>}
-                  {t.estado === "terminado" && t.resultado?.omitidos?.slice(0, 3).map((m, i) => (
-                    <div key={i} className="nota">Omitido: {m}</div>
-                  ))}
-                </article>
-              ))}
+                    {(t.estado === "pendiente" || t.estado === "procesando") && (
+                      <div className="barra"><div className="barra-relleno" style={{ width: `${Math.max(6, t.progreso)}%` }} /></div>
+                    )}
+                    {t.estado === "terminado" && t.resultado && (
+                      <div className="trabajo-resultado">
+                        {esRevisionCorreo ? (
+                          <>
+                            <span><strong>{t.resultado.mensajes ?? 0}</strong> mensaje(s) revisado(s)</span>
+                            {(t.resultado.encolados ?? 0) > 0 && <span><strong>{t.resultado.encolados}</strong> factura(s) encolada(s)</span>}
+                            {(t.resultado.cuarentena ?? 0) > 0 && <span><strong>{t.resultado.cuarentena}</strong> en cuarentena</span>}
+                          </>
+                        ) : (
+                          <>
+                            <span><strong>{t.resultado.facturas_guardadas}</strong> factura(s)</span>
+                            {ES_AUDITORIA ? (
+                              <>
+                                <span><strong>{t.resultado.auditorias_guardadas}</strong> auditoría(s)</span>
+                                <span><strong>{t.resultado.hallazgos_guardados}</strong> hallazgo(s)</span>
+                              </>
+                            ) : (
+                              (t.resultado.contabilidad || []).slice(0, 2).map((p) => (
+                                <span key={`${p.anio}-${p.mes}`}>
+                                  <strong>{p.preguntas_abiertas ?? 0}</strong> duda(s) · <strong>{p.pendientes ?? 0}</strong> pendiente(s) · {String(p.mes).padStart(2, "0")}/{p.anio}
+                                </span>
+                              ))
+                            )}
+                            {t.resultado.omitidos?.length > 0 && <span className="chip chip-warn">{t.resultado.omitidos.length} omitido(s)</span>}
+                            {t.resultado.facturas_guardadas > 0 && (
+                              <button
+                                className="boton boton-secundario"
+                                onClick={() => {
+                                  setVista(ES_AUDITORIA ? "facturas" : "contabilidad");
+                                  setRecarga((r) => r + 1);
+                                }}
+                              >
+                                {ES_AUDITORIA ? "Ver en bandeja →" : "Ver resultados →"}
+                              </button>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    )}
+                    {t.estado === "fallido" && <div className="aviso aviso-error">{t.error || "El trabajo falló sin detalle."}</div>}
+                    {t.estado === "terminado" && t.resultado?.omitidos?.slice(0, 3).map((m, i) => (
+                      <div key={i} className="nota">Omitido: {m}</div>
+                    ))}
+                  </article>
+                );
+              })}
             </div>
           </section>
         )}

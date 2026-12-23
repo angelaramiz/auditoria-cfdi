@@ -244,6 +244,13 @@ select:focus {
   margin-bottom: 14px;
 }
 
+.aviso-warn {
+  background: var(--ambar-suave);
+  border: 1px solid #e6d19a;
+  color: var(--ambar);
+  margin-bottom: 14px;
+}
+
 .conexiones-guardadas {
   margin-top: 22px;
   border-top: 1px solid var(--linea);
@@ -1047,6 +1054,7 @@ select:focus {
 
 .puerta-pasa { border-left-color: #4a9d8f; }
 .puerta-falla { border-left-color: #b6463a; }
+.puerta-sin-verificar { border-left-color: #c28b1a; }
 
 .puerta-cabecera {
   display: flex;

@@ -51,6 +51,7 @@ def _dsn() -> str | None:
 
 
 FIX = pathlib.Path(__file__).resolve().parent / "fixtures_cfdi"
+FIX_NO_OBJETO = pathlib.Path(__file__).resolve().parent / "fixtures_no_objeto"
 UUID_01 = "11111111-1111-1111-1111-111111111111"
 UUID_06 = "66666666-6666-6666-6666-666666666666"
 UUID_09 = "99999999-9999-9999-9999-999999999999"
@@ -92,6 +93,14 @@ def probar_unidad() -> None:
 
     print("Grupos por tasa y periodo")
     revisar(iva._grupo({"iva_exento": True, "tasa_iva": Decimal("0.1600")}) == ("exento", False), "exento va a su propio grupo")
+    revisar(
+        iva._grupo({"iva_exento": True, "tasa_iva": Decimal("0.0000"), "objeto_imp": "01"}) == ("no_objeto", False),
+        "ObjetoImp 01 va al grupo no_objeto y no se mezcla con exento",
+    )
+    revisar(
+        iva._grupo({"iva_exento": True, "tasa_iva": Decimal("0.0000"), "objeto_imp": "02"}) == ("exento", False),
+        "exento con ObjetoImp 02 sigue en exento",
+    )
     revisar(iva._grupo({"iva_exento": False, "tasa_iva": Decimal("0.1600")}) == ("16%", False), "16% se agrupa como 16%")
     revisar(iva._grupo({"iva_exento": False, "tasa_iva": Decimal("0.0800")}) == ("8%", False), "8% se agrupa como 8%")
     revisar(iva._grupo({"iva_exento": False, "tasa_iva": Decimal("0.0000")}) == ("0%", False), "0% se agrupa como 0%")
@@ -197,7 +206,10 @@ def probar_con_base() -> None:
         return {"Authorization": f"Bearer {token}"}
 
     def subir(token: str, nombre: str) -> None:
-        datos = (FIX / nombre).read_bytes()
+        ruta = FIX / nombre
+        if not ruta.exists():
+            ruta = FIX_NO_OBJETO / nombre
+        datos = ruta.read_bytes()
         respuesta = cliente.post(
             "/api/v1/archivos",
             files={"archivo": (nombre, datos, "application/xml")},
@@ -313,6 +325,13 @@ def probar_con_base() -> None:
         revisar(pendientes[UUID_14]["iva_total"] == "800.00" and pendientes[UUID_14]["pagado_acumulado"] == "5000.00" and pendientes[UUID_14]["iva_acreditable_acumulado"] == "689.66" and pendientes[UUID_14]["iva_pendiente"] == "110.34", "pendiente de la factura 14: 110.34")
         revisar(libro_rec["no_acreditable"]["total_iva"] == "0.00" and libro_rec["no_acreditable"]["filas"] == [], "sin tratamiento especial no hay IVA no acreditable")
         revisar(len(libro_rec["excluidas"]) == 1 and libro_rec["excluidas"][0]["factura_uuid"] == UUID_05 and "moneda extranjera" in libro_rec["excluidas"][0]["motivo"], "la factura en dólares queda excluida con motivo visible")
+        excluida_usd = libro_rec["excluidas"][0]
+        revisar(
+            excluida_usd.get("fecha") == "2026-11-23"
+            and excluida_usd.get("moneda") == "USD"
+            and excluida_usd.get("importe") == "1160.00",
+            "la factura excluida trae fecha, moneda e importe para mostrar el motivo y avisar que el total está incompleto",
+        )
         cuadre = libro_rec["cuadre"]
         revisar(cuadre["cuadra"] is True, "el libro de la receptora cuadra")
         revisar(cuadre["pue_declarado"] == "2070.00" and cuadre["pue_libro"] == "2070.00" and cuadre["diferencia_pue"] == "0.00", "PUE: libro y cabeceras cuadran en 2,070.00")
@@ -534,6 +553,105 @@ def probar_con_base() -> None:
         eventos = cliente.get("/api/v1/bitacora", params={"limite": 400}, headers=cab(tok_admin)).json()["eventos"]
         nombres = [e["evento"] for e in eventos]
         revisar("iva_tratamiento_cambiado" in nombres and "iva_tratamiento_restablecido" in nombres, "la bitácora registra los cambios de tratamiento de IVA")
+
+        print("No objeto separado de exento")
+        subir(tok_admin, "17_no_objeto.xml")
+        procesados_no_objeto = worker.procesar_todos(tenant_id=rec_id, limite=10)
+        revisar(
+            len(procesados_no_objeto) == 1 and procesados_no_objeto[0]["estado"] == "terminado",
+            "el XML no objeto se procesa",
+        )
+        libro_no_objeto = libro(tok_admin)
+        grupos_no_objeto = libro_no_objeto["acreditable"]["por_tasa"]
+        revisar(
+            grupos_no_objeto.get("no_objeto", {}).get("base") == "1000.00"
+            and grupos_no_objeto.get("no_objeto", {}).get("iva") == "0.00",
+            "la factura con ObjetoImp 01 aparece en el grupo no_objeto con IVA cero",
+        )
+        revisar(
+            grupos_no_objeto.get("exento", {}).get("base") == "1000.00"
+            and grupos_no_objeto.get("exento", {}).get("iva") == "0.00",
+            "el grupo exento conserva solo la factura exenta",
+        )
+        revisar(
+            libro_no_objeto["acreditable"]["total_iva"] == "4138.97"
+            and libro_no_objeto["acreditable"]["total_base"] == "28091.03",
+            "no objeto no altera el IVA acreditable y suma su base en su propio grupo",
+        )
+
+        print("Canceladas excluidas con motivo")
+        with psycopg.connect(dsn, autocommit=True) as con:
+            con.execute(
+                "UPDATE facturas SET estatus_sat = 'cancelada' WHERE tenant_id = %s AND uuid_cfdi = %s",
+                (rec_id, UUID_01),
+            )
+        libro_cancel = libro(tok_admin)
+        excluida_pue = next((e for e in libro_cancel["excluidas"] if e["factura_uuid"] == UUID_01), None)
+        revisar(
+            excluida_pue is not None and "cancelada" in excluida_pue["motivo"]
+            and excluida_pue["importe"] == "1160.00",
+            "una factura PUE recibida cancelada se lista como excluida con motivo",
+        )
+        revisar(
+            libro_cancel["acreditable"]["total_iva"] == "3978.97"
+            and libro_cancel["acreditable"]["total_base"] == "27091.03"
+            and all(f["factura_uuid"] != UUID_01 for f in libro_cancel["acreditable"]["filas"]),
+            "la factura cancelada sale del IVA acreditable y del detalle",
+        )
+
+        with psycopg.connect(dsn, autocommit=True) as con:
+            con.execute(
+                "UPDATE facturas SET estatus_sat = 'cancelada' WHERE tenant_id = %s AND uuid_cfdi = %s",
+                (rec_id, UUID_09),
+            )
+        libro_cancel_ppd = libro(tok_admin)
+        excluida_ppd = next((e for e in libro_cancel_ppd["excluidas"] if e["factura_uuid"] == UUID_09), None)
+        revisar(
+            excluida_ppd is not None and "cancelada" in excluida_ppd["motivo"],
+            "una factura PPD cancelada se lista como excluida con motivo",
+        )
+        revisar(
+            libro_cancel_ppd["acreditable"]["total_iva"] == "2599.66"
+            and libro_cancel_ppd["acreditable"]["total_base"] == "18470.34"
+            and all(p["factura_uuid"] != UUID_09 for p in libro_cancel_ppd["pendiente_ppd"])
+            and libro_cancel_ppd["pendiente_ppd_iva"] == "110.34",
+            "la PPD cancelada sale del acreditable y del pendiente",
+        )
+
+        with psycopg.connect(dsn, autocommit=True) as con:
+            con.execute(
+                "UPDATE facturas SET estatus_sat = 'cancelada' WHERE tenant_id = %s AND uuid_cfdi = %s",
+                (emi_id, UUID_01),
+            )
+        libro_emi_cancel = libro(tok_emi)
+        excluida_emi = next((e for e in libro_emi_cancel["excluidas"] if e["factura_uuid"] == UUID_01), None)
+        revisar(
+            excluida_emi is not None and "cancelada" in excluida_emi["motivo"]
+            and libro_emi_cancel["causado"]["total_base"] == "28160.00"
+            and libro_emi_cancel["causado"]["total_iva"] == "4470.00"
+            and all(f["factura_uuid"] != UUID_01 for f in libro_emi_cancel["causado"]["filas"]),
+            "una factura emitida cancelada se excluye con motivo y sale del causado",
+        )
+
+        print("Estatus cancelado y cancelada se normalizan en el libro")
+        for forma in ("cancelado", "cancelada"):
+            with psycopg.connect(dsn, autocommit=True) as con:
+                con.execute(
+                    "UPDATE facturas SET estatus_sat = %s WHERE tenant_id = %s AND uuid_cfdi = %s",
+                    (forma, rec_id, UUID_16),
+                )
+            libro_forma = libro(tok_admin)
+            excluida_forma = next((e for e in libro_forma["excluidas"] if e["factura_uuid"] == UUID_16), None)
+            revisar(
+                excluida_forma is not None and "cancelada" in excluida_forma["motivo"]
+                and all(f["factura_uuid"] != UUID_16 for f in libro_forma["acreditable"]["filas"]),
+                f"estatus_sat '{forma}' se trata como cancelada y sale del acreditable",
+            )
+            with psycopg.connect(dsn, autocommit=True) as con:
+                con.execute(
+                    "UPDATE facturas SET estatus_sat = 'vigente' WHERE tenant_id = %s AND uuid_cfdi = %s",
+                    (rec_id, UUID_16),
+                )
     finally:
         limpiar()
         shutil.rmtree(tmp, ignore_errors=True)
