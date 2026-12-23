@@ -47,7 +47,7 @@ Documentación interactiva en `http://127.0.0.1:8000/docs`.
 | `POST /api/v1/autorizaciones/{id}/aprobar` | Otro administrador | Segundo factor (TOTP o passkey) para acciones de cuatro ojos |
 | `POST /api/v1/autorizaciones/{id}/token` | Solicitante | Emite el token temporal de un solo uso |
 | `GET /api/v1/cuenta/escritorio/*` | Público según ruta | Solicitudes de la PWA y de la ventana de passkey: info, desafío, confirmación y resultado |
-| `POST /api/v1/cuenta/sesiones` | Público | Login de cuenta base; acepta `recordar: true` para una sesión persistente que se renueva con el uso (`AUDITORIA_SESION_PERSISTENTE_DIAS`, 30 días de inactividad por omisión); la respuesta trae `persistente`, `expira_en` y `requiere_configurar_segundo_factor` cuando la sesión solo sirve para activar MFA o registrar/confirmar una passkey |
+| `POST /api/v1/cuenta/sesiones` | Público | Login de cuenta base; acepta `recordar: true` para una sesión persistente que se renueva con el uso (`AUDITORIA_SESION_PERSISTENTE_DIAS`, 30 días de inactividad por omisión); la respuesta trae `persistente`, `expira_en` y `requiere_configurar_segundo_factor` cuando la sesión solo sirve para activar MFA o registrar/confirmar una passkey (solo ocurre si la cuenta aún no tiene ningún factor; con TOTP activo o alguna passkey vigente, la contraseña sola da 401) |
 | `POST /api/v1/cuenta/sesiones/passkey/desafio` | Público | Desafío WebAuthn de acceso. Con `email` limita a las passkeys de esa cuenta (`allowCredentials`); con cuerpo vacío o sin `email` emite un desafío descubrible (`descubrible: true`, sin `allowCredentials`) para que el dispositivo elija la passkey |
 | `POST /api/v1/cuenta/sesiones/passkey` | Público | Entra con la aserción de la passkey. Sin `email` identifica la cuenta por la credencial descubrible y valida `userHandle` si viene; con `email` usa el flujo ligado a esa cuenta. Acepta `recordar: true` para sesión persistente |
 | `POST /api/v1/cuenta/escritorio/solicitud-movil` | Público | Pide la passkey de un móvil de confianza desde el login con solo el correo (sin contraseña); responde igual si la cuenta no existe o no tiene móvil de confianza, no revela el nombre y limita a 10 solicitudes por cuenta y servicio cada 10 minutos |
@@ -83,10 +83,18 @@ Documentación interactiva en `http://127.0.0.1:8000/docs`.
   fallido y no emite sesión. Los usuarios sin MFA aún pueden entrar para darse
   de alta el segundo factor; las operaciones sensibles ya lo exigían.
 - En la cuenta base, una sesión creada solo con contraseña (registro o login
-  sin TOTP/passkey) es una **sesión de alta**: solo puede consultar `/cuenta/yo`
+  sin TOTP/passkey) es una **sesión de alta**: solo existe para cuentas que
+  todavía no tienen ningún segundo factor y solo puede consultar `/cuenta/yo`
   y configurar MFA o passkeys. Activar MFA o confirmar una passkey promueve esa
   misma sesión a completa; hasta entonces `/cuenta/accesos`, `/cuenta/acceso`,
-  dispositivos y equipos recordados responden 403.
+  dispositivos y equipos recordados responden 403. Si la cuenta ya tiene
+  cualquier segundo factor (TOTP activo o al menos una passkey vigente), la
+  contraseña sola responde 401 y no emite sesión; una sesión de alta anterior
+  deja de servir para registrar factores u operar (403). La recuperación
+  cuando se pierde el teléfono o el único factor la hace Soporte con
+  `POST /api/v1/soporte/cuentas/{id}/segundo-factor/restablecer`, que revoca
+  passkeys, dispositivos, TOTP y sesiones y deja la cuenta lista para un alta
+  inicial nueva; queda en la bitácora de identidad.
 - Contraseñas con scrypt, sal aleatoria por usuario y comparación en tiempo
   constante. Tras 5 intentos fallidos la cuenta se bloquea 15 minutos (429).
 - Tokens de sesión y de autorización opacos (256 bits aleatorios); en la base

@@ -348,6 +348,65 @@ def restablecer_password_cuenta(con, cuenta_id: str, nueva: str) -> None:
     registrar_evento(con, "password_restablecida", cuenta_id=cuenta_id)
 
 
+def restablecer_segundo_factor_cuenta(
+    con,
+    cuenta_id: str,
+    *,
+    tecnico_id: str | None = None,
+    conservar_sesion_id: str | None = None,
+) -> dict:
+    """Revoca passkeys, dispositivos, TOTP y sesiones por intervención de Soporte.
+
+    Sirve para recuperar el acceso cuando la persona perdió su teléfono o su
+    único factor. Deja la cuenta sin ningún segundo factor para que, tras
+    verificar su identidad por el canal de soporte, pueda entrar con contraseña
+    y hacer el alta inicial de un factor nuevo.
+    """
+    obtener_cuenta(con, cuenta_id)
+    passkeys = con.execute(
+        """
+        UPDATE cuentas_credenciales SET revocado_en = now()
+         WHERE cuenta_id = %s AND revocado_en IS NULL
+        """,
+        (cuenta_id,),
+    ).rowcount
+    con.execute(
+        "UPDATE cuentas_dispositivos SET estado = 'revocado', confiable = false, revocado_en = now() "
+        "WHERE cuenta_id = %s AND revocado_en IS NULL",
+        (cuenta_id,),
+    )
+    con.execute(
+        "UPDATE cuentas_vinculaciones SET usado_en = now() WHERE cuenta_id = %s AND usado_en IS NULL",
+        (cuenta_id,),
+    )
+    con.execute(
+        "UPDATE cuentas SET mfa_activo = false, mfa_secreto = NULL, mfa_ultimo_paso = NULL, actualizado_en = now() WHERE id = %s",
+        (cuenta_id,),
+    )
+    if conservar_sesion_id:
+        con.execute(
+            "UPDATE cuentas_sesiones SET revocada_en = now() WHERE cuenta_id = %s AND revocada_en IS NULL AND id <> %s",
+            (cuenta_id, conservar_sesion_id),
+        )
+    else:
+        con.execute(
+            "UPDATE cuentas_sesiones SET revocada_en = now() WHERE cuenta_id = %s AND revocada_en IS NULL",
+            (cuenta_id,),
+        )
+    con.execute(
+        "UPDATE cuentas_recordados SET revocado_en = now() WHERE cuenta_id = %s AND revocado_en IS NULL",
+        (cuenta_id,),
+    )
+    registrar_evento(
+        con,
+        "segundo_factor_restablecido",
+        cuenta_id=cuenta_id,
+        tecnico_id=tecnico_id,
+        detalle={"passkeys_revocadas": int(passkeys or 0), "por": "soporte"},
+    )
+    return {"ok": True, "cuenta_id": cuenta_id, "passkeys_revocadas": int(passkeys or 0)}
+
+
 def cambiar_password_cuenta(con, cuenta_id: str, actual: str, nueva: str, *, conservar_sesion_id: str | None = None) -> None:
     fila = con.execute("SELECT password_hash FROM cuentas WHERE id = %s FOR UPDATE", (cuenta_id,)).fetchone()
     if not fila or not verificar_password(actual or "", fila["password_hash"]):
@@ -501,8 +560,33 @@ def _verificar_passkey_con_desafio(
     return str(guardada["id"])
 
 
+def tiene_segundo_factor(con, cuenta_id: str) -> bool:
+    """True si la cuenta ya tiene TOTP activo o alguna passkey vigente."""
+    fila = con.execute(
+        """
+        SELECT c.mfa_activo,
+               EXISTS(
+                   SELECT 1 FROM cuentas_credenciales p
+                    WHERE p.cuenta_id = c.id AND p.revocado_en IS NULL
+               ) AS tiene_passkey
+          FROM cuentas c
+         WHERE c.id = %s
+        """,
+        (str(cuenta_id),),
+    ).fetchone()
+    if not fila:
+        return False
+    return bool(fila["mfa_activo"] or fila["tiene_passkey"])
+
+
 def autenticar_cuenta(con, email: str, password: str, *, codigo: str | None = None, passkey: dict | None = None, servicio: str) -> dict:
-    """Valida correo, contraseña y segundo factor (TOTP o passkey)."""
+    """Valida correo, contraseña y segundo factor (TOTP o passkey).
+
+    Si la cuenta ya tiene cualquier segundo factor (TOTP activo o al menos una
+    passkey vigente), la contraseña sola no basta: hay que verificar ese factor
+    en el mismo login. La sesión de alta solo se emite para cuentas que aún no
+    tienen ningún factor.
+    """
     email = (email or "").strip().lower()
     generico = "Correo, contraseña o código incorrectos."
     cuenta = con.execute("SELECT * FROM cuentas WHERE email = %s FOR UPDATE", (email,)).fetchone()
@@ -514,14 +598,15 @@ def autenticar_cuenta(con, email: str, password: str, *, codigo: str | None = No
         raise ErrorIdentidad(f"Demasiados intentos. Intenta de nuevo en {restan} minuto(s).", 429)
     valido = verificar_password(password or "", cuenta["password_hash"])
     metodo = "password"
-    if valido and (cuenta["mfa_activo"] or passkey is not None):
+    requiere_segundo = tiene_segundo_factor(con, str(cuenta["id"]))
+    if valido and requiere_segundo:
         if passkey is not None:
             try:
                 _verificar_passkey_con_desafio(con, cuenta, passkey, servicio=servicio, proposito="acceso")
                 metodo = "passkey"
             except ErrorIdentidad:
                 valido = False
-        else:
+        elif cuenta["mfa_activo"]:
             secreto = _secreto_mfa(cuenta["mfa_secreto"])
             paso = verificar_totp(secreto, (codigo or "").strip(), ultimo_paso=cuenta["mfa_ultimo_paso"]) if secreto else None
             if paso is None:
@@ -529,6 +614,10 @@ def autenticar_cuenta(con, email: str, password: str, *, codigo: str | None = No
             else:
                 con.execute("UPDATE cuentas SET mfa_ultimo_paso = %s WHERE id = %s", (paso, cuenta["id"]))
                 metodo = "totp"
+        else:
+            # La cuenta tiene passkey(s) pero no TOTP: sin aserción de passkey
+            # no hay segundo factor que verificar.
+            valido = False
     if not valido:
         intentos = (cuenta["intentos_fallidos"] or 0) + 1
         if intentos >= _max_intentos():

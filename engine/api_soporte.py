@@ -432,6 +432,22 @@ def crear_router() -> APIRouter:
             raise HTTPException(status_code=error.status, detail=error.mensaje) from error
         return {"ok": True, "cuenta_id": cuenta_id}
 
+    @router.post("/cuentas/{cuenta_id}/segundo-factor/restablecer")
+    def restablecer_segundo_factor_cuenta(cuenta_id: str, tecnico: dict = Depends(tecnico_actual)) -> dict:
+        """Revoca passkeys, dispositivos, TOTP y sesiones tras verificar al titular.
+
+        Deja la cuenta sin factores para que la persona pueda entrar con su
+        contraseña y registrar un factor nuevo. Solo para técnicos de Soporte
+        autenticados y queda en la bitácora de identidad.
+        """
+        try:
+            with identidad.conexion() as ic:
+                return identidad.restablecer_segundo_factor_cuenta(
+                    ic, cuenta_id, tecnico_id=tecnico["tecnico_id"]
+                )
+        except identidad.ErrorIdentidad as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+
     @router.post("/cuentas/{cuenta_id}/dispositivos", status_code=201)
     def generar_vinculacion(cuenta_id: str, entrada: DispositivoEntrada, tecnico: dict = Depends(tecnico_actual)) -> dict:
         try:

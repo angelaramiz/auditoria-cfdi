@@ -212,10 +212,20 @@ def crear_router() -> APIRouter:
         token = _bearer(authorization)
         with identidad.conexion() as con:
             fila = identidad.cuenta_por_token(con, token)
+            if fila and not fila.get("sesion_segundo_factor"):
+                ya_tiene_factor = identidad.tiene_segundo_factor(con, str(fila["id"]))
+            else:
+                ya_tiene_factor = False
         if not fila:
             raise HTTPException(status_code=401, detail="La sesión de cuenta no existe, expiró o fue revocada.")
         if not fila.get("sesion_segundo_factor"):
-            if (request.method.upper(), request.url.path) not in _RUTAS_ALTA_SEGUNDO_FACTOR:
+            ruta = (request.method.upper(), request.url.path)
+            if ya_tiene_factor and ruta != ("DELETE", "/api/v1/cuenta/sesiones/actual"):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Esta cuenta ya tiene un segundo factor. Inicia sesión con tu passkey o código TOTP.",
+                )
+            if ruta not in _RUTAS_ALTA_SEGUNDO_FACTOR:
                 raise HTTPException(
                     status_code=403,
                     detail="Activa MFA o registra una passkey antes de continuar. Esta sesión solo sirve para configurar tu segundo factor.",

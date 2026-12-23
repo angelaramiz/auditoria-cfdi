@@ -77,6 +77,7 @@ RFC = "IDE260101AA1"
 CUENTA_EMAIL = "ana.base@prueba.mx"
 OTRA_EMAIL = "luis.base@prueba.mx"
 VINCULAR_EMAIL = "vincular.base@prueba.mx"
+PASSKEY_EMAIL = "passkey.solo@prueba.mx"
 PWD = "Clave-Identidad-2026"
 PWD2 = "Clave-Nueva-Base-2026"
 TEC_SOPORTE = "soporte.base@prueba.mx"
@@ -94,7 +95,7 @@ def cabecera(token: str) -> dict:
 def limpiar() -> None:
     identidad.asegurar()
     with identidad.conexion() as con:
-        con.execute("DELETE FROM cuentas WHERE email IN (%s, %s, %s)", (CUENTA_EMAIL, OTRA_EMAIL, VINCULAR_EMAIL))
+        con.execute("DELETE FROM cuentas WHERE email IN (%s, %s, %s, %s)", (CUENTA_EMAIL, OTRA_EMAIL, VINCULAR_EMAIL, PASSKEY_EMAIL))
         con.execute("DELETE FROM tecnicos WHERE email IN (%s, %s, %s)", (TEC_SOPORTE, TEC_DEV, TEC_ADMIN))
     with psycopg.connect(DSN, autocommit=True) as con:
         con.execute("DELETE FROM tenants WHERE rfc = %s", (RFC,))
@@ -251,6 +252,62 @@ def main() -> int:
         "la passkey descubrible entra con su userHandle correcto y sin «recordar» no persiste",
     )
 
+    print("2b. A1: cuenta con passkey y sin TOTP no entra solo con contraseña ni registra factores")
+    r = cliente.post("/api/v1/cuenta/registro", json={"email": PASSKEY_EMAIL, "nombre": "Passkey Solo", "password": PWD})
+    revisar(
+        r.status_code == 201 and r.json().get("requiere_configurar_segundo_factor") is True,
+        "A1: una cuenta nueva sin factores recibe su sesión de alta",
+    )
+    token_pk = r.json()["token"]
+    revisar(cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_pk)).status_code == 200, "A1: la sesión de alta consulta su cuenta")
+    revisar(cliente.get("/api/v1/cuenta/accesos", headers=cabecera(token_pk)).status_code == 403, "A1: la sesión de alta todavía no opera")
+    auth_solo = AutenticadorFalso(rp_id="localhost", origen="http://localhost:8080")
+    reg = cliente.post("/api/v1/cuenta/yo/passkeys/registro", headers=cabecera(token_pk))
+    r = cliente.post(
+        "/api/v1/cuenta/yo/passkeys/registro/confirmar",
+        json={"nombre": "Única passkey", "credential": auth_solo.registro(reg.json()["desafio"])},
+        headers=cabecera(token_pk),
+    )
+    revisar(r.status_code == 201, "A1: la cuenta nueva sin factores completa el alta de su primera passkey")
+    revisar(cliente.get("/api/v1/cuenta/accesos", headers=cabecera(token_pk)).status_code == 200, "A1: al confirmar su primera passkey la sesión de alta queda completa")
+    r = cliente.post("/api/v1/cuenta/sesiones", json={"email": PASSKEY_EMAIL, "password": PWD})
+    revisar(
+        r.status_code == 401 and "token" not in r.json(),
+        "A1: con passkey y sin TOTP, la contraseña sola no da sesión",
+    )
+    with identidad.conexion() as con:
+        passkey_cuenta_id = str(
+            con.execute("SELECT id FROM cuentas WHERE email = %s", (PASSKEY_EMAIL,)).fetchone()["id"]
+        )
+        ses_rest_migrada = identidad.crear_sesion_cuenta(con, passkey_cuenta_id, segundo_factor=False)
+    token_rest_migrada = ses_rest_migrada["token"]
+    for metodo, ruta, cuerpo in (
+        ("GET", "/api/v1/cuenta/yo", None),
+        ("GET", "/api/v1/cuenta/accesos", None),
+        ("POST", "/api/v1/cuenta/mfa/iniciar", None),
+        ("POST", "/api/v1/cuenta/mfa/activar", {"codigo": "000000"}),
+        ("POST", "/api/v1/cuenta/yo/passkeys/registro", None),
+        (
+            "POST",
+            "/api/v1/cuenta/yo/passkeys/registro/confirmar",
+            {"nombre": "Otra passkey", "credential": auth_solo.registro("desafio-invalido")},
+        ),
+    ):
+        respuesta = cliente.request(metodo, ruta, json=cuerpo, headers=cabecera(token_rest_migrada))
+        revisar(
+            respuesta.status_code == 403,
+            f"A1: una sesión solo-contraseña de una cuenta con passkey recibe 403 en {ruta}",
+        )
+    des = cliente.post("/api/v1/cuenta/sesiones/passkey/desafio", json={"email": PASSKEY_EMAIL})
+    r = cliente.post(
+        "/api/v1/cuenta/sesiones/passkey",
+        json={"email": PASSKEY_EMAIL, "credential": auth_solo.afirmacion(des.json()["desafio"])},
+    )
+    revisar(
+        r.status_code == 201 and r.json().get("requiere_configurar_segundo_factor") is False,
+        "A1: la misma cuenta con su passkey entra normal",
+    )
+
     print("3. Dispositivo de confianza antes de instalar servicios")
     r = cliente.post("/api/v1/cuenta/dispositivos", json={"nombre": "Teléfono de Ana", "plataforma": "Android"}, headers=cabecera(token_ana))
     revisar(r.status_code == 201 and "auditoria" in r.json()["enlaces"], "se genera enlace de vinculación para la PWA del servicio actual")
@@ -278,6 +335,31 @@ def main() -> int:
     tok_dev, _ = login_tecnico(TEC_DEV, "dev")
     tok_admin, _ = login_tecnico(TEC_ADMIN, "admin")
     revisar(cliente.get("/api/v1/soporte/yo", headers=cabecera(tok_dev)).json()["tecnico"]["rol"] == "dev", "/soporte/yo informa el rol del técnico")
+    revisar(
+        cliente.post(f"/api/v1/soporte/cuentas/{passkey_cuenta_id}/segundo-factor/restablecer").status_code == 401,
+        "A1/Soporte: restablecer el segundo factor exige sesión de técnico",
+    )
+    r = cliente.post(
+        f"/api/v1/soporte/cuentas/{passkey_cuenta_id}/segundo-factor/restablecer",
+        headers=cabecera(tok_soporte),
+    )
+    revisar(
+        r.status_code == 200 and r.json().get("passkeys_revocadas") == 1,
+        "A1/Soporte: restablecer el segundo factor revoca la passkey y las sesiones de la cuenta",
+    )
+    revisar(
+        cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_pk)).status_code == 401,
+        "A1/Soporte: las sesiones abiertas de la cuenta quedan revocadas",
+    )
+    r = cliente.post("/api/v1/cuenta/sesiones", json={"email": PASSKEY_EMAIL, "password": PWD})
+    revisar(
+        r.status_code == 201 and r.json().get("requiere_configurar_segundo_factor") is True,
+        "A1/Soporte: tras el restablecimiento, la contraseña vuelve a dar sesión de alta",
+    )
+    revisar(
+        cliente.post("/api/v1/cuenta/sesiones/passkey/desafio", json={"email": PASSKEY_EMAIL}).status_code == 401,
+        "A1/Soporte: la passkey revocada ya no permite entrar",
+    )
     r = cliente.post("/api/v1/soporte/cuentas", json={"email": "Luis.Base@Prueba.mx", "nombre": "Luis Base", "password": PWD}, headers=cabecera(tok_soporte))
     revisar(r.status_code == 201 and r.json()["cuenta"]["email"] == OTRA_EMAIL, "Soporte crea la cuenta base sin empresa")
     luis_id = r.json()["cuenta"]["id"]
