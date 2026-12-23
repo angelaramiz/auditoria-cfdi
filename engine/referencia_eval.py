@@ -9,6 +9,11 @@ por regla y por puerta.
 Es un borrador interno: no sustituye la validación de un fiscalista ni
 certifica la exactitud del resultado fiscal. No usa base de datos ni red.
 
+17/17 con 0 FP y 0 FN es solo línea base de regresión: los casos salen del
+mismo simulador y las respuestas esperadas las escribió el proyecto, así que
+no mide exactitud fiscal. Los huecos declarados en ``no_cubiertos`` aparecen
+siempre en el reporte (JSON y texto) y no cuentan como acierto ni como FN.
+
 Uso:
     python referencia_eval.py --manifiesto referencia/manifiesto_v0.json \
         --resultados /tmp/simulacion.json [--json-salida reporte.json]
@@ -34,6 +39,25 @@ PUERTA_POR_PREFIJO = {
     "PRE": "G6",
 }
 PUERTAS = ("INGESTA", "G1", "G2", "G3", "G4", "G5", "G6", "OTRA")
+ADVERTENCIA = (
+    "Borrador interno sin validar por fiscalista. 17/17 con 0 FP y 0 FN sirve "
+    "como base de regresión, pero no mide exactitud fiscal: los casos salen "
+    "del mismo simulador y las respuestas esperadas las escribió el proyecto."
+)
+
+
+def _normalizar_no_cubiertos(manifiesto: dict) -> list[dict]:
+    """Devuelve siempre la lista de huecos declarados, con tema y motivo."""
+    salida: list[dict] = []
+    for item in manifiesto.get("no_cubiertos", []) or []:
+        if isinstance(item, dict):
+            salida.append({
+                "tema": str(item.get("tema", "sin_nombre")),
+                "motivo": str(item.get("motivo", "")),
+            })
+        else:
+            salida.append({"tema": str(item), "motivo": ""})
+    return salida
 
 
 def puerta_de(codigo: str) -> str:
@@ -110,6 +134,7 @@ def evaluar(manifiesto: dict, resultados: dict) -> dict:
     fn_bloqueos_fiscales_vigencia: list[dict] = []
     fn_bloqueos: list[dict] = []
     faltantes_resultado: list[str] = []
+    no_cubiertos = _normalizar_no_cubiertos(manifiesto)
 
     def acumular(regla: dict, clave: str, n: int = 1) -> None:
         regla[clave] = regla.get(clave, 0) + n
@@ -245,6 +270,7 @@ def evaluar(manifiesto: dict, resultados: dict) -> dict:
     )
 
     return {
+        "advertencia": ADVERTENCIA,
         "manifiesto": {
             "version": manifiesto.get("version"),
             "estado": manifiesto.get("estado"),
@@ -272,11 +298,12 @@ def evaluar(manifiesto: dict, resultados: dict) -> dict:
             "fn_bloqueos_fiscales_y_vigencia": fn_bloqueos_fiscales_vigencia,
             "fn_bloqueos_total": fn_bloqueos,
             "cumple_criterio_interno": cumple_criterio,
+            "no_cubiertos": len(no_cubiertos),
         },
         "por_regla": dict(sorted(por_regla.items())),
         "por_puerta": por_puerta,
         "casos": casos_reporte,
-        "no_cubiertos": manifiesto.get("no_cubiertos", []),
+        "no_cubiertos": no_cubiertos,
     }
 
 
@@ -284,6 +311,8 @@ def formatear_reporte(reporte: dict) -> str:
     r = reporte["resumen"]
     lineas = [
         "CALIFICADOR DE REFERENCIA FISCAL (borrador interno, sin validar por fiscalista)",
+        "AVISO: 17/17 con 0 FP y 0 FN es base de regresión, no mide exactitud fiscal:",
+        "los casos salen del mismo simulador y las respuestas esperadas las escribió el proyecto.",
         f"Manifiesto: {reporte['manifiesto'].get('version')} · {reporte['manifiesto'].get('estado')}",
         f"Casos evaluados: {r['casos_evaluados']} · OK: {r['casos_ok']}",
         (
@@ -309,7 +338,20 @@ def formatear_reporte(reporte: dict) -> str:
             f"{r['evidencias_fallidas']} · discrepancias de metadatos: {r['discrepancias_metadatos']}"
         ),
         f"¿Cumple el criterio interno propuesto?: {'SÍ' if r['cumple_criterio_interno'] else 'NO'}",
-        f"No cubiertos declarados: {len(reporte['no_cubiertos'])}",
+        f"No cubiertos declarados: {len(reporte['no_cubiertos'])} (no cuentan como acierto ni FN)",
+        "",
+        "No cubiertos (siempre presentes en el resultado):",
+    ]
+    no_cubiertos = reporte.get("no_cubiertos") or []
+    if no_cubiertos:
+        for nc in no_cubiertos:
+            if isinstance(nc, dict):
+                lineas.append(f"  {nc.get('tema', 'sin_nombre')}: {nc.get('motivo', '')}")
+            else:
+                lineas.append(f"  {nc}")
+    else:
+        lineas.append("  (ninguno declarado)")
+    lineas += [
         "",
         "Detalle por caso:",
     ]

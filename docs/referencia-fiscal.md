@@ -8,6 +8,13 @@ borrador interno. No están validados por un fiscalista, no usan CFDI reales ni
 de clientes y **no certifican** la exactitud del resultado fiscal. El tablero
 de 43 casos del simulador sigue siendo una prueba de regresión interna.
 
+**Qué significa 17/17 con 0 FP y 0 FN:** es una línea base de regresión, **no
+una medida de exactitud fiscal**. Los 17 casos salen del mismo simulador y las
+respuestas esperadas las escribió este proyecto; sirven para detectar que un
+cambio rompa lo ya acordado, no para afirmar que el motor acierta contra la
+realidad. La exactitud solo se podrá medir con CFDI reales autorizados y un
+fiscalista que valide los esperados.
+
 ## 1. Cómo se produce un resultado
 
 1. **Ingesta y lectura del XML** (`engine/parser_cfdi.py`, `engine/cargador.py`):
@@ -224,6 +231,11 @@ se cuentan como acierto mientras no haya una regla validada.
   esperadas, FN en bloqueos fiscales y de vigencia, controles limpios con
   bloqueo inventado.
 - Los códigos de `no_cubiertos` no suman aciertos ni se evalúan como FN.
+- Los 12 huecos de `no_cubiertos` aparecen siempre en el resultado, tanto en
+  el reporte JSON (lista `no_cubiertos` con `tema` y `motivo`, más su conteo
+  en `resumen`) como en la salida de texto, aunque haya FP, FN o casos sin
+  resultado. El reporte también lleva la advertencia de que 17/17 con 0 FP y
+  0 FN es base de regresión y no mide exactitud fiscal.
 
 ### 4.3 Criterio de aceptación propuesto (a confirmar por el fiscalista)
 

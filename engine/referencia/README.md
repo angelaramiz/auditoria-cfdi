@@ -35,4 +35,10 @@ python pruebas_referencia_eval.py
 
 Un hallazgo esperado que no aparece es un falso negativo (FN). Un hallazgo que
 aparece y no se esperaba es un falso positivo (FP). Los huecos de
-`no_cubiertos` no se cuentan como acierto ni como FN.
+`no_cubiertos` no se cuentan como acierto ni como FN, pero se listan siempre
+en el resultado (JSON con `tema` y `motivo`, y texto del calificador).
+
+**17/17 con 0 FP y 0 FN es base de regresión, no exactitud fiscal:** los casos
+salen del mismo simulador y los esperados los escribió el proyecto. El
+calificador lo repite en cada reporte para que nadie lo lea como validación
+fiscal; falta un fiscalista y CFDI reales autorizados.

@@ -56,6 +56,18 @@ def test_borrador_contra_simulador() -> None:
     revisar(r["cumple_criterio_interno"] is True, "el criterio interno debe cumplirse con el tablero actual")
     revisar(len(reporte["no_cubiertos"]) >= 10, "el manifiesto debe declarar los huecos como no cubiertos")
     revisar("borrador interno" in formatear_reporte(reporte).lower(), "el reporte debe etiquetarse como borrador interno")
+    # Los no cubiertos y la advertencia deben salir siempre en el resultado, no solo en el manifiesto.
+    temas_manifiesto = [x["tema"] for x in manifiesto["no_cubiertos"]]
+    temas_reporte = [x["tema"] for x in reporte["no_cubiertos"]]
+    revisar(temas_reporte == temas_manifiesto and len(temas_reporte) == 12, "el reporte JSON debe traer los 12 no cubiertos con su tema")
+    revisar(all(x.get("motivo") for x in reporte["no_cubiertos"]), "cada no cubierto del reporte debe conservar su motivo")
+    revisar(r["no_cubiertos"] == 12, "el resumen debe contar los 12 no cubiertos")
+    texto = formatear_reporte(reporte)
+    revisar(all(tema in texto for tema in temas_manifiesto), "el texto debe listar siempre los 12 no cubiertos")
+    revisar("no mide exactitud fiscal" in texto.lower(), "el texto debe decir que 17/17 no mide exactitud fiscal")
+    revisar("base de regresión" in texto.lower(), "el texto debe decir que 17/17 es base de regresión")
+    revisar("no mide exactitud fiscal" in reporte["advertencia"].lower(), "el JSON debe llevar la advertencia de que no mide exactitud fiscal")
+    revisar("base de regresión" in reporte["advertencia"].lower(), "el JSON debe decir que 17/17 es base de regresión")
 
 
 def test_detecta_falso_negativo() -> None:
@@ -72,6 +84,9 @@ def test_detecta_falso_negativo() -> None:
     )
     revisar(r["cumple_criterio_interno"] is False, "con un FN fiscal no puede cumplir el criterio interno")
     revisar(reporte["por_regla"]["FISCAL_IVA"]["fn"] == 1, "la regla FISCAL_IVA debe registrar su FN")
+    revisar(len(reporte["no_cubiertos"]) == 12, "los 12 no cubiertos siguen en el resultado aunque haya un FN")
+    texto = formatear_reporte(reporte)
+    revisar(all(x["tema"] in texto for x in reporte["no_cubiertos"]), "el texto lista los no cubiertos aunque haya un FN")
 
 
 def test_detecta_falso_positivo_y_bloqueo_inventado() -> None:
@@ -87,6 +102,7 @@ def test_detecta_falso_positivo_y_bloqueo_inventado() -> None:
     revisar(r["casos_con_falsos_positivos"] == 1, "debe contar el caso con FP")
     revisar(r["estados_incorrectos"] == 1, "el estado EXCEPCION no esperado debe contar como incorrecto")
     revisar(r["cumple_criterio_interno"] is False, "un bloqueo inventado en control limpio rompe el criterio")
+    revisar(len(reporte["no_cubiertos"]) == 12, "los 12 no cubiertos siguen en el resultado aunque haya un FP")
 
 
 def test_detecta_estado_incorrecto() -> None:
