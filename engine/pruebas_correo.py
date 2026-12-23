@@ -629,6 +629,7 @@ def probar_con_base() -> None:
         res = worker.procesar_siguiente(tenant_id=str(tenant_a))
         revisar(res is not None and res["estado"] == "terminado", "el worker procesa el trabajo de correo")
         datos = res["resultado"]
+        revisar(datos.get("nombre") == NOMBRE_BUZON and datos.get("mensajes") == 3, "la revisión de correo devuelve el nombre del buzón y los mensajes revisados")
         revisar(datos.get("encolados") == 3 and datos.get("duplicados") == 1, "encola tres adjuntos nuevos y detecta un duplicado entre mensajes")
         revisar(datos.get("cuarentena") == 4, "cuarentena: macro, adjunto no soportado, remitente desconocido y correo sin adjuntos")
         revisar(datos.get("adjuntos") == 6 and datos.get("mensajes") == 3, "cuenta los adjuntos y mensajes procesados")
@@ -776,6 +777,120 @@ def probar_con_base() -> None:
         r_prueba = cliente.post(f"/api/v1/canales/correo/{cfg_id}/probar", headers=cab(tok_admin))
         revisar(r_prueba.status_code == 200 and r_prueba.json().get("ok") is True and "mensajes_no_leidos" in r_prueba.json(), "el endpoint de prueba del buzón conecta, autentica e informa no leídos sin leerlos")
         revisar(cliente.post(f"/api/v1/canales/correo/{cfg_id}/probar", headers=cab(tok_captura)).status_code == 403, "un capturista no puede probar el buzón")
+
+        print("Renombrar el buzón conserva id, credenciales e historial")
+        NOMBRE_RENOMBRADO = "Buzón compras renombrado"
+        with psycopg.connect(dsn) as con:
+            historial_antes = con.execute(
+                "SELECT count(*) FROM correo_mensajes WHERE config_id = %s", (cfg_id,)
+            ).fetchone()[0]
+            buzones_antes = con.execute(
+                "SELECT count(*) FROM canales_config WHERE tenant_id = %s AND tipo = 'imap'",
+                (str(tenant_a),),
+            ).fetchone()[0]
+        r_ren = cliente.put(
+            "/api/v1/canales/configuracion",
+            json={
+                "id": cfg_id,
+                "tipo": "imap",
+                "nombre": NOMBRE_RENOMBRADO,
+                "config": config_conservar,
+                "conservar_password": True,
+            },
+            headers=cab(tok_admin),
+        )
+        revisar(
+            r_ren.status_code == 200
+            and r_ren.json()["configuracion"]["id"] == cfg_id
+            and r_ren.json()["configuracion"]["nombre"] == NOMBRE_RENOMBRADO,
+            "renombrar por id conserva el mismo buzón y cambia el nombre",
+        )
+        configs_ren = cliente.get("/api/v1/canales/configuracion", headers=cab(tok_admin)).json()["configuraciones"]
+        revisar(
+            not any(c["nombre"] == NOMBRE_BUZON for c in configs_ren if c["tipo"] == "imap")
+            and sum(1 for c in configs_ren if c["tipo"] == "imap") == buzones_antes,
+            "renombrar no crea otro buzón ni deja el anterior",
+        )
+        with psycopg.connect(dsn) as con:
+            fila_ren = con.execute(
+                "SELECT nombre, config_cifrada FROM canales_config WHERE id = %s", (cfg_id,)
+            ).fetchone()
+            historial_despues = con.execute(
+                "SELECT count(*) FROM correo_mensajes WHERE config_id = %s", (cfg_id,)
+            ).fetchone()[0]
+        revisar(
+            fila_ren is not None and fila_ren[0] == NOMBRE_RENOMBRADO
+            and json.loads(_descifrar(fila_ren[1])).get("password") == "Secreto-IMAP-2026",
+            "el buzón renombrado conserva la contraseña cifrada",
+        )
+        revisar(
+            historial_antes == 5 and historial_despues == historial_antes,
+            "el buzón renombrado conserva el historial de correo_mensajes",
+        )
+        r_otro = cliente.put(
+            "/api/v1/canales/configuracion",
+            json={
+                "tipo": "imap",
+                "nombre": "Buzón ocupado",
+                "config": {**config_imap, "usuario": "otro@empresa.mx", "mapeo": None},
+            },
+            headers=cab(tok_admin),
+        )
+        revisar(r_otro.status_code == 200, "se crea un segundo buzón para probar el nombre ocupado")
+        r_choque = cliente.put(
+            "/api/v1/canales/configuracion",
+            json={
+                "id": cfg_id,
+                "tipo": "imap",
+                "nombre": "Buzón ocupado",
+                "config": config_conservar,
+                "conservar_password": True,
+            },
+            headers=cab(tok_admin),
+        )
+        revisar(r_choque.status_code == 409 and "nombre" in r_choque.text.lower(), "renombrar a un nombre existente responde 409")
+        configs_final = cliente.get("/api/v1/canales/configuracion", headers=cab(tok_admin)).json()["configuraciones"]
+        ren_final = next(c for c in configs_final if c["id"] == cfg_id)
+        revisar(ren_final["nombre"] == NOMBRE_RENOMBRADO, "el 409 no cambia el nombre del buzón original")
+        cliente.delete(f"/api/v1/canales/configuracion/{r_otro.json()['configuracion']['id']}", headers=cab(tok_admin))
+
+        print("Editar un buzón inactivo no lo reactiva")
+        with psycopg.connect(dsn) as con:
+            con.execute("UPDATE canales_config SET activo = false WHERE id = %s", (cfg_id,))
+        r_inactivo = cliente.put(
+            "/api/v1/canales/configuracion",
+            json={
+                "id": cfg_id,
+                "tipo": "imap",
+                "nombre": NOMBRE_RENOMBRADO,
+                "config": {**config_conservar, "remitentes_permitidos": ["proveedor.mx"]},
+                "conservar_password": True,
+            },
+            headers=cab(tok_admin),
+        )
+        revisar(
+            r_inactivo.status_code == 200 and r_inactivo.json()["configuracion"]["activo"] is False,
+            "editar un buzón inactivo lo deja inactivo",
+        )
+        with psycopg.connect(dsn) as con:
+            activo_db = con.execute("SELECT activo FROM canales_config WHERE id = %s", (cfg_id,)).fetchone()[0]
+        revisar(activo_db is False, "la base conserva activo=false tras editar")
+        r_activar = cliente.put(
+            "/api/v1/canales/configuracion",
+            json={
+                "id": cfg_id,
+                "tipo": "imap",
+                "nombre": NOMBRE_RENOMBRADO,
+                "config": {**config_conservar, "remitentes_permitidos": ["proveedor.mx"]},
+                "conservar_password": True,
+                "activo": True,
+            },
+            headers=cab(tok_admin),
+        )
+        revisar(
+            r_activar.status_code == 200 and r_activar.json()["configuracion"]["activo"] is True,
+            "activar el buzón requiere activo=true explícito y funciona",
+        )
 
         config_directa = {**config_imap, "mapeo": None}
 

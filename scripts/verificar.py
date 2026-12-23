@@ -8,6 +8,14 @@ Uso (desde la raíz del repo, con el Python del proyecto):
 
 Por omisión:
   * ejecuta `engine/pruebas.py` y todos los `engine/pruebas_*.py` en orden;
+  * corre el simulador base y el calificador de referencia fiscal
+    (`engine/referencia_eval.py`) contra `engine/referencia/manifiesto_v0.json`;
+  * corre los escenarios del Libro de IVA (`engine/iva_libro_eval.py`) contra
+    `engine/referencia/iva_libro_escenarios_v0.json`, como paso aparte del
+    calificador por factura;
+  * con `--solo`, solo corre las pruebas cuyo nombre contiene el filtro y,
+    si el filtro coincide con `referencia_fiscal`, también ese paso; un filtro
+    que no selecciona ningún paso sale con código distinto de cero;
   * usa la base local de `.env` (o DATABASE_URL si ya está definida);
   * ejecuta en `escritorio/` los chequeos `npm run typecheck`, `npm run test:ota`,
     `npm run test:seguridad` y `npm run build` cuando existen las dependencias
@@ -103,7 +111,7 @@ def _ejecutar(
 def main(argv: list[str] | None = None) -> int:
     analizador = argparse.ArgumentParser(description="Verificación local previa a publicar.")
     analizador.add_argument("--timeout", type=int, default=600, help="Segundos máximos por prueba (omisión 600).")
-    analizador.add_argument("--solo", default="", help="Filtra las pruebas del backend por nombre (ej. flujo).")
+    analizador.add_argument("--solo", default=None, help="Filtra las pruebas del backend y, si coincide, referencia_fiscal o libro_iva_escenarios (ej. flujo). Un filtro sin pasos o de solo espacios falla.")
     analizador.add_argument("--sin-escritorio", action="store_true", help="No ejecuta typecheck, test:ota, test:seguridad ni build.")
     analizador.add_argument("--e2e", action="store_true", help="Incluye las E2E de escritorio (requieren backends 8080/8081).")
     analizador.add_argument("--logs", default="", help="Carpeta para los registros (por omisión una temporal).")
@@ -117,9 +125,31 @@ def main(argv: list[str] | None = None) -> int:
 
     pruebas = [RAIZ / "engine" / "pruebas.py"] + sorted((RAIZ / "engine").glob("pruebas_*.py"))
     pruebas = [p for p in pruebas if p.exists()]
+    filtro = ""
+    if opciones.solo is not None and not opciones.solo.strip():
+        print(
+            f"Ningún paso coincide con --solo {opciones.solo!r}; "
+            "no se ejecutó ninguna prueba.",
+            file=sys.stderr,
+        )
+        return 1
     if opciones.solo:
-        filtro = opciones.solo.lower()
+        filtro = opciones.solo.strip().lower()
         pruebas = [p for p in pruebas if filtro in p.stem.lower()]
+
+    hay_manifiesto = (RAIZ / "engine" / "referencia" / "manifiesto_v0.json").exists()
+    hay_escenarios = (RAIZ / "engine" / "referencia" / "iva_libro_escenarios_v0.json").exists()
+    # Con --solo, cada paso extra solo corre si el filtro coincide con su
+    # nombre; sin --solo corren siempre.
+    corre_referencia = hay_manifiesto and (not filtro or filtro in "referencia_fiscal")
+    corre_libro = hay_escenarios and (not filtro or filtro in "libro_iva_escenarios")
+    if filtro and not pruebas and not corre_referencia and not corre_libro:
+        print(
+            f"Ningún paso coincide con --solo {opciones.solo!r}; "
+            "no se ejecutó ninguna prueba.",
+            file=sys.stderr,
+        )
+        return 1
 
     resultados: list[tuple[str, bool, float]] = []
     print(f"Verificación local de auditoria-cfdi ({len(pruebas)} prueba(s) de backend)")
@@ -140,6 +170,68 @@ def main(argv: list[str] | None = None) -> int:
         if not ok:
             cola = [linea for linea in salida.splitlines() if linea.strip()][-25:]
             for linea in cola:
+                print(f"    {linea}")
+
+    # Calificador de referencia fiscal (paso 8): simulador base + manifiesto.
+    if corre_referencia:
+        print("\nReferencia fiscal")
+        print("  referencia_fiscal ...", end=" ", flush=True)
+        simulacion = logs / "referencia_simulacion.json"
+        ok_sim, dur_sim, salida_sim = _ejecutar(
+            "referencia_simulador",
+            [sys.executable, str(RAIZ / "engine" / "simulador.py"), "--json", str(simulacion)],
+            cwd=RAIZ / "engine",
+            entorno=entorno,
+            timeout=opciones.timeout,
+            logs=logs,
+        )
+        if ok_sim:
+            ok_ref, duracion, salida = _ejecutar(
+                "referencia_fiscal",
+                [
+                    sys.executable,
+                    str(RAIZ / "engine" / "referencia_eval.py"),
+                    "--manifiesto",
+                    str(RAIZ / "engine" / "referencia" / "manifiesto_v0.json"),
+                    "--resultados",
+                    str(simulacion),
+                ],
+                cwd=RAIZ / "engine",
+                entorno=entorno,
+                timeout=opciones.timeout,
+                logs=logs,
+            )
+            duracion += dur_sim
+        else:
+            ok_ref, duracion, salida = False, dur_sim, salida_sim
+        resultados.append(("referencia_fiscal", ok_ref, duracion))
+        print(f"{'OK' if ok_ref else 'FALLA'} ({duracion:.1f}s)", flush=True)
+        if not ok_ref:
+            for linea in [l for l in salida.splitlines() if l.strip()][-25:]:
+                print(f"    {linea}")
+
+    # Escenarios del Libro de IVA (paso propio): no se mezcla con el
+    # calificador por factura ni cambia el cálculo del libro.
+    if corre_libro:
+        print("\nLibro de IVA (escenarios)")
+        print("  libro_iva_escenarios ...", end=" ", flush=True)
+        ok_libro, duracion_libro, salida_libro = _ejecutar(
+            "libro_iva_escenarios",
+            [
+                sys.executable,
+                str(RAIZ / "engine" / "iva_libro_eval.py"),
+                "--escenarios",
+                str(RAIZ / "engine" / "referencia" / "iva_libro_escenarios_v0.json"),
+            ],
+            cwd=RAIZ / "engine",
+            entorno=entorno,
+            timeout=opciones.timeout,
+            logs=logs,
+        )
+        resultados.append(("libro_iva_escenarios", ok_libro, duracion_libro))
+        print(f"{'OK' if ok_libro else 'FALLA'} ({duracion_libro:.1f}s)", flush=True)
+        if not ok_libro:
+            for linea in [l for l in salida_libro.splitlines() if l.strip()][-25:]:
                 print(f"    {linea}")
 
     pasos_escritorio: list[tuple[str, list[str]]] = []
@@ -177,6 +269,9 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"    {linea}")
 
     fallos = [nombre for nombre, ok, _ in resultados if not ok]
+    if not resultados:
+        print("\nNo se ejecutó ningún paso; nada que dar por aprobado.", file=sys.stderr)
+        return 1
     print("\nResumen")
     for nombre, ok, duracion in resultados:
         print(f"  {'ok   ' if ok else 'FALLA'} {nombre:<42} {duracion:6.1f}s")

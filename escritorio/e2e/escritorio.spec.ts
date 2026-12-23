@@ -364,6 +364,10 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
     await fila.click();
     await expect(page.locator(".drawer")).toBeVisible();
     await expect(page.locator(".drawer")).toContainText(datos.fixture.uuid);
+    const puertaG2 = page.locator(".drawer .puerta").filter({ hasText: "G2" });
+    await expect(puertaG2).toContainText("Sin verificar");
+    await expect(puertaG2).not.toHaveClass(/puerta-pasa/);
+    await expect(puertaG2.locator(".chip")).not.toHaveClass(/chip-ok/);
     await page.getByRole("button", { name: "Cerrar detalle" }).click();
     await expect(page.locator(".drawer")).toHaveCount(0);
   });
@@ -743,16 +747,34 @@ test("administrador: correo entrante IMAP se crea, se edita conservando la contr
     await expect(edicion.getByLabel("Servidor IMAP")).toHaveValue("imap.ejemplo.mx");
     await expect(edicion.getByLabel("Usuario (dirección del buzón)")).toHaveValue("");
     await expect(edicion.getByLabel("Contraseña", { exact: true })).toHaveAttribute("placeholder", /conservar/);
+    await edicion.getByLabel("Nombre del buzón").fill("Compras E2E renombrada");
     await edicion.getByLabel("Usuario (dirección del buzón)").fill("compras@ejemplo.mx");
     await edicion.getByLabel("Remitentes o dominios permitidos (separados por coma)").fill("proveedor.mx");
     await edicion.getByRole("button", { name: "Guardar cambios" }).click();
     await expect(edicion).toHaveCount(0);
+    await expect(page.locator('section[aria-label="Buzón Compras E2E renombrada"]')).toHaveCount(1);
+    await expect(page.locator('section[aria-label="Buzón Compras E2E"]')).toHaveCount(0);
     await expect(tarjeta).not.toContainText("facturas@otro.mx");
     await expect(tarjeta).toContainText("proveedor.mx");
 
+    python("revision-correo", [
+      "--rfc", datos.rfc, "--buzon", "Compras E2E renombrada",
+      "--mensajes", "3", "--encolados", "1", "--cuarentena", "1",
+    ]);
+    await irASeccion(page, "Cargar archivo", "Cargar archivos");
+    const tarjetaRevision = page.locator(".trabajo-card").filter({ hasText: "Revisión de correo · Compras E2E renombrada" });
+    await expect(tarjetaRevision).toBeVisible({ timeout: 15_000 });
+    await expect(tarjetaRevision).toContainText("3 mensaje(s) revisado(s)");
+    await expect(tarjetaRevision).toContainText("1 factura(s) encolada(s)");
+    await expect(tarjetaRevision).not.toContainText("Archivo");
+    await expect(tarjetaRevision).not.toContainText("0 factura(s)");
+    await expect(tarjetaRevision).not.toContainText("auditoría(s)");
+    await expect(tarjetaRevision).not.toContainText("hallazgo(s)");
+    await irASeccion(page, "Correo entrante", "Correo entrante");
+
     await tarjeta.getByRole("button", { name: "Eliminar" }).click();
     await tarjeta.getByRole("button", { name: "Confirmar eliminación" }).click();
-    await expect(page.locator(".aviso-info")).toContainText("Buzón “Compras E2E” eliminado");
+    await expect(page.locator(".aviso-info")).toContainText("Buzón “Compras E2E renombrada” eliminado");
     await expect(page.locator(".principal")).toContainText("Sin buzones IMAP configurados");
     expect(erroresPagina, "sin errores no capturados en la interfaz").toEqual([]);
   } finally {
@@ -1045,6 +1067,47 @@ test("retenciones de honorarios: un CFDI con ISR retenido al 5% se bloquea en G3
     const hallazgoImporte = puertaG3.locator(".hallazgo").filter({ hasText: "FISCAL_RET_ISR_IMPORTE" });
     await expect(hallazgoImporte).toContainText("$1,000.00");
     await expect(hallazgoImporte).toContainText("$500.00");
+    expect(erroresPagina, "sin errores no capturados en la interfaz").toEqual([]);
+  } finally {
+    await app.close().catch(() => undefined);
+    paginaActual = null;
+    fs.rmSync(carpeta, { recursive: true, force: true });
+  }
+});
+
+test("Libro de IVA: la factura en USD excluida se lista con importe y motivo, y avisa que el total está incompleto", async () => {
+  const erroresPagina: string[] = [];
+  const { app, page } = await abrirApp("admin-iva-usd");
+  paginaActual = page;
+  page.on("pageerror", (error) => erroresPagina.push(String(error)));
+  const carpeta = fs.mkdtempSync(path.join(os.tmpdir(), "e2e-iva-usd-"));
+  try {
+    await entrar(page, datos.usuarios.administrador, datos.password);
+    const original = fs.readFileSync(
+      path.join(REPO, "engine", "fixtures_cfdi", "05_usd_sin_tipo_cambio.xml"),
+      "utf8",
+    );
+    const xml = original.replaceAll("GHA180912Q34", datos.rfc);
+    const ruta = path.join(carpeta, "factura_usd_sin_tipo_cambio.xml");
+    fs.writeFileSync(ruta, xml, "utf8");
+
+    await irASeccion(page, "Cargar archivo", "Cargar archivos");
+    await page.locator('input[type="file"]').setInputFiles(ruta);
+    await expect(page.locator(".aviso-info").filter({ hasText: "1 archivo(s) en cola" })).toBeVisible({ timeout: 15_000 });
+    const tarjeta = page.locator(".trabajo-card").filter({ hasText: "factura_usd_sin_tipo_cambio.xml" });
+    await expect(tarjeta.getByText("terminado", { exact: true })).toBeVisible({ timeout: 90_000 });
+
+    await irASeccion(page, "Libro de IVA", "Libro de IVA");
+    await page.getByLabel("Mes").selectOption(String(datos.fixture.mes));
+    await page.getByLabel("Año").fill(String(datos.fixture.anio));
+    await expect(page.getByText("55555555-5555-5555-5555-555555555555")).toBeVisible({ timeout: 20_000 });
+    const panel = page.locator("section.panel").first();
+    await expect(panel.locator(".aviso-warn")).toContainText("El total de este libro está incompleto");
+    const fila = panel.locator("tr").filter({ hasText: "55555555-5555-5555-5555-555555555555" });
+    await expect(fila).toContainText("2026-11-23");
+    await expect(fila).toContainText("USD");
+    await expect(fila).toContainText("1160.00");
+    await expect(fila).toContainText("moneda extranjera");
     expect(erroresPagina, "sin errores no capturados en la interfaz").toEqual([]);
   } finally {
     await app.close().catch(() => undefined);

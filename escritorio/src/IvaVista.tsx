@@ -36,7 +36,27 @@ type LibroIva = {
   no_acreditable: BloqueIva;
   pendiente_ppd: Array<{ factura_uuid?: string; uuid?: string; [k: string]: unknown }>;
   pendiente_ppd_iva: string;
-  excluidas: Array<{ factura_uuid?: string; motivo?: string; [k: string]: unknown }>;
+  excluidas: Array<{
+    factura_uuid: string;
+    fecha: string;
+    tipo?: string;
+    moneda: string;
+    importe: string;
+    motivo: string;
+  }>;
+  avisos?: Array<{
+    tipo: string;
+    factura_uuid: string;
+    direccion?: string;
+    fecha_factura?: string;
+    fecha_pago?: string;
+    fecha_corte?: string;
+    importe_movimiento?: string;
+    diferencia?: string;
+    coincide_monto?: boolean;
+    total?: string;
+    mensaje?: string;
+  }>;
   cuadre: {
     cuadra: boolean;
     diferencias: string;
@@ -187,8 +207,55 @@ export default function IvaVista({
             <p className="nota espacio-arriba">
               Periodo {dosDigitos(libro.periodo.mes)}/{libro.periodo.anio} ({libro.periodo.desde} a {libro.periodo.hasta}) · empresa {libro.periodo.empresa_rfc}.
               Pagos PPD con respaldo bancario: {libro.cuadre.ppd_pagos_con_respaldo_bancario ?? 0}; sin respaldo: {libro.cuadre.ppd_pagos_sin_respaldo_bancario ?? 0}.
-              Excluidas: {libro.excluidas.length}; pendientes PPD: {libro.pendiente_ppd.length}.
+              Excluidas: {libro.excluidas.length}; pendientes PPD: {libro.pendiente_ppd.length}; avisos: {libro.avisos?.length ?? 0}.
             </p>
+            {(libro.avisos?.length ?? 0) > 0 && (
+              <div className="aviso aviso-info espacio-arriba" role="status">
+                <strong>Avisos del libro de IVA</strong>
+                <ul>
+                  {libro.avisos!.map((a, i) => (
+                    <li key={`${a.tipo}-${a.factura_uuid}-${i}`}>
+                      {a.mensaje || a.tipo}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {libro.excluidas.length > 0 && (
+              <>
+                <div className="aviso aviso-warn espacio-arriba" role="status">
+                  <strong>El total de este libro está incompleto.</strong>{" "}
+                  {libro.excluidas.length === 1
+                    ? "Hay 1 factura excluida que no suma en el IVA causado, acreditable ni en el cuadre."
+                    : `Hay ${libro.excluidas.length} facturas excluidas que no suman en el IVA causado, acreditable ni en el cuadre.`}
+                </div>
+                <div className="tabla-envoltura espacio-arriba">
+                  <table className="tabla tabla-compacta">
+                    <thead>
+                      <tr>
+                        <th>Factura excluida / fecha</th>
+                        <th>Moneda</th>
+                        <th className="der">Importe</th>
+                        <th>Motivo</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {libro.excluidas.map((e, i) => (
+                        <tr key={`${e.factura_uuid}-${i}`}>
+                          <td>
+                            <span className="mono">{e.factura_uuid}</span>
+                            <div className="subtexto">{e.fecha}{e.tipo ? ` · tipo ${e.tipo}` : ""}</div>
+                          </td>
+                          <td>{e.moneda}</td>
+                          <td className="der">{e.importe}</td>
+                          <td>{e.motivo}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            )}
           </>
         )}
       </section>

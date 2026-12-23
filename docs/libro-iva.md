@@ -31,12 +31,14 @@ tratamiento queda en la bitácora como `iva_tratamiento_cambiado` o
 | Acreditable PPD | Se acredita en el mes del pago del complemento (REP), en proporción al importe pagado |
 | Pagos parciales | Se usa un acumulado por factura y reparto por mayor residuo: la suma de pagos nunca deriva centavos y al pagar todo se acredita exactamente el IVA de la factura |
 | Pendiente PPD | Las facturas PPD con IVA aún no acreditado aparecen en `pendiente_ppd` con lo pagado y lo que falta; no se acreditan dos veces en meses posteriores |
-| Tasa | Se agrupa por 16%, 8%, 0% y exento. Cualquier otra tasa se agrupa con su porcentaje y se marca `revisar: true` |
+| Tasa | Se agrupa por 16%, 8%, 0%, exento y no objeto (`ObjetoImp 01`). Cualquier otra tasa se agrupa con su porcentaje y se marca `revisar: true` |
 | Sin conceptos | La factura se reporta en el grupo `sin_desglose` con su cabecera y se marca para revisar |
 | Diferencia cabecera vs conceptos | Se agrega una fila `ajuste_cabecera` por la diferencia exacta para que el libro cuadre con lo declarado; la factura queda listada en `cuadre.conceptos_no_cuadran` |
 | Moneda extranjera | Por ahora se excluye con motivo visible en `excluidas`; no se inventan tipos de cambio |
-| Canceladas | `estatus_sat = 'cancelada'` no entra al libro |
+| Canceladas | `estatus_sat` que empieza con «cancelad» (`cancelada` o `cancelado`) no suma en el libro; se lista en `excluidas` con motivo «factura cancelada ante el SAT» |
 | No acreditable | El tratamiento es por factura; en PUE mueve sus filas y en PPD sus pagos proporcionales al bloque `no_acreditable` con el motivo capturado |
+| Avisos de PUE en otro mes | Si una factura PUE recibida o emitida tiene un pago o cobro conciliado en banco en un mes distinto al de la factura, se lista en `avisos` del **mes de la factura** (no del mes del pago) con tipo `pue_pago_otro_mes`, fecha del movimiento, `importe_movimiento`, `diferencia` y `coincide_monto`; no se mueven importes ni periodo |
+| Avisos de PUE sin respaldo | Una factura PUE del mes sin pago o cobro conciliado en banco al cierre se lista con tipo `pue_sin_pago_conciliado` y la fecha de corte **solo si la empresa tiene movimientos bancarios cargados (de cualquier mes)**. Si la empresa no tiene banco cargado, no se emite; con banco cargado solo en otro mes sí se avisa. No se mueve el libro |
 
 ## Forma de la respuesta
 
@@ -48,10 +50,35 @@ tratamiento queda en la bitácora como `iva_tratamiento_cambiado` o
   "no_acreditable": {"total_base": "...", "total_iva": "...", "por_tasa": {}, "filas": []},
   "pendiente_ppd": [],
   "pendiente_ppd_iva": "0.00",
+  "pendiente_causar_iva": "0.00",
   "excluidas": [],
+  "avisos": [],
   "cuadre": {"cuadra": true, "diferencias": "0.00", "conceptos_no_cuadran": []}
 }
 ```
+
+Cada aviso de `avisos` trae `tipo` (`pue_pago_otro_mes` o
+`pue_sin_pago_conciliado`), `factura_uuid`, `direccion` (`pago` o `cobro`),
+`bloque` (`acreditable` o `causado`), `fecha_factura`, contraparte, `base`,
+`iva`, `total` y `mensaje`. En otro mes trae `fecha_pago` y `fechas_pago` con
+la fecha del movimiento bancario conciliado, `importe_movimiento` (suma de los
+movimientos conciliados en otro mes), `diferencia` (suma de la diferencia de
+esas conciliaciones) y `coincide_monto` (`false` si el movimiento no cubre el
+total de la factura o hay diferencia); el `mensaje` indica el importe del
+movimiento y la diferencia, y aclara cuando no cubre el total. Sin respaldo
+trae `fecha_corte`. El aviso de otro mes se publica solo en el mes de la
+factura, donde el libro registra el importe; el mes del pago no repite el aviso
+(por eso diciembre puede mostrar `avisos: 0` para una PUE de noviembre pagada
+en diciembre). Son avisos: no cambian importes ni el periodo del libro. En la
+Fuente de verdad el cruce con el libro de IVA de una PUE con pago conciliado en
+otro mes queda `consistente` (no `confirmado`) mientras el fiscalista decide el
+periodo; un hecho `consistente` deja el expediente en `parcial` aunque el resto
+esté confirmado.
+
+`pendiente_causar_iva` es el IVA causado de PPD emitidas aún pendiente de
+causar; hoy vale `"0.00"` porque el libro sigue causando la PPD emitida en el
+mes de su factura (no se cambia el cálculo). El evaluador de escenarios lo lee
+con ese nombre fijo.
 
 Cada fila trae `factura_uuid`, `factura_id`, `tipo`, `signo`, `fecha_factura`,
 `metodo_pago`, `rfc_contraparte`, `grupo`, `tasa`, `concepto_id`,

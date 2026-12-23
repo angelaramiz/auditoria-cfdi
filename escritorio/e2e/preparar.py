@@ -295,6 +295,42 @@ def sembrar_mensaje(args: argparse.Namespace) -> dict:
     return {"ok": True, "id": str(fila["id"]), "rfc": rfc, "uid": args.uid}
 
 
+def sembrar_revision_correo(args: argparse.Namespace) -> dict:
+    """Inserta una revision de buzon ya terminada para la lista de trabajos (solo E2E)."""
+    rfc = args.rfc.strip().upper()
+    with _conectar() as con:
+        tenant_id = _tenant_id(con, rfc)
+        buzon = con.execute(
+            "SELECT id, nombre FROM canales_config WHERE tenant_id = %s AND tipo = 'imap' AND nombre = %s",
+            (tenant_id, args.buzon),
+        ).fetchone()
+        if not buzon:
+            raise SystemExit(f"No existe el buzon {args.buzon!r} para {rfc}.")
+        resultado = {
+            "nombre": buzon["nombre"],
+            "correo_config_id": str(buzon["id"]),
+            "mensajes": args.mensajes,
+            "adjuntos": args.adjuntos,
+            "cuerpo": args.cuerpo,
+            "encolados": args.encolados,
+            "duplicados": args.duplicados,
+            "cuarentena": args.cuarentena,
+        }
+        fila = con.execute(
+            """
+            INSERT INTO trabajos (tenant_id, tipo, origen, estado, progreso, parametros, resultado, terminado_en)
+            VALUES (%s, 'correo', 'correo', 'terminado', 100, %s::jsonb, %s::jsonb, now())
+            RETURNING id
+            """,
+            (
+                tenant_id,
+                json.dumps({"config_id": str(buzon["id"])}),
+                json.dumps(resultado, ensure_ascii=False),
+            ),
+        ).fetchone()
+    return {"ok": True, "id": str(fila["id"]), "rfc": rfc, "buzon": buzon["nombre"]}
+
+
 def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -337,6 +373,16 @@ def main(argv: list[str] | None = None) -> int:
     p_mensaje.add_argument("--fecha", default="")
     p_mensaje.add_argument("--message-id", dest="message_id", default="")
 
+    p_rev = ordenes.add_parser("revision-correo")
+    p_rev.add_argument("--rfc", required=True)
+    p_rev.add_argument("--buzon", required=True)
+    p_rev.add_argument("--mensajes", type=int, default=2)
+    p_rev.add_argument("--adjuntos", type=int, default=0)
+    p_rev.add_argument("--cuerpo", type=int, default=0)
+    p_rev.add_argument("--encolados", type=int, default=0)
+    p_rev.add_argument("--duplicados", type=int, default=0)
+    p_rev.add_argument("--cuarentena", type=int, default=0)
+
     args = parser.parse_args(argv)
     try:
         if args.orden == "preparar":
@@ -347,6 +393,8 @@ def main(argv: list[str] | None = None) -> int:
             datos = cambiar_iva(args, "160.00")
         elif args.orden == "mensaje":
             datos = sembrar_mensaje(args)
+        elif args.orden == "revision-correo":
+            datos = sembrar_revision_correo(args)
         elif args.orden == "borrar-cuenta":
             datos = borrar_cuenta(args)
         else:

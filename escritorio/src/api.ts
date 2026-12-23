@@ -45,7 +45,7 @@ export type HallazgoFactura = {
   nota: string | null;
 };
 
-export type Gate = { codigo: string; nombre: string; estado: "PASA" | "FALLA"; hallazgos: HallazgoFactura[] };
+export type Gate = { codigo: string; nombre: string; estado: "PASA" | "FALLA" | "SIN_VERIFICAR"; hallazgos: HallazgoFactura[] };
 
 export type DetalleFactura = {
   factura: Factura;
@@ -64,6 +64,7 @@ export type DetalleFactura = {
     estado: string;
     cuenta: string | null;
     ejecutada_en: string | null;
+    verificado_sat_en?: string | null;
     gates: Gate[];
   };
   trazabilidad: Array<{ importacion_id: string; origen: string; creado_en: string | null; nombre: string; estado: string; motivo: string | null }>;
@@ -87,9 +88,11 @@ export type Excepcion = {
 
 export type Trabajo = {
   id: string;
+  tipo?: string;
+  origen?: string;
   estado: "pendiente" | "procesando" | "terminado" | "fallido";
   progreso: number;
-  parametros: { nombre_original?: string; bytes?: number };
+  parametros: { nombre_original?: string; bytes?: number; config_id?: string };
   resultado: null | {
     importacion_id: string;
     archivos: number;
@@ -109,6 +112,14 @@ export type Trabajo = {
       cola_en_cero?: boolean;
       error?: string;
     }>;
+    correo_config_id?: string;
+    nombre?: string;
+    mensajes?: number;
+    adjuntos?: number;
+    cuerpo?: number;
+    encolados?: number;
+    duplicados?: number;
+    cuarentena?: number;
   };
   error: string | null;
   creado_en: string | null;

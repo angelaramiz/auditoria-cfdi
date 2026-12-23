@@ -156,7 +156,11 @@ def probar_unidad() -> None:
     revisar(verdad.resumir_hechos([no_ver, no_ver])["veredicto"] == "no_verificable", "solo datos faltantes es no verificable")
     r = verdad.resumir_hechos([confirmado, consistente, no_ver, contra, descartado])
     revisar((r["total_hechos"], r["confirmados"], r["consistentes"], r["contradictorios"], r["no_verificables"], r["descartados"]) == (5, 1, 1, 1, 1, 1), "el resumen cuenta cada veredicto por separado")
-    revisar(verdad.resumir_hechos([confirmado, consistente])["veredicto"] == "verificado", "consistente sin faltantes no impide verificado")
+    revisar(verdad.resumir_hechos([confirmado, consistente])["veredicto"] == "parcial", "un hecho consistente deja el expediente en parcial aunque haya confirmados")
+    revisar(
+        verdad.resumir_hechos([confirmado] * 5 + [consistente])["veredicto"] == "parcial",
+        "cinco confirmados y un iva_libro consistente dejan el expediente en parcial, no verificado",
+    )
     revisar(verdad.resumir_hechos([consistente, no_ver])["veredicto"] == "parcial", "solo consistente con faltante es parcial")
     revisar(verdad._fmt_dinero(Decimal("1160")) == "1160.00" and verdad._fmt_tasa(Decimal("1")) == "1.000000", "normaliza dinero a 2 decimales y tipo de cambio a 6")
     revisar(verdad._centavos("0.005") == 1 and verdad._centavos(Decimal("13919.99")) == 1391999, "centavos con redondeo half-up")
@@ -166,6 +170,27 @@ def probar_unidad() -> None:
     except verdad.ErrorVerdad:
         revisar(True, "rechaza mes 13")
     revisar(verdad._intervalo_mes(2028, 2) == (datetime(2028, 2, 1).date(), datetime(2028, 2, 29).date()), "febrero bisiesto termina el día 29")
+    base_hecho = {
+        "clave": "iva_libro", "etiqueta": "Libro de IVA del mes", "valor_afirmado": "a", "valor_verdad": "b",
+        "veredicto": "confirmado", "autoridad": "iva_libro", "causante": None, "motivo": "coincide",
+        "evidencia": [], "huella_contradiccion": None,
+    }
+    libro_con_aviso = {
+        "avisos": [{
+            "tipo": "pue_pago_otro_mes", "factura_uuid": "u-1", "fecha_pago": "2026-12-02",
+            "mensaje": "PUE pagada en otro mes: 2026-12-02.",
+        }]
+    }
+    resultado = verdad._con_aviso_pue(dict(base_hecho), libro_con_aviso, "u-1")
+    revisar(
+        resultado["veredicto"] == "consistente" and "2026-12-02" in resultado["motivo"]
+        and resultado["evidencia"],
+        "una PUE pagada en otro mes deja el cruce del libro consistente, no confirmado",
+    )
+    revisar(
+        verdad._con_aviso_pue(dict(base_hecho), {"avisos": []}, "u-1")["veredicto"] == "confirmado",
+        "sin aviso de otro mes el cruce del libro se confirma",
+    )
 
 
 def probar_con_base() -> None:
@@ -548,6 +573,40 @@ def probar_con_base() -> None:
             ajenos = con.execute("SELECT count(*) FROM verdad_expedientes").fetchone()[0]
             ajenos_h = con.execute("SELECT count(*) FROM verdad_hechos").fetchone()[0]
         revisar(ajenos == 0 and ajenos_h == 0, "RLS: la emisora no ve expedientes ni hechos de la receptora")
+
+        print("PUE pagada en otro mes: aviso y libro no confirmado")
+        mov_01 = sql(
+            """
+            SELECT c.movimiento_id
+              FROM conciliaciones_bancarias c
+              JOIN facturas f ON f.id = c.objetivo_id
+             WHERE c.tipo_objetivo = 'factura' AND f.tenant_id = %s AND f.uuid_cfdi = %s
+            """,
+            (rec_id, UUID_01),
+        )[0][0]
+        r = cliente.delete(f"/api/v1/banco/movimientos/{mov_01}/conciliar", headers=cab(tok_fiscal))
+        revisar(r.status_code == 200, "se desconcilió el pago de la factura 01 para moverlo de mes")
+        sql("UPDATE movimientos_bancarios SET fecha = '2026-12-02' WHERE tenant_id = %s AND id = %s", (rec_id, mov_01))
+        r = post_json(
+            f"/api/v1/banco/movimientos/{mov_01}/conciliar", tok_fiscal,
+            {"tipo_objetivo": "factura", "objetivo_uuid": UUID_01},
+        )
+        revisar(r.status_code == 200, "el pago de la factura 01 se concilia en diciembre")
+        r = get_json("/api/v1/iva/libro", tok_auditor, {"anio": 2026, "mes": 11})
+        libro_nov = r.json() if r.status_code == 200 else {}
+        aviso = next((a for a in libro_nov.get("avisos", []) if a.get("factura_uuid") == UUID_01), None)
+        revisar(
+            aviso is not None and aviso["tipo"] == "pue_pago_otro_mes" and aviso["fecha_pago"] == "2026-12-02",
+            "el libro de noviembre avisa la PUE pagada en diciembre con la fecha del movimiento",
+        )
+        exp01 = expediente(UUID_01, tok_auditor)
+        h01 = hechos(exp01)
+        revisar(
+            h01["iva_libro"]["veredicto"] == "consistente" and "periodo" in h01["iva_libro"]["motivo"]
+            and any("2026-12-02" in str(e.get("referencia", "")) for e in h01["iva_libro"]["evidencia"]),
+            "la Fuente de verdad no confirma el libro del mes si el pago conciliado es de otro mes",
+        )
+        revisar(h01["respaldo_bancario"]["veredicto"] == "confirmado" and h01["respaldo_bancario"]["valor_verdad"] == "Respaldado en banco: 1160.00 MXN", "el respaldo bancario de la factura 01 sigue confirmado con la fecha de diciembre")
 
         print("XML original ausente y limpieza de hechos viejos")
         ruta = sql(
