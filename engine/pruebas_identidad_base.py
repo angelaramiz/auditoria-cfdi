@@ -112,6 +112,18 @@ def login_tecnico(email: str, rol: str) -> tuple[str, str]:
     return r.json()["token"], datos["secreto"]
 
 
+def reingresar_cuenta(email: str, codigo: str) -> str:
+    """Abre una sesión nueva tras una revocación que cierra las sesiones sin vínculo.
+
+    Contraseña+TOTP es una sesión sin vínculo: la regla M2 la cierra cuando la
+    cuenta revoca una passkey o un dispositivo. Volver a entrar no cambia lo que
+    comprueba la prueba y permite usar la sesión en los pasos siguientes.
+    """
+    r = cliente.post("/api/v1/cuenta/sesiones", json={"email": email, "password": PWD, "codigo": codigo})
+    assert r.status_code == 201 and r.json().get("token"), r.text
+    return r.json()["token"]
+
+
 def activar_mfa_cuenta(token: str) -> str:
     inicio = cliente.post("/api/v1/cuenta/mfa/iniciar", headers=cabecera(token))
     assert inicio.status_code == 200, inicio.text
@@ -346,6 +358,7 @@ def main() -> int:
         cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_sin_vinculo)).status_code == 401,
         "M2: revocar una passkey cierra también las sesiones anteriores a la migración sin vínculo",
     )
+    token_ana = reingresar_cuenta(CUENTA_EMAIL, S.codigo_totp(secreto_ana))
 
     print("2c. A1: cuenta con passkey y sin TOTP no entra solo con contraseña ni registra factores")
     r = cliente.post("/api/v1/cuenta/registro", json={"email": PASSKEY_EMAIL, "nombre": "Passkey Solo", "password": PWD})
@@ -461,6 +474,7 @@ def main() -> int:
         cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_vinculo)).status_code == 401,
         "M2: revocar el dispositivo cierra también la sesión entregada al vincular el teléfono",
     )
+    token_ana = reingresar_cuenta(CUENTA_EMAIL, S.codigo_totp(secreto_ana))
 
     print("4. Rol Dev: solo dev/admin instala servicios")
     tok_soporte, _ = login_tecnico(TEC_SOPORTE, "soporte")
@@ -473,6 +487,19 @@ def main() -> int:
     )
     r_uuid = cliente.post("/api/v1/soporte/cuentas/no-es-uuid/segundo-factor/restablecer", headers=cabecera(tok_soporte))
     revisar(r_uuid.status_code == 404, "Soporte: restablecer el segundo factor con id que no es UUID da 404 y no 500")
+    urn_falso = f"urn:uuid:{UUID_FALSO}"
+    revisar(
+        cliente.post(f"/api/v1/soporte/cuentas/{urn_falso}/segundo-factor/restablecer", headers=cabecera(tok_soporte)).status_code == 404
+        and cliente.get(f"/api/v1/soporte/cuentas/{urn_falso}", headers=cabecera(tok_soporte)).status_code == 404
+        and cliente.patch(f"/api/v1/soporte/cuentas/{urn_falso}", json={"nombre": "X"}, headers=cabecera(tok_soporte)).status_code == 404
+        and cliente.delete(f"/api/v1/soporte/cuentas/{urn_falso}", headers=cabecera(tok_soporte)).status_code == 404
+        and cliente.post(f"/api/v1/soporte/cuentas/{urn_falso}/password", json={"password": PWD2}, headers=cabecera(tok_soporte)).status_code == 404,
+        "Soporte: un UUID con prefijo urn:uuid: da 404 en todas las rutas y no 500",
+    )
+    revisar(
+        cliente.post(f"/api/v1/soporte/cuentas/{UUID_FALSO}/dispositivos", json={"nombre": "Teléfono"}, headers=cabecera(tok_soporte)).status_code == 404,
+        "Soporte: generar enlaces de vinculación para una cuenta inexistente da 404 y no 500",
+    )
     r = cliente.post(
         f"/api/v1/soporte/cuentas/{passkey_cuenta_id}/segundo-factor/restablecer",
         headers=cabecera(tok_soporte),
@@ -687,6 +714,7 @@ def main() -> int:
         cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_luis_disp)).status_code == 401,
         "M2: revocar el dispositivo cierra la sesión abierta en él",
     )
+    token_luis = reingresar_cuenta(OTRA_EMAIL, S.codigo_totp(secreto_luis))
     detalle = cliente.get(f"/api/v1/soporte/cuentas/{luis_id}", headers=cabecera(tok_soporte)).json()
     revisar(detalle["dispositivos"] == [] and detalle["checklist"]["pasos"]["dispositivo_confiable"]["ok"] is False, "sin dispositivo el checklist vuelve a quedar incompleto")
     r = cliente.post(f"/api/v1/soporte/cuentas/{luis_id}/servicios/auditoria/pausar", headers=cabecera(tok_soporte))

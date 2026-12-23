@@ -477,7 +477,7 @@ def main() -> int:
     with identidad.conexion() as con:
         cuenta_id = str(con.execute("SELECT id FROM cuentas WHERE email = %s", (EMAIL,)).fetchone()["id"])
     revisar(
-        cliente.get("/api/v1/cuenta/eventos/pendientes").status_code == 401
+        TestClient(aplicacion).get("/api/v1/cuenta/eventos/pendientes").status_code == 401
         and cliente.get("/api/v1/cuenta/eventos/pendientes", headers=cabecera(token_alta)).status_code == 403,
         "la lista de avisos exige una sesión de cuenta completa",
     )
