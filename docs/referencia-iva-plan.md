@@ -46,3 +46,61 @@ anticipos, USD en el libro, proporción, IEPS en la base, canceladas,
 sustituidas, duplicados, efectivo, importación y DIOT) quedan para las
 siguientes entregas; varios exigen cambio de motor o una regla previa del
 fiscalista.
+
+## Anexo (recorrido, respuesta a c-my0cozwh-c5b9): Libro de IVA, PPD emitidas y nota de crédito sobre PPD
+
+Estos dos temas son del **Libro de IVA** (`engine/iva.py`) y no se cambian en
+esta entrega: primero se confirman con el fiscalista el criterio y el mes. Se
+suman aquí como anexo al plan de IVA de `c-my0co5xo-315a`; los casos son
+sintéticos y propios, con importes al centavo. Los dos pueden requerir cambio
+de motor en una entrega posterior.
+
+### A. IVA causado de facturas PPD emitidas
+
+**Hoy:** el bloque de causado toma todas las facturas emitidas tipo I y E por
+el mes de su fecha (`engine/iva.py:373-403`), aunque el método de pago sea
+`PPD` y todavía no haya cobro. LIVA art. 1-B causa el IVA al cobro efectivo.
+
+**Criterio propuesto:** una venta PPD no causa IVA al emitirse; lo causa en el
+mes del cobro (REP emitido) y en proporción a lo pagado, igual que el
+acreditable PPD de compras. Debe verse como pendiente de causar hasta el cobro.
+
+| Caso | Datos sintéticos | Resultado propuesto | Hoy |
+|---|---|---|---|
+| PPD-E1 | Factura emitida PPD el 10-nov-2026, base 2 000.00 + IVA 320.00 = 2 320.00; sin pago en noviembre. | Noviembre: causado 0.00 y pendiente de causar 320.00; sin fila en causado. | Causado 320.00 en noviembre. |
+| PPD-E2 | La misma factura con REP de pago total 2 320.00 el 25-nov-2026. | Noviembre: causado 320.00, pendiente 0.00. | Causado 320.00. |
+| PPD-E3 | Pago parcial 1 160.00 el 25-nov-2026 y segundo pago 1 160.00 el 10-dic-2026. | Noviembre: causado 160.00, pendiente 160.00. Diciembre: causado 160.00, pendiente 0.00. | Noviembre: 320.00 causado; diciembre sin efecto por el REP. |
+| PPD-E4 | Factura emitida en noviembre; pago total 2 320.00 el 10-dic-2026. | Noviembre: causado 0.00 y pendiente 320.00. Diciembre: causado 320.00 y pendiente 0.00. | Causado 320.00 en noviembre. |
+
+**Archivos afectados:** `engine/iva.py` (bloque de causado 373-403 y nuevo
+bloque de PPD emitidas leyendo `complementos_pago`/`doctos_pago` con
+`rfc_emisor` de la empresa), `docs/libro-iva.md`, `engine/pruebas_iva.py` y
+fixtures XML/REP sintéticos; `escritorio/src/IvaVista.tsx` solo si se decide
+mostrar el pendiente de causar. No requiere migración: las tablas ya guardan
+los REP emitidos. **Decisión del fiscalista:** excepciones y si aplica el
+mismo reparto por mayor residuo que el acreditable PPD.
+
+### B. Nota de crédito sobre una factura PPD
+
+**Hoy:** una nota de crédito recibida (tipo E) se resta completa en el mes de
+su propia fecha (`engine/iva.py:405-443`) y el pago PPD se reparte sobre el
+total original de la factura (`:445-575`). Ejemplo: PPD 5 800.00 (base
+5 000.00 + IVA 800.00), nota de crédito 1 160.00 (base 1 000.00 + IVA
+160.00) y pago 4 640.00 dan hoy acreditable 480.00 y pendiente 160.00. La
+factura neta es base 4 000.00 + IVA 640.00 = 4 640.00: con el pago completo,
+se esperaría acreditable 640.00 y pendiente 0.00.
+
+| Caso | Datos sintéticos | Resultado propuesto | Hoy |
+|---|---|---|---|
+| NC-PPD1 | PPD 5 800.00 el 10-nov-2026; nota 1 160.00 relacionada el 15-nov-2026; pago 4 640.00 el 25-nov-2026. Todo en noviembre. | Noviembre: acreditable 640.00, pendiente 0.00 (neto base 4 000.00 e IVA 640.00). | Acreditable 480.00 y pendiente 160.00. |
+| NC-PPD2 | PPD de noviembre; pago 4 640.00 el 10-dic-2026; nota 1 160.00 en diciembre. | Si el fiscalista confirma que la nota reduce el saldo desde su fecha: noviembre 0.00; diciembre acreditable 640.00, pendiente 0.00. Si la nota se aplica en otro mes, documentar el mes y el pendiente resultante. | Diciembre acreditable 480.00 y pendiente 160.00. |
+| NC-PPD3 | PPD 5 800.00 de noviembre pagada completa el 25-nov-2026 (5 800.00 → acreditable 800.00); nota 1 160.00 el 05-dic-2026. | Noviembre: acreditable 800.00; diciembre: −160.00; neto 640.00 y pendiente 0.00. | Igual en importes; confirmar que el pendiente cierra en 0.00. |
+| NC-PPD4 | PPD 5 800.00 de noviembre; nota 1 160.00 el 15-nov-2026; pago parcial 2 320.00 el 25-nov-2026. | Sobre el neto de 4 640.00, 2 320.00 es 50 %: noviembre acreditable 320.00 y pendiente 320.00. | Acreditable 160.00 y pendiente 480.00. |
+
+**Archivos afectados:** `engine/iva.py` (tratamiento de notas de crédito en
+recibidas 405-443 y reparto/pendiente PPD 445-575; usar
+`facturas.uuid_relacionado` para ligar la nota con la PPD), `docs/libro-iva.md`,
+`engine/pruebas_iva.py` y fixtures XML sintéticos. No requiere migración:
+`facturas.uuid_relacionado` ya existe. **Decisión del fiscalista:** mes en que
+surte efecto la nota y si reduce la base del pago desde la fecha de la nota o
+desde la factura original; el mes exacto de cada caso se ajusta a su criterio.
