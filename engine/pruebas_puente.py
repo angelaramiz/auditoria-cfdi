@@ -1028,6 +1028,281 @@ def probar_integracion() -> None:
         conexiones = (estado_puente or {}).get("conexiones", [])
         revisar(estado == 200 and len(conexiones) == 1 and conexiones[0].get("servicio_remoto") == "contabilidad" and conexiones[0].get("sincronizado_en") is not None and conexiones[0].get("ultimo_resultado"), "el estado del puente conserva la fecha y el resultado de la última sincronización")
         revisar(all("token" not in c for c in conexiones), "la conexión nunca devuelve el token guardado")
+
+        print("IVA en Contabilidad: ruta de servicio, igual al Libro, frescura y fallback")
+        revisar(
+            "/api/v1/puente/iva/libro" in rutas_aud
+            and "/api/v1/contabilidad/iva/libro" in rutas_cont
+            and "/api/v1/iva/libro" not in rutas_cont,
+            "Auditoría expone la ruta de servicio del Libro y Contabilidad su endpoint de lectura, sin publicar /api/v1/iva",
+        )
+        estado, _ = _http("GET", url_aud + "/api/v1/puente/iva/libro?anio=2026&mes=11")
+        revisar(estado == 401, "la ruta de servicio del Libro exige token de enlace")
+        estado, _ = _http("GET", url_aud + "/api/v1/puente/iva/libro?anio=2026&mes=11", token=token_aud)
+        revisar(estado == 401, "un token de enlace revocado no sirve para pedir el Libro")
+        estado, _ = _http("GET", url_aud + "/api/v1/puente/iva/libro?anio=2026&mes=11", token=clave_cont["token"])
+        revisar(estado == 401, "un token emitido por Contabilidad no sirve en la ruta de servicio de Auditoría")
+        estado, _ = _http("GET", url_aud + "/api/v1/iva/libro?anio=2026&mes=11", token=clave_aud2["token"])
+        revisar(estado == 401, "el token de enlace no abre la ruta de usuario /api/v1/iva/libro")
+        estado, puente_libro = _http("GET", url_aud + "/api/v1/puente/iva/libro?anio=2026&mes=11", token=clave_aud2["token"])
+        revisar(
+            estado == 200 and (puente_libro or {}).get("servicio") == "auditoria"
+            and (puente_libro or {}).get("libro", {}).get("periodo", {}).get("mes") == 11
+            and (puente_libro or {}).get("procedencia", {}).get("hash_entradas") == (puente_libro or {}).get("libro", {}).get("procedencia", {}).get("hash_entradas"),
+            "la ruta de servicio devuelve el Libro íntegro con su procedencia y huella",
+        )
+
+        def libro_auditoria() -> dict:
+            estado_l, datos_l = _http("GET", url_aud + "/api/v1/iva/libro?anio=2026&mes=11", token=tok_aud_admin)
+            if estado_l != 200:
+                raise RuntimeError(f"Libro de Auditoría falló: {estado_l} {datos_l}")
+            return datos_l
+
+        def libro_contabilidad() -> tuple[int, dict]:
+            return _http("GET", url_cont + "/api/v1/contabilidad/iva/libro?anio=2026&mes=11", token=tok_cont_admin)
+
+        def sin_meta(libro: dict) -> dict:
+            return {k: v for k, v in libro.items() if k not in ("procedencia", "contexto_contable")}
+
+        libro_aud_base = libro_auditoria()
+        estado_cont_base, libro_cont_base = libro_contabilidad()
+        revisar(estado_cont_base == 200 and sin_meta(libro_cont_base) == sin_meta(libro_aud_base), "el Libro de Contabilidad coincide con el de Auditoría por grupos, totales y filas")
+        revisar(
+            libro_cont_base.get("procedencia", {}).get("estado_datos") == "al_dia"
+            and libro_cont_base.get("procedencia", {}).get("hash_comparado") is True
+            and libro_cont_base.get("procedencia", {}).get("hash_entradas") == libro_aud_base.get("procedencia", {}).get("hash_entradas"),
+            "la respuesta viva de Contabilidad compara la huella con Auditoría y queda al día",
+        )
+        decisiones = {d.get("clave") for d in libro_cont_base.get("contexto_contable", {}).get("decisiones_pendientes", [])}
+        revisar(
+            {"retenciones", "notas_credito", "ppd_fecha_pago", "moneda_extranjera", "mes_incompleto", "antiguedad_libro"} <= decisiones,
+            "el Libro de Contabilidad muestra las decisiones pendientes sin cambiar sus cifras",
+        )
+
+        # Auditoría sin responder: copia local atrasada y, si no hay copia, error 503.
+        token_contado = clave_aud2["token"]
+        try:
+            estado_conex, _ = _http(
+                "PUT", url_cont + "/api/v1/puente/conexiones", token=tok_cont_admin,
+                cuerpo={"servicio_remoto": "auditoria", "url": "http://127.0.0.1:9", "token": token_contado},
+            )
+            revisar(estado_conex == 200, "se apunta temporalmente la conexión de Contabilidad a un Auditoría apagado")
+            estado_caido, libro_caido = _http("GET", url_cont + "/api/v1/contabilidad/iva/libro?anio=2026&mes=11", token=tok_cont_admin)
+            revisar(
+                estado_caido == 200 and sin_meta(libro_caido) == sin_meta(libro_cont_base)
+                and libro_caido.get("procedencia", {}).get("estado_datos") == "atrasado"
+                and libro_caido.get("procedencia", {}).get("hash_comparado") is False
+                and libro_caido.get("procedencia", {}).get("servido_desde") == "copia_local",
+                "sin Auditoría, Contabilidad sirve la copia local marcada atrasada y sin hash comparado",
+            )
+            estado_sin_copia, _ = _http("GET", url_cont + "/api/v1/contabilidad/iva/libro?anio=2026&mes=12", token=tok_cont_admin)
+            revisar(estado_sin_copia == 503, "sin Auditoría y sin copia local, el Libro de Contabilidad responde 503 y no inventa cifras")
+        finally:
+            _http(
+                "PUT", url_cont + "/api/v1/puente/conexiones", token=tok_cont_admin,
+                cuerpo={"servicio_remoto": "auditoria", "url": url_aud, "token": token_contado},
+            )
+        estado_re, libro_re = libro_contabilidad()
+        revisar(
+            estado_re == 200 and libro_re.get("procedencia", {}).get("estado_datos") == "al_dia"
+            and libro_re.get("procedencia", {}).get("hash_comparado") is True,
+            "al volver Auditoría, el Libro de Contabilidad se actualiza y vuelve a marcar al día",
+        )
+
+        print("IVA en Contabilidad: grupos, no acreditable, PPD con y sin REP, REP cancelado")
+        import uuid as uuid_mod
+        from decimal import Decimal as Dec
+
+        def insertar_factura_auditoria(uuid_cfdi: str, conceptos: list[dict], *, metodo_pago: str = "PUE", fecha: str = "2026-11-25") -> None:
+            subtotal = sum((Dec(str(c["importe"])) for c in conceptos), Dec("0"))
+            iva_total = sum(
+                (
+                    Dec("0") if (c.get("iva_exento") or c.get("objeto_imp") == "01")
+                    else (Dec(str(c["importe"])) * Dec(str(c["tasa_iva"]))).quantize(Dec("0.01"))
+                    for c in conceptos
+                ),
+                Dec("0"),
+            )
+            factura_id = str(uuid_mod.uuid4())
+            with psycopg.connect(aud_dsn) as con:
+                con.execute("SET ROLE rol_app")
+                con.execute("SELECT set_config('app.tenant_id', %s, true)", (str(aud_tenant),))
+                con.execute(
+                    """
+                    INSERT INTO facturas (
+                        id, tenant_id, uuid_cfdi, tipo, rfc_emisor, nombre_emisor, rfc_receptor,
+                        fecha, moneda, tipo_cambio, metodo_pago, forma_pago, subtotal, descuento,
+                        total, iva_trasladado, estatus_sat
+                    ) VALUES (%s, %s, %s, 'I', 'NDI150203K21', 'NUBE DIGITAL SA DE CV', %s,
+                              %s, 'MXN', 1, %s, '03', %s, 0, %s, %s, 'vigente')
+                    """,
+                    (
+                        factura_id, str(aud_tenant), uuid_cfdi, RFC, fecha, metodo_pago,
+                        subtotal, subtotal + iva_total, iva_total,
+                    ),
+                )
+                for concepto in conceptos:
+                    con.execute(
+                        """
+                        INSERT INTO conceptos (
+                            tenant_id, factura_id, clave_prod_serv, clave_unidad, objeto_imp,
+                            descripcion, cantidad, valor_unitario, descuento, tasa_iva,
+                            iva_exento, tasa_ieps, importe
+                        ) VALUES (%s, %s, '81111500', 'E48', %s, %s, 1, %s, 0, %s, %s, 0, %s)
+                        """,
+                        (
+                            str(aud_tenant), factura_id, concepto.get("objeto_imp", "02"),
+                            concepto["descripcion"], concepto["importe"], concepto["tasa_iva"],
+                            bool(concepto.get("iva_exento", False)), concepto["importe"],
+                        ),
+                    )
+
+        uuid_grupos = "44444444-4444-4444-4444-444444444401"
+        uuid_no_acreditable = "44444444-4444-4444-4444-444444444402"
+        uuid_ppd = "44444444-4444-4444-4444-444444444403"
+        uuid_rep_prueba = "44444444-4444-4444-4444-444444444404"
+
+        insertar_factura_auditoria(
+            uuid_grupos,
+            [
+                {"descripcion": "Grupo 16%", "importe": "1000.00", "tasa_iva": "0.16"},
+                {"descripcion": "Grupo 8%", "importe": "1000.00", "tasa_iva": "0.08"},
+                {"descripcion": "Grupo 0%", "importe": "1000.00", "tasa_iva": "0"},
+                {"descripcion": "Grupo exento", "importe": "1000.00", "tasa_iva": "0", "iva_exento": True},
+                {"descripcion": "Grupo no objeto", "importe": "1000.00", "tasa_iva": "0.16", "objeto_imp": "01"},
+            ],
+            fecha="2026-11-25",
+        )
+        insertar_factura_auditoria(
+            uuid_no_acreditable,
+            [{"descripcion": "Gasto no acreditable", "importe": "1000.00", "tasa_iva": "0.16"}],
+            fecha="2026-11-25",
+        )
+        estado_trat, _ = _http(
+            "PUT", url_aud + f"/api/v1/iva/facturas/{uuid_no_acreditable}/tratamiento",
+            token=tok_aud_fiscal,
+            cuerpo={"tratamiento": "no_acreditable", "motivo": "Gasto de prueba sin requisito fiscal"},
+        )
+        revisar(estado_trat == 200, "Auditoría marca la factura sintética como no acreditable")
+        libro_aud_grupos = libro_auditoria()
+        estado_cont_grupos, libro_cont_grupos = libro_contabilidad()
+        grupos_acc = libro_cont_grupos.get("acreditable", {}).get("por_tasa", {})
+        revisar(
+            estado_cont_grupos == 200 and sin_meta(libro_cont_grupos) == sin_meta(libro_aud_grupos)
+            and all(g in grupos_acc for g in ("16%", "8%", "0%", "exento", "no_objeto"))
+            and libro_cont_grupos.get("no_acreditable", {}).get("total_iva") == "160.00"
+            and any(f.get("factura_uuid") == uuid_no_acreditable for f in libro_cont_grupos.get("no_acreditable", {}).get("filas", [])),
+            "Contabilidad muestra igual que Auditoría 16, 8, 0, exento, no objeto y no acreditable separados",
+        )
+
+        insercion_ppd_ok = True
+        with psycopg.connect(aud_dsn) as con:
+            try:
+                insertar_factura_auditoria(
+                    uuid_ppd,
+                    [{"descripcion": "Servicio PPD", "importe": "1000.00", "tasa_iva": "0.16"}],
+                    metodo_pago="PPD", fecha="2026-11-10",
+                )
+            except Exception:
+                insercion_ppd_ok = False
+                raise
+        revisar(insercion_ppd_ok, "se inserta una factura PPD sintética para probar con y sin REP")
+        libro_aud_sin_rep = libro_auditoria()
+        estado_sin_rep, libro_cont_sin_rep = libro_contabilidad()
+        pendiente_sin_rep = next((p for p in libro_cont_sin_rep.get("pendiente_ppd", []) if p.get("factura_uuid") == uuid_ppd), None)
+        revisar(
+            estado_sin_rep == 200 and sin_meta(libro_cont_sin_rep) == sin_meta(libro_aud_sin_rep)
+            and pendiente_sin_rep is not None and pendiente_sin_rep.get("iva_pendiente") == "160.00"
+            and all(f.get("factura_uuid") != uuid_ppd for f in libro_cont_sin_rep.get("acreditable", {}).get("filas", [])),
+            "una PPD sin REP queda pendiente por 160.00 y Contabilidad la muestra igual que Auditoría",
+        )
+        with psycopg.connect(aud_dsn) as con:
+            con.execute("SET ROLE rol_app")
+            con.execute("SELECT set_config('app.tenant_id', %s, true)", (str(aud_tenant),))
+            complemento_id = str(uuid_mod.uuid4())
+            con.execute(
+                """
+                INSERT INTO complementos_pago (
+                    id, tenant_id, uuid_rep, rfc_emisor, rfc_receptor, fecha_pago,
+                    forma_pago, moneda, tipo_cambio, monto_total
+                ) VALUES (%s, %s, %s, %s, 'NDI150203K21', '2026-11-26', '03', 'MXN', 1, 1160.00)
+                """,
+                (complemento_id, str(aud_tenant), uuid_rep_prueba, RFC),
+            )
+            con.execute(
+                """
+                INSERT INTO doctos_pago (
+                    tenant_id, complemento_id, uuid_factura, moneda_dr, equivalencia,
+                    num_parcialidad, imp_pagado, saldo_anterior, saldo_insoluto
+                ) VALUES (%s, %s, %s, 'MXN', 1, 1, 1160.00, 1160.00, 0.00)
+                """,
+                (str(aud_tenant), complemento_id, uuid_ppd),
+            )
+        libro_aud_con_rep = libro_auditoria()
+        estado_con_rep, libro_cont_con_rep = libro_contabilidad()
+        pago_ppd_cont = next(
+            (f for f in libro_cont_con_rep.get("acreditable", {}).get("filas", [])
+             if f.get("factura_uuid") == uuid_ppd and f.get("origen") == "pago_ppd"),
+            None,
+        )
+        revisar(
+            estado_con_rep == 200 and sin_meta(libro_cont_con_rep) == sin_meta(libro_aud_con_rep)
+            and pago_ppd_cont is not None and pago_ppd_cont.get("iva") == "160.00"
+            and all(p.get("factura_uuid") != uuid_ppd for p in libro_cont_con_rep.get("pendiente_ppd", [])),
+            "con el REP vigente, la PPD se acredita por 160.00 en Contabilidad igual que en Auditoría",
+        )
+        with psycopg.connect(aud_dsn) as con:
+            con.execute("SET ROLE rol_app")
+            con.execute("SELECT set_config('app.tenant_id', %s, true)", (str(aud_tenant),))
+            con.execute(
+                """
+                UPDATE complementos_pago
+                   SET estatus_sat = 'cancelado', estatus_consultado_en = now(),
+                       estatus_motivo_cancelacion = 'Cancelación de prueba'
+                 WHERE tenant_id = %s AND uuid_rep = %s
+                """,
+                (str(aud_tenant), uuid_rep_prueba),
+            )
+        libro_aud_rep_cancelado = libro_auditoria()
+        estado_rep_cancelado, libro_cont_rep_cancelado = libro_contabilidad()
+        pendiente_cancelado = next(
+            (p for p in libro_cont_rep_cancelado.get("pendiente_ppd", []) if p.get("factura_uuid") == uuid_ppd),
+            None,
+        )
+        excluido_rep = next(
+            (p for p in libro_cont_rep_cancelado.get("pagos_excluidos", []) if p.get("uuid_rep") == uuid_rep_prueba),
+            None,
+        )
+        revisar(
+            estado_rep_cancelado == 200 and sin_meta(libro_cont_rep_cancelado) == sin_meta(libro_aud_rep_cancelado)
+            and pendiente_cancelado is not None and pendiente_cancelado.get("iva_pendiente") == "160.00"
+            and excluido_rep is not None and "cancelado" in excluido_rep.get("motivo", "").lower(),
+            "con el REP cancelado, la PPD vuelve a pendiente y Contabilidad muestra la misma exclusión que Auditoría",
+        )
+
+        print("IVA en Contabilidad: aislamiento de la copia entre empresas")
+        with _entorno("contabilidad", cont_dsn, str(archivos_cont)):
+            cont_ajena = api_cli.crear_empresa("IVA Ajena", "IVA200101AB1")
+            api_cli.crear_usuario("IVA200101AB1", "admin@ivaajena.mx", "Admin IVA Ajena", "administrador", PWD)
+        estado_login_ajeno, datos_login_ajeno = _http(
+            "POST", url_cont + "/api/v1/sesiones",
+            cuerpo={"empresa": "IVA200101AB1", "email": "admin@ivaajena.mx", "password": PWD},
+        )
+        tok_cont_ajena = (datos_login_ajeno or {}).get("token")
+        estado_cont_ajena, _ = _http("GET", url_cont + "/api/v1/contabilidad/iva/libro?anio=2026&mes=11", token=tok_cont_ajena)
+        with abrir_cont(cont_tenant) as con_propia:
+            copias_propias = con_propia.execute(
+                "SELECT count(*) AS n FROM contabilidad_iva_libro WHERE periodo_anio = 2026 AND periodo_mes = 11"
+            ).fetchone()["n"]
+            con_propia.commit()
+        with abrir_cont(cont_ajena) as con_ajena:
+            copias_ajenas = con_ajena.execute("SELECT count(*) AS n FROM contabilidad_iva_libro").fetchone()["n"]
+            con_ajena.commit()
+        revisar(
+            estado_login_ajeno in (200, 201) and estado_cont_ajena == 503,
+            "otra empresa de Contabilidad no puede leer el Libro ni la copia de la empresa original",
+        )
+        revisar(copias_propias >= 1 and copias_ajenas == 0, "la copia del Libro está aislada por empresa en contabilidad_iva_libro (RLS)")
     finally:
         for proceso in (proc_aud, proc_cont):
             if proceso.poll() is None:
@@ -1044,6 +1319,8 @@ def probar_integracion() -> None:
             _limpiar(cont_dsn)
         with contextlib.suppress(Exception):
             _sql(cont_dsn, "DELETE FROM tenants WHERE rfc = %s", ("OTR200101AB1",))
+        with contextlib.suppress(Exception):
+            _sql(cont_dsn, "DELETE FROM tenants WHERE rfc = %s", ("IVA200101AB1",))
         shutil.rmtree(tmp, ignore_errors=True)
 
 

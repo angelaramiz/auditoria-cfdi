@@ -811,6 +811,56 @@ def traer_paquete(url: str, token: str, servicio_remoto: str, anio: int, mes: in
     return datos
 
 
+def traer_libro_iva(url: str, token: str, anio: int, mes: int, timeout: float = 30.0) -> dict:
+    """Pide a Auditoría el Libro de IVA ya calculado de un periodo (solo lectura).
+
+    Usa la ruta de servicio del puente, autenticada con el token de enlace; no
+    usa la sesión de usuario de Auditoría. Devuelve el sobre tal cual para que
+    Contabilidad guarde el libro íntegro y su procedencia.
+    """
+    anio, mes = _validar_periodo(anio, mes)
+    consulta = urllib.parse.urlencode({"anio": anio, "mes": mes})
+    destino = f"{url.rstrip('/')}/api/v1/puente/iva/libro?{consulta}"
+    try:
+        estado, _cabeceras, cuerpo = red_segura.pedir_http_publica(
+            destino,
+            metodo="GET",
+            cabeceras={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+            timeout=timeout,
+            exigir_https=True,
+        )
+    except red_segura.ErrorRed as error:
+        mensaje = str(error)
+        if "No se pudo conectar" in mensaje:
+            raise ErrorPuente("No se pudo conectar con el servicio de Auditoría. Revisa la URL y que esté encendido.") from error
+        raise ErrorPuente(mensaje) from error
+    if 300 <= estado < 400:
+        raise ErrorPuente("El servicio de Auditoría respondió con una redirección no permitida.")
+    if estado in (401, 403):
+        raise ErrorPuente("Auditoría rechazó el token de enlace. Revisa que sea la clave correcta y que siga activa.")
+    if estado >= 400:
+        detalle = ""
+        try:
+            datos_error = json.loads(cuerpo.decode("utf-8", errors="replace"))
+            detalle = str(datos_error.get("detail") or "")[:240]
+        except Exception:  # noqa: BLE001
+            detalle = ""
+        raise ErrorPuente(f"Auditoría respondió {estado}: {detalle or 'sin detalle'}")
+    if estado < 200 or estado >= 300:
+        raise ErrorPuente("Auditoría no devolvió un Libro de IVA válido.")
+    try:
+        datos = json.loads(cuerpo.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as error:
+        raise ErrorPuente("Auditoría no devolvió un Libro de IVA válido.") from error
+    if (
+        not isinstance(datos, dict)
+        or datos.get("servicio") != "auditoria"
+        or not isinstance(datos.get("libro"), dict)
+    ):
+        raise ErrorPuente("Auditoría contestó con un producto distinto al Libro de IVA esperado.")
+    return datos
+
+
 def sincronizar(conexion, tenant_id, usuario_id, anio: int, mes: int) -> dict:
     """Trae el paquete del servicio par y lo aplica en la base local.
 

@@ -1,0 +1,309 @@
+"""Libro de IVA en Contabilidad: un solo cálculo en Auditoría y copia aislada.
+
+- La consulta viva usa la ruta de servicio `GET /api/v1/puente/iva/libro` de
+  Auditoría con el token cifrado de la empresa (nunca una sesión de usuario).
+- Si Auditoría responde, se guarda la copia íntegra en
+  `contabilidad_iva_libro` (RLS por empresa) y se devuelve el libro tal cual,
+  con procedencia y `hash_comparado: true`.
+- Si Auditoría no responde, se devuelve la última copia de esa empresa marcada
+  `atrasado` y `hash_comparado: false`; nunca se marca al día sin comparar la
+  huella en esa consulta. Si no hay copia, se informa error (HTTP 503 en la
+  API); no se inventa un IVA ni se calcula localmente.
+- Las decisiones del contador/fiscalista quedan como pendientes visibles en
+  `contexto_contable.decisiones_pendientes` y no cambian las cifras del Libro.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from datetime import datetime, timezone
+from typing import Any
+
+import cola_contable
+import puente
+from boveda import descifrar_secreto
+
+LOGGER = logging.getLogger(__name__)
+SERVICIO_REMOTO = "auditoria"
+
+DECISIONES_PENDIENTES: tuple[dict[str, str], ...] = (
+    {
+        "clave": "retenciones",
+        "titulo": "Retenciones de IVA e ISR",
+        "detalle": "El Libro actual no descuenta retenciones; el contador o fiscalista debe definir si se muestran aparte o afectan el acreditable.",
+    },
+    {
+        "clave": "notas_credito",
+        "titulo": "Mes de las notas de crédito",
+        "detalle": "Hoy las notas de crédito restan en el mes de su propia fecha; falta confirmar si deben aplicarse al mes de la factura original.",
+    },
+    {
+        "clave": "ppd_fecha_pago",
+        "titulo": "PPD por fecha de pago",
+        "detalle": "Hoy el IVA de PPD se acredita en el mes de la fecha de pago del REP; falta confirmar el criterio con el fiscalista.",
+    },
+    {
+        "clave": "moneda_extranjera",
+        "titulo": "Moneda extranjera",
+        "detalle": "Hoy las facturas o pagos distintos de MXN se excluyen con motivo; falta definir si se convierten y con qué tipo de cambio.",
+    },
+    {
+        "clave": "mes_incompleto",
+        "titulo": "Mes incompleto: aviso o bloqueo",
+        "detalle": "Hoy se informa el estado del mes sin cambiar las cifras; falta decidir si se muestra con aviso o se bloquean las cifras.",
+    },
+    {
+        "clave": "antiguedad_libro",
+        "titulo": "Antigüedad máxima y bloqueo por atraso",
+        "detalle": "La copia se marca atrasada si Auditoría no responde; falta definir la antigüedad máxima y si un mes cerrado se bloquea.",
+    },
+)
+
+
+class ErrorIvaContabilidad(ValueError):
+    """Error de disponibilidad o validación del Libro de IVA en Contabilidad."""
+
+
+def _ahora() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _fecha_hora(valor: Any) -> datetime:
+    if isinstance(valor, datetime):
+        fecha = valor
+    else:
+        texto = str(valor or "").strip()
+        if texto.endswith("Z"):
+            texto = texto[:-1] + "+00:00"
+        try:
+            fecha = datetime.fromisoformat(texto)
+        except ValueError as error:
+            raise ErrorIvaContabilidad("Auditoría devolvió una fecha inválida en la procedencia del Libro.") from error
+    if fecha.tzinfo is None:
+        return fecha.replace(tzinfo=timezone.utc)
+    return fecha.astimezone(timezone.utc)
+
+
+def _validar_periodo(anio: Any, mes: Any) -> tuple[int, int]:
+    try:
+        anio_int, mes_int = int(anio), int(mes)
+    except (TypeError, ValueError) as error:
+        raise ErrorIvaContabilidad("El periodo debe indicar año y mes.") from error
+    if not (2000 <= anio_int <= 2100) or not (1 <= mes_int <= 12):
+        raise ErrorIvaContabilidad("El periodo debe tener un año entre 2000 y 2100 y un mes entre 1 y 12.")
+    return anio_int, mes_int
+
+
+def _configuracion_remota(con, tenant_id) -> tuple[str, str]:
+    fila = con.execute(
+        "SELECT url, token_cifrado, activo FROM puente_conexiones WHERE servicio_remoto = %s",
+        (SERVICIO_REMOTO,),
+    ).fetchone()
+    if not fila or not fila["activo"]:
+        raise ErrorIvaContabilidad(
+            "No hay una conexión activa con Auditoría para consultar el Libro de IVA."
+        )
+    try:
+        token = descifrar_secreto(fila["token_cifrado"])
+    except Exception as error:  # noqa: BLE001
+        raise ErrorIvaContabilidad(
+            "No se pudo leer el token de enlace con Auditoría; vuelve a configurar la conexión."
+        ) from error
+    return str(fila["url"]), token
+
+
+def _contexto_contable(conexion, tenant_id, anio: int, mes: int) -> dict[str, Any]:
+    """Estado de clasificación local y decisiones pendientes, sin tocar cifras."""
+    contexto: dict[str, Any] = {
+        "disponible": False,
+        "mes_completo": None,
+        "pendientes": None,
+        "preguntas_abiertas": None,
+        "etiqueta": "Estado de clasificación de Contabilidad no disponible.",
+        "decisiones_pendientes": list(DECISIONES_PENDIENTES),
+    }
+    try:
+        with conexion(tenant_id) as con:
+            estado = cola_contable.estado_resultados(con, tenant_id, anio, mes)
+        clasificacion = estado.get("estado_clasificacion") or {}
+        pendientes = int(clasificacion.get("pendientes") or 0)
+        preguntas = int(clasificacion.get("preguntas_abiertas") or 0)
+        completo = bool(clasificacion.get("completo")) and pendientes == 0
+        contexto.update(
+            {
+                "disponible": True,
+                "mes_completo": completo,
+                "pendientes": pendientes,
+                "preguntas_abiertas": preguntas,
+                "etiqueta": (
+                    "Mes completo en Contabilidad."
+                    if completo
+                    else f"Mes incompleto en Contabilidad: {pendientes} renglón(es) pendiente(s). Las cifras del Libro se muestran sin cambios."
+                ),
+            }
+        )
+    except Exception as error:  # noqa: BLE001 - el estado local no debe tumbar el Libro
+        LOGGER.warning("No se pudo leer el estado contable del periodo: %s", type(error).__name__)
+    return contexto
+
+
+def _guardar_copia(conexion, tenant_id, anio: int, mes: int, libro: dict, procedencia: dict, generado_en: datetime) -> datetime:
+    recibido_en = _ahora()
+    with conexion(tenant_id) as con:
+        con.execute(
+            """
+            INSERT INTO contabilidad_iva_libro (
+                tenant_id, periodo_anio, periodo_mes, payload, hash_entradas,
+                base_fiscal, generado_en, recibido_en
+            ) VALUES (%s, %s, %s, %s::jsonb, %s, %s, %s, %s)
+            ON CONFLICT (tenant_id, periodo_anio, periodo_mes) DO UPDATE SET
+                payload = EXCLUDED.payload,
+                hash_entradas = EXCLUDED.hash_entradas,
+                base_fiscal = EXCLUDED.base_fiscal,
+                generado_en = EXCLUDED.generado_en,
+                recibido_en = EXCLUDED.recibido_en
+            """,
+            (
+                str(tenant_id),
+                anio,
+                mes,
+                json.dumps(libro, ensure_ascii=False, default=str),
+                procedencia["hash_entradas"],
+                procedencia["base_fiscal"],
+                generado_en,
+                recibido_en,
+            ),
+        )
+    return recibido_en
+
+
+def _procedencia_servida(
+    procedencia: dict,
+    *,
+    generado_en: datetime,
+    recibido_en: datetime,
+    consultado_en: datetime,
+    estado_datos: str,
+    servido_desde: str,
+    hash_comparado: bool,
+    aviso: str | None,
+) -> dict[str, Any]:
+    return {
+        "servicio": procedencia.get("servicio") or "auditoria",
+        "motor": procedencia.get("motor") or "engine/iva.py",
+        "base_fiscal": procedencia["base_fiscal"],
+        "generado_en": generado_en.isoformat(),
+        "recibido_en": recibido_en.isoformat(),
+        "consultado_en": consultado_en.isoformat(),
+        "hash_entradas": procedencia["hash_entradas"],
+        "estado_datos": estado_datos,
+        "servido_desde": servido_desde,
+        "hash_comparado": hash_comparado,
+        "aviso": aviso,
+    }
+
+
+def _validar_remoto(respuesta: dict, anio: int, mes: int, empresa_rfc: str) -> tuple[dict, dict, datetime]:
+    libro = respuesta.get("libro")
+    if not isinstance(libro, dict):
+        raise ErrorIvaContabilidad("Auditoría no devolvió el objeto del Libro de IVA.")
+    periodo = libro.get("periodo") or {}
+    if int(periodo.get("anio") or 0) != anio or int(periodo.get("mes") or 0) != mes:
+        raise ErrorIvaContabilidad("Auditoría devolvió el Libro de IVA de otro periodo.")
+    empresa = respuesta.get("empresa") or {}
+    if str(empresa.get("rfc") or "").strip().upper() != str(empresa_rfc).strip().upper():
+        raise ErrorIvaContabilidad("Auditoría devolvió el Libro de IVA de otra empresa.")
+    procedencia = respuesta.get("procedencia") or libro.get("procedencia")
+    if not isinstance(procedencia, dict):
+        raise ErrorIvaContabilidad("Auditoría no devolvió la procedencia del Libro de IVA.")
+    hash_entradas = str(procedencia.get("hash_entradas") or "")
+    if len(hash_entradas) != 64 or any(c not in "0123456789abcdef" for c in hash_entradas):
+        raise ErrorIvaContabilidad("Auditoría devolvió una huella de entradas inválida.")
+    base_fiscal = str(procedencia.get("base_fiscal") or "").strip()
+    if not base_fiscal:
+        raise ErrorIvaContabilidad("Auditoría no indicó la base fiscal del Libro de IVA.")
+    generado_en = _fecha_hora(procedencia.get("generado_en"))
+    return libro, {**procedencia, "hash_entradas": hash_entradas, "base_fiscal": base_fiscal}, generado_en
+
+
+def obtener_libro(conexion, tenant_id, anio: int, mes: int) -> dict[str, Any]:
+    """Devuelve el Libro de IVA de Auditoría para la empresa y periodo."""
+    anio, mes = _validar_periodo(anio, mes)
+    with conexion(tenant_id) as con:
+        empresa = con.execute(
+            "SELECT rfc, nombre FROM tenants WHERE id = %s", (str(tenant_id),)
+        ).fetchone()
+        if not empresa:
+            raise ErrorIvaContabilidad("La empresa no existe.")
+        url = token = None
+        error_remoto = ""
+        try:
+            url, token = _configuracion_remota(con, tenant_id)
+        except ErrorIvaContabilidad as error:
+            error_remoto = str(error)
+
+    if url and token:
+        try:
+            respuesta = puente.traer_libro_iva(url, token, anio, mes)
+            libro, procedencia, generado_en = _validar_remoto(
+                respuesta, anio, mes, str(empresa["rfc"])
+            )
+            recibido_en = _guardar_copia(
+                conexion, tenant_id, anio, mes, libro, procedencia, generado_en
+            )
+            consultado_en = _ahora()
+            resultado = dict(libro)
+            resultado["procedencia"] = _procedencia_servida(
+                procedencia,
+                generado_en=generado_en,
+                recibido_en=recibido_en,
+                consultado_en=consultado_en,
+                estado_datos="al_dia",
+                servido_desde="auditoria",
+                hash_comparado=True,
+                aviso=None,
+            )
+            resultado["contexto_contable"] = _contexto_contable(conexion, tenant_id, anio, mes)
+            return resultado
+        except (puente.ErrorPuente, ErrorIvaContabilidad, ValueError) as error:
+            error_remoto = str(error)
+            LOGGER.info("No se pudo traer el Libro de IVA de Auditoría: %s", error_remoto)
+
+    # Sin respuesta viva: copia aislada de esta empresa, siempre atrasada.
+    with conexion(tenant_id) as con:
+        fila = con.execute(
+            """
+            SELECT payload, hash_entradas, base_fiscal, generado_en, recibido_en
+              FROM contabilidad_iva_libro
+             WHERE tenant_id = %s AND periodo_anio = %s AND periodo_mes = %s
+            """,
+            (str(tenant_id), anio, mes),
+        ).fetchone()
+    if fila is None:
+        raise ErrorIvaContabilidad(
+            f"No se pudo consultar el Libro de IVA de Auditoría ({error_remoto or 'sin conexión'}) "
+            f"y no hay copia local del periodo {mes:02d}/{anio}."
+        )
+    payload = dict(fila["payload"] or {})
+    procedencia_guardada = dict(payload.get("procedencia") or {})
+    procedencia_guardada["base_fiscal"] = fila["base_fiscal"]
+    procedencia_guardada["hash_entradas"] = fila["hash_entradas"]
+    consultado_en = _ahora()
+    aviso = (
+        "No se pudo consultar Auditoría en esta consulta"
+        + (f": {error_remoto}" if error_remoto else ".")
+        + f". Se muestra la copia guardada del {fila['generado_en'].isoformat()}; no está al día."
+    )
+    payload["procedencia"] = _procedencia_servida(
+        procedencia_guardada,
+        generado_en=fila["generado_en"],
+        recibido_en=fila["recibido_en"],
+        consultado_en=consultado_en,
+        estado_datos="atrasado",
+        servido_desde="copia_local",
+        hash_comparado=False,
+        aviso=aviso,
+    )
+    payload["contexto_contable"] = _contexto_contable(conexion, tenant_id, anio, mes)
+    return payload

@@ -18,6 +18,7 @@ import {
 import { claseEstado, mensajeDe } from "./comun";
 import SatVista from "./SatVista";
 import IvaVista from "./IvaVista";
+import IvaContabilidadVista from "./IvaContabilidadVista";
 import BancoVista from "./BancoVista";
 import ContabilidadVista from "./ContabilidadVista";
 import VerdadVista from "./VerdadVista";
@@ -1891,6 +1892,7 @@ export default function App() {
   ];
   const navegacionContabilidad: Array<{ grupo: string; clave: Vista; etiqueta: string; descripcion: string; contador: string | number }> = [
     { grupo: "Cierre mensual", clave: "contabilidad", etiqueta: "Resultados", descripcion: "Estado de resultados, pólizas, cola de dudas, catálogo, reglas y alertas", contador: "" },
+    { grupo: "Cierre mensual", clave: "iva", etiqueta: "Libro de IVA", descripcion: "Libro de IVA calculado en Auditoría, con su huella y avisos", contador: "" },
     { grupo: "Día a día", clave: "carga", etiqueta: "Cargar archivo", descripcion: "Subir XML, ZIP o CSV de facturas", contador: "↑" },
     { grupo: "SAT", clave: "sat", etiqueta: "SAT / PAC", descripcion: "Descarga masiva con e.firma, programación mensual y estatus", contador: "" },
     { grupo: "Conexiones", clave: "puente", etiqueta: "Puente", descripcion: "Enlace con el servicio de Auditoría", contador: "" },
@@ -2279,7 +2281,9 @@ export default function App() {
           />
         )}
         {vista === "sat" && <SatVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />}
-        {vista === "iva" && <IvaVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />}
+        {vista === "iva" && (ES_AUDITORIA
+          ? <IvaVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />
+          : <IvaContabilidadVista servidor={config.servidor} token={sesion.token} recarga={recarga} />)}
         {vista === "banco" && <BancoVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />}
         {vista === "contabilidad" && <ContabilidadVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />}
         {vista === "verdad" && <VerdadVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />}

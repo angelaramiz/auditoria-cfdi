@@ -63,9 +63,16 @@ UUID_05 = "55555555-5555-5555-5555-555555555555"
 
 def probar_unidad() -> None:
     import iva
+    import iva_huella
 
     print("Aritmética de centavos y reparto")
     revisar(iva._cargos(Decimal("1379.310344827")) == 137931, "convierte 1379.3103 a 137931 centavos")
+    revisar(
+        iva_huella.BASE_FISCAL == "9bd48a6"
+        and iva_huella.serializar({"b": Decimal("1.20"), "a": date(2026, 11, 20)})
+        == '{"a":"2026-11-20","b":"1.20"}',
+        "la serialización canónica de la huella ordena claves y conserva decimales y fechas",
+    )
     revisar(iva._fmt(137931) == "1379.31" and iva._fmt(-16000) == "-160.00", "formatea centavos con signo")
     partes = iva._repartir(100, {"a": 1, "b": 1, "c": 1})
     revisar(partes == {"a": 34, "b": 33, "c": 33} and sum(partes.values()) == 100, "reparte centavos por mayor residuo sin perder ninguno")
@@ -690,6 +697,132 @@ def probar_con_base() -> None:
                     "UPDATE facturas SET estatus_sat = 'vigente' WHERE tenant_id = %s AND uuid_cfdi = %s",
                     (rec_id, UUID_16),
                 )
+
+        print("REP cancelado no acredita y vuelve al pendiente")
+        with psycopg.connect(dsn, autocommit=True) as con:
+            rep_14 = con.execute(
+                """
+                SELECT c.uuid_rep
+                  FROM complementos_pago c
+                  JOIN doctos_pago d ON d.complemento_id = c.id
+                 WHERE c.tenant_id = %s AND d.uuid_factura = %s
+                 ORDER BY d.num_parcialidad
+                 LIMIT 1
+                """,
+                (rec_id, UUID_14),
+            ).fetchone()[0]
+        libro_rep_base = libro(tok_admin)
+        hash_rep_base = libro_rep_base["procedencia"]["hash_entradas"]
+        acreditable_base = Decimal(libro_rep_base["acreditable"]["total_iva"])
+        pendiente_base = Decimal(libro_rep_base["pendiente_ppd_iva"])
+        iva_pago_14 = next(
+            f["iva"] for f in libro_rep_base["acreditable"]["filas"]
+            if f["factura_uuid"] == UUID_14 and f["origen"] == "pago_ppd"
+        )
+        iva_pago_14_dec = Decimal(iva_pago_14)
+        with psycopg.connect(dsn, autocommit=True) as con:
+            con.execute(
+                """
+                UPDATE complementos_pago
+                   SET estatus_sat = 'cancelado', estatus_consultado_en = now(),
+                       estatus_motivo_cancelacion = 'Cancelado por prueba'
+                 WHERE tenant_id = %s AND uuid_rep = %s
+                """,
+                (rec_id, rep_14),
+            )
+        libro_rep_cancelado = libro(tok_admin)
+        excluido_rep = next(
+            (p for p in libro_rep_cancelado.get("pagos_excluidos", []) if p["uuid_rep"] == rep_14),
+            None,
+        )
+        pendiente_14 = next((p for p in libro_rep_cancelado["pendiente_ppd"] if p["factura_uuid"] == UUID_14), None)
+        revisar(
+            Decimal(libro_rep_cancelado["acreditable"]["total_iva"]) == acreditable_base - iva_pago_14_dec
+            and all(f["factura_uuid"] != UUID_14 for f in libro_rep_cancelado["acreditable"]["filas"]),
+            "un REP cancelado saca su pago del IVA acreditable del periodo",
+        )
+        revisar(
+            excluido_rep is not None and excluido_rep["factura_uuid"] == UUID_14
+            and excluido_rep["imp_pagado"] == "5000.00" and "cancelado" in excluido_rep["motivo"].lower()
+            and excluido_rep["estatus_sat"] == "cancelado",
+            "el pago del REP cancelado se lista con factura, importe y motivo",
+        )
+        revisar(
+            pendiente_14 is not None and pendiente_14["iva_pendiente"] == "800.00"
+            and Decimal(libro_rep_cancelado["pendiente_ppd_iva"]) == pendiente_base + iva_pago_14_dec
+            and libro_rep_cancelado["procedencia"]["hash_entradas"] != hash_rep_base,
+            "al cancelar el REP, la PPD vuelve a quedar pendiente por la parte no pagada y cambia la huella",
+        )
+        with psycopg.connect(dsn, autocommit=True) as con:
+            con.execute(
+                """
+                UPDATE complementos_pago
+                   SET estatus_sat = 'vigente', estatus_consultado_en = NULL,
+                       estatus_motivo_cancelacion = NULL
+                 WHERE tenant_id = %s AND uuid_rep = %s
+                """,
+                (rec_id, rep_14),
+            )
+        libro_rep_restaurado = libro(tok_admin)
+        revisar(
+            libro_rep_restaurado["acreditable"]["total_iva"] == libro_rep_base["acreditable"]["total_iva"]
+            and libro_rep_restaurado["pendiente_ppd_iva"] == libro_rep_base["pendiente_ppd_iva"]
+            and not any(p["uuid_rep"] == rep_14 for p in libro_rep_restaurado.get("pagos_excluidos", []))
+            and libro_rep_restaurado["procedencia"]["hash_entradas"] == hash_rep_base,
+            "al restaurar el REP vuelven el IVA acreditable, el pendiente y la huella original",
+        )
+
+        print("Huella de entradas: mismo periodo, extractos, movimientos y conciliaciones")
+        hash_inicial = libro(tok_admin)["procedencia"]["hash_entradas"]
+        revisar(
+            len(hash_inicial) == 64 and libro(tok_admin)["procedencia"]["hash_entradas"] == hash_inicial,
+            "la huella es SHA-256 estable para las mismas entradas",
+        )
+        mov_hash = banco_movimiento(rec_id, "2026-12-20", "10.00")
+        hash_con_extracto = libro(tok_admin)["procedencia"]["hash_entradas"]
+        revisar(hash_con_extracto != hash_inicial, "cargar un extracto bancario cambia hash_entradas del periodo")
+        with psycopg.connect(dsn, autocommit=True) as con:
+            extracto_hash = con.execute(
+                "SELECT extracto_id FROM movimientos_bancarios WHERE tenant_id = %s AND id = %s",
+                (rec_id, mov_hash),
+            ).fetchone()[0]
+            con.execute(
+                "UPDATE extractos_bancarios SET archivo = 'cambiado.csv' WHERE tenant_id = %s AND id = %s",
+                (rec_id, extracto_hash),
+            )
+        hash_extracto_editado = libro(tok_admin)["procedencia"]["hash_entradas"]
+        revisar(hash_extracto_editado != hash_con_extracto, "cambiar un extracto bancario cambia hash_entradas")
+        with psycopg.connect(dsn, autocommit=True) as con:
+            con.execute(
+                "DELETE FROM extractos_bancarios WHERE tenant_id = %s AND id = %s",
+                (rec_id, extracto_hash),
+            )
+        hash_sin_extracto = libro(tok_admin)["procedencia"]["hash_entradas"]
+        revisar(hash_sin_extracto != hash_extracto_editado and hash_sin_extracto == hash_inicial, "borrar el extracto cambia hash_entradas y vuelve a la huella sin banco")
+
+        uuid_huella_pue = "77777777-7777-4777-8777-777777777791"
+        fact_huella = crear_pue(rec_id, uuid_huella_pue, "2026-11-22", "1000.00", "160.00", "1160.00")
+        mov_conciliado = banco_movimiento(
+            rec_id, "2026-11-22", "1160.00", fact_huella, importe_objetivo="1160.00", diferencia="0.00"
+        )
+        hash_antes_conciliacion = libro(tok_admin)["procedencia"]["hash_entradas"]
+        with psycopg.connect(dsn, autocommit=True) as con:
+            con.execute(
+                "UPDATE conciliaciones_bancarias SET diferencia = 5.00 WHERE tenant_id = %s AND movimiento_id = %s",
+                (rec_id, mov_conciliado),
+            )
+        hash_con_diferencia = libro(tok_admin)["procedencia"]["hash_entradas"]
+        revisar(hash_con_diferencia != hash_antes_conciliacion, "cambiar la diferencia del movimiento conciliado cambia hash_entradas")
+        with psycopg.connect(dsn, autocommit=True) as con:
+            con.execute(
+                "UPDATE movimientos_bancarios SET fecha = '2026-11-23', importe = 1155.00 WHERE tenant_id = %s AND id = %s",
+                (rec_id, mov_conciliado),
+            )
+        hash_con_movimiento = libro(tok_admin)["procedencia"]["hash_entradas"]
+        revisar(hash_con_movimiento != hash_con_diferencia, "cambiar fecha e importe del movimiento conciliado cambia hash_entradas")
+        with psycopg.connect(dsn, autocommit=True) as con:
+            con.execute("DELETE FROM cuentas_bancarias WHERE tenant_id = %s", (rec_id,))
+            con.execute("DELETE FROM facturas WHERE tenant_id = %s AND uuid_cfdi = %s", (rec_id, uuid_huella_pue))
     finally:
         limpiar()
         shutil.rmtree(tmp, ignore_errors=True)

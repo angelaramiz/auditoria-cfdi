@@ -1,9 +1,10 @@
 # Diseño de IVA en Contabilidad (Entrega 2, solo diseño)
 
 Fecha: 23-dic-2026. Base fiscal: rama `feat/referencia-fiscal-borrador`,
-punta `9bd48a6` (no `158c492`). Este documento no programa la Entrega 2; fija
-la arquitectura, el contrato de servicio y los criterios que faltan decidir
-antes de abrir esa rama.
+punta `9bd48a6` (no `158c492`). Este documento es el diseño; el inicio de la
+implementación (ruta de servicio, copia aislada, huella, frescura y REP
+cancelado) se documenta en `docs/iva-contabilidad.md` en la rama
+`feat/iva-contabilidad-6a78431`.
 
 ## 1. Decisión propuesta
 

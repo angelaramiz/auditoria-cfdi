@@ -1280,6 +1280,7 @@ aplicacion.include_router(_crear_router_datos_puente(conexion))
 if _es_auditoria:
     from api_canales import crear_router as _crear_router_canales  # noqa: E402
     from api_iva import crear_router as _crear_router_iva  # noqa: E402
+    from api_iva import crear_router_puente as _crear_router_iva_puente  # noqa: E402
     from api_banco import crear_router as _crear_router_banco  # noqa: E402
     from api_verdad import crear_router as _crear_router_verdad  # noqa: E402
     from api_flujo import crear_router as _crear_router_flujo  # noqa: E402
@@ -1287,6 +1288,7 @@ if _es_auditoria:
 
     aplicacion.include_router(_crear_router_canales(conexion, _bitacora, sesion_actual))
     aplicacion.include_router(_crear_router_iva(conexion, _bitacora, sesion_actual))
+    aplicacion.include_router(_crear_router_iva_puente(conexion))
     aplicacion.include_router(_crear_router_banco(conexion, _bitacora, sesion_actual))
     aplicacion.include_router(_crear_router_verdad(conexion, _bitacora, sesion_actual))
     aplicacion.include_router(_crear_router_flujo(conexion, _bitacora, sesion_actual))

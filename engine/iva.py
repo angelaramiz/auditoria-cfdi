@@ -27,10 +27,11 @@ Reglas que implementa este módulo, con aritmética exacta en centavos:
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from fractions import Fraction
 
+import iva_huella
 from dinero import CERO, q
 
 CENTAVO_ENTERO = Decimal("0.01")
@@ -575,7 +576,9 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
             """
             SELECT d.id AS docto_id, d.uuid_factura, d.moneda_dr, d.equivalencia, d.num_parcialidad,
                    d.imp_pagado, d.saldo_anterior, d.saldo_insoluto,
-                   c.uuid_rep, c.fecha_pago, c.forma_pago, c.monto_total
+                   c.uuid_rep, c.fecha_pago, c.forma_pago, c.monto_total,
+                   c.estatus_sat AS rep_estatus_sat,
+                   c.estatus_motivo_cancelacion AS rep_motivo_cancelacion
               FROM doctos_pago d
               JOIN complementos_pago c ON c.id = d.complemento_id
              WHERE d.uuid_factura = ANY(%s) AND c.fecha_pago <= %s
@@ -589,6 +592,7 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
     libro_ppd_iva = 0
     pagos_ppd_periodo = 0
     pagos_ppd_con_respaldo = 0
+    pagos_excluidos: list[dict] = []
     pendiente_ppd: list[dict] = []
     for factura in ppd_facturas:
         uuid = factura["uuid_cfdi"]
@@ -596,7 +600,23 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
             if inicio <= factura["fecha"] <= fin:
                 excluir(factura, "factura cancelada ante el SAT")
             continue
-        pagos = pagos_por_factura.get(uuid, [])
+        todos_los_pagos = pagos_por_factura.get(uuid, [])
+        pagos = []
+        for pago in todos_los_pagos:
+            if _estatus_cancelado(pago.get("rep_estatus_sat")):
+                pagos_excluidos.append({
+                    "factura_uuid": uuid,
+                    "uuid_rep": pago["uuid_rep"],
+                    "fecha_pago": pago["fecha_pago"].isoformat(),
+                    "num_parcialidad": int(pago["num_parcialidad"]),
+                    "imp_pagado": format(q(Decimal(pago["imp_pagado"])), "f"),
+                    "moneda_dr": pago["moneda_dr"],
+                    "estatus_sat": pago.get("rep_estatus_sat"),
+                    "motivo": "REP cancelado ante el SAT: no suma al IVA acreditable del periodo.",
+                    "motivo_cancelacion": pago.get("rep_motivo_cancelacion") or "",
+                })
+            else:
+                pagos.append(pago)
         if factura["moneda"] != "MXN":
             excluir(factura, f"moneda extranjera ({factura['moneda']}); el libro solo procesa MXN")
             continue
@@ -745,6 +765,7 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
         "conceptos_no_cuadran": conceptos_no_cuadran,
     }
     pendiente_total = sum((_cargos(Decimal(p["iva_pendiente"])) for p in pendiente_ppd), 0)
+    hash_entradas = iva_huella.hash_entradas(con, tenant_id, anio, mes)
     return {
         "periodo": {
             "anio": anio, "mes": mes,
@@ -757,7 +778,15 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
         "pendiente_ppd": pendiente_ppd,
         "pendiente_ppd_iva": _fmt(pendiente_total),
         "pendiente_causar_iva": "0.00",
+        "pagos_excluidos": pagos_excluidos,
         "excluidas": list(excluidas.values()),
         "avisos": avisos_pue,
         "cuadre": cuadre,
+        "procedencia": {
+            "servicio": "auditoria",
+            "motor": "engine/iva.py",
+            "base_fiscal": iva_huella.BASE_FISCAL,
+            "generado_en": datetime.now(timezone.utc).isoformat(),
+            "hash_entradas": hash_entradas,
+        },
     }

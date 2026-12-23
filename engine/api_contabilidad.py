@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 import alertas
 import cola_contable
 import contabilidad
+import iva_contabilidad
 import resultados
 
 
@@ -442,6 +443,18 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                 "filas": len(estado["pendientes"]["filas"]),
             },
         })
+
+    # --- Libro de IVA: un solo cálculo en Auditoría y copia aislada ----------
+    @router.get("/iva/libro")
+    def obtener_libro_iva(
+        anio: int = Query(..., ge=2000, le=2100),
+        mes: int = Query(..., ge=1, le=12),
+        sesion: dict = Depends(sesion_actual),
+    ) -> dict:
+        try:
+            return iva_contabilidad.obtener_libro(conexion, sesion["tenant_id"], anio, mes)
+        except iva_contabilidad.ErrorIvaContabilidad as error:
+            raise HTTPException(status_code=503, detail=str(error)) from error
 
     @router.get("/alertas")
     def obtener_alertas(

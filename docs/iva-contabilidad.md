@@ -1,0 +1,85 @@
+# Libro de IVA en Contabilidad (inicio de Entrega 2)
+
+Rama `feat/iva-contabilidad-6a78431`, salida de `6a78431` y combinada con
+`9bd48a6` (merge `bf50aa0`). Solo rama; sin PR, merge, deploy ni migraciones
+aplicadas en producción. 1A y 1B quedan congeladas en
+`fix/contabilidad-reimportacion-158c492` (`8b52338`/`6a78431`).
+
+## Qué se programó
+
+- **Un solo cálculo:** `engine/iva.py` sigue calculando el Libro en Auditoría.
+  Contabilidad no recalcula: su backend pide el libro por la ruta de servicio
+  del puente y lo devuelve íntegro, con procedencia.
+- **Ruta de servicio de Auditoría:** `GET /api/v1/puente/iva/libro?anio=&mes=`
+  (`api_iva.crear_router_puente`). Exige `Authorization: Bearer` con un token
+  de enlace emitido por Auditoría; resuelve el tenant con
+  `puente.resolver_clave` (hash en `puente_claves`), no usa `sesion_actual` de
+  usuario y solo se monta en el servicio de Auditoría. Devuelve
+  `servicio`, `empresa`, `periodo`, `libro` y `procedencia`.
+- **Lectura en Contabilidad:** `GET /api/v1/contabilidad/iva/libro?anio=&mes=`
+  (`api_contabilidad` → `iva_contabilidad.obtener_libro`). Requiere sesión de
+  usuario del tenant, llama a Auditoría con la conexión cifrada del puente y
+  devuelve el libro con `procedencia` de Contabilidad y `contexto_contable`.
+  Si Auditoría no responde, sirve la última copia local de esa empresa marcada
+  `estado_datos: atrasado`, `hash_comparado: false`, `servido_desde:
+  copia_local` y con la fecha del último dato; si no hay copia responde 503 y
+  no inventa cifras. Solo marca `al_dia`/`hash_comparado: true` cuando
+  Auditoría respondió y se comparó la huella en esa consulta.
+- **Huella `hash_entradas`:** `engine/iva_huella.py` serializa en JSON UTF-8
+  canónico (claves ordenadas, separadores compactos, decimales como cadena,
+  fechas ISO) las entradas guardadas de la empresa: facturas, conceptos,
+  complementos/doctos con su estatus, tratamientos de IVA y todos los datos
+  bancarios (existencia de movimientos, extractos con su hash, movimientos y
+  conciliaciones con fecha, importe y diferencia). SHA-256 de esa
+  serialización. `iva.libro_iva` devuelve `procedencia.hash_entradas`,
+  `procedencia.generado_en` y `procedencia.base_fiscal` (`9bd48a6`).
+- **REP cancelado:** la migración 042 agrega `estatus_sat` (default
+  `vigente`), `estatus_consultado_en` y `estatus_motivo_cancelacion` a
+  `complementos_pago`. Un REP con `estatus_sat` que empieza por `cancelad` no
+  suma al pagado acumulado ni al IVA acreditable del periodo; se lista en
+  `pagos_excluidos` con factura, UUID, fecha, importe y motivo, y la PPD vuelve
+  a quedar pendiente por la parte no pagada con REP vigente. La ingesta de un
+  REP existente no pisa esos campos (solo actualiza monto y fecha de pago).
+- **Interfaz:** `escritorio/src/IvaContabilidadVista.tsx` muestra el Libro en
+  Contabilidad en solo lectura, con estado de frescura, huella, base fiscal,
+  aviso de copia atrasada, pendiente PPD/pagos excluidos y la lista visible de
+  decisiones pendientes del contador/fiscalista. No hay controles de edición
+  de IVA en Contabilidad.
+- **Decisiones no asumidas:** retenciones, mes de notas de crédito, PPD por
+  fecha de pago, moneda extranjera, mes incompleto y antigüedad máxima se
+  exponen como pendientes en `contexto_contable.decisiones_pendientes` y en
+  pantalla; no cambian las cifras del Libro.
+
+## Migraciones nuevas (solo rama; avisadas en `c-my0j00uc-76ae`)
+
+1. `041_iva_contabilidad_libro.sql`: tabla `contabilidad_iva_libro` con PK por
+   `(tenant_id, periodo_anio, periodo_mes)`, `payload`, `hash_entradas`,
+   `base_fiscal`, `generado_en`, `recibido_en`, RLS forzado, política
+   `aislamiento_tenant` y GRANT a `rol_app`. Reversión:
+   `DROP TABLE IF EXISTS contabilidad_iva_libro;` y borrar su fila de
+   `migraciones_aplicadas`.
+2. `042_rep_estatus.sql`: tres columnas aditivas en `complementos_pago`;
+   reversión con `DROP COLUMN IF EXISTS` de las tres y borrar su fila de
+   `migraciones_aplicadas` (implica perder el estatus de REP guardado; hacer
+   respaldo antes).
+
+No tocan `039` ni `040`; `db/aplicar.py` las aplica en orden junto con las
+existentes.
+
+## Pruebas añadidas
+
+- `engine/pruebas_iva.py`: unitaria de serialización canónica; integración de
+  REP cancelado (sale del acreditable, vuelve al pendiente, se lista en
+  `pagos_excluidos`, cambia la huella y al restaurarlo vuelve todo); huella
+  estable y cambios al cargar/editar/borrar extracto, y al cambiar fecha,
+  importe o diferencia de un movimiento conciliado.
+- `engine/pruebas_puente.py`: superficies y auth de la ruta de servicio;
+  igualdad al centavo entre el Libro de Contabilidad y Auditoría; frescura
+  (`al_dia` solo con hash comparado); fallback a copia atrasada y 503 sin
+  copia; grupos 16/8/0/exento/no objeto y no acreditable; PPD sin REP, con REP
+  vigente y con REP cancelado; aislamiento de la copia y endpoint entre dos
+  empresas.
+- Lo que no se pudo correr en esta VM por falta de PostgreSQL, psycopg,
+  FastAPI, lxml/cryptography/cbor2 y Node queda para `grokbot`; aquí solo
+  corrieron `py_compile`, `pruebas_conceptos.py` y la parte unitaria de
+  `pruebas_iva.py`.
