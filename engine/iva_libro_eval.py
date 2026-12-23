@@ -45,11 +45,7 @@ CAMPOS = {
     "acreditable_iva": lambda libro: libro["acreditable"]["total_iva"],
     "base_acreditable": lambda libro: libro["acreditable"]["total_base"],
     "pendiente_iva": lambda libro: libro["pendiente_ppd_iva"],
-    "pendiente_causar_iva": lambda libro: (
-        libro.get("pendiente_causar_ppd_iva")
-        or libro.get("pendiente_causar_iva")
-        or "0.00"
-    ),
+    "pendiente_causar_iva": lambda libro: libro["pendiente_causar_iva"],
 }
 MES_RE = re.compile(r"^(\d{4})-(\d{2})$")
 
@@ -201,9 +197,14 @@ def _validar_escenario(escenario: dict, errores: list[str]) -> None:
         if not isinstance(valores, dict):
             errores.append(f"{eid}.{clave}: el esperado del mes debe ser un objeto")
             continue
+        faltan = sorted(set(CAMPOS) - set(valores))
+        sobran = sorted(set(valores) - set(CAMPOS))
+        if faltan:
+            errores.append(f"{eid}.{clave}: faltan campos esperados: {', '.join(faltan)}")
+        if sobran:
+            errores.append(f"{eid}.{clave}: campos esperados desconocidos: {', '.join(sobran)}")
         for campo, valor in valores.items():
             if campo not in CAMPOS:
-                errores.append(f"{eid}.{clave}: campo esperado desconocido {campo!r}")
                 continue
             _decimal(valor, f"{eid}.{clave}.{campo}", errores)
     if meses_esperados and meses_eventos:
@@ -278,7 +279,11 @@ def evaluar_escenario(escenario: dict, lector) -> dict:
             continue
         esperado = escenario["esperado_por_mes"][clave]
         comparaciones: list[str] = []
-        for campo, valor_esperado in esperado.items():
+        for campo in CAMPOS:
+            if campo not in esperado:
+                comparaciones.append(f"{clave}.{campo}: falta en el esperado del mes")
+                continue
+            valor_esperado = esperado[campo]
             try:
                 observado = Decimal(actual[campo])
                 esperado_dec = Decimal(str(valor_esperado))

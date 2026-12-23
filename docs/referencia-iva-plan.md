@@ -51,11 +51,16 @@ libro de IVA y tienen evaluador propio.
 
 - **Archivo de escenarios:** `engine/referencia/iva_libro_escenarios_v0.json`.
   Cada escenario trae empresa, contraparte, facturas con conceptos, pagos/REP
-  (complementos y doctos) y `esperado_por_mes` con `causado_iva`,
-  `causado_base`, `acreditable_iva`, `base_acreditable`, `pendiente_iva` y
-  `pendiente_causar_iva`. Los escenarios con `activo: true` son `LIBRO-2A`,
-  `LIBRO-2B` y `LIBRO-NC-PPD3`; los demás quedan documentados con
-  `activo: false`.
+  (complementos y doctos) y `esperado_por_mes` con los **seis campos
+  obligatorios** en cada mes: `causado_iva`, `causado_base`, `acreditable_iva`,
+  `base_acreditable`, `pendiente_iva` y `pendiente_causar_iva`; si falta uno, el
+  evaluador falla cerrado (E1). El libro debe traer `pendiente_causar_iva`
+  (hoy `"0.00"` porque el causado de PPD emitidas se causa al emitir; no se
+  cambia el cálculo); si falta, el escenario falla y no se sustituye por cero
+  (E2). Los escenarios con `activo: true` son `LIBRO-2A`, `LIBRO-2B` y
+  `LIBRO-NC-PPD3`; los demás quedan documentados con `activo: false`. `LIBRO-3`
+  anota E3: no carga pagos/REP ni conciliaciones bancarias; el 05-dic-2026 es
+  solo la fecha de referencia del criterio propuesto.
 - **Evaluador aparte:** `engine/iva_libro_eval.py` abre una transacción por
   escenario en la base local de prueba (`DATABASE_URL`), inserta los datos como
   `rol_app` con el tenant del escenario, llama a `iva.libro_iva` por cada mes y

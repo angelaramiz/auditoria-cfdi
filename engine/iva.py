@@ -748,6 +748,7 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
         "no_acreditable": no_acreditable,
         "pendiente_ppd": pendiente_ppd,
         "pendiente_ppd_iva": _fmt(pendiente_total),
+        "pendiente_causar_iva": "0.00",
         "excluidas": list(excluidas.values()),
         "avisos": avisos_pue,
         "cuadre": cuadre,

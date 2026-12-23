@@ -50,6 +50,7 @@ tratamiento queda en la bitácora como `iva_tratamiento_cambiado` o
   "no_acreditable": {"total_base": "...", "total_iva": "...", "por_tasa": {}, "filas": []},
   "pendiente_ppd": [],
   "pendiente_ppd_iva": "0.00",
+  "pendiente_causar_iva": "0.00",
   "excluidas": [],
   "avisos": [],
   "cuadre": {"cuadra": true, "diferencias": "0.00", "conceptos_no_cuadran": []}
@@ -73,6 +74,11 @@ Fuente de verdad el cruce con el libro de IVA de una PUE con pago conciliado en
 otro mes queda `consistente` (no `confirmado`) mientras el fiscalista decide el
 periodo; un hecho `consistente` deja el expediente en `parcial` aunque el resto
 esté confirmado.
+
+`pendiente_causar_iva` es el IVA causado de PPD emitidas aún pendiente de
+causar; hoy vale `"0.00"` porque el libro sigue causando la PPD emitida en el
+mes de su factura (no se cambia el cálculo). El evaluador de escenarios lo lee
+con ese nombre fijo.
 
 Cada fila trae `factura_uuid`, `factura_id`, `tipo`, `signo`, `fecha_factura`,
 `metodo_pago`, `rfc_contraparte`, `grupo`, `tasa`, `concepto_id`,

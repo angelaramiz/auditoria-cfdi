@@ -389,8 +389,8 @@
       "caso_plan": "3 (PUE de noviembre pagada en diciembre)",
       "activo": false,
       "estado_criterio": "pendiente_fiscalista",
-      "descripcion": "PUE recibida 1000.00 + IVA 160.00 = 1160.00 del 10-nov-2026; pago el 05-dic-2026.",
-      "nota_criterio": "Pendiente del fiscalista: hoy el libro acredita en el mes de la factura (noviembre 160.00). El esperado de este escenario es el propuesto si el libro sigue el pago efectivo (noviembre 0.00; diciembre 160.00). No se activa ni se cambia el calculo hasta el criterio.",
+      "descripcion": "PUE recibida 1000.00 + IVA 160.00 = 1160.00 del 10-nov-2026. E3: el escenario solo carga la factura, sin pagos/REP ni conciliaciones bancarias (el evaluador no carga movimientos bancarios); el 05-dic-2026 es la fecha de referencia del criterio propuesto, no un pago cargado.",
+      "nota_criterio": "Pendiente del fiscalista: hoy el libro acredita en el mes de la factura (noviembre 160.00). El esperado de este escenario es el propuesto si el libro sigue el pago efectivo (noviembre 0.00; diciembre 160.00), con 05-dic-2026 como fecha de referencia no modelada (E3: sin REP ni conciliación bancaria cargada). No se activa ni se cambia el calculo hasta el criterio.",
       "comportamiento_actual": {
         "2026-11": {
           "acreditable_iva": "160.00"

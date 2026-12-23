@@ -45,7 +45,7 @@ def _libro_desde_esperado(escenario: dict, anio: int, mes: int) -> dict:
         "causado": {"total_iva": valores["causado_iva"], "total_base": valores["causado_base"]},
         "acreditable": {"total_iva": valores["acreditable_iva"], "total_base": valores["base_acreditable"]},
         "pendiente_ppd_iva": valores["pendiente_iva"],
-        "pendiente_causar_ppd_iva": valores["pendiente_causar_iva"],
+        "pendiente_causar_iva": valores["pendiente_causar_iva"],
     }
 
 
@@ -147,6 +147,54 @@ def test_inactivo_no_se_evalua() -> None:
     revisar(any(x["id"] == "LIBRO-3" for x in reporte["no_activados"]), "LIBRO-3 debe aparecer como no activado")
 
 
+def test_e1_campos_completos_por_mes() -> None:
+    doc = _doc()
+    esc = next(e for e in doc["escenarios"] if e["id"] == "LIBRO-2A")
+    esc["esperado_por_mes"]["2026-11"].pop("pendiente_iva")
+    errores = validar_documento(doc)
+    revisar(
+        any("faltan campos esperados" in e and "pendiente_iva" in e for e in errores),
+        "E1: un mes sin pendiente_iva debe fallar la validación",
+    )
+    reporte = evaluar_escenarios(doc, lambda e, a, m: _libro_desde_esperado(e, a, m))
+    revisar(reporte["resumen"]["cumple"] is False, "E1: el documento con un campo faltante no cumple")
+
+    doc2 = _doc()
+    esc2 = next(e for e in doc2["escenarios"] if e["id"] == "LIBRO-2B")
+    del esc2["esperado_por_mes"]["2026-12"]["base_acreditable"]
+    errores2 = validar_documento(doc2)
+    revisar(
+        any("faltan campos esperados" in e and "base_acreditable" in e for e in errores2),
+        "E1: un mes sin base_acreditable también falla",
+    )
+
+
+def test_e2_pendiente_causar_obligatorio() -> None:
+    doc = _doc()
+
+    def lector_sin_campo(e, a, m):
+        libro = _libro_desde_esperado(e, a, m)
+        libro.pop("pendiente_causar_iva", None)
+        return libro
+
+    reporte = evaluar_escenarios(doc, lector_sin_campo)
+    activo = reporte["activos"][0]
+    revisar(activo["ok"] is False, "E2: si el libro no trae pendiente_causar_iva el escenario falla")
+    revisar(
+        any("pendiente_causar_iva" in f for f in activo["fallas"]),
+        "E2: la falla nombra el campo pendiente_causar_iva",
+    )
+    revisar(reporte["resumen"]["cumple"] is False, "E2: falta del campo deja el reporte sin cumplir")
+
+
+def test_e3_libro3_anotado() -> None:
+    doc = _doc()
+    esc = next(e for e in doc["escenarios"] if e["id"] == "LIBRO-3")
+    revisar(esc["activo"] is False, "LIBRO-3 sigue inactivo")
+    revisar("E3" in (esc.get("descripcion") or ""), "E3: LIBRO-3 anota que no carga pagos ni conciliaciones")
+    revisar("conciliacion" in (esc.get("nota_criterio") or "").lower() or "conciliación" in (esc.get("nota_criterio") or "").lower(), "E3: la nota de LIBRO-3 aclara que no hay conciliación bancaria cargada")
+
+
 def test_documento_invalido_y_cli() -> None:
     for malo in ({}, {"escenarios": []}, {"escenarios": [{"id": "X", "activo": "si"}]}):
         errores = validar_documento(malo)
@@ -165,6 +213,9 @@ def main() -> int:
     test_un_centavo_falla()
     test_invariantes()
     test_inactivo_no_se_evalua()
+    test_e1_campos_completos_por_mes()
+    test_e2_pendiente_causar_obligatorio()
+    test_e3_libro3_anotado()
     test_documento_invalido_y_cli()
     if FALLOS:
         print(f"{len(FALLOS)} prueba(s) fallaron")
