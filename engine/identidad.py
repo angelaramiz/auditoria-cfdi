@@ -187,6 +187,15 @@ def _dias_sesion_persistente() -> int:
     return max(1, min(dias, 365))
 
 
+def _dias_sesion_persistente_max() -> int:
+    """Vigencia máxima absoluta de una sesión persistente desde su creación."""
+    try:
+        dias = int(os.environ.get("AUDITORIA_SESION_PERSISTENTE_MAX_DIAS", "90"))
+    except ValueError:
+        dias = 90
+    return max(1, min(dias, 365))
+
+
 def url_servicio(servicio: str) -> str:
     """URL pública de un servicio (para armar los enlaces de vinculación)."""
     valor = (os.environ.get(f"AUDITORIA_URL_{servicio.upper()}") or "").strip()
@@ -442,13 +451,14 @@ def crear_sesion_cuenta(
     """
     token = secrets.token_urlsafe(32)
     if persistente:
+        dias_inactividad = min(_dias_sesion_persistente(), _dias_sesion_persistente_max())
         fila = con.execute(
             """
             INSERT INTO cuentas_sesiones (cuenta_id, token_hash, expira_en, segundo_factor, persistente)
             VALUES (%s, %s, now() + make_interval(days => %s), %s, true)
             RETURNING id, expira_en, persistente
             """,
-            (cuenta_id, huella_token(token), _dias_sesion_persistente(), bool(segundo_factor)),
+            (cuenta_id, huella_token(token), dias_inactividad, bool(segundo_factor)),
         ).fetchone()
     else:
         fila = con.execute(
@@ -480,17 +490,21 @@ def cuenta_por_token(con, token: str) -> dict | None:
         UPDATE cuentas_sesiones s
            SET ultima_actividad = now(),
                expira_en = CASE
-                   WHEN s.persistente THEN GREATEST(s.expira_en, now() + make_interval(days => %s))
+                   WHEN s.persistente THEN LEAST(
+                       GREATEST(s.expira_en, now() + make_interval(days => %s)),
+                       s.creada_en + make_interval(days => %s)
+                   )
                    ELSE s.expira_en
                END
           FROM cuentas c
          WHERE s.token_hash = %s AND s.cuenta_id = c.id
            AND s.revocada_en IS NULL AND s.expira_en > now() AND c.activo
+           AND (NOT s.persistente OR s.creada_en + make_interval(days => %s) > now())
         RETURNING c.*, s.id AS sesion_id, s.expira_en AS sesion_expira_en,
                   s.segundo_factor AS sesion_segundo_factor,
                   s.persistente AS sesion_persistente
         """,
-        (_dias_sesion_persistente(), huella_token(token)),
+        (_dias_sesion_persistente(), _dias_sesion_persistente_max(), huella_token(token), _dias_sesion_persistente_max()),
     ).fetchone()
     return fila
 

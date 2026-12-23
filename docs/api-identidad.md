@@ -115,8 +115,11 @@ Documentación interactiva en `http://127.0.0.1:8000/docs`.
   envía y consume el desafío una sola vez.
 - Las sesiones de cuenta con `persistente: true` (las que guarda la PWA) se
   renuevan con cada uso hasta `AUDITORIA_SESION_PERSISTENTE_DIAS` días de
-  inactividad; sin esa marca conservan `AUDITORIA_SESION_HORAS`. Cerrar sesión
-  las revoca de inmediato y cambiar la contraseña revoca las demás.
+  inactividad; sin esa marca conservan `AUDITORIA_SESION_HORAS`. Además tienen
+  una vigencia máxima absoluta de `AUDITORIA_SESION_PERSISTENTE_MAX_DIAS` días
+  desde su creación (90 por omisión): al llegar a ella la sesión responde 401
+  aunque se haya usado hace poco y hay que volver a entrar con la passkey.
+  Cerrar sesión las revoca de inmediato y cambiar la contraseña revoca las demás.
 - RLS activado y forzado en usuarios, sesiones, autorizaciones, bitácora,
   passkeys, desafíos y recuperaciones; sin empresa en la sesión no se devuelve
   ninguna fila.
@@ -134,6 +137,7 @@ Documentación interactiva en `http://127.0.0.1:8000/docs`.
 | `AUDITORIA_BLOQUEO_MIN` | Minutos de bloqueo | 15 |
 | `AUDITORIA_SESION_HORAS` | Vigencia de sesiones normales de la cuenta base (1 a 168) | 12 |
 | `AUDITORIA_SESION_PERSISTENTE_DIAS` | Días de inactividad que dura una sesión persistente de la PWA (1 a 365) | 30 |
+| `AUDITORIA_SESION_PERSISTENTE_MAX_DIAS` | Vida máxima absoluta de una sesión persistente desde su creación (1 a 365) | 90 |
 
 La criptografía híbrida está probada en `cripto.py` y `pruebas_cripto.py`:
 sobres versionados con `alg` y `kid`, y firmas Ed25519 + ML-DSA-65 para la

@@ -188,6 +188,47 @@ def main() -> int:
         r.json().get("requiere_configurar_segundo_factor") is False,
         "el login con TOTP entrega una sesión completa",
     )
+
+    print("2a. M1: vida máxima absoluta de la sesión persistente")
+    r = cliente.post(
+        "/api/v1/cuenta/sesiones",
+        json={"email": CUENTA_EMAIL, "password": PWD, "codigo": S.codigo_totp(secreto_ana), "recordar": True},
+    )
+    revisar(r.status_code == 201 and r.json().get("persistente") is True, "M1: el login con TOTP y «recordar» crea sesión persistente")
+    token_m1_vencida = r.json()["token"]
+    dias_max = identidad._dias_sesion_persistente_max()
+    with identidad.conexion() as con:
+        con.execute(
+            "UPDATE cuentas_sesiones SET creada_en = now() - make_interval(days => %s), "
+            "expira_en = now() + interval '1 day' WHERE token_hash = %s",
+            (dias_max + 1, S.huella_token(token_m1_vencida)),
+        )
+    revisar(
+        cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_m1_vencida)).status_code == 401,
+        "M1: una sesión persistente pasada su vida máxima absoluta se rechaza aunque se haya usado hace poco",
+    )
+    r = cliente.post(
+        "/api/v1/cuenta/sesiones",
+        json={"email": CUENTA_EMAIL, "password": PWD, "codigo": S.codigo_totp(secreto_ana), "recordar": True},
+    )
+    token_m1_tope = r.json()["token"]
+    with identidad.conexion() as con:
+        con.execute(
+            "UPDATE cuentas_sesiones SET creada_en = now() - make_interval(days => %s), "
+            "expira_en = now() + interval '1 day' WHERE token_hash = %s",
+            (dias_max - 5, S.huella_token(token_m1_tope)),
+        )
+    revisar(cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_m1_tope)).status_code == 200, "M1: la sesión persistente sigue activa antes de la vida máxima")
+    with identidad.conexion() as con:
+        fila = con.execute(
+            "SELECT creada_en, expira_en FROM cuentas_sesiones WHERE token_hash = %s",
+            (S.huella_token(token_m1_tope),),
+        ).fetchone()
+    revisar(
+        fila["expira_en"] <= fila["creada_en"] + timedelta(days=dias_max),
+        "M1: renovar por uso no rebasa la vida máxima absoluta desde la creación",
+    )
+
     r = cliente.post("/api/v1/cuenta/mfa/desactivar", json={"codigo": S.codigo_totp(secreto_ana)}, headers=cabecera(token_ana))
     revisar(r.status_code == 409, "no se puede desactivar MFA sin tener otra passkey como segundo factor")
 
