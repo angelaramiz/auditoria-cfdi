@@ -573,7 +573,12 @@ def crear_router() -> APIRouter:
                 datos = identidad.confirmar_vinculacion(
                     con, codigo, servicio(), entrada.credential, entrada.nombre
                 )
-                sesion = identidad.crear_sesion_cuenta(con, str(datos["cuenta"]["id"]))
+                sesion = identidad.crear_sesion_cuenta(
+                    con,
+                    str(datos["cuenta"]["id"]),
+                    dispositivo_id=datos["dispositivo_id"],
+                    credencial_id=datos["credencial_id"],
+                )
         except identidad.ErrorIdentidad as error:
             raise HTTPException(status_code=error.status, detail=error.mensaje) from error
         except psycopg.errors.UniqueViolation as error:

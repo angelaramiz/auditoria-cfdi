@@ -946,6 +946,19 @@ def confirmar_registro_passkey(con, cuenta_id: str, servicio: str, credential: d
     return {"id": str(creada["id"]), "nombre": creada["nombre"], "creado_en": creada["creado_en"].isoformat()}
 
 
+def _revocar_sesiones_sin_vinculo(con, cuenta_id: str) -> None:
+    """Cierra sesiones anteriores a la migracion 005 (sin dispositivo ni credencial).
+
+    No se revocan en la migracion para no sacar a todos los usuarios al
+    desplegar; se cierran cuando la cuenta revoca una passkey o un dispositivo.
+    """
+    con.execute(
+        "UPDATE cuentas_sesiones SET revocada_en = now() "
+        "WHERE cuenta_id = %s AND dispositivo_id IS NULL AND credencial_id IS NULL AND revocada_en IS NULL",
+        (cuenta_id,),
+    )
+
+
 def borrar_credencial(con, cuenta_id: str, credencial_id: str) -> None:
     fila = con.execute(
         "UPDATE cuentas_credenciales SET revocado_en = now() WHERE id = %s AND cuenta_id = %s AND revocado_en IS NULL RETURNING id, dispositivo_id, nombre, servicio",
@@ -958,6 +971,7 @@ def borrar_credencial(con, cuenta_id: str, credencial_id: str) -> None:
         "WHERE cuenta_id = %s AND credencial_id = %s AND revocada_en IS NULL",
         (cuenta_id, fila["id"]),
     )
+    _revocar_sesiones_sin_vinculo(con, cuenta_id)
     if fila["dispositivo_id"]:
         _recalcular_confiable(con, cuenta_id)
     registrar_evento(con, "credencial_revocada", cuenta_id=cuenta_id, servicio=fila["servicio"], detalle={"nombre": fila["nombre"]})
@@ -1167,13 +1181,14 @@ def confirmar_vinculacion(con, codigo: str, servicio: str, credential: dict, nom
         raise ErrorIdentidad(str(error), 400) from error
     if con.execute("SELECT 1 FROM cuentas_credenciales WHERE credential_id = %s", (datos["credential_id"],)).fetchone():
         raise ErrorIdentidad("Esta passkey ya está registrada.", 409)
-    con.execute(
+    creada = con.execute(
         """
         INSERT INTO cuentas_credenciales (cuenta_id, dispositivo_id, servicio, nombre, credential_id, public_key, sign_count)
         VALUES (%s, %s, %s, %s, %s, %s, %s)
+        RETURNING id
         """,
         (str(cuenta["id"]), str(v["dispositivo_id"]), servicio, datos["nombre"], datos["credential_id"], datos["public_key"], datos["sign_count"]),
-    )
+    ).fetchone()
     con.execute("UPDATE cuentas_desafios SET usado_en = now() WHERE id = %s", (fila["id"],))
     con.execute("UPDATE cuentas_vinculaciones SET usado_en = now() WHERE id = %s", (str(v["id"]),))
     con.execute(
@@ -1185,7 +1200,11 @@ def confirmar_vinculacion(con, codigo: str, servicio: str, credential: dict, nom
         con, "dispositivo_vinculado", cuenta_id=str(cuenta["id"]), servicio=servicio,
         detalle={"dispositivo_id": str(v["dispositivo_id"]), "nombre": v["dispositivo_nombre"]},
     )
-    return {"cuenta": cuenta, "dispositivo_id": str(v["dispositivo_id"])}
+    return {
+        "cuenta": cuenta,
+        "dispositivo_id": str(v["dispositivo_id"]),
+        "credencial_id": str(creada["id"]),
+    }
 
 
 def listar_dispositivos(con, cuenta_id: str) -> list[dict]:
@@ -1258,6 +1277,7 @@ def revocar_dispositivo(con, cuenta_id: str, dispositivo_id: str) -> None:
         "WHERE cuenta_id = %s AND dispositivo_id = %s AND revocada_en IS NULL",
         (cuenta_id, dispositivo_id),
     )
+    _revocar_sesiones_sin_vinculo(con, cuenta_id)
     registrar_evento(con, "dispositivo_revocado", cuenta_id=cuenta_id, detalle={"dispositivo_id": dispositivo_id, "nombre": fila["nombre"]})
 
 
@@ -1832,10 +1852,12 @@ def confirmar_solicitud_escritorio(con, codigo: str, servicio: str, credential: 
     con.execute(
         """
         UPDATE cuentas_recordar_solicitudes
-           SET usado_en = now(), aprobado_en = now(), expira_en = GREATEST(expira_en, now() + interval '2 minutes')
+           SET usado_en = now(), aprobado_en = now(),
+               aprobado_credencial_id = %s, aprobado_dispositivo_id = %s,
+               expira_en = GREATEST(expira_en, now() + interval '2 minutes')
          WHERE id = %s
         """,
-        (str(fila["id"]),),
+        (guardada["id"], guardada.get("dispositivo_id"), str(fila["id"])),
     )
     registrar_evento(
         con, "recordado_acceso_aprobado", cuenta_id=str(fila["cuenta_id"]), servicio=servicio,
@@ -1870,7 +1892,12 @@ def resultado_solicitud_escritorio(con, codigo: str, secreto: str, servicio: str
         raise ErrorIdentidad("La autorización venció antes de entregarse. Inicia otra.", 400)
     if fila["recordado_revocado"] is not None or fila["recordado_expira"] <= ahora or not fila["cuenta_activa"]:
         raise ErrorIdentidad("La sesión recordada ya no está activa. Entra con tu contraseña.", 401)
-    sesion = crear_sesion_cuenta(con, str(fila["cuenta_id"]))
+    sesion = crear_sesion_cuenta(
+        con,
+        str(fila["cuenta_id"]),
+        dispositivo_id=str(fila["aprobado_dispositivo_id"]) if fila.get("aprobado_dispositivo_id") else None,
+        credencial_id=str(fila["aprobado_credencial_id"]) if fila.get("aprobado_credencial_id") else None,
+    )
     con.execute(
         "UPDATE cuentas_recordados SET ultimo_uso_en = now(), expira_en = now() + make_interval(days => %s) WHERE id = %s",
         (_dias_recordar(), str(fila["recordado_id"])),

@@ -348,6 +348,15 @@ def main() -> int:
     )
     token_movil = r.json()["token"]
     revisar(cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_movil)).status_code == 200, "la sesión aprobada por el móvil también sirve para la cuenta")
+    with identidad.conexion() as con:
+        sesion_movil = con.execute(
+            "SELECT dispositivo_id, credencial_id FROM cuentas_sesiones WHERE token_hash = %s",
+            (S.huella_token(token_movil),),
+        ).fetchone()
+    revisar(
+        sesion_movil["dispositivo_id"] is not None and sesion_movil["credencial_id"] is not None,
+        "M2: la sesión del escritorio aprobada por el móvil queda ligada a su dispositivo y passkey",
+    )
 
     print("5a. Tras reinicio de MFA con móvil vinculado, la contraseña sola no abre sesión")
     # Simula el reinicio de MFA de Soporte: la cuenta queda sin TOTP y con su móvil de confianza.

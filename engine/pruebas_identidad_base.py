@@ -332,11 +332,19 @@ def main() -> int:
     token_pk_ana = r.json()["token"]
     passkeys_ana = cliente.get("/api/v1/cuenta/yo/passkeys", headers=cabecera(token_ana)).json()["passkeys"]
     pk_ana = next(p for p in passkeys_ana if p["nombre"] == "Este navegador")
+    with identidad.conexion() as con:
+        ana_id = str(con.execute("SELECT id FROM cuentas WHERE email = %s", (CUENTA_EMAIL,)).fetchone()["id"])
+        sesion_sin_vinculo = identidad.crear_sesion_cuenta(con, ana_id, segundo_factor=True)
+    token_sin_vinculo = sesion_sin_vinculo["token"]
     r = cliente.delete(f"/api/v1/cuenta/yo/passkeys/{pk_ana['id']}", headers=cabecera(token_ana))
     revisar(r.status_code == 200, "M2: Ana borra la passkey de su navegador")
     revisar(
         cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_pk_ana)).status_code == 401,
         "M2: revocar una passkey cierra la sesión creada con ella",
+    )
+    revisar(
+        cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_sin_vinculo)).status_code == 401,
+        "M2: revocar una passkey cierra también las sesiones anteriores a la migración sin vínculo",
     )
 
     print("2c. A1: cuenta con passkey y sin TOTP no entra solo con contraseña ni registra factores")
@@ -431,10 +439,28 @@ def main() -> int:
         json={"credential": auth_telefono.registro(des.json()["desafio"]), "nombre": "Teléfono de Ana"},
     )
     revisar(r.status_code == 201 and r.json()["token"] and r.json()["dispositivo_id"], "al confirmar, el teléfono queda vinculado y con sesión base iniciada")
+    token_vinculo = r.json()["token"]
+    dispositivo_ana = r.json()["dispositivo_id"]
     revisar(cliente.post(f"/api/v1/cuenta/vinculaciones/{codigo}/passkey/desafio").status_code == 400, "el enlace de vinculación no se puede reutilizar")
     yo = cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_ana)).json()
     revisar(len(yo["dispositivos"]) == 1 and yo["dispositivos"][0]["confiable"] is True and yo["dispositivos"][0]["servicios"]["auditoria"]["vinculado"] is True, "el teléfono aparece como dispositivo de confianza vinculado en Auditoría")
     revisar(any(p["dispositivo_id"] for p in yo["passkeys"]), "la passkey del teléfono queda asociada al dispositivo")
+    passkey_telefono = next(p for p in yo["passkeys"] if p["dispositivo_id"] == dispositivo_ana)
+    with identidad.conexion() as con:
+        sesion_vinculo = con.execute(
+            "SELECT dispositivo_id::text AS dispositivo_id, credencial_id::text AS credencial_id "
+            "FROM cuentas_sesiones WHERE token_hash = %s",
+            (S.huella_token(token_vinculo),),
+        ).fetchone()
+    revisar(
+        sesion_vinculo["dispositivo_id"] == dispositivo_ana and sesion_vinculo["credencial_id"] == passkey_telefono["id"],
+        "M2: la sesión entregada al vincular el teléfono queda ligada al dispositivo y a su passkey",
+    )
+    revisar(cliente.delete(f"/api/v1/cuenta/dispositivos/{dispositivo_ana}", headers=cabecera(token_ana)).status_code == 200, "Ana revoca el dispositivo de su teléfono")
+    revisar(
+        cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_vinculo)).status_code == 401,
+        "M2: revocar el dispositivo cierra también la sesión entregada al vincular el teléfono",
+    )
 
     print("4. Rol Dev: solo dev/admin instala servicios")
     tok_soporte, _ = login_tecnico(TEC_SOPORTE, "soporte")
