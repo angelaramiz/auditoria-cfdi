@@ -297,16 +297,29 @@ def crear_cuenta(con, email: str, nombre: str, password: str, *, activo: bool = 
     return fila
 
 
-def _es_uuid(valor: object) -> bool:
+def _normalizar_uuid(valor: object) -> str | None:
+    """Devuelve la forma canónica del UUID o None si no es un UUID canónico.
+
+    Acepta mayúsculas y minúsculas en la forma 8-4-4-4-12, pero rechaza
+    prefijos como ``urn:uuid:`` que ``uuid.UUID`` acepta y PostgreSQL no.
+    """
+    if not isinstance(valor, str):
+        return None
+    texto = valor.strip().lower()
     try:
-        uuid.UUID(str(valor))
+        canonico = str(uuid.UUID(texto))
     except (ValueError, AttributeError, TypeError):
-        return False
-    return True
+        return None
+    return canonico if texto == canonico else None
+
+
+def _es_uuid(valor: object) -> bool:
+    return _normalizar_uuid(valor) is not None
 
 
 def obtener_cuenta(con, cuenta_id: str) -> dict:
-    if not _es_uuid(cuenta_id):
+    cuenta_id = _normalizar_uuid(cuenta_id)
+    if not cuenta_id:
         raise ErrorIdentidad("Cuenta no encontrada.", 404)
     fila = con.execute("SELECT * FROM cuentas WHERE id = %s", (cuenta_id,)).fetchone()
     if not fila:
@@ -1041,6 +1054,7 @@ def crear_vinculaciones(
     servicios: list[str] | None = None,
 ) -> dict:
     """Genera enlaces de un solo uso (uno por servicio) para vincular el teléfono."""
+    obtener_cuenta(con, cuenta_id)
     habilitados = _servicios_habilitados(con, cuenta_id)
     if servicios is None:
         servicios = habilitados or [servicio_actual()]
