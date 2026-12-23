@@ -231,8 +231,10 @@ fiscalista.
 **Implementado en esta entrega (sin mover importes):**
 - `GET /api/v1/iva/libro` devuelve `avisos` con `pue_pago_otro_mes` (fecha,
   `importe_movimiento`, `diferencia` y `coincide_monto`) y
-  `pue_sin_pago_conciliado` (fecha de corte del mes, solo si el mes tiene
-  movimientos bancarios cargados), para PUE recibidas y emitidas en MXN. El
+  `pue_sin_pago_conciliado` (fecha de corte del mes, solo si la empresa tiene
+  movimientos bancarios cargados, aunque sean de otro mes), para PUE recibidas
+  y emitidas en MXN. El mensaje de otro mes distingue si el movimiento no cubre
+  el total o si lo excede. El
   aviso de otro mes se publica en el mes de la factura, no en el del pago. La
   pantalla del libro los muestra.
 - En Fuente de verdad, el hecho `iva_libro` de una PUE con pago o cobro

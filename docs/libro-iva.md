@@ -38,7 +38,7 @@ tratamiento queda en la bitácora como `iva_tratamiento_cambiado` o
 | Canceladas | `estatus_sat` que empieza con «cancelad» (`cancelada` o `cancelado`) no suma en el libro; se lista en `excluidas` con motivo «factura cancelada ante el SAT» |
 | No acreditable | El tratamiento es por factura; en PUE mueve sus filas y en PPD sus pagos proporcionales al bloque `no_acreditable` con el motivo capturado |
 | Avisos de PUE en otro mes | Si una factura PUE recibida o emitida tiene un pago o cobro conciliado en banco en un mes distinto al de la factura, se lista en `avisos` del **mes de la factura** (no del mes del pago) con tipo `pue_pago_otro_mes`, fecha del movimiento, `importe_movimiento`, `diferencia` y `coincide_monto`; no se mueven importes ni periodo |
-| Avisos de PUE sin respaldo | Una factura PUE del mes sin pago o cobro conciliado en banco al cierre se lista con tipo `pue_sin_pago_conciliado` y la fecha de corte **solo si el mes tiene movimientos bancarios cargados**. Si la empresa no tiene banco cargado, no se emite el aviso; no se mueve el libro |
+| Avisos de PUE sin respaldo | Una factura PUE del mes sin pago o cobro conciliado en banco al cierre se lista con tipo `pue_sin_pago_conciliado` y la fecha de corte **solo si la empresa tiene movimientos bancarios cargados (de cualquier mes)**. Si la empresa no tiene banco cargado, no se emite; con banco cargado solo en otro mes sí se avisa. No se mueve el libro |
 
 ## Forma de la respuesta
 

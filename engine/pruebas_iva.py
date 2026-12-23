@@ -154,17 +154,31 @@ def probar_unidad() -> None:
         and "no cubre el total" in avisos_parcial[0]["mensaje"],
         "un movimiento parcial avisa el importe del movimiento y la diferencia, sin presentarlo como completo",
     )
-    avisos_sin_banco = iva._avisos_pue([candidata], {}, date(2026, 11, 30), hay_movimientos_mes=False)
+    avisos_sin_banco = iva._avisos_pue([candidata], {}, date(2026, 11, 30), hay_movimientos_bancarios=False)
     revisar(
         avisos_sin_banco == [],
-        "sin movimientos bancarios cargados en el mes no se emite aviso de PUE sin pago conciliado",
+        "sin movimientos bancarios cargados en la empresa no se emite aviso de PUE sin pago conciliado",
     )
-    avisos_sin = iva._avisos_pue([candidata], {}, date(2026, 11, 30), hay_movimientos_mes=True)
+    avisos_sin = iva._avisos_pue([candidata], {}, date(2026, 11, 30), hay_movimientos_bancarios=True)
     revisar(
         len(avisos_sin) == 1
         and avisos_sin[0]["tipo"] == "pue_sin_pago_conciliado"
         and avisos_sin[0]["fecha_corte"] == "2026-11-30",
-        "PUE sin pago conciliado al cierre avisa con la fecha de corte cuando el mes tiene banco cargado",
+        "PUE sin pago conciliado al cierre avisa con la fecha de corte cuando la empresa tiene banco cargado (aunque sea de otro mes)",
+    )
+    avisos_excede = iva._avisos_pue(
+        [candidata],
+        {"f-pue": [{"fecha": date(2026, 12, 15), "importe": Decimal("1200.00"), "diferencia": Decimal("-40.00")}]},
+        date(2026, 11, 30),
+    )
+    revisar(
+        len(avisos_excede) == 1
+        and avisos_excede[0]["importe_movimiento"] == "1200.00"
+        and avisos_excede[0]["diferencia"] == "-40.00"
+        and avisos_excede[0]["coincide_monto"] is False
+        and "excede el total" in avisos_excede[0]["mensaje"]
+        and "no cubre" not in avisos_excede[0]["mensaje"],
+        "un pago mayor al total avisa que el movimiento excede la factura, no que no la cubre",
     )
     avisos_mismo = iva._avisos_pue(
         [candidata], {"f-pue": [{"fecha": date(2026, 11, 13), "importe": Decimal("1160.00"), "diferencia": Decimal("0.00")}]}, date(2026, 11, 30)
@@ -454,22 +468,23 @@ def probar_con_base() -> None:
                 (emi_id, "11111111-1111-1111-1111-111111111111"),
             ).fetchone()[0]
 
-        # El mes de noviembre tiene movimientos bancarios cargados (aunque no
-        # sean de esta factura), así que ya procede el aviso de «sin pago».
-        banco_movimiento(rec_id, "2026-11-05", "100.00")
-        banco_movimiento(emi_id, "2026-11-05", "100.00")
+        # El banco solo tiene movimientos de diciembre (otro mes que la PUE de
+        # noviembre): la empresa ya tiene banco cargado, así que procede el
+        # aviso de «sin pago» en noviembre.
+        banco_movimiento(rec_id, "2026-12-01", "100.00")
+        banco_movimiento(emi_id, "2026-12-01", "100.00")
         libro_avisos = libro(tok_admin)
         avisos_rec = {a["factura_uuid"]: a for a in libro_avisos["avisos"] if a["tipo"] == "pue_sin_pago_conciliado"}
         revisar(
             UUID_01 in avisos_rec and avisos_rec[UUID_01]["fecha_corte"] == "2026-11-30"
             and avisos_rec[UUID_01]["total"] == "1160.00",
-            "con banco cargado en el mes, una PUE recibida sin pago conciliado avisa con fecha de corte",
+            "con banco cargado solo en otro mes, una PUE recibida sin pago conciliado avisa con fecha de corte",
         )
         libro_emi_avisos = libro(tok_emi)
         avisos_emi = [a for a in libro_emi_avisos["avisos"] if a["tipo"] == "pue_sin_pago_conciliado"]
         revisar(
             any(a["factura_uuid"].startswith("11111111") and a["direccion"] == "cobro" for a in avisos_emi),
-            "con banco cargado en el mes, una PUE emitida sin cobro conciliado avisa",
+            "con banco cargado solo en otro mes, una PUE emitida sin cobro conciliado avisa",
         )
 
         banco_movimiento(rec_id, "2026-12-15", "1160.00", fact_rec, importe_objetivo="1160.00", diferencia="0.00")
@@ -531,6 +546,22 @@ def probar_con_base() -> None:
             "un movimiento de 1.00 contra una factura de 1 160.00 avisa el importe real y la diferencia",
         )
 
+        # Pago mayor al total: factura de 1 160.00 con movimiento de 1 200.00.
+        uuid_sobrepago = "88888888-8888-4888-8888-888888888889"
+        fact_sobrepago = crear_pue(rec_id, uuid_sobrepago, "2026-11-21", "1000.00", "160.00", "1160.00")
+        banco_movimiento(rec_id, "2026-12-15", "1200.00", fact_sobrepago, importe_objetivo="1160.00", diferencia="-40.00")
+        libro_sobrepago = libro(tok_admin)
+        aviso_sobrepago = next((a for a in libro_sobrepago["avisos"] if a["factura_uuid"] == uuid_sobrepago), None)
+        revisar(
+            aviso_sobrepago is not None and aviso_sobrepago["tipo"] == "pue_pago_otro_mes"
+            and aviso_sobrepago["importe_movimiento"] == "1200.00"
+            and aviso_sobrepago["diferencia"] == "-40.00"
+            and aviso_sobrepago["coincide_monto"] is False
+            and "excede el total" in aviso_sobrepago["mensaje"]
+            and "no cubre" not in aviso_sobrepago["mensaje"],
+            "un movimiento de 1 200.00 contra una factura de 1 160.00 avisa que excede el total, no que no lo cubre",
+        )
+
         # Pago en mes anterior: PUE de diciembre de 1 276.00 pagada el 05-nov.
         uuid_anterior = "88888888-8888-4888-8888-888888888888"
         fact_anterior = crear_pue(rec_id, uuid_anterior, "2026-12-10", "1100.00", "176.00", "1276.00")
@@ -548,6 +579,13 @@ def probar_con_base() -> None:
         for tabla in ("conciliaciones_bancarias", "movimientos_bancarios", "extractos_bancarios", "cuentas_bancarias"):
             with psycopg.connect(dsn, autocommit=True) as con:
                 con.execute(f"DELETE FROM {tabla} WHERE tenant_id IN (%s, %s)", (rec_id, emi_id))
+        # Limpia las facturas sintéticas de los casos de avisos para no
+        # contaminar las secciones siguientes (no objeto, canceladas).
+        with psycopg.connect(dsn, autocommit=True) as con:
+            con.execute(
+                "DELETE FROM facturas WHERE tenant_id = %s AND uuid_cfdi IN (%s, %s, %s)",
+                (rec_id, uuid_parcial, uuid_sobrepago, uuid_anterior),
+            )
 
         print("Bitácora de tratamientos")
         eventos = cliente.get("/api/v1/bitacora", params={"limite": 400}, headers=cab(tok_admin)).json()["eventos"]
