@@ -218,18 +218,22 @@ fiscalista.
 | Caso | Datos sintéticos | Resultado propuesto | Hoy | Aviso implementado |
 |---|---|---|---|---|
 | (a) | Recibida PUE del 10-nov-2026; pago conciliado en banco el 15-dic-2026. | Noviembre: 0.00; diciembre: IVA acreditable 160.00. | Noviembre: 160.00. | `pue_pago_otro_mes`, fecha de pago 15-dic-2026, importe e IVA; no mueve importes. |
-| (b) | Recibida PUE del 11-nov-2026; sin pago conciliado. | Noviembre: 160.00 si se presume pagada; si no, pendiente. | Noviembre: 160.00. | `pue_sin_pago_conciliado` al cierre con la fecha de corte; no mueve importes. |
+| (b) | Recibida PUE del 11-nov-2026; sin pago conciliado y con movimientos bancarios cargados en noviembre. | Noviembre: 160.00 si se presume pagada; si no, pendiente. | Noviembre: 160.00. | `pue_sin_pago_conciliado` al cierre con la fecha de corte, solo si el mes tiene movimientos bancarios cargados; no mueve importes. Sin banco cargado no se emite. |
 | (c) | Recibida PUE del 12-nov-2026; pago conciliado el 13-nov-2026 (control). | Noviembre: 160.00. | Noviembre: 160.00. | Sin aviso: el pago conciliado es del mismo mes. |
 | (d) | Recibida PUE del 12-oct-2026; pago conciliado el 16-nov-2026. | Octubre: 0.00; noviembre: 160.00. | Octubre: 160.00. | `pue_pago_otro_mes`, fecha de pago 16-nov-2026; no mueve importes. |
 | (e) | Emitida PUE del 13-nov-2026; cobro conciliado el 16-dic-2026. | Noviembre: 0.00; diciembre: causado 160.00. | Noviembre: 160.00. | `pue_pago_otro_mes`, dirección cobro, fecha 16-dic-2026; no mueve importes. |
 
 **Implementado en esta entrega (sin mover importes):**
-- `GET /api/v1/iva/libro` devuelve `avisos` con `pue_pago_otro_mes` (fecha del
-  movimiento conciliado) y `pue_sin_pago_conciliado` (fecha de corte del mes),
-  para PUE recibidas y emitidas en MXN. La pantalla del libro los muestra.
+- `GET /api/v1/iva/libro` devuelve `avisos` con `pue_pago_otro_mes` (fecha,
+  `importe_movimiento`, `diferencia` y `coincide_monto`) y
+  `pue_sin_pago_conciliado` (fecha de corte del mes, solo si el mes tiene
+  movimientos bancarios cargados), para PUE recibidas y emitidas en MXN. El
+  aviso de otro mes se publica en el mes de la factura, no en el del pago. La
+  pantalla del libro los muestra.
 - En Fuente de verdad, el hecho `iva_libro` de una PUE con pago o cobro
   conciliado en otro mes queda `consistente` en lugar de `confirmado`, con el
-  aviso y la fecha visibles; no se acusa contradicción.
+  aviso y la fecha visibles; no se acusa contradicción. Un hecho `consistente`
+  deja el expediente en `parcial` aunque el resto de hechos estén confirmados.
 - El cambio de periodo, la bitácora de un movimiento de mes y la marca manual
   con fecha de pago quedan como propuesta hasta la decisión del fiscalista.
   Requerirían tocar `engine/iva.py` (causado y acreditable PUE), una migración

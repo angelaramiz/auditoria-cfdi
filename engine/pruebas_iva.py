@@ -51,6 +51,7 @@ def _dsn() -> str | None:
 
 
 FIX = pathlib.Path(__file__).resolve().parent / "fixtures_cfdi"
+UUID_01 = "11111111-1111-1111-1111-111111111111"
 UUID_06 = "66666666-6666-6666-6666-666666666666"
 UUID_09 = "99999999-9999-9999-9999-999999999999"
 UUID_13 = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
@@ -116,25 +117,48 @@ def probar_unidad() -> None:
         "rfc_contraparte": "NDI150203K21", "nombre_contraparte": "NDI",
     }
     avisos_otro = iva._avisos_pue(
-        [candidata], {"f-pue": [{"fecha": date(2026, 12, 15)}]}, date(2026, 11, 30)
+        [candidata],
+        {"f-pue": [{"fecha": date(2026, 12, 15), "importe": Decimal("1160.00"), "diferencia": Decimal("0.00")}]},
+        date(2026, 11, 30),
     )
     revisar(
         len(avisos_otro) == 1
         and avisos_otro[0]["tipo"] == "pue_pago_otro_mes"
         and avisos_otro[0]["fecha_pago"] == "2026-12-15"
         and avisos_otro[0]["total"] == "1160.00"
-        and avisos_otro[0]["iva"] == "160.00",
-        "PUE con pago conciliado en otro mes avisa con fecha e importes",
+        and avisos_otro[0]["iva"] == "160.00"
+        and avisos_otro[0]["importe_movimiento"] == "1160.00"
+        and avisos_otro[0]["diferencia"] == "0.00"
+        and avisos_otro[0]["coincide_monto"] is True,
+        "PUE con pago conciliado en otro mes avisa con fecha, importe del movimiento y diferencia",
     )
-    avisos_sin = iva._avisos_pue([candidata], {}, date(2026, 11, 30))
+    avisos_parcial = iva._avisos_pue(
+        [candidata],
+        {"f-pue": [{"fecha": date(2026, 12, 15), "importe": Decimal("1000.00"), "diferencia": Decimal("160.00")}]},
+        date(2026, 11, 30),
+    )
+    revisar(
+        len(avisos_parcial) == 1
+        and avisos_parcial[0]["importe_movimiento"] == "1000.00"
+        and avisos_parcial[0]["diferencia"] == "160.00"
+        and avisos_parcial[0]["coincide_monto"] is False
+        and "no cubre el total" in avisos_parcial[0]["mensaje"],
+        "un movimiento parcial avisa el importe del movimiento y la diferencia, sin presentarlo como completo",
+    )
+    avisos_sin_banco = iva._avisos_pue([candidata], {}, date(2026, 11, 30), hay_movimientos_mes=False)
+    revisar(
+        avisos_sin_banco == [],
+        "sin movimientos bancarios cargados en el mes no se emite aviso de PUE sin pago conciliado",
+    )
+    avisos_sin = iva._avisos_pue([candidata], {}, date(2026, 11, 30), hay_movimientos_mes=True)
     revisar(
         len(avisos_sin) == 1
         and avisos_sin[0]["tipo"] == "pue_sin_pago_conciliado"
         and avisos_sin[0]["fecha_corte"] == "2026-11-30",
-        "PUE sin pago conciliado al cierre avisa con la fecha de corte",
+        "PUE sin pago conciliado al cierre avisa con la fecha de corte cuando el mes tiene banco cargado",
     )
     avisos_mismo = iva._avisos_pue(
-        [candidata], {"f-pue": [{"fecha": date(2026, 11, 13)}]}, date(2026, 11, 30)
+        [candidata], {"f-pue": [{"fecha": date(2026, 11, 13), "importe": Decimal("1160.00"), "diferencia": Decimal("0.00")}]}, date(2026, 11, 30)
     )
     revisar(avisos_mismo == [], "PUE con pago conciliado en el mismo mes no genera aviso")
 
@@ -342,61 +366,104 @@ def probar_con_base() -> None:
         revisar(libro_final["acreditable"]["total_iva"] == "4138.97" and libro_final["pendiente_ppd_iva"] == "1931.03", "el libro vuelve a sus totales originales")
 
         print("Avisos de PUE en otro mes y sin pago conciliado")
+        libro_sin_banco = libro(tok_admin)
+        revisar(
+            not any(a["tipo"] == "pue_sin_pago_conciliado" for a in libro_sin_banco["avisos"]),
+            "una empresa sin banco cargado no recibe avisos de PUE sin pago conciliado",
+        )
+        libro_emi_sin_banco = libro(tok_emi)
+        revisar(
+            not any(a["tipo"] == "pue_sin_pago_conciliado" for a in libro_emi_sin_banco["avisos"]),
+            "la emisora sin banco cargado tampoco recibe avisos de PUE sin cobro conciliado",
+        )
+        import uuid as uuid_mod
+
+        def banco_movimiento(
+            tenant: str, fecha: str, importe: str, factura_id: str | None = None, *,
+            importe_objetivo: str | None = None, diferencia: str = "0.00",
+        ) -> str:
+            cuenta_id = str(uuid_mod.uuid4())
+            extracto_id = str(uuid_mod.uuid4())
+            movimiento_id = str(uuid_mod.uuid4())
+            with psycopg.connect(dsn, autocommit=True) as con:
+                con.execute(
+                    "INSERT INTO cuentas_bancarias (id, tenant_id, banco, nombre, cuenta) VALUES (%s, %s, 'BBVA', 'Prueba', %s)",
+                    (cuenta_id, tenant, cuenta_id.replace("-", "")[:12]),
+                )
+                con.execute(
+                    "INSERT INTO extractos_bancarios (id, tenant_id, cuenta_id, archivo, sha256, periodo_desde, periodo_hasta) "
+                    "VALUES (%s, %s, %s, 'prueba.csv', %s, %s, %s)",
+                    (extracto_id, tenant, cuenta_id, uuid_mod.uuid4().hex + uuid_mod.uuid4().hex, fecha, fecha),
+                )
+                con.execute(
+                    "INSERT INTO movimientos_bancarios (id, tenant_id, cuenta_id, extracto_id, fecha, tipo, importe, moneda, descripcion, referencia, huella) "
+                    "VALUES (%s, %s, %s, %s, %s, 'cargo', %s, 'MXN', 'PAGO PRUEBA', 'REF-PUE', %s)",
+                    (movimiento_id, tenant, cuenta_id, extracto_id, fecha, importe,
+                     uuid_mod.uuid4().hex + uuid_mod.uuid4().hex),
+                )
+                if factura_id:
+                    con.execute(
+                        "INSERT INTO conciliaciones_bancarias (tenant_id, movimiento_id, tipo_objetivo, objetivo_id, origen, importe_objetivo, diferencia) "
+                        "VALUES (%s, %s, 'factura', %s, 'manual', %s, %s)",
+                        (tenant, movimiento_id, factura_id, importe_objetivo or importe, diferencia),
+                    )
+            return movimiento_id
+
+        def crear_pue(tenant: str, uuid_cfdi: str, fecha: str, subtotal: str, iva: str, total: str) -> str:
+            factura_id = str(uuid_mod.uuid4())
+            with psycopg.connect(dsn, autocommit=True) as con:
+                con.execute(
+                    """
+                    INSERT INTO facturas (
+                        id, tenant_id, uuid_cfdi, tipo, rfc_emisor, nombre_emisor,
+                        rfc_receptor, fecha, moneda, tipo_cambio, metodo_pago, forma_pago,
+                        subtotal, descuento, total, iva_trasladado, estatus_sat
+                    ) VALUES (%s, %s, %s, 'I', 'NDI150203K21', 'NUBE DIGITAL SA DE CV',
+                              'GHA180912Q34', %s, 'MXN', 1, 'PUE', '03',
+                              %s, 0, %s, %s, 'vigente')
+                    """,
+                    (factura_id, tenant, uuid_cfdi, fecha, subtotal, total, iva),
+                )
+            return factura_id
+
+        with psycopg.connect(dsn, autocommit=True) as con:
+            fact_rec = con.execute(
+                "SELECT id FROM facturas WHERE tenant_id = %s AND uuid_cfdi = %s", (rec_id, UUID_01)
+            ).fetchone()[0]
+            fact_emi = con.execute(
+                "SELECT id FROM facturas WHERE tenant_id = %s AND uuid_cfdi = %s",
+                (emi_id, "11111111-1111-1111-1111-111111111111"),
+            ).fetchone()[0]
+
+        # El mes de noviembre tiene movimientos bancarios cargados (aunque no
+        # sean de esta factura), así que ya procede el aviso de «sin pago».
+        banco_movimiento(rec_id, "2026-11-05", "100.00")
+        banco_movimiento(emi_id, "2026-11-05", "100.00")
         libro_avisos = libro(tok_admin)
         avisos_rec = {a["factura_uuid"]: a for a in libro_avisos["avisos"] if a["tipo"] == "pue_sin_pago_conciliado"}
         revisar(
             UUID_01 in avisos_rec and avisos_rec[UUID_01]["fecha_corte"] == "2026-11-30"
             and avisos_rec[UUID_01]["total"] == "1160.00",
-            "una PUE recibida sin pago conciliado aparece en avisos con fecha de corte",
+            "con banco cargado en el mes, una PUE recibida sin pago conciliado avisa con fecha de corte",
         )
         libro_emi_avisos = libro(tok_emi)
         avisos_emi = [a for a in libro_emi_avisos["avisos"] if a["tipo"] == "pue_sin_pago_conciliado"]
         revisar(
             any(a["factura_uuid"].startswith("11111111") and a["direccion"] == "cobro" for a in avisos_emi),
-            "una PUE emitida sin cobro conciliado aparece en avisos",
+            "con banco cargado en el mes, una PUE emitida sin cobro conciliado avisa",
         )
-        import uuid as uuid_mod
-        with psycopg.connect(dsn, autocommit=True) as con:
-            fact_rec = con.execute(
-                "SELECT id FROM facturas WHERE tenant_id = %s AND uuid_cfdi = %s", (rec_id, UUID_01)
-            ).fetchone()
-            fact_emi = con.execute(
-                "SELECT id FROM facturas WHERE tenant_id = %s AND uuid_cfdi = %s",
-                (emi_id, "11111111-1111-1111-1111-111111111111"),
-            ).fetchone()
-            for tenant, factura, fecha_mov in (
-                (rec_id, fact_rec, "2026-12-15"),
-                (emi_id, fact_emi, "2026-12-16"),
-            ):
-                cuenta_id = str(uuid_mod.uuid4())
-                extracto_id = str(uuid_mod.uuid4())
-                movimiento_id = str(uuid_mod.uuid4())
-                con.execute(
-                    "INSERT INTO cuentas_bancarias (id, tenant_id, banco, nombre, cuenta) VALUES (%s, %s, 'BBVA', 'Prueba', '0123456789')",
-                    (cuenta_id, tenant),
-                )
-                con.execute(
-                    "INSERT INTO extractos_bancarios (id, tenant_id, cuenta_id, archivo, sha256, periodo_desde, periodo_hasta) "
-                    "VALUES (%s, %s, %s, 'prueba.csv', %s, '2026-12-01', '2026-12-31')",
-                    (extracto_id, tenant, cuenta_id, uuid_mod.uuid4().hex + uuid_mod.uuid4().hex),
-                )
-                con.execute(
-                    "INSERT INTO movimientos_bancarios (id, tenant_id, cuenta_id, extracto_id, fecha, tipo, importe, moneda, descripcion, referencia, huella) "
-                    "VALUES (%s, %s, %s, %s, %s, 'cargo', 1160.00, 'MXN', 'PAGO PRUEBA', 'REF-PUE', %s)",
-                    (movimiento_id, tenant, cuenta_id, extracto_id, fecha_mov, uuid_mod.uuid4().hex + uuid_mod.uuid4().hex),
-                )
-                con.execute(
-                    "INSERT INTO conciliaciones_bancarias (tenant_id, movimiento_id, tipo_objetivo, objetivo_id, origen, importe_objetivo, diferencia) "
-                    "VALUES (%s, %s, 'factura', %s, 'manual', 1160.00, 0.00)",
-                    (tenant, movimiento_id, factura["id"]),
-                )
+
+        banco_movimiento(rec_id, "2026-12-15", "1160.00", fact_rec, importe_objetivo="1160.00", diferencia="0.00")
+        banco_movimiento(emi_id, "2026-12-16", "1160.00", fact_emi, importe_objetivo="1160.00", diferencia="0.00")
         libro_mov = libro(tok_admin)
         aviso_mov = next((a for a in libro_mov["avisos"] if a["factura_uuid"] == UUID_01), None)
         revisar(
             aviso_mov is not None and aviso_mov["tipo"] == "pue_pago_otro_mes"
             and aviso_mov["fecha_pago"] == "2026-12-15"
+            and aviso_mov["importe_movimiento"] == "1160.00"
+            and aviso_mov["diferencia"] == "0.00" and aviso_mov["coincide_monto"] is True
             and libro_mov["acreditable"]["total_iva"] == "4138.97",
-            "PUE recibida pagada en diciembre avisa con fecha y no mueve el IVA de noviembre",
+            "PUE recibida pagada en diciembre avisa con fecha, importe y diferencia, sin mover el IVA de noviembre",
         )
         libro_emi_mov = libro(tok_emi)
         aviso_emi = next(
@@ -405,8 +472,59 @@ def probar_con_base() -> None:
         revisar(
             aviso_emi is not None and aviso_emi["tipo"] == "pue_pago_otro_mes"
             and aviso_emi["fecha_pago"] == "2026-12-16"
+            and aviso_emi["importe_movimiento"] == "1160.00"
+            and aviso_emi["diferencia"] == "0.00" and aviso_emi["coincide_monto"] is True
             and libro_emi_mov["causado"]["total_iva"] == "4630.00",
-            "PUE emitida cobrada en diciembre avisa con fecha y no mueve el causado de noviembre",
+            "PUE emitida cobrada en diciembre avisa con fecha, importe y diferencia, sin mover el causado de noviembre",
+        )
+
+        # Pago parcial: factura de 2 320.00 (IVA 320.00) con movimiento de
+        # 1 160.00 en diciembre. Se avisa con el importe del movimiento y la
+        # diferencia, no como si estuviera pagada completa.
+        uuid_parcial = "77777777-7777-4777-8777-777777777777"
+        fact_parcial = crear_pue(rec_id, uuid_parcial, "2026-11-18", "2000.00", "320.00", "2320.00")
+        banco_movimiento(rec_id, "2026-12-15", "1160.00", fact_parcial, importe_objetivo="2320.00", diferencia="1160.00")
+        libro_parcial = libro(tok_admin)
+        aviso_parcial = next((a for a in libro_parcial["avisos"] if a["factura_uuid"] == uuid_parcial), None)
+        revisar(
+            aviso_parcial is not None and aviso_parcial["tipo"] == "pue_pago_otro_mes"
+            and aviso_parcial["total"] == "2320.00"
+            and aviso_parcial["importe_movimiento"] == "1160.00"
+            and aviso_parcial["diferencia"] == "1160.00"
+            and aviso_parcial["coincide_monto"] is False
+            and "no cubre el total" in aviso_parcial["mensaje"],
+            "una factura de 2 320.00 con movimiento de 1 160.00 en otro mes avisa el importe y la diferencia, no como pagada completa",
+        )
+
+        # Movimiento de 1.00 contra una factura de 1 160.00 (UUID_16).
+        with psycopg.connect(dsn, autocommit=True) as con:
+            fact_16 = con.execute(
+                "SELECT id FROM facturas WHERE tenant_id = %s AND uuid_cfdi = %s", (rec_id, UUID_16)
+            ).fetchone()[0]
+        banco_movimiento(rec_id, "2026-12-15", "1.00", fact_16, importe_objetivo="1160.00", diferencia="1159.00")
+        libro_uno = libro(tok_admin)
+        aviso_uno = next((a for a in libro_uno["avisos"] if a["factura_uuid"] == UUID_16), None)
+        revisar(
+            aviso_uno is not None and aviso_uno["tipo"] == "pue_pago_otro_mes"
+            and aviso_uno["importe_movimiento"] == "1.00"
+            and aviso_uno["diferencia"] == "1159.00"
+            and aviso_uno["coincide_monto"] is False,
+            "un movimiento de 1.00 contra una factura de 1 160.00 avisa el importe real y la diferencia",
+        )
+
+        # Pago en mes anterior: PUE de diciembre de 1 276.00 pagada el 05-nov.
+        uuid_anterior = "88888888-8888-4888-8888-888888888888"
+        fact_anterior = crear_pue(rec_id, uuid_anterior, "2026-12-10", "1100.00", "176.00", "1276.00")
+        banco_movimiento(rec_id, "2026-11-05", "1276.00", fact_anterior, importe_objetivo="1276.00", diferencia="0.00")
+        libro_dic_aviso = libro(tok_admin, mes=12)
+        aviso_anterior = next((a for a in libro_dic_aviso["avisos"] if a["factura_uuid"] == uuid_anterior), None)
+        revisar(
+            aviso_anterior is not None and aviso_anterior["tipo"] == "pue_pago_otro_mes"
+            and aviso_anterior["fecha_pago"] == "2026-11-05"
+            and aviso_anterior["importe_movimiento"] == "1276.00"
+            and aviso_anterior["diferencia"] == "0.00"
+            and aviso_anterior["coincide_monto"] is True,
+            "una PUE de diciembre pagada en noviembre avisa en el mes de la factura con la fecha del pago anterior",
         )
         for tabla in ("conciliaciones_bancarias", "movimientos_bancarios", "extractos_bancarios", "cuentas_bancarias"):
             with psycopg.connect(dsn, autocommit=True) as con:

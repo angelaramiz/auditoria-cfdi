@@ -156,7 +156,11 @@ def probar_unidad() -> None:
     revisar(verdad.resumir_hechos([no_ver, no_ver])["veredicto"] == "no_verificable", "solo datos faltantes es no verificable")
     r = verdad.resumir_hechos([confirmado, consistente, no_ver, contra, descartado])
     revisar((r["total_hechos"], r["confirmados"], r["consistentes"], r["contradictorios"], r["no_verificables"], r["descartados"]) == (5, 1, 1, 1, 1, 1), "el resumen cuenta cada veredicto por separado")
-    revisar(verdad.resumir_hechos([confirmado, consistente])["veredicto"] == "verificado", "consistente sin faltantes no impide verificado")
+    revisar(verdad.resumir_hechos([confirmado, consistente])["veredicto"] == "parcial", "un hecho consistente deja el expediente en parcial aunque haya confirmados")
+    revisar(
+        verdad.resumir_hechos([confirmado] * 5 + [consistente])["veredicto"] == "parcial",
+        "cinco confirmados y un iva_libro consistente dejan el expediente en parcial, no verificado",
+    )
     revisar(verdad.resumir_hechos([consistente, no_ver])["veredicto"] == "parcial", "solo consistente con faltante es parcial")
     revisar(verdad._fmt_dinero(Decimal("1160")) == "1160.00" and verdad._fmt_tasa(Decimal("1")) == "1.000000", "normaliza dinero a 2 decimales y tipo de cambio a 6")
     revisar(verdad._centavos("0.005") == 1 and verdad._centavos(Decimal("13919.99")) == 1391999, "centavos con redondeo half-up")

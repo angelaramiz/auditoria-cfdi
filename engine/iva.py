@@ -326,11 +326,21 @@ def _asignacion_acumulada(
     )
 
 
-def _avisos_pue(candidatas: list[dict], movimientos_por_factura: dict[str, list[dict]], fin: date) -> list[dict]:
+def _avisos_pue(
+    candidatas: list[dict],
+    movimientos_por_factura: dict[str, list[dict]],
+    fin: date,
+    *,
+    hay_movimientos_mes: bool = True,
+) -> list[dict]:
     """Avisos de PUE pagadas o cobradas en otro mes y de PUE sin pago conciliado al cierre.
 
-    No mueve importes del libro: solo señala el hecho con la fecha del movimiento
-    bancario conciliado para que el fiscalista decida el periodo.
+    No mueve importes del libro: solo señala el hecho con la fecha, el importe del
+    movimiento y la diferencia frente al total de la factura para que el
+    fiscalista decida el periodo. El aviso de «sin pago conciliado» solo se emite
+    si el mes tiene movimientos bancarios cargados: sin banco no se presume que
+    una PUE siga impaga. El aviso se publica en el mes de la factura, donde el
+    libro registra el importe; el mes del pago no repite el aviso.
     """
     avisos: list[dict] = []
     for candidata in candidatas:
@@ -352,6 +362,8 @@ def _avisos_pue(candidatas: list[dict], movimientos_por_factura: dict[str, list[
             "total": _fmt(_cargos(Decimal(factura["total"]))),
         }
         if not movimientos:
+            if not hay_movimientos_mes:
+                continue
             avisos.append({
                 **comun,
                 "tipo": "pue_sin_pago_conciliado",
@@ -370,15 +382,26 @@ def _avisos_pue(candidatas: list[dict], movimientos_por_factura: dict[str, list[
         if not otro_mes:
             continue
         fechas = sorted({m["fecha"].isoformat() for m in otro_mes})
+        importe_movimiento = sum((Decimal(str(m.get("importe") or "0")) for m in otro_mes), Decimal("0"))
+        diferencia = sum((Decimal(str(m.get("diferencia") or "0")) for m in otro_mes), Decimal("0"))
+        total_factura = Decimal(factura["total"])
+        importe_txt = _fmt(_cargos(importe_movimiento))
+        diferencia_txt = _fmt(_cargos(diferencia))
+        coincide_monto = abs(importe_movimiento) == abs(total_factura) and diferencia == 0
         avisos.append({
             **comun,
             "tipo": "pue_pago_otro_mes",
             "fecha_pago": fechas[0],
             "fechas_pago": fechas,
+            "importe_movimiento": importe_txt,
+            "diferencia": diferencia_txt,
+            "coincide_monto": coincide_monto,
             "mensaje": (
                 f"Factura PUE {'emitida' if direccion == 'cobro' else 'recibida'} del {fecha_factura.isoformat()} "
                 f"por {comun['total']}: {'cobro' if direccion == 'cobro' else 'pago'} conciliado en banco del "
-                f"{', '.join(fechas)} (otro mes). El libro la registra en el mes de la factura y no mueve importes; "
+                f"{', '.join(fechas)} (otro mes) por {importe_txt}, diferencia {diferencia_txt}"
+                f"{'' if coincide_monto else ' (el movimiento no cubre el total de la factura)'}. "
+                "El libro la registra en el mes de la factura y no mueve importes; "
                 "el cambio de periodo queda pendiente del criterio del fiscalista."
             ),
         })
@@ -656,7 +679,15 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
             (ids_pue,),
         ).fetchall():
             movimientos_pue.setdefault(str(movimiento["objetivo_id"]), []).append(dict(movimiento))
-    avisos_pue = _avisos_pue(pue_candidatas, movimientos_pue, fin)
+    hay_movimientos_mes = bool(
+        con.execute(
+            "SELECT 1 FROM movimientos_bancarios WHERE tenant_id = %s AND fecha BETWEEN %s AND %s LIMIT 1",
+            (str(tenant_id), inicio, fin),
+        ).fetchone()
+    ) if pue_candidatas else False
+    avisos_pue = _avisos_pue(
+        pue_candidatas, movimientos_pue, fin, hay_movimientos_mes=hay_movimientos_mes
+    )
 
     causado = _resumen(causado_rows)
     acreditable = _resumen(acreditable_rows)

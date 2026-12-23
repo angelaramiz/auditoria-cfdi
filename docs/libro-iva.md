@@ -37,8 +37,8 @@ tratamiento queda en la bitácora como `iva_tratamiento_cambiado` o
 | Moneda extranjera | Por ahora se excluye con motivo visible en `excluidas`; no se inventan tipos de cambio |
 | Canceladas | `estatus_sat = 'cancelada'` no entra al libro |
 | No acreditable | El tratamiento es por factura; en PUE mueve sus filas y en PPD sus pagos proporcionales al bloque `no_acreditable` con el motivo capturado |
-| Avisos de PUE en otro mes | Si una factura PUE recibida o emitida tiene un pago o cobro conciliado en banco en un mes distinto al de la factura, se lista en `avisos` con tipo `pue_pago_otro_mes`, fecha del movimiento e importes; no se mueven importes ni periodo |
-| Avisos de PUE sin respaldo | Una factura PUE del mes sin pago o cobro conciliado en banco al cierre se lista en `avisos` con tipo `pue_sin_pago_conciliado` y la fecha de corte; no se mueve el libro |
+| Avisos de PUE en otro mes | Si una factura PUE recibida o emitida tiene un pago o cobro conciliado en banco en un mes distinto al de la factura, se lista en `avisos` del **mes de la factura** (no del mes del pago) con tipo `pue_pago_otro_mes`, fecha del movimiento, `importe_movimiento`, `diferencia` y `coincide_monto`; no se mueven importes ni periodo |
+| Avisos de PUE sin respaldo | Una factura PUE del mes sin pago o cobro conciliado en banco al cierre se lista con tipo `pue_sin_pago_conciliado` y la fecha de corte **solo si el mes tiene movimientos bancarios cargados**. Si la empresa no tiene banco cargado, no se emite el aviso; no se mueve el libro |
 
 ## Forma de la respuesta
 
@@ -60,10 +60,19 @@ Cada aviso de `avisos` trae `tipo` (`pue_pago_otro_mes` o
 `pue_sin_pago_conciliado`), `factura_uuid`, `direccion` (`pago` o `cobro`),
 `bloque` (`acreditable` o `causado`), `fecha_factura`, contraparte, `base`,
 `iva`, `total` y `mensaje`. En otro mes trae `fecha_pago` y `fechas_pago` con
-la fecha del movimiento bancario conciliado; sin respaldo trae `fecha_corte`.
-Son avisos: no cambian importes ni el periodo del libro. En la Fuente de verdad
-el cruce con el libro de IVA de una PUE con pago conciliado en otro mes queda
-`consistente` (no `confirmado`) mientras el fiscalista decide el periodo.
+la fecha del movimiento bancario conciliado, `importe_movimiento` (suma de los
+movimientos conciliados en otro mes), `diferencia` (suma de la diferencia de
+esas conciliaciones) y `coincide_monto` (`false` si el movimiento no cubre el
+total de la factura o hay diferencia); el `mensaje` indica el importe del
+movimiento y la diferencia, y aclara cuando no cubre el total. Sin respaldo
+trae `fecha_corte`. El aviso de otro mes se publica solo en el mes de la
+factura, donde el libro registra el importe; el mes del pago no repite el aviso
+(por eso diciembre puede mostrar `avisos: 0` para una PUE de noviembre pagada
+en diciembre). Son avisos: no cambian importes ni el periodo del libro. En la
+Fuente de verdad el cruce con el libro de IVA de una PUE con pago conciliado en
+otro mes queda `consistente` (no `confirmado`) mientras el fiscalista decide el
+periodo; un hecho `consistente` deja el expediente en `parcial` aunque el resto
+esté confirmado.
 
 Cada fila trae `factura_uuid`, `factura_id`, `tipo`, `signo`, `fecha_factura`,
 `metodo_pago`, `rfc_contraparte`, `grupo`, `tasa`, `concepto_id`,

@@ -242,7 +242,7 @@ def resumir_hechos(hechos: list[dict[str, Any]]) -> dict[str, Any]:
             conteo[veredicto] += 1
     if conteo["contradicho"] > 0:
         veredicto = "con_contradicciones"
-    elif conteo["confirmado"] > 0 and conteo["no_verificable"] == 0:
+    elif conteo["confirmado"] > 0 and conteo["no_verificable"] == 0 and conteo["consistente"] == 0:
         veredicto = "verificado"
     elif conteo["confirmado"] > 0 or conteo["consistente"] > 0:
         veredicto = "parcial"

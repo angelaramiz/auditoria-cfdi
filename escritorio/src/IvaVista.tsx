@@ -44,6 +44,9 @@ type LibroIva = {
     fecha_factura?: string;
     fecha_pago?: string;
     fecha_corte?: string;
+    importe_movimiento?: string;
+    diferencia?: string;
+    coincide_monto?: boolean;
     total?: string;
     mensaje?: string;
   }>;
@@ -206,7 +209,6 @@ export default function IvaVista({
                   {libro.avisos!.map((a, i) => (
                     <li key={`${a.tipo}-${a.factura_uuid}-${i}`}>
                       {a.mensaje || a.tipo}
-                      {a.fecha_pago ? ` Fecha del movimiento: ${a.fecha_pago}.` : ""}
                     </li>
                   ))}
                 </ul>
