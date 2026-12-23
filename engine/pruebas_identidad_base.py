@@ -471,6 +471,8 @@ def main() -> int:
         cliente.post(f"/api/v1/soporte/cuentas/{passkey_cuenta_id}/segundo-factor/restablecer").status_code == 401,
         "A1/Soporte: restablecer el segundo factor exige sesión de técnico",
     )
+    r_uuid = cliente.post("/api/v1/soporte/cuentas/no-es-uuid/segundo-factor/restablecer", headers=cabecera(tok_soporte))
+    revisar(r_uuid.status_code == 404, "Soporte: restablecer el segundo factor con id que no es UUID da 404 y no 500")
     r = cliente.post(
         f"/api/v1/soporte/cuentas/{passkey_cuenta_id}/segundo-factor/restablecer",
         headers=cabecera(tok_soporte),

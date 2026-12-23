@@ -21,6 +21,7 @@ import pathlib
 import re
 import secrets
 import threading
+import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Iterator
@@ -296,7 +297,17 @@ def crear_cuenta(con, email: str, nombre: str, password: str, *, activo: bool = 
     return fila
 
 
+def _es_uuid(valor: object) -> bool:
+    try:
+        uuid.UUID(str(valor))
+    except (ValueError, AttributeError, TypeError):
+        return False
+    return True
+
+
 def obtener_cuenta(con, cuenta_id: str) -> dict:
+    if not _es_uuid(cuenta_id):
+        raise ErrorIdentidad("Cuenta no encontrada.", 404)
     fila = con.execute("SELECT * FROM cuentas WHERE id = %s", (cuenta_id,)).fetchone()
     if not fila:
         raise ErrorIdentidad("Cuenta no encontrada.", 404)
