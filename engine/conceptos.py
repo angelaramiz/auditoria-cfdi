@@ -12,8 +12,10 @@ La regla es una sola para la ingesta local (``ingesta.py``) y para el puente
 - Se empareja por **contenido completo** del concepto (clave, unidad, objeto de
   impuesto, descripción, cantidad, valor unitario, descuento, importe y los
   impuestos que se guardan: tasa de IVA, exento y tasa de IEPS), no por
-  posición. Los renglones idénticos se emparejan en su orden estable para que
-  dos conceptos iguales con clasificaciones distintas conserven la suya.
+  posición. Para comparar la descripción se ignoran espacios al inicio, al
+  final y repetidos; el texto guardado no se cambia. Los renglones idénticos se
+  emparejan en su orden estable para que dos conceptos iguales con
+  clasificaciones distintas conserven la suya.
 - Solo los conceptos idénticos conservan su id. Los que cambiaron (o no se
   pueden distinguir) se insertan como conceptos nuevos y los anteriores se
   eliminan; nunca se reutiliza el id de un concepto anterior para asignarle en
@@ -62,13 +64,18 @@ def _clave_decimal(valor: Decimal) -> str:
     return format(valor.normalize(), "f")
 
 
+def _descripcion_comparable(valor: Any) -> str:
+    """Normaliza solo para comparar: sin extremos ni espacios repetidos."""
+    return " ".join(str(valor or "").split())
+
+
 def normalizar_concepto(valor: Any) -> dict[str, Any]:
     """Normaliza un concepto de dominio o de paquete al contenido comparable."""
     clave = str(_leer(valor, "clave_prod_serv", "") or "").strip()[:50]
     descripcion = str(_leer(valor, "descripcion", "") or "")
     if not clave:
         raise ValueError("El concepto no indica clave_prod_serv.")
-    if not descripcion:
+    if not _descripcion_comparable(descripcion):
         raise ValueError("El concepto no indica descripción.")
     cantidad = _decimal(_leer(valor, "cantidad"), "cantidad")
     valor_unitario = _decimal(_leer(valor, "valor_unitario"), "valor_unitario")
@@ -92,12 +99,16 @@ def normalizar_concepto(valor: Any) -> dict[str, Any]:
 
 
 def huella_concepto(concepto: dict[str, Any]) -> tuple[Any, ...]:
-    """Contenido exacto que decide si un concepto sigue siendo el mismo."""
+    """Contenido que decide si un concepto sigue siendo el mismo.
+
+    La descripción se compara sin espacios sobrantes; el texto original se
+    conserva en el concepto normalizado para guardarlo tal como llegó.
+    """
     return (
         concepto["clave_prod_serv"],
         concepto["clave_unidad"],
         concepto["objeto_imp"],
-        concepto["descripcion"],
+        _descripcion_comparable(concepto["descripcion"]),
         _clave_decimal(concepto["cantidad"]),
         _clave_decimal(concepto["valor_unitario"]),
         _clave_decimal(concepto["descuento"]),

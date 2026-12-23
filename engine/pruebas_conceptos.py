@@ -85,6 +85,18 @@ def main() -> None:
     plan = planificar_reconciliacion(existentes(), equivalente)
     revisar(not plan["eliminar"] and not plan["insertar"], "la misma cantidad e importe con ceros de escala distinta son iguales")
 
+    print("Espacios en la descripción (solo para comparar)")
+    con_espacios = [{**concepto("Parte 16"), "id": 42}]
+    plan = planificar_reconciliacion(con_espacios, [concepto("  Parte   16  ")])
+    revisar(plan["pares"] and plan["pares"][0]["id"] == 42 and not plan["eliminar"] and not plan["insertar"], "espacios al inicio, al final y repetidos no cambian la identidad del concepto")
+    revisar(plan["pares"][0]["concepto"]["descripcion"] == "  Parte   16  ", "la normalización de espacios es solo para comparar y conserva el texto recibido")
+    plan = planificar_reconciliacion(con_espacios, [concepto("Parte\t16\n")])
+    revisar(plan["pares"] and plan["pares"][0]["id"] == 42, "tabulador o salto de línea entre palabras también se igualan al comparar la descripción")
+    plan = planificar_reconciliacion(con_espacios, [concepto("Parte 17")])
+    revisar(plan["eliminar"] == [42] and len(plan["insertar"]) == 1, "un cambio real de texto en la descripción sigue siendo concepto distinto")
+    nuevo = planificar_reconciliacion([], [concepto("  Nueva   descripción  ")])
+    revisar(nuevo["insertar"][0]["concepto"]["descripcion"] == "  Nueva   descripción  ", "un concepto nuevo conserva el texto original de la descripción al guardarse")
+
     print("Duplicados idénticos y errores de entrada")
     duplicados = [
         {**concepto("Concepto igual"), "id": 10},
