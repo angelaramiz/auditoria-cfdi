@@ -261,10 +261,10 @@ test("contabilidad: login, carga con e.firma/XML, cola de dudas, clasificación,
 
   await test.step("el menú contable solo muestra las secciones de Contabilidad", async () => {
     await expect(page.locator("nav.nav .nav-grupo")).toHaveText(["Cierre mensual", "Día a día", "SAT", "Conexiones"]);
-    for (const etiqueta of ["Resultados", "Cargar archivo", "SAT / PAC", "Puente"]) {
+    for (const etiqueta of ["Resultados", "Libro de IVA", "Cargar archivo", "SAT / PAC", "Puente"]) {
       await expect(page.locator("nav.nav button.nav-item").filter({ hasText: etiqueta })).toHaveCount(1);
     }
-    for (const etiqueta of ["Facturas", "Excepciones", "Libro de IVA", "Banco", "Fuente de verdad"]) {
+    for (const etiqueta of ["Facturas", "Excepciones", "Banco", "Fuente de verdad"]) {
       await expect(page.getByRole("button", { name: etiqueta, exact: true })).toHaveCount(0);
     }
     await page.getByRole("button", { name: "Contraer menú" }).click();
@@ -538,6 +538,126 @@ test("cierre de mes: cerrar sin IVA confirmado, consultar desde la foto, reabrir
       await expect(tarjetaResumen(page, "Resultado")).toHaveText("-1000.00");
     });
 
+    expect(erroresPagina, "sin errores no capturados en la interfaz").toEqual([]);
+  } finally {
+    await app.close().catch(() => undefined);
+    appAdmin = null;
+    paginaActual = null;
+  }
+});
+
+test("pantalla de cierre: cambio de mes limpia acciones y avisos, sin IVA solo tras 409 y un solo POST por doble clic", async () => {
+  const erroresPagina: string[] = [];
+  const { app, page } = await abrirApp("admin-cierre-pantalla");
+  appAdmin = app;
+  paginaActual = page;
+  page.on("pageerror", (error) => erroresPagina.push(String(error)));
+  const anioCierre = datos.fixture.anio;
+  const mesCierre = datos.fixture.mes;
+  const otroAnio = mesCierre === 1 ? anioCierre - 1 : anioCierre;
+  const otroMes = mesCierre === 1 ? 12 : mesCierre - 1;
+  const periodoOtro = `${String(otroMes).padStart(2, "0")}/${otroAnio}`;
+  let retrasoEstado = 0;
+  let postsCerrar = 0;
+  let postsReabrir = 0;
+  await page.route("**/api/v1/contabilidad/estado-resultados*", async (route) => {
+    const url = new URL(route.request().url());
+    const mesPedido = Number(url.searchParams.get("mes"));
+    const anioPedido = Number(url.searchParams.get("anio"));
+    if (retrasoEstado > 0 && mesPedido === otroMes && anioPedido === otroAnio) {
+      await new Promise((resolve) => setTimeout(resolve, retrasoEstado));
+    }
+    await route.continue();
+  });
+  await page.route("**/api/v1/contabilidad/periodos/*/*/cerrar", async (route) => {
+    postsCerrar += 1;
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    await route.continue();
+  });
+  await page.route("**/api/v1/contabilidad/periodos/*/*/reabrir", async (route) => {
+    postsReabrir += 1;
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    await route.continue();
+  });
+  try {
+    await entrar(page, datos.usuarios.administrador, datos.password);
+    await fijarPeriodo(page, anioCierre, mesCierre);
+    await expect(page.locator(".chip").filter({ hasText: "Cerrado v2" })).toBeVisible({ timeout: 20_000 });
+    await page.getByRole("button", { name: "Reabrir mes", exact: true }).click();
+    await expect(page.locator(".aviso-error")).toContainText("motivo de la reapertura");
+    await page.getByLabel("Motivo de reapertura").fill("Motivo temporal del mes cerrado");
+    retrasoEstado = 1200;
+    await page.locator(".filtro-periodo select").first().selectOption(String(otroMes));
+    await expect(page.getByText("Cargando estado de resultados.")).toBeVisible({ timeout: 800 });
+    expect(await page.locator(".chip").filter({ hasText: /^Cerrado/ }).count()).toBe(0);
+    expect(await page.getByRole("button", { name: "Reabrir mes", exact: true }).count()).toBe(0);
+    expect(await page.getByLabel("Motivo de reapertura").count()).toBe(0);
+    expect(await page.locator(".aviso-error").count()).toBe(0);
+    await expect(page.locator(".chip").filter({ hasText: /^Borrador$/ })).toBeVisible({ timeout: 10_000 });
+    await expect(page.locator(".nota").filter({ hasText: `${periodoOtro} (` }).first()).toBeVisible({ timeout: 10_000 });
+    retrasoEstado = 0;
+    await fijarPeriodo(page, anioCierre, mesCierre);
+    await expect(page.locator(".chip").filter({ hasText: "Cerrado v2" })).toBeVisible({ timeout: 20_000 });
+    // Una respuesta tardía de otro mes no pisa el estado del mes elegido.
+    retrasoEstado = 900;
+    await page.locator(".filtro-periodo select").first().selectOption(String(otroMes));
+    await page.locator(".filtro-periodo select").first().selectOption(String(mesCierre));
+    await expect(page.locator(".chip").filter({ hasText: "Cerrado v2" })).toBeVisible({ timeout: 20_000 });
+    await page.waitForTimeout(1100);
+    await expect(page.locator(".chip").filter({ hasText: "Cerrado v2" })).toBeVisible();
+    expect(await page.locator(".chip").filter({ hasText: /^Borrador$/ }).count()).toBe(0);
+    retrasoEstado = 0;
+    // P3 reapertura: dos clics seguidos envían un solo POST y no dejan error.
+    await page.getByLabel("Motivo de reapertura").fill("Reabrir para probar doble clic");
+    const botonReabrir = page.getByRole("button", { name: "Reabrir mes", exact: true });
+    await botonReabrir.evaluate((elemento) => {
+      const boton = elemento as HTMLButtonElement;
+      boton.click();
+      boton.disabled = false;
+      boton.click();
+    });
+    await expect(page.locator(".aviso-info").filter({ hasText: "Mes reabierto" })).toBeVisible({ timeout: 20_000 });
+    await expect(page.locator(".chip").filter({ hasText: /^Borrador$/ })).toBeVisible();
+    await page.waitForTimeout(600);
+    expect(postsReabrir).toBe(1);
+    expect(await page.locator(".aviso-error").count()).toBe(0);
+    // P2: la confirmación sin IVA aparece solo tras el 409 por falta de Libro y se limpia al cambiar de mes.
+    await expect(page.getByLabel("Confirmar cierre sin IVA si falta el Libro")).toHaveCount(0);
+    await page.getByRole("button", { name: "Cerrar mes", exact: true }).click();
+    await expect(page.locator(".aviso-error")).toContainText(/IVA/i, { timeout: 20_000 });
+    const confirmarSinIva = page.getByLabel("Confirmar cierre sin IVA si falta el Libro");
+    await expect(confirmarSinIva).toBeVisible();
+    await expect(confirmarSinIva).not.toBeChecked();
+    await confirmarSinIva.check();
+    await expect(confirmarSinIva).toBeChecked();
+    await fijarPeriodo(page, otroAnio, otroMes);
+    await expect(page.locator(".chip").filter({ hasText: /^Borrador$/ })).toBeVisible({ timeout: 20_000 });
+    await expect(page.getByLabel("Confirmar cierre sin IVA si falta el Libro")).toHaveCount(0);
+    await fijarPeriodo(page, anioCierre, mesCierre);
+    await expect(page.locator(".chip").filter({ hasText: /^Borrador$/ })).toBeVisible({ timeout: 20_000 });
+    await expect(page.getByLabel("Confirmar cierre sin IVA si falta el Libro")).toHaveCount(0);
+    // P2 y P3 cierre: tras el 409 se ofrece desmarcada; el doble clic manda un solo POST.
+    await page.getByRole("button", { name: "Cerrar mes", exact: true }).click();
+    await expect(page.locator(".aviso-error")).toContainText(/IVA/i, { timeout: 20_000 });
+    const confirmarSinIva2 = page.getByLabel("Confirmar cierre sin IVA si falta el Libro");
+    await expect(confirmarSinIva2).toBeVisible();
+    await expect(confirmarSinIva2).not.toBeChecked();
+    await confirmarSinIva2.check();
+    postsCerrar = 0;
+    const botonCerrar = page.getByRole("button", { name: "Cerrar mes", exact: true });
+    await botonCerrar.evaluate((elemento) => {
+      const boton = elemento as HTMLButtonElement;
+      boton.click();
+      boton.disabled = false;
+      boton.click();
+    });
+    await expect(page.locator(".aviso-info").filter({ hasText: "Mes cerrado" })).toContainText("versión 3", { timeout: 20_000 });
+    await expect(page.locator(".chip").filter({ hasText: "Cerrado v3" })).toBeVisible();
+    await expect(page.locator(".chip").filter({ hasText: "IVA no incluido" })).toBeVisible();
+    await page.waitForTimeout(600);
+    expect(postsCerrar).toBe(1);
+    expect(await page.locator(".aviso-error").count()).toBe(0);
+    await expect(page.getByLabel("Confirmar cierre sin IVA si falta el Libro")).toHaveCount(0);
     expect(erroresPagina, "sin errores no capturados en la interfaz").toEqual([]);
   } finally {
     await app.close().catch(() => undefined);

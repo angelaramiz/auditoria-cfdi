@@ -1626,6 +1626,66 @@ def probar_integracion() -> None:
         )
         revisar(copias_propias >= 1 and copias_ajenas == 0, "la copia del Libro está aislada por empresa en contabilidad_iva_libro (RLS)")
 
+        # El cierre exige que Auditoría y Contabilidad tengan las mismas facturas
+        # del periodo: sube la exenta local a Auditoría e importa a Contabilidad
+        # las sintéticas que solo estaban en Auditoría, y clasifica las nuevas.
+        estado, _ = _http(
+            "POST", url_aud + "/api/v1/archivos", token=tok_aud_admin,
+            archivo=("03_exento.xml", (FIX / "03_exento.xml").read_bytes(), "application/xml"),
+        )
+        revisar(estado == 202, "Auditoría acepta la factura exenta para alinear las facturas del cierre")
+        with _entorno("auditoria", aud_dsn, str(archivos_aud)):
+            procesados_extra = worker.procesar_todos(tenant_id=aud_tenant, limite=10)
+        revisar(bool(procesados_extra), "Auditoría procesa la factura exenta del cierre")
+        estado, _ = _http(
+            "POST", url_cont + "/api/v1/puente/sincronizar", token=tok_cont_admin,
+            cuerpo={"anio": 2026, "mes": 11},
+        )
+        revisar(estado == 200, "Contabilidad sincroniza las facturas del periodo para alinear el cierre")
+        estado, _ = _http("POST", url_cont + "/api/v1/contabilidad/periodos/2026/11/preparar", token=tok_cont_admin)
+        estado, resp_cuentas_cierre = _http("GET", url_cont + "/api/v1/contabilidad/cuentas", token=tok_cont_admin)
+        cuentas_cierre = {
+            c["codigo"]: c["id"]
+            for c in (resp_cuentas_cierre or {}).get("cuentas", [])
+        }
+        estado, resp_preguntas_cierre = _http(
+            "GET", url_cont + "/api/v1/contabilidad/preguntas?estado=abierta&anio=2026&mes=11",
+            token=tok_cont_admin,
+        )
+        for pregunta_cierre in (resp_preguntas_cierre or {}).get("preguntas", []):
+            if pregunta_cierre.get("tipo") == "contexto":
+                estado_r, _ = _http(
+                    "POST", url_cont + f"/api/v1/contabilidad/preguntas/{pregunta_cierre['id']}/responder",
+                    token=tok_cont_admin,
+                    cuerpo={"unidad": "Prueba", "placas": "ABC123", "uso": "Traslado de prueba", "responsable": "Prueba"},
+                )
+            else:
+                cuenta_destino = (
+                    cuentas_cierre.get("401-001")
+                    if pregunta_cierre.get("ambito") == "emitida"
+                    else cuentas_cierre.get("607-001")
+                )
+                estado_r, _ = _http(
+                    "POST", url_cont + f"/api/v1/contabilidad/preguntas/{pregunta_cierre['id']}/responder",
+                    token=tok_cont_admin,
+                    cuerpo={
+                        "cuenta_id": cuenta_destino,
+                        "justificacion": "Clasificación de prueba para el cierre",
+                        "recordar": False,
+                    },
+                )
+            if estado_r not in (200, 201):
+                raise RuntimeError(f"No se pudo clasificar una pregunta antes del cierre: {estado_r}")
+        estado, _ = _http("POST", url_cont + "/api/v1/contabilidad/periodos/2026/11/preparar", token=tok_cont_admin)
+        estado_previo_cierre, estado_antes_cierre = _http(
+            "GET", url_cont + "/api/v1/contabilidad/estado-resultados?anio=2026&mes=11", token=tok_cont_admin
+        )
+        revisar(
+            estado_previo_cierre == 200 and estado_antes_cierre.get("completo") is True
+            and estado_antes_cierre.get("estado_clasificacion", {}).get("cola_en_cero") is True,
+            "el mes queda completo y con la cola en cero antes de cerrar",
+        )
+
         print("Cierre de mes con IVA real, foto desde el puente y aviso por cambio del Libro")
         estado, libro_aud_antes = _http("GET", url_aud + "/api/v1/iva/libro?anio=2026&mes=11", token=tok_aud_admin)
         revisar(estado == 200 and isinstance((libro_aud_antes or {}).get("acreditable"), dict), "Auditoría entrega el Libro del mes antes del cierre")
@@ -1642,6 +1702,19 @@ def probar_integracion() -> None:
             "GET", url_cont + "/api/v1/puente/datos/contabilidad?anio=2026&mes=11", token=clave_cont["token"]
         )
         revisar(estado == 200 and paquete_abierto_cont.get("cerrado") is False, "el paquete del puente de un mes abierto conserva su forma y dice borrador")
+        estado_sin_iva_vigente, cuerpo_sin_iva_vigente = _http(
+            "POST", url_cont + "/api/v1/contabilidad/periodos/2026/11/cerrar", token=tok_cont_fiscal,
+            cuerpo={"sin_iva": True, "motivo_sin_iva": "Intento con Libro vigente"},
+        )
+        estado_tras_intento, versiones_tras_intento = _http(
+            "GET", url_cont + "/api/v1/contabilidad/cierres/2026/11/versiones", token=tok_cont_admin
+        )
+        revisar(
+            estado_sin_iva_vigente == 409
+            and (cuerpo_sin_iva_vigente or {}).get("codigo") == "iva_disponible"
+            and estado_tras_intento == 200 and (versiones_tras_intento or {}).get("versiones") == [],
+            "P2: con el Libro de IVA vigente disponible, sin_iva: true responde 409 y no crea una foto sin IVA",
+        )
         estado, cierre_v1 = _http(
             "POST", url_cont + "/api/v1/contabilidad/periodos/2026/11/cerrar", token=tok_cont_fiscal, cuerpo={}
         )
@@ -1672,6 +1745,29 @@ def probar_integracion() -> None:
             and estado_cerrado_cont.get("libro_iva_incluido") is True
             and estado_cerrado_cont.get("estado_cierre") == "cerrado",
             "el mes cerrado conserva las cifras de la foto, el estado cerrado y cero diferencias iniciales",
+        )
+        estado_sync, sync_cerrado = _http(
+            "POST", url_cont + "/api/v1/puente/sincronizar", token=tok_cont_admin,
+            cuerpo={"anio": 2026, "mes": 11},
+        )
+        prep_sync_cerrado = ((sync_cerrado or {}).get("resultado") or {}).get("contabilidad") or []
+        estado_tras_sync, cierre_tras_sync = _http(
+            "GET", url_cont + "/api/v1/contabilidad/cierres/2026/11", token=tok_cont_admin
+        )
+        revisar(
+            estado_sync == 200
+            and any(p.get("mes") == 11 and p.get("cerrado") is True for p in prep_sync_cerrado)
+            and estado_tras_sync == 200 and cierre_tras_sync.get("version") == 1
+            and cierre_tras_sync.get("hash") == cierre_v1.get("hash"),
+            "A1: sincronizar el puente en un mes cerrado responde 200, omite preparar la cola y no mueve la foto",
+        )
+        estado_sync2, sync_cerrado2 = _http(
+            "POST", url_cont + "/api/v1/puente/sincronizar", token=tok_cont_admin,
+            cuerpo={"anio": 2026, "mes": 11},
+        )
+        revisar(
+            estado_sync2 == 200 and len(((sync_cerrado2 or {}).get("resultado") or {}).get("contabilidad") or []) >= 1,
+            "A1: sincronizar de nuevo el mismo contenido en un mes cerrado responde 200",
         )
         estado, libro_cerrado_cont = _http(
             "GET", url_cont + "/api/v1/contabilidad/iva/libro?anio=2026&mes=11", token=tok_cont_admin

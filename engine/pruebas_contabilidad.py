@@ -984,6 +984,36 @@ def probar_con_base() -> None:
             and post_json("/api/v1/contabilidad/periodos/2026/11/cerrar", tok_captura, {}).status_code == 403,
             "auditor y capturista reciben 403 al cerrar",
         )
+        import cierre_mes as _cierre_mes
+        _evento_original = _cierre_mes._evento
+
+        def _evento_falla(*_args, **_kwargs):
+            raise RuntimeError("falla simulada a mitad del cierre")
+
+        _cierre_mes._evento = _evento_falla
+        try:
+            fallo_mitad = post_json(
+                "/api/v1/contabilidad/periodos/2026/11/cerrar", tok_fiscal,
+                {"sin_iva": True, "motivo_sin_iva": "Prueba A8 de error interno"},
+            )
+        finally:
+            _cierre_mes._evento = _evento_original
+        contenido_fallo = {}
+        try:
+            contenido_fallo = fallo_mitad.json()
+        except ValueError:
+            contenido_fallo = {}
+        with _psycopg.connect(dsn) as con_sin_resto:
+            restos_cierre = con_sin_resto.execute(
+                "SELECT count(*) FROM cierres_contables WHERE tenant_id = %s AND periodo_anio = 2026 AND periodo_mes = 11",
+                (rec_id,),
+            ).fetchone()[0]
+        revisar(
+            fallo_mitad.status_code == 500 and isinstance(contenido_fallo, dict)
+            and bool(contenido_fallo.get("detail")) and contenido_fallo.get("codigo") == "error_cierre_interno"
+            and restos_cierre == 0 and estado(tok_admin)["cerrado"] is False,
+            "A8: un error interno a mitad del cierre devuelve un mensaje controlado y no deja foto ni estado cerrado",
+        )
         cierre_v1 = json_ok(post_json(
             "/api/v1/contabilidad/periodos/2026/11/cerrar", tok_fiscal,
             {"sin_iva": True, "motivo_sin_iva": "Prueba de cierre sin Auditoría remota"},
@@ -1034,7 +1064,7 @@ def probar_con_base() -> None:
                 "responder una pregunta de un mes cerrado responde 409 pidiendo reabrir",
             )
         # Cambiar una regla en un mes cerrado se acepta, pero no mueve la foto.
-        regla_editada = json_ok(put_json(f"/api/v1/contabilidad/reglas/{r1['id']}", tok_admin, {"cuenta_id": cuentas["609-001"]["id"], "prioridad": 1000}))
+        regla_editada = json_ok(put_json(f"/api/v1/contabilidad/reglas/{r1['id']}", tok_admin, {"cuenta_id": cuentas["609-001"]["id"], "prioridad": 1000}))["regla"]
         revisar(regla_editada["cuenta_codigo"] == "609-001" and regla_editada["prioridad"] == 1000, "editar la regla de software después del cierre se acepta")
         est_tras_regla = estado(tok_admin)
         revisar(
@@ -1072,6 +1102,42 @@ def probar_con_base() -> None:
             and est_tras_regla2["numero_diferencias"] == difs["numero_diferencias"],
             "el estado del mes cerrado sigue con las cifras de la foto y reporta el número de diferencias",
         )
+        # A7: renombrar una cuenta usada en la foto no lista un cambio de cuenta con antes y ahora iguales.
+        est_foto = detalle_v1["foto"]["estado_resultados"]
+        codigos_foto = {
+            c["codigo"]: c
+            for seccion in ("ingresos", "costos", "gastos")
+            for c in est_foto[seccion]["cuentas"]
+        }
+        codigos_vivo = {
+            c["codigo"]: c
+            for seccion in ("ingresos", "costos", "gastos")
+            for c in est_tras_regla2[seccion]["cuentas"]
+        }
+        codigo_comun = next(
+            codigo for codigo in sorted(codigos_foto)
+            if codigo in codigos_vivo and codigos_foto[codigo]["nombre"] == codigos_vivo[codigo]["nombre"]
+        )
+        nombre_original = codigos_vivo[codigo_comun]["nombre"]
+        nombre_nuevo = f"{nombre_original} renombrada"
+        renombrada = json_ok(put_json(
+            f"/api/v1/contabilidad/cuentas/{cuentas[codigo_comun]['id']}", tok_admin, {"nombre": nombre_nuevo}
+        ))
+        difs_renombre = json_ok(get_json("/api/v1/contabilidad/cierres/2026/11/diferencias", tok_admin))
+        revisar(
+            renombrada["cuenta"]["nombre"] == nombre_nuevo
+            and any(
+                d.get("tipo") == "cambio_nombre_cuenta"
+                and d.get("antes") == codigo_comun and d.get("ahora") == codigo_comun
+                and d.get("cuenta_nombre_antes") == nombre_original
+                and d.get("cuenta_nombre_ahora") == nombre_nuevo
+                for d in difs_renombre["diferencias"]
+            ),
+            "A7: renombrar una cuenta después del cierre dice que cambió el nombre, con el antes y el ahora distintos",
+        )
+        put_json(
+            f"/api/v1/contabilidad/cuentas/{cuentas[codigo_comun]['id']}", tok_admin, {"nombre": nombre_original}
+        )
         # Otra empresa no ve ni consulta el cierre ajeno.
         revisar(
             get_json("/api/v1/contabilidad/cierres/2026/11", tok_b).status_code == 404
@@ -1087,15 +1153,19 @@ def probar_con_base() -> None:
             con_protec.rollback()
         revisar(visibles_b == 0, "otra empresa no ve las fotos de cierre ajenas por RLS")
         with _psycopg.connect(dsn) as con_protec:
-            con_protec.execute("SET ROLE rol_app")
-            con_protec.execute("SELECT set_config('app.tenant_id', %s, true)", (str(rec_id),))
+            def _rol_app_protec() -> None:
+                con_protec.execute("SET ROLE rol_app")
+                con_protec.execute("SELECT set_config('app.tenant_id', %s, true)", (str(rec_id),))
+
             falla_update = falla_delete = False
+            _rol_app_protec()
             try:
                 con_protec.execute("UPDATE cierres_contables SET hash = %s WHERE periodo_anio = 2026 AND periodo_mes = 11", ("0" * 64,))
                 con_protec.commit()
             except Exception:
                 con_protec.rollback()
                 falla_update = True
+            _rol_app_protec()
             try:
                 con_protec.execute("DELETE FROM cierres_contables WHERE periodo_anio = 2026 AND periodo_mes = 11")
                 con_protec.commit()
@@ -1103,6 +1173,81 @@ def probar_con_base() -> None:
                 con_protec.rollback()
                 falla_delete = True
         revisar(falla_update and falla_delete, "rol_app no puede editar ni borrar la foto de cierre en la base")
+        # A5: la base solo acepta versiones consecutivas y cambios de estado con su evento en la misma transacción.
+        with _psycopg.connect(dsn) as con_a5:
+            con_a5.execute("SET ROLE rol_app")
+            con_a5.execute("SELECT set_config('app.tenant_id', %s, true)", (str(rec_id),))
+            version_salta_rechazada = False
+            try:
+                con_a5.execute(
+                    """
+                    INSERT INTO cierres_contables
+                        (tenant_id, periodo_anio, periodo_mes, version, foto, hash, iva_incluido, usuario_email)
+                    VALUES (%s, 2026, 11, 99, '{}'::jsonb, %s, true, 'intruso@gha.mx')
+                    """,
+                    (str(rec_id), "a" * 64),
+                )
+                con_a5.commit()
+            except Exception:
+                con_a5.rollback()
+                version_salta_rechazada = True
+        revisar(version_salta_rechazada, "A5: la base rechaza una versión de cierre no consecutiva aunque la inserte rol_app")
+        with _psycopg.connect(dsn) as con_a5:
+            con_a5.execute("SET ROLE rol_app")
+            con_a5.execute("SELECT set_config('app.tenant_id', %s, true)", (str(rec_id),))
+            reabrir_sin_evento_rechazado = False
+            try:
+                con_a5.execute(
+                    """
+                    UPDATE cierres_contables_estado
+                       SET estado = 'abierto', version_actual = NULL
+                     WHERE tenant_id = %s AND periodo_anio = 2026 AND periodo_mes = 11
+                    """,
+                    (str(rec_id),),
+                )
+                con_a5.commit()
+            except Exception:
+                con_a5.rollback()
+                reabrir_sin_evento_rechazado = True
+        cierre_aun_vigente = json_ok(get_json("/api/v1/contabilidad/cierres/2026/11", tok_admin))
+        revisar(
+            reabrir_sin_evento_rechazado and cierre_aun_vigente["version"] == 1 and cierre_aun_vigente["vigente"] is True,
+            "A5: la base rechaza reabrir un cierre sin su evento en la misma transacción y la foto sigue vigente",
+        )
+        # A5 API: una foto con hash alterado no se sirve ni se exporta y da error controlado.
+        with _psycopg.connect(dsn) as con_tamper:
+            con_tamper.execute(
+                "UPDATE cierres_contables SET hash = %s WHERE tenant_id = %s AND periodo_anio = 2026 AND periodo_mes = 11 AND version = 1",
+                ("0" * 64, rec_id),
+            )
+            con_tamper.commit()
+        try:
+            r_det = get_json("/api/v1/contabilidad/cierres/2026/11", tok_admin)
+            r_est = get_json("/api/v1/contabilidad/estado-resultados", tok_admin, {"anio": 2026, "mes": 11})
+            r_exp = cliente.get(
+                "/api/v1/contabilidad/exportacion",
+                params={"anio": 2026, "mes": 11, "tipo": "polizas", "formato": "json"},
+                headers=cab(tok_admin),
+            )
+            r_iva = get_json("/api/v1/contabilidad/iva/libro", tok_admin, {"anio": 2026, "mes": 11})
+            r_ale = get_json("/api/v1/contabilidad/alertas", tok_admin, {"anio": 2026, "mes": 11})
+            try:
+                contenido_det = r_det.json()
+            except ValueError:
+                contenido_det = {}
+        finally:
+            with _psycopg.connect(dsn) as con_tamper:
+                con_tamper.execute(
+                    "UPDATE cierres_contables SET hash = %s WHERE tenant_id = %s AND periodo_anio = 2026 AND periodo_mes = 11 AND version = 1",
+                    (cierre_v1["hash"], rec_id),
+                )
+                con_tamper.commit()
+        revisar(
+            all(r.status_code == 409 for r in (r_det, r_est, r_exp, r_iva, r_ale))
+            and isinstance(contenido_det, dict) and "foto" not in contenido_det
+            and bool(contenido_det.get("detail")) and "Traceback" not in str(contenido_det.get("detail")),
+            "A5: la API no sirve ni exporta una foto con hash inválido: responde 409 con mensaje controlado",
+        )
         # Reabrir exige motivo y permiso; volver a cerrar crea versión 2 conservando la 1.
         revisar(
             post_json("/api/v1/contabilidad/periodos/2026/11/reabrir", tok_auditor, {"motivo": "sin permiso"}).status_code == 403
