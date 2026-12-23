@@ -134,7 +134,16 @@ Documentación interactiva en `http://127.0.0.1:8000/docs`.
   abiertas con ellos, incluida la persistente. La cuenta puede revisar sus
   sesiones activas y cerrar todas. Las sesiones anteriores a la migración
   `005` no tienen ese vínculo; no se cierran al migrar, pero se revocan en
-  cuanto la cuenta revoca cualquier passkey o dispositivo.
+  cuanto la cuenta revoca cualquier passkey o dispositivo. La revocación cierra
+  **todas** las sesiones sin vínculo de la cuenta: también las de contraseña y
+  TOTP vigentes (incluidas las persistentes) y la propia sesión que hace la
+  revocación si entró así. Es deliberado, para que un móvil perdido no deje una
+  sesión abierta; el dueño vuelve a entrar con TOTP o con otra passkey. La
+  interfaz de `/cuenta/`, `/aprobaciones/` y `/soporte/` avisa antes de
+  confirmar que se cerrarán esas sesiones.
+- La migración de identidad `006` fija `lock_timeout = '5s'` antes del `ALTER`
+  para no esperar indefinidamente si hay un lector abierto sobre la tabla; si
+  vence, el arranque siguiente la reintenta.
 - Ni `/aprobaciones/` ni `/cuenta/` guardan tokens en `localStorage`: la
   sesión de la cuenta viaja en una cookie `HttpOnly`, `SameSite=Strict` y
   `Secure` en HTTPS limitada a `/api/v1/cuenta`; el token de empresa vive solo

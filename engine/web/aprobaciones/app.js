@@ -1139,7 +1139,7 @@
         render(); return;
       }
       if (accion === "passkey-borrar") {
-        if (!window.confirm("¿Borrar la passkey «" + boton.dataset.nombre + "»?")) return;
+        if (!window.confirm("¿Borrar la passkey «" + boton.dataset.nombre + "»? Esta acción cerrará también las sesiones de contraseña y TOTP de la cuenta, incluida la actual si entraste así; los demás equipos tendrán que volver a entrar.")) return;
         const ruta = usaCuentaBase() ? "/api/v1/cuenta/yo/passkeys/" : "/api/v1/yo/passkeys/";
         await api(ruta + encodeURIComponent(boton.dataset.id), { method: "DELETE" });
         await recargarPasskeys();
