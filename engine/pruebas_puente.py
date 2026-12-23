@@ -233,6 +233,16 @@ def probar_unidad() -> None:
         [{"sin_clasificar": 0}],
     )
     revisar(marcas_rotas["completo"] is False and marcas_rotas["incompleto"] is True, "un paquete con completo e incompleto a la vez no se guarda como completo")
+    booleano = puente._marca_paquete_contabilidad(
+        {"completo": True, "pendientes": True, "resumen": {"pendientes": 0}},
+        [{"sin_clasificar": 0}],
+    )
+    revisar(booleano["completo"] is False and booleano["incompleto"] is True and "inválido" in booleano["motivo"], "pendientes booleano no se toma como conteo válido ni deja el paquete completo")
+    booleano_falso = puente._marca_paquete_contabilidad(
+        {"completo": True, "pendientes": False, "resumen": {"pendientes": 0}},
+        [{"sin_clasificar": 0}],
+    )
+    revisar(booleano_falso["completo"] is False and booleano_falso["incompleto"] is True, "pendientes false tampoco es un conteo cero válido")
     for anio, mes in ((1999, 1), (2026, 0), (2026, 13), ("x", 1)):
         try:
             puente._validar_periodo(anio, mes)
@@ -655,6 +665,72 @@ def probar_integracion() -> None:
             revisar(con.execute("SELECT estado FROM preguntas_contables WHERE factura_uuid = %s AND item_clave = %s ORDER BY creada_en DESC LIMIT 1", (uuid_puente, str(id_b_nuevo_puente))).fetchone()["estado"] == "abierta", "por el puente, el concepto cambiado vuelve a la cola de dudas")
             con.commit()
 
+        print("Puente: espacios en la descripción conservan id, clasificación y pregunta")
+        uuid_puente_espacios = "18181818-1818-1818-1818-181818181818"
+        with abrir_cont(cont_tenant) as con:
+            puente.importar_paquete_auditoria(
+                con, cont_tenant,
+                paquete_conceptos([concepto_paquete("Parte 16")], uuid_puente_espacios, fecha="2027-10-15"),
+            )
+            fila_espacios_puente = conceptos_bridge(con, uuid_puente_espacios)
+            id_espacios_puente = int(fila_espacios_puente[0]["id"])
+            cola_mod = __import__("cola_contable")
+            prep_espacios_puente = cola_mod.preparar_periodo(con, cont_tenant, 2027, 10)
+            pregunta_espacios_puente = con.execute(
+                """
+                SELECT id FROM preguntas_contables
+                 WHERE factura_uuid = %s AND item_clave = %s AND estado = 'abierta'
+                """,
+                (uuid_puente_espacios, str(id_espacios_puente)),
+            ).fetchone()
+            revisar(prep_espacios_puente["pendientes"] == 1 and pregunta_espacios_puente is not None, "por el puente, «Parte 16» entra a la cola de dudas antes de clasificarlo")
+            if pregunta_espacios_puente is not None:
+                cola_mod.clasificar_manual(
+                    con, cont_tenant, None,
+                    {
+                        "factura_uuid": uuid_puente_espacios,
+                        "item_clave": str(id_espacios_puente),
+                        "cuenta_id": cuenta_607["id"],
+                        "justificacion": "Prueba de espacios en la descripción por el puente",
+                    },
+                )
+            overrides_espacios_puente = overrides_bridge(con, uuid_puente_espacios)
+            revisar(
+                overrides_espacios_puente.get(id_espacios_puente) == str(cuenta_607["id"]),
+                "por el puente, «Parte 16» queda clasificado a mano en la cuenta de gasto",
+            )
+            con.commit()
+        for texto in ("Parte  16", "Parte 16"):
+            with abrir_cont(cont_tenant) as con:
+                puente.importar_paquete_auditoria(
+                    con, cont_tenant,
+                    paquete_conceptos([concepto_paquete(texto)], uuid_puente_espacios, fecha="2027-10-15"),
+                )
+                filas_espacios_puente = conceptos_bridge(con, uuid_puente_espacios)
+                overrides_espacios_actual = overrides_bridge(con, uuid_puente_espacios)
+                pregunta_espacios_puente = con.execute(
+                    """
+                    SELECT estado, item_clave FROM preguntas_contables
+                     WHERE factura_uuid = %s AND item_clave = %s
+                     ORDER BY creada_en DESC LIMIT 1
+                    """,
+                    (uuid_puente_espacios, str(id_espacios_puente)),
+                ).fetchone()
+                con.commit()
+            revisar(
+                len(filas_espacios_puente) == 1 and int(filas_espacios_puente[0]["id"]) == id_espacios_puente,
+                f"por el puente, recargar «{texto}» conserva el id del concepto",
+            )
+            revisar(
+                overrides_espacios_actual == overrides_espacios_puente,
+                f"por el puente, recargar «{texto}» conserva la clasificación manual",
+            )
+            revisar(
+                pregunta_espacios_puente is not None and pregunta_espacios_puente["estado"] == "respondida"
+                and pregunta_espacios_puente["item_clave"] == str(id_espacios_puente),
+                f"por el puente, recargar «{texto}» conserva la pregunta respondida",
+            )
+
         with abrir_cont(cont_tenant) as con:
             duplicados_puente = [concepto_paquete("Puente igual"), concepto_paquete("Puente igual"), concepto_paquete("Puente C"), concepto_paquete("Puente D")]
             puente.importar_paquete_auditoria(con, cont_tenant, paquete_conceptos(duplicados_puente, uuid_puente_dup))
@@ -762,7 +838,7 @@ def probar_integracion() -> None:
 
         estado, exp01 = _http("GET", url_aud + f"/api/v1/verdad/facturas/{UUID_01}", token=tok_aud_admin)
         hecho = next((h for h in (exp01 or {}).get("hechos", []) if h["clave"] == "contabilidad"), {})
-        revisar(hecho.get("veredicto") == "consistente" and "servicio de Contabilidad" in hecho.get("motivo", "") and "sin clasificar" in hecho.get("motivo", "").lower() and "no se confirma" in hecho.get("motivo", ""), "con base igual pero mes incompleto, el hecho contabilidad queda consistente con motivo claro y no confirmado")
+        revisar(hecho.get("veredicto") == "consistente" and "servicio de Contabilidad" in hecho.get("motivo", "") and ("pendientes de clasificar" in hecho.get("motivo", "").lower() or "sin-clasificar" in hecho.get("motivo", "").lower()) and "no se confirma" in hecho.get("motivo", ""), "con base igual pero mes incompleto, el hecho contabilidad queda consistente con motivo claro y no confirmado")
         revisar(any(e.get("origen") == "puente_contabilidad" and e.get("mes_completo") is False for e in hecho.get("evidencia", [])), "la evidencia del hecho contabilidad dice que viene del puente y que el mes está incompleto")
         estado, exp06 = _http("GET", url_aud + f"/api/v1/verdad/facturas/{UUID_06}", token=tok_aud_admin)
         hecho06 = next((h for h in (exp06 or {}).get("hechos", []) if h["clave"] == "contabilidad"), {})
@@ -888,10 +964,16 @@ def probar_integracion() -> None:
             r_resumen = puente.importar_paquete_contabilidad(con, aud_tenant, paquete_marca(2027, 5, [factura_marca(uuid_contradictorio)], completo=True, pendientes=0, resumen_pendientes=1))
             fila_c3 = con.execute("SELECT paquete_completo, paquete_pendientes FROM puente_contabilidad WHERE factura_uuid = %s", (uuid_contradictorio,)).fetchone()
             marca_c3 = con.execute("SELECT paquete_completo, paquete_pendientes FROM puente_contabilidad_periodos WHERE periodo_anio = 2027 AND periodo_mes = 5").fetchone()
+            r_booleano = puente.importar_paquete_contabilidad(con, aud_tenant, paquete_marca(2027, 5, [factura_marca(uuid_contradictorio)], completo=True, pendientes=True, resumen_pendientes=0))
+            fila_c4 = con.execute("SELECT paquete_completo, paquete_pendientes FROM puente_contabilidad WHERE factura_uuid = %s", (uuid_contradictorio,)).fetchone()
+            marca_c4 = con.execute("SELECT paquete_completo, paquete_pendientes FROM puente_contabilidad_periodos WHERE periodo_anio = 2027 AND periodo_mes = 5").fetchone()
+            hecho_booleano = hecho_marca(con, uuid_contradictorio, 2027, 5)
             con.commit()
         revisar(fila_c1["paquete_completo"] is False and fila_c1["paquete_pendientes"] == 2 and marca_c1["paquete_completo"] is False and marca_c1["paquete_pendientes"] == 2, "completo con pendientes mayores que cero se guarda como incompleto en fila y periodo")
         revisar(r_negativo["completo"] is False and r_negativo["incompleto"] is True and fila_c2["paquete_completo"] is False and marca_c2["paquete_completo"] is False, "pendientes negativos no se guardan como completo")
         revisar(r_resumen["completo"] is False and r_resumen["incompleto"] is True and fila_c3["paquete_completo"] is False and fila_c3["paquete_pendientes"] == 1 and marca_c3["paquete_pendientes"] == 1, "un resumen con pendientes contradice completo y se guarda como incompleto")
+        revisar(r_booleano["completo"] is False and r_booleano["incompleto"] is True and fila_c4["paquete_completo"] is False and marca_c4["paquete_completo"] is False, "un booleano en pendientes no se toma como conteo válido ni deja el paquete completo")
+        revisar(hecho_booleano is not None and hecho_booleano["veredicto"] == "consistente" and "no se confirma" in hecho_booleano["motivo"], "un paquete con pendientes booleano deja el hecho contabilidad consistente, no confirmado")
 
         uuid_viejo_despues = "77777777-7777-7777-7777-777777777704"
         with abrir_aud(aud_tenant) as con:

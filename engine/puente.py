@@ -492,8 +492,8 @@ def _marca_paquete_contabilidad(paquete: dict, facturas: list) -> dict:
     función pura para poder probar la compatibilidad sin base de datos.
 
     Un paquete contradictorio (marcas completo/incompleto que se contradicen,
-    ``completo`` con pendientes mayores que cero, o pendientes negativos o
-    inválidos) tampoco se guarda como completo.
+    ``completo`` con pendientes mayores que cero, o pendientes negativos,
+    booleanos o inválidos) tampoco se guarda como completo.
     """
     resumen = paquete.get("resumen") if isinstance(paquete.get("resumen"), dict) else {}
     sin_clasificar = 0
@@ -505,9 +505,12 @@ def _marca_paquete_contabilidad(paquete: dict, facturas: list) -> dict:
                 continue
 
     def _entero(valor):
-        """Devuelve (conteo no negativo o None, ¿es inválido/negativo?)."""
-        if valor is None or isinstance(valor, bool):
+        """Devuelve (conteo no negativo o None, ¿es inválido?)."""
+        if valor is None:
             return None, False
+        if isinstance(valor, bool):
+            # Un booleano no es un conteo de pendientes; no se toma como 0.
+            return None, True
         try:
             numero = int(valor)
         except (TypeError, ValueError):

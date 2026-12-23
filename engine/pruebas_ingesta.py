@@ -12,6 +12,7 @@ import os
 import shutil
 import sys
 import tempfile
+from contextlib import contextmanager
 from decimal import Decimal, ROUND_HALF_UP
 from uuid import UUID
 
@@ -209,13 +210,22 @@ def overrides_de(repo: Repositorio, empresa: UUID, uuid_cfdi: str) -> dict[int, 
             return {int(clave): codigo for clave, codigo in cursor.fetchall()}
 
 
+@contextmanager
+def sesion_dict(repo: Repositorio, empresa: UUID):
+    """Sesión de la empresa con filas dict, como las usa cola_contable."""
+    with psycopg.connect(repo.dsn, row_factory=dict_row) as conexion:
+        conexion.execute("SET ROLE rol_app")
+        conexion.execute("SELECT set_config('app.tenant_id', %s, true)", (str(empresa),))
+        yield conexion
+
+
 def estado_resultados(repo: Repositorio, empresa: UUID, anio: int = 2027, mes: int = 1) -> dict:
-    with repo.sesion(empresa) as conexion:
+    with sesion_dict(repo, empresa) as conexion:
         return cola_contable.estado_resultados(conexion, empresa, anio, mes)
 
 
 def preparar(repo: Repositorio, empresa: UUID, anio: int = 2027, mes: int = 1) -> dict:
-    with repo.sesion(empresa) as conexion:
+    with sesion_dict(repo, empresa) as conexion:
         return cola_contable.preparar_periodo(conexion, empresa, anio, mes)
 
 
@@ -493,6 +503,75 @@ def main() -> None:
     cargar_xml(repo, empresa, xml_factura(cambiado_b, uuid=uuid_reimp))
     revisar(conceptos_de(repo, otra, uuid_otra) == ids_otra, "reimportar en una empresa no cambia los ids de conceptos de la otra")
     revisar(overrides_de(repo, otra, uuid_otra) == overrides_otra, "reimportar en una empresa no cambia las clasificaciones manuales de la otra")
+
+    print("\nEspacios en la descripción conservan id, clasificación y pregunta")
+    uuid_espacios = "18181818-1818-1818-1818-181818181818"
+    fecha_espacios = "2027-04-10T10:00:00"
+    cargar_xml(repo, empresa, xml_factura([c("Parte 16")], uuid=uuid_espacios, fecha=fecha_espacios, folio="9004"))
+    fila_espacios = conceptos_de(repo, empresa, uuid_espacios)
+    revisar(len(fila_espacios) == 1, "el XML de prueba de espacios guarda un concepto")
+    id_espacios = fila_espacios[0]["id"]
+    prep_espacios = preparar(repo, empresa, 2027, 4)
+    revisar(prep_espacios["pendientes"] == 1, "el concepto «Parte 16» queda en la cola de dudas antes de clasificarlo")
+    with sesion_dict(repo, empresa) as conexion:
+        pregunta_espacios = conexion.execute(
+            """
+            SELECT id FROM preguntas_contables
+             WHERE factura_uuid = %s AND item_clave = %s AND estado = 'abierta'
+            """,
+            (uuid_espacios, str(id_espacios)),
+        ).fetchone()
+        revisar(pregunta_espacios is not None, "la pregunta abierta de «Parte 16» existe antes de responderla")
+        if pregunta_espacios is not None:
+            cola_contable.clasificar_manual(
+                conexion, empresa, None,
+                {
+                    "factura_uuid": uuid_espacios,
+                    "item_clave": str(id_espacios),
+                    "cuenta_id": cuentas["601-001"],
+                    "justificacion": "Prueba de espacios en la descripción",
+                },
+            )
+    with sesion_dict(repo, empresa) as conexion:
+        pregunta_espacios = conexion.execute(
+            """
+            SELECT estado, item_clave FROM preguntas_contables
+             WHERE factura_uuid = %s AND item_clave = %s
+             ORDER BY creada_en DESC LIMIT 1
+            """,
+            (uuid_espacios, str(id_espacios)),
+        ).fetchone()
+    overrides_espacios = overrides_de(repo, empresa, uuid_espacios)
+    revisar(
+        pregunta_espacios is not None and pregunta_espacios["estado"] == "respondida"
+        and overrides_espacios == {id_espacios: "601-001"},
+        "«Parte 16» queda clasificado a mano y con la pregunta respondida",
+    )
+    for texto in ("Parte  16", "Parte 16"):
+        cargar_xml(repo, empresa, xml_factura([c(texto)], uuid=uuid_espacios, fecha=fecha_espacios, folio="9004"))
+        filas_espacios = conceptos_de(repo, empresa, uuid_espacios)
+        with sesion_dict(repo, empresa) as conexion:
+            pregunta_espacios = conexion.execute(
+                """
+                SELECT estado, item_clave FROM preguntas_contables
+                 WHERE factura_uuid = %s AND item_clave = %s
+                 ORDER BY creada_en DESC LIMIT 1
+                """,
+                (uuid_espacios, str(id_espacios)),
+            ).fetchone()
+        revisar(
+            len(filas_espacios) == 1 and filas_espacios[0]["id"] == id_espacios,
+            f"recargar «{texto}» conserva el id del concepto «Parte 16»",
+        )
+        revisar(
+            overrides_de(repo, empresa, uuid_espacios) == overrides_espacios,
+            f"recargar «{texto}» conserva la clasificación manual",
+        )
+        revisar(
+            pregunta_espacios is not None and pregunta_espacios["estado"] == "respondida"
+            and pregunta_espacios["item_clave"] == str(id_espacios),
+            f"recargar «{texto}» conserva la pregunta respondida",
+        )
 
     print("\nLimpieza")
     repo.borrar_empresa(empresa)

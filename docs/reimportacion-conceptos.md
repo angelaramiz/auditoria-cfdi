@@ -19,11 +19,13 @@ Ahora ambos usan `engine/conceptos.py::sincronizar_conceptos`:
 - Empareja por **contenido completo** guardado: clave de producto/servicio,
   clave de unidad, objeto de impuesto, descripción, cantidad, valor unitario,
   descuento, importe, tasa de IVA, exento y tasa de IEPS. No empareja solo por
-  posición.
+  posición. Para comparar la descripción se ignoran espacios al inicio, al
+  final y repetidos; el texto guardado no se normaliza ni se cambia.
 - Los conceptos idénticos conservan su `id`; los renglones idénticos se
   emparejan en orden estable para que dos conceptos iguales con
   clasificaciones manuales distintas conserven cada uno la suya al recargar el
-  mismo XML.
+  mismo XML. Un cambio real de texto en la descripción sigue siendo concepto
+  distinto.
 - Un concepto cambiado (incluido un importe distinto) se inserta como fila
   nueva y la fila anterior se elimina; **nunca** se reutiliza el `id` anterior
   para asignarle en silencio la clasificación de otro contenido.
@@ -72,8 +74,8 @@ cambios al recargar el mismo XML.
   tabla de periodos. Actualiza las dos columnas también a NULL cuando llega un
   paquete viejo, también en un `ON CONFLICT` cuando una factura cambia de mes.
   Un paquete contradictorio (`completo` con pendientes mayores que cero,
-  pendientes negativos o inválidos, o marcas `completo` e `incompleto`
-  contradictorias) se guarda como incompleto y no como completo. Un paquete
+  pendientes negativos, booleanos o inválidos, o marcas `completo` e
+  `incompleto` contradictorias) se guarda como incompleto y no como completo. Un paquete
   de la versión anterior sin marca se importa como incompleto
   (`paquete_completo = NULL`, `marca_paquete_presente = false`).
 - `verdad._hecho_contabilidad_puente` y el cruce local usan el mismo criterio:
