@@ -469,10 +469,22 @@ def main() -> int:
         sesion_vinculo["dispositivo_id"] == dispositivo_ana and sesion_vinculo["credencial_id"] == passkey_telefono["id"],
         "M2: la sesión entregada al vincular el teléfono queda ligada al dispositivo y a su passkey",
     )
+    with identidad.conexion() as con:
+        ana_id_disp = str(con.execute("SELECT id FROM cuentas WHERE email = %s", (CUENTA_EMAIL,)).fetchone()["id"])
+        sesion_sin_vinculo_disp = identidad.crear_sesion_cuenta(con, ana_id_disp, segundo_factor=True)
+    token_sin_vinculo_disp = sesion_sin_vinculo_disp["token"]
+    revisar(
+        cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_sin_vinculo_disp)).status_code == 200,
+        "M2: la sesión sin vínculo funciona antes de revocar el dispositivo",
+    )
     revisar(cliente.delete(f"/api/v1/cuenta/dispositivos/{dispositivo_ana}", headers=cabecera(token_ana)).status_code == 200, "Ana revoca el dispositivo de su teléfono")
     revisar(
         cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_vinculo)).status_code == 401,
         "M2: revocar el dispositivo cierra también la sesión entregada al vincular el teléfono",
+    )
+    revisar(
+        cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_sin_vinculo_disp)).status_code == 401,
+        "M2: revocar el dispositivo cierra también las sesiones sin vínculo",
     )
     token_ana = reingresar_cuenta(CUENTA_EMAIL, S.codigo_totp(secreto_ana))
 
@@ -492,9 +504,19 @@ def main() -> int:
         cliente.post(f"/api/v1/soporte/cuentas/{urn_falso}/segundo-factor/restablecer", headers=cabecera(tok_soporte)).status_code == 404
         and cliente.get(f"/api/v1/soporte/cuentas/{urn_falso}", headers=cabecera(tok_soporte)).status_code == 404
         and cliente.patch(f"/api/v1/soporte/cuentas/{urn_falso}", json={"nombre": "X"}, headers=cabecera(tok_soporte)).status_code == 404
-        and cliente.delete(f"/api/v1/soporte/cuentas/{urn_falso}", headers=cabecera(tok_soporte)).status_code == 404
+        and cliente.delete(f"/api/v1/soporte/cuentas/{urn_falso}", headers=cabecera(tok_admin)).status_code == 404
         and cliente.post(f"/api/v1/soporte/cuentas/{urn_falso}/password", json={"password": PWD2}, headers=cabecera(tok_soporte)).status_code == 404,
         "Soporte: un UUID con prefijo urn:uuid: da 404 en todas las rutas y no 500",
+    )
+    espacios = f"%20{passkey_cuenta_id}%20"
+    revisar(
+        cliente.get(f"/api/v1/soporte/cuentas/{espacios}", headers=cabecera(tok_soporte)).status_code == 404
+        and cliente.patch(f"/api/v1/soporte/cuentas/{espacios}", json={"nombre": "X"}, headers=cabecera(tok_soporte)).status_code == 404
+        and cliente.post(f"/api/v1/soporte/cuentas/{espacios}/password", json={"password": PWD2}, headers=cabecera(tok_soporte)).status_code == 404
+        and cliente.post(f"/api/v1/soporte/cuentas/{espacios}/segundo-factor/restablecer", headers=cabecera(tok_soporte)).status_code == 404
+        and cliente.post(f"/api/v1/soporte/cuentas/{espacios}/dispositivos", json={"nombre": "Teléfono"}, headers=cabecera(tok_soporte)).status_code == 404
+        and cliente.delete(f"/api/v1/soporte/cuentas/{espacios}", headers=cabecera(tok_admin)).status_code == 404,
+        "Soporte: un UUID con espacios alrededor da 404 en todas las rutas y no 500",
     )
     revisar(
         cliente.post(f"/api/v1/soporte/cuentas/{UUID_FALSO}/dispositivos", json={"nombre": "Teléfono"}, headers=cabecera(tok_soporte)).status_code == 404,

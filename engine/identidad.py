@@ -305,7 +305,9 @@ def _normalizar_uuid(valor: object) -> str | None:
     """
     if not isinstance(valor, str):
         return None
-    texto = valor.strip().lower()
+    if valor != valor.strip():
+        return None
+    texto = valor.lower()
     try:
         canonico = str(uuid.UUID(texto))
     except (ValueError, AttributeError, TypeError):
@@ -1279,6 +1281,7 @@ def listar_dispositivos(con, cuenta_id: str) -> list[dict]:
 
 
 def revocar_dispositivo(con, cuenta_id: str, dispositivo_id: str) -> None:
+    obtener_cuenta(con, cuenta_id)
     fila = con.execute(
         "SELECT id, nombre FROM cuentas_dispositivos WHERE id = %s AND cuenta_id = %s AND revocado_en IS NULL",
         (dispositivo_id, cuenta_id),
@@ -1993,6 +1996,7 @@ def instalar_servicio(con, cuenta_id: str, servicio: str, tecnico: dict, notas: 
 def quitar_servicio(con, cuenta_id: str, servicio: str) -> None:
     if servicio not in SERVICIOS:
         raise ErrorIdentidad("Servicio inválido.", 400)
+    obtener_cuenta(con, cuenta_id)
     existe = con.execute(
         "SELECT 1 FROM cuentas_membresias WHERE cuenta_id = %s AND servicio = %s AND activo", (cuenta_id, servicio)
     ).fetchone()
@@ -2004,6 +2008,7 @@ def quitar_servicio(con, cuenta_id: str, servicio: str) -> None:
 
 
 def activar_servicio(con, cuenta_id: str, servicio: str, tecnico: dict) -> dict:
+    obtener_cuenta(con, cuenta_id)
     fila = con.execute(
         "SELECT * FROM cuentas_servicios WHERE cuenta_id = %s AND servicio = %s", (cuenta_id, servicio)
     ).fetchone()
@@ -2023,6 +2028,7 @@ def activar_servicio(con, cuenta_id: str, servicio: str, tecnico: dict) -> dict:
 
 
 def pausar_servicio(con, cuenta_id: str, servicio: str, tecnico: dict) -> dict:
+    obtener_cuenta(con, cuenta_id)
     fila = con.execute(
         "UPDATE cuentas_servicios SET estado = 'instalado', actualizado_en = now() WHERE cuenta_id = %s AND servicio = %s RETURNING *",
         (cuenta_id, servicio),
@@ -2093,6 +2099,7 @@ def listar_membresias(con, cuenta_id: str, servicio: str | None = None, *, solo_
 
 
 def eliminar_membresia(con, cuenta_id: str, servicio: str, tenant_id: str) -> None:
+    obtener_cuenta(con, cuenta_id)
     con.execute(
         "UPDATE cuentas_membresias SET activo = false WHERE cuenta_id = %s AND servicio = %s AND tenant_id = %s",
         (cuenta_id, servicio, tenant_id),
