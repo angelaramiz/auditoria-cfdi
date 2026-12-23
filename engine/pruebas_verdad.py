@@ -290,10 +290,10 @@ def probar_con_base() -> None:
         exp01 = expediente(UUID_01, tok_auditor)
         h01 = hechos(exp01)
         revisar(exp01["veredicto"] == "parcial" and exp01["total_hechos"] == 27, "factura 01: veredicto parcial con 27 hechos")
-        revisar((exp01["confirmados"], exp01["consistentes"], exp01["contradictorios"], exp01["no_verificables"], exp01["descartados"]) == (21, 0, 0, 6, 0), "factura 01: 21 confirmados (19 base + libro de IVA + contabilidad), 0 contradichos, 6 no verificables")
+        revisar((exp01["confirmados"], exp01["consistentes"], exp01["contradictorios"], exp01["no_verificables"], exp01["descartados"]) == (20, 1, 0, 6, 0), "factura 01: 20 confirmados, 1 consistente (contabilidad incompleta), 0 contradichos y 6 no verificables")
         revisar(all(h01[c]["veredicto"] == "no_verificable" and h01[c]["autoridad"] == "criptografia" and h01[c]["causante"] == "dato_faltante" for c in ("certificado_emisor", "sello_emisor", "sello_sat", "cadena_confianza")), "los 4 hechos criptográficos quedan no verificables con los XML de ejemplo (sin certificado legible), no se acusa en falso")
         revisar(h01["iva_libro"]["veredicto"] == "confirmado" and h01["iva_libro"]["autoridad"] == "iva_libro" and h01["iva_libro"]["valor_afirmado"] == "Libro de IVA (acreditable/no acreditable): base 1000.00 e IVA 160.00", "el libro de IVA acreditable confirma base 1000.00 e IVA 160.00 contra el XML")
-        revisar(h01["contabilidad"]["veredicto"] == "confirmado" and h01["contabilidad"]["autoridad"] == "contabilidad" and "1000.00" in h01["contabilidad"]["valor_afirmado"] and "SIN-CLASIFICAR" in h01["contabilidad"]["motivo"], "las pólizas del mes confirman la base 1000.00; el borrador queda sin clasificar pero la base cuadra")
+        revisar(h01["contabilidad"]["veredicto"] == "consistente" and h01["contabilidad"]["autoridad"] == "contabilidad" and "1000.00" in h01["contabilidad"]["valor_afirmado"] and "SIN-CLASIFICAR" in h01["contabilidad"]["motivo"] and "no se confirma" in h01["contabilidad"]["motivo"], "las pólizas del mes con base 1000.00 quedan consistentes, no confirmadas, mientras haya SIN-CLASIFICAR")
         revisar(h01["huella_xml"]["veredicto"] == "confirmado" and h01["huella_xml"]["autoridad"] == "xml_original", "la huella del XML original confirma el archivo guardado")
         revisar(h01["total"]["veredicto"] == "confirmado" and h01["total"]["valor_afirmado"] == "1160.00" and h01["total"]["valor_verdad"] == "1160.00" and "XML original" in h01["total"]["autoridad_nombre"], "el total local coincide con el XML original al centavo")
         revisar(h01["rfc_emisor"]["valor_verdad"] == "NDI150203K21" and h01["rfc_receptor"]["valor_verdad"] == "GHA180912Q34", "los RFC emisor y receptor salen del XML original")
@@ -312,7 +312,7 @@ def probar_con_base() -> None:
         hc = hechos(exp_c)
         revisar(hc["pagos_rep"]["veredicto"] == "confirmado" and hc["pagos_rep"]["autoridad"] == "rep" and hc["pagos_rep"]["valor_verdad"] == "Pagado con REP 13920.00 MXN", "PPD con REP por el total: pago confirmado por el REP")
         revisar(hc["respaldo_bancario"]["veredicto"] == "no_verificable" and "faltan 1 por conciliar" in hc["respaldo_bancario"]["motivo"], "REP sin movimiento bancario: respaldo no verificable con motivo")
-        revisar(exp_c["veredicto"] == "parcial" and exp_c["consistentes"] == 0, "PPD con REP completo queda parcial por los datos faltantes")
+        revisar(exp_c["veredicto"] == "parcial" and hc["contabilidad"]["veredicto"] == "consistente", "PPD con REP completo queda parcial y su contabilidad local consistente por los datos faltantes")
         exp09 = expediente(UUID_09, tok_auditor)
         h09 = hechos(exp09)
         revisar(h09["pagos_rep"]["veredicto"] == "consistente" and h09["pagos_rep"]["autoridad"] == "rep", "PPD con pago parcial: hecho consistente, no contradicción")
@@ -331,7 +331,28 @@ def probar_con_base() -> None:
         h06 = hechos(expediente(UUID_06, tok_auditor))
         revisar(h06["iva_libro"]["veredicto"] == "confirmado" and "-160.00" in h06["iva_libro"]["valor_verdad"], "la nota de crédito recibida se cruza con signo negativo contra el libro de IVA")
         h13 = hechos(expediente(UUID_13, tok_auditor))
-        revisar(h13["iva_libro"]["veredicto"] == "confirmado" and h13["contabilidad"]["veredicto"] == "confirmado", "una factura sin conceptos se cruza con la cabecera en IVA y contabilidad, sin inventar datos")
+        revisar(h13["iva_libro"]["veredicto"] == "confirmado" and h13["contabilidad"]["veredicto"] == "consistente" and "SIN-CLASIFICAR" in h13["contabilidad"]["motivo"], "una factura sin conceptos se cruza con la cabecera en IVA y contabilidad; la cabecera pendiente deja contabilidad consistente")
+
+        print("Contabilidad local sin pendientes (mes no sincronizado)")
+        cuenta_local = sql(
+            "INSERT INTO cuentas_contables (tenant_id, codigo, nombre, tipo) VALUES (%s, '699-001', 'Gasto prueba local completa', 'gasto') RETURNING id",
+            (rec_id,),
+        )[0][0]
+        sql(
+            """
+            INSERT INTO clasificaciones_manuales (tenant_id, factura_id, item_clave, cuenta_id, justificacion)
+            SELECT tenant_id, factura_id, id::text, %s, 'Clasificación temporal de prueba local'
+              FROM conceptos
+             WHERE factura_id = (SELECT id FROM facturas WHERE tenant_id = %s AND uuid_cfdi = %s)
+            """,
+            (cuenta_local, rec_id, UUID_01),
+        )
+        h01_local_completa = hechos(expediente(UUID_01, tok_auditor))["contabilidad"]
+        revisar(h01_local_completa["veredicto"] == "confirmado" and "misma base" in h01_local_completa["motivo"], "sin puente, si la contabilidad local del mes no tiene pendientes, la base igual vuelve a confirmarse")
+        sql(
+            "DELETE FROM clasificaciones_manuales WHERE tenant_id = %s AND factura_id = (SELECT id FROM facturas WHERE tenant_id = %s AND uuid_cfdi = %s)",
+            (rec_id, rec_id, UUID_01),
+        )
 
         print("Estatus ante el SAT: consulta, contradicción y caducidad")
         r = get_json("/api/v1/verdad/fuentes", tok_captura)
@@ -370,7 +391,7 @@ def probar_con_base() -> None:
         exp_t = expediente(UUID_01, tok_auditor)
         h_t = hechos(exp_t)
         revisar(h_t["iva_libro"]["veredicto"] == "contradicho" and h_t["iva_libro"]["causante"] == "sistema" and "de IVA 0.01" in h_t["iva_libro"]["motivo"], f"si la copia local cambia el IVA, el libro de IVA del mes contradice al XML con causante del sistema [{h_t['iva_libro']['veredicto']}: {h_t['iva_libro']['motivo'][:200]}]")
-        revisar(h_t["contabilidad"]["veredicto"] == "confirmado", "la contabilidad sigue confirmando porque cruza la base, no el IVA")
+        revisar(h_t["contabilidad"]["veredicto"] == "consistente", "la contabilidad sigue consistente porque cruza la base, no el IVA, y el borrador tiene pendientes")
         revisar(h_t["iva_trasladado"]["veredicto"] == "contradicho" and exp_t["veredicto"] == "con_contradicciones", "el campo IVA trasladado también contradice al XML y marca el expediente")
         sql("UPDATE facturas SET iva_trasladado = 160.00 WHERE tenant_id = %s AND uuid_cfdi = %s", (rec_id, UUID_01))
         revisar(hechos(expediente(UUID_01, tok_auditor))["iva_libro"]["veredicto"] == "confirmado", "al corregir la copia local el cruce con el libro de IVA vuelve a confirmarse")
@@ -379,7 +400,7 @@ def probar_con_base() -> None:
         revisar(h_s["contabilidad"]["veredicto"] == "contradicho" and h_s["contabilidad"]["causante"] == "sistema" and "diferencia 0.01" in h_s["contabilidad"]["motivo"], f"si la copia local cambia la base, las pólizas contradicen al XML con causante del sistema [{h_s['contabilidad']['veredicto']}: {h_s['contabilidad']['motivo'][:200]}]")
         revisar(h_s["iva_libro"]["veredicto"] == "contradicho" and "Diferencia de base 0.01" in h_s["iva_libro"]["motivo"], f"el libro de IVA también detecta la base alterada en la copia local [{h_s['iva_libro']['veredicto']}: {h_s['iva_libro']['motivo'][:200]}]")
         sql("UPDATE facturas SET subtotal = 1000.00 WHERE tenant_id = %s AND uuid_cfdi = %s", (rec_id, UUID_01))
-        revisar(hechos(expediente(UUID_01, tok_auditor))["contabilidad"]["veredicto"] == "confirmado", "al corregir la base el cruce contable vuelve a confirmarse")
+        revisar(hechos(expediente(UUID_01, tok_auditor))["contabilidad"]["veredicto"] == "consistente", "al corregir la base el cruce contable vuelve a consistente, sin confirmar el borrador incompleto")
         sql("INSERT INTO iva_tratamiento_factura (tenant_id, factura_id, tratamiento, motivo) SELECT tenant_id, id, 'no_acreditable', 'Gasto sin requisitos fiscales' FROM facturas WHERE tenant_id = %s AND uuid_cfdi = %s ON CONFLICT (tenant_id, factura_id) DO UPDATE SET tratamiento = EXCLUDED.tratamiento, motivo = EXCLUDED.motivo", (rec_id, UUID_14))
         h14_na = hechos(expediente(UUID_14, tok_auditor))
         revisar(h14_na["iva_libro"]["veredicto"] == "consistente" and "no acreditables" in h14_na["iva_libro"]["motivo"] and "689.66" in h14_na["iva_libro"]["valor_afirmado"], f"una factura PPD marcada como no acreditable registra su pago parcial como no acreditable y no contradice al libro [{h14_na['iva_libro']['veredicto']}: {h14_na['iva_libro']['motivo'][:250]}]")
@@ -451,7 +472,7 @@ def probar_con_base() -> None:
         exp01 = expediente(UUID_01, tok_auditor)
         h01 = hechos(exp01)
         revisar(h01["respaldo_bancario"]["veredicto"] == "confirmado" and h01["respaldo_bancario"]["autoridad"] == "banco" and h01["respaldo_bancario"]["valor_verdad"] == "Respaldado en banco: 1160.00 MXN", "el movimiento bancario respalda la factura 01 al centavo")
-        revisar(exp01["veredicto"] == "parcial" and exp01["no_verificables"] == 4 and exp01["contradictorios"] == 0, "con XML, SAT, banco, IVA y contabilidad confirmados, la factura 01 sigue parcial solo por los 4 hechos criptográficos no verificables del XML de ejemplo")
+        revisar(exp01["veredicto"] == "parcial" and exp01["no_verificables"] == 4 and exp01["contradictorios"] == 0, "con XML, SAT, banco, IVA y contabilidad consistente, la factura 01 sigue parcial por los 4 hechos criptográficos no verificables y el borrador contable pendiente")
         exp09 = expediente(UUID_09, tok_auditor)
         h09 = hechos(exp09)
         revisar(h09["respaldo_bancario"]["veredicto"] == "confirmado" and h09["respaldo_bancario"]["valor_verdad"] == "REP con respaldo bancario: 1/1", "el pago PPD de la factura 09 queda respaldado por el banco a través de su REP")

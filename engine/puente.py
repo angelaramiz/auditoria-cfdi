@@ -483,6 +483,105 @@ def _aporte_contable_centavos(fila: dict) -> int:
     return (haber - debe) if es_ingreso else (debe - haber)
 
 
+def _marca_paquete_contabilidad(paquete: dict, facturas: list) -> dict:
+    """Interpreta la marca de mes completo de un paquete de Contabilidad.
+
+    Un paquete de la versión anterior (sin ``completo``/``incompleto``) no se
+    asume completo: queda como incompleto para que Auditoría no confirme el
+    hecho contable hasta recibir una marca explícita del mes completo. Es una
+    función pura para poder probar la compatibilidad sin base de datos.
+
+    Un paquete contradictorio (marcas completo/incompleto que se contradicen,
+    ``completo`` con pendientes mayores que cero, o pendientes negativos o
+    inválidos) tampoco se guarda como completo.
+    """
+    resumen = paquete.get("resumen") if isinstance(paquete.get("resumen"), dict) else {}
+    sin_clasificar = 0
+    for factura in facturas:
+        if isinstance(factura, dict):
+            try:
+                sin_clasificar += max(0, int(factura.get("sin_clasificar") or 0))
+            except (TypeError, ValueError):
+                continue
+
+    def _entero(valor):
+        """Devuelve (conteo no negativo o None, ¿es inválido/negativo?)."""
+        if valor is None or isinstance(valor, bool):
+            return None, False
+        try:
+            numero = int(valor)
+        except (TypeError, ValueError):
+            return None, True
+        if numero < 0:
+            return None, True
+        return numero, False
+
+    pendiente_arriba, invalido_arriba = _entero(paquete.get("pendientes"))
+    pendiente_resumen, invalido_resumen = _entero(resumen.get("pendientes"))
+    pendientes_declarados = [v for v in (pendiente_arriba, pendiente_resumen) if v is not None]
+    hay_pendiente_invalido = invalido_arriba or invalido_resumen
+    completo_declarado = paquete.get("completo")
+    incompleto_declarado = paquete.get("incompleto")
+    marca_presente = isinstance(completo_declarado, bool) or isinstance(incompleto_declarado, bool)
+
+    if not marca_presente:
+        pendientes = max([0, sin_clasificar, *pendientes_declarados])
+        motivo = (
+            "El paquete de Contabilidad no trae marca explícita de mes completo "
+            "(versión anterior del puente); no se asume completo."
+        )
+        if hay_pendiente_invalido:
+            motivo += " El conteo de pendientes es negativo o inválido; tampoco se asume completo."
+        return {
+            "completo": False,
+            "incompleto": True,
+            "pendientes": pendientes,
+            "sin_clasificar": sin_clasificar,
+            "marca_presente": False,
+            "motivo": motivo,
+        }
+
+    contradictorio_marcas = False
+    if isinstance(completo_declarado, bool) and isinstance(incompleto_declarado, bool):
+        # Si las dos marcas se contradicen, prevalece el estado conservador.
+        completo_base = completo_declarado and not incompleto_declarado
+        contradictorio_marcas = completo_declarado == incompleto_declarado
+    elif isinstance(completo_declarado, bool):
+        completo_base = completo_declarado
+    else:
+        completo_base = not bool(incompleto_declarado)
+
+    pendientes = max([0, sin_clasificar, *pendientes_declarados])
+    completo_con_pendientes = bool(completo_base and (pendientes > 0 or sin_clasificar > 0))
+    contradictorio = contradictorio_marcas or hay_pendiente_invalido or completo_con_pendientes
+    completo = bool(completo_base) and not contradictorio and sin_clasificar == 0 and pendientes == 0
+
+    partes = []
+    if contradictorio_marcas:
+        partes.append("el paquete se contradice entre completo e incompleto")
+    if hay_pendiente_invalido:
+        partes.append("el paquete trae un conteo de pendientes negativo o inválido")
+    if completo_con_pendientes:
+        partes.append("el paquete dice completo pero reporta pendientes")
+    if not completo_base:
+        partes.append("Contabilidad marcó el paquete como incompleto")
+    if pendientes:
+        partes.append(f"quedan {pendientes} renglón(es) pendientes de clasificar")
+    if sin_clasificar:
+        partes.append(f"{sin_clasificar} línea(s) SIN-CLASIFICAR")
+    if contradictorio:
+        partes.append("no se guarda como completo")
+    motivo = "; ".join(partes) + "." if partes else "El mes está completo y sin pendientes."
+    return {
+        "completo": completo,
+        "incompleto": not completo,
+        "pendientes": pendientes,
+        "sin_clasificar": sin_clasificar,
+        "marca_presente": True,
+        "motivo": motivo,
+    }
+
+
 def paquete_contabilidad(con, tenant_id, anio: int, mes: int) -> dict:
     """Base contable por factura del mes, más el resumen de alertas y pendientes."""
     import alertas
@@ -521,6 +620,25 @@ def paquete_contabilidad(con, tenant_id, anio: int, mes: int) -> dict:
     ]
     alerta_res = alertas.generar_alertas(con, tenant_id, anio, mes)
     periodo = estado.get("periodo") or {}
+    estado_clasificacion = estado.get("estado_clasificacion") or {}
+    pendientes = int(estado_clasificacion.get("pendientes") or 0)
+    sin_clasificar_total = sum(f["sin_clasificar"] for f in facturas)
+    incompleto = bool(pendientes > 0 or sin_clasificar_total > 0)
+    resumen = {
+        "facturas": len(facturas),
+        "base_total_centavos": sum(f["base_centavos"] for f in facturas),
+        "base_clasificada": estado.get("cuadre", {}).get("base_clasificada"),
+        "base_sin_clasificar": estado.get("cuadre", {}).get("base_sin_clasificar"),
+        "cuadra": bool(estado.get("cuadre", {}).get("cuadra")),
+        "estado": estado.get("estado"),
+        "completo": bool(estado_clasificacion.get("completo")) and not incompleto,
+        "incompleto": incompleto,
+        "pendientes": pendientes,
+        "sin_clasificar": sin_clasificar_total,
+        "preguntas_abiertas": int(estado_clasificacion.get("preguntas_abiertas") or 0),
+        "alertas": int(alerta_res.get("resumen", {}).get("total") or 0),
+        "alertas_por_gravedad": alerta_res.get("resumen", {}).get("por_gravedad", {}),
+    }
     return {
         "servicio": "contabilidad",
         "version": 1,
@@ -532,19 +650,18 @@ def paquete_contabilidad(con, tenant_id, anio: int, mes: int) -> dict:
             "hasta": periodo.get("hasta"),
         },
         "generado_en": _ahora(),
+        # Opción A: el mes siempre viaja (200) aunque esté incompleto, con marca
+        # explícita para que Auditoría no confirme la base con pendientes.
+        "completo": not incompleto,
+        "incompleto": incompleto,
+        "exportable": not incompleto,
+        "pendientes": pendientes,
+        "motivo_incompleto": (
+            f"Mes incompleto: {pendientes} renglón(es) pendientes y {sin_clasificar_total} línea(s) SIN-CLASIFICAR."
+            if incompleto else ""
+        ),
         "facturas": facturas,
-        "resumen": {
-            "facturas": len(facturas),
-            "base_total_centavos": sum(f["base_centavos"] for f in facturas),
-            "base_clasificada": estado.get("cuadre", {}).get("base_clasificada"),
-            "base_sin_clasificar": estado.get("cuadre", {}).get("base_sin_clasificar"),
-            "cuadra": bool(estado.get("cuadre", {}).get("cuadra")),
-            "estado": estado.get("estado"),
-            "pendientes": int(estado.get("estado_clasificacion", {}).get("pendientes") or 0),
-            "preguntas_abiertas": int(estado.get("estado_clasificacion", {}).get("preguntas_abiertas") or 0),
-            "alertas": int(alerta_res.get("resumen", {}).get("total") or 0),
-            "alertas_por_gravedad": alerta_res.get("resumen", {}).get("por_gravedad", {}),
-        },
+        "resumen": resumen,
     }
 
 
@@ -564,8 +681,33 @@ def importar_paquete_contabilidad(con, tenant_id, paquete: dict) -> dict:
     facturas = paquete.get("facturas")
     if not isinstance(facturas, list):
         raise ErrorPuente("El paquete de Contabilidad no trae la lista de facturas.")
+    marca = _marca_paquete_contabilidad(paquete, facturas)
+    completa_para_guardar = (
+        (True if marca["completo"] else False) if marca["marca_presente"] else None
+    )
     con.execute(
         "DELETE FROM puente_contabilidad WHERE periodo_anio = %s AND periodo_mes = %s", (anio, mes)
+    )
+    # La marca del periodo se guarda aunque el paquete no traiga facturas y
+    # siempre se actualiza, incluso a NULL cuando llega un paquete viejo.
+    con.execute(
+        """
+        INSERT INTO puente_contabilidad_periodos (
+            tenant_id, periodo_anio, periodo_mes, paquete_completo,
+            paquete_pendientes, importado_en
+        ) VALUES (%s, %s, %s, %s, %s, now())
+        ON CONFLICT (tenant_id, periodo_anio, periodo_mes) DO UPDATE SET
+            paquete_completo = EXCLUDED.paquete_completo,
+            paquete_pendientes = EXCLUDED.paquete_pendientes,
+            importado_en = now()
+        """,
+        (
+            str(tenant_id),
+            anio,
+            mes,
+            completa_para_guardar,
+            int(marca["pendientes"]),
+        ),
     )
     guardadas = 0
     for f in facturas:
@@ -578,8 +720,9 @@ def importar_paquete_contabilidad(con, tenant_id, paquete: dict) -> dict:
                 """
                 INSERT INTO puente_contabilidad (
                     tenant_id, factura_uuid, periodo_anio, periodo_mes, base_centavos,
-                    lineas, cuentas, sin_clasificar, origen, importado_en
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'contabilidad', now())
+                    lineas, cuentas, sin_clasificar, origen, importado_en,
+                    paquete_completo, paquete_pendientes
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'contabilidad', now(), %s, %s)
                 ON CONFLICT (tenant_id, factura_uuid) DO UPDATE SET
                     periodo_anio = EXCLUDED.periodo_anio,
                     periodo_mes = EXCLUDED.periodo_mes,
@@ -588,7 +731,9 @@ def importar_paquete_contabilidad(con, tenant_id, paquete: dict) -> dict:
                     cuentas = EXCLUDED.cuentas,
                     sin_clasificar = EXCLUDED.sin_clasificar,
                     origen = EXCLUDED.origen,
-                    importado_en = now()
+                    importado_en = now(),
+                    paquete_completo = EXCLUDED.paquete_completo,
+                    paquete_pendientes = EXCLUDED.paquete_pendientes
                 """,
                 (
                     str(tenant_id),
@@ -599,6 +744,10 @@ def importar_paquete_contabilidad(con, tenant_id, paquete: dict) -> dict:
                     int(f.get("lineas") or 0),
                     cuentas,
                     int(f.get("sin_clasificar") or 0),
+                    # NULL distingue un paquete de la versión anterior (sin
+                    # marca) de uno nuevo marcado explícitamente incompleto.
+                    completa_para_guardar,
+                    int(marca["pendientes"]),
                 ),
             )
         except (KeyError, ValueError, TypeError, ArithmeticError) as error:
@@ -609,6 +758,11 @@ def importar_paquete_contabilidad(con, tenant_id, paquete: dict) -> dict:
         "periodo": {"anio": anio, "mes": mes},
         "facturas": guardadas,
         "resumen_contable": resumen,
+        "completo": bool(marca["completo"]),
+        "incompleto": bool(marca["incompleto"]),
+        "pendientes": int(marca["pendientes"]),
+        "marca_paquete_presente": bool(marca["marca_presente"]),
+        "motivo_estado": marca["motivo"],
     }
 
 

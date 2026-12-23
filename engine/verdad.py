@@ -1278,21 +1278,74 @@ def _hecho_contabilidad_puente(con, uuid: str, tipo: str, factura_xml, evidencia
     """
     clave = "contabilidad"
     etiqueta = "Contabilidad: pólizas del mes"
-    fila = con.execute(
-        "SELECT count(*) AS total FROM puente_contabilidad WHERE periodo_anio = %s AND periodo_mes = %s",
+    marca = con.execute(
+        """
+        SELECT paquete_completo, paquete_pendientes, importado_en
+          FROM puente_contabilidad_periodos
+         WHERE periodo_anio = %s AND periodo_mes = %s
+        """,
         (anio, mes),
     ).fetchone()
-    if not fila or int(fila["total"] or 0) == 0:
+    fila = con.execute(
+        """
+        SELECT count(*) AS total,
+               COALESCE(sum(sin_clasificar), 0) AS sin_clasificar,
+               count(*) FILTER (WHERE paquete_completo IS TRUE) AS filas_completas,
+               count(*) FILTER (WHERE paquete_completo IS NULL) AS filas_sin_marca,
+               MAX(paquete_pendientes) AS pendientes_marca
+          FROM puente_contabilidad
+         WHERE periodo_anio = %s AND periodo_mes = %s
+        """,
+        (anio, mes),
+    ).fetchone()
+    total_mes = int(fila["total"] or 0) if fila else 0
+    if marca is None and total_mes == 0:
         return None
+    sin_clasificar_mes = int(fila["sin_clasificar"] or 0)
+    filas_sin_marca = int(fila["filas_sin_marca"] or 0)
+    filas_completas = int(fila["filas_completas"] or 0)
+    pendientes_filas = int(fila["pendientes_marca"] or 0)
+    if marca is not None:
+        marca_completo = marca["paquete_completo"]
+        try:
+            pendientes_periodo = (
+                int(marca["paquete_pendientes"]) if marca["paquete_pendientes"] is not None else None
+            )
+        except (TypeError, ValueError):
+            pendientes_periodo = None
+        sin_marca = marca_completo is None or (total_mes > 0 and filas_sin_marca > 0)
+        filas_coherentes = (
+            total_mes == 0
+            or (filas_sin_marca == 0 and filas_completas == total_mes)
+        )
+        pendientes_mes = max(
+            [0, sin_clasificar_mes, pendientes_filas]
+            + ([pendientes_periodo] if pendientes_periodo is not None else [])
+        )
+        mes_completo = (
+            marca_completo is True
+            and pendientes_periodo == 0
+            and sin_clasificar_mes == 0
+            and pendientes_filas == 0
+            and filas_coherentes
+        )
+    else:
+        # Filas de antes de la 040 sin marca de periodo: legado incompleto.
+        marca_completo = None
+        pendientes_periodo = None
+        sin_marca = True
+        filas_coherentes = False
+        pendientes_mes = max(sin_clasificar_mes, pendientes_filas)
+        mes_completo = False
     signo = 1 if tipo == "I" else -1
     base_decl_c = signo * _centavos(_dec(factura_xml.sub_total) - _dec(factura_xml.descuento))
     registro = con.execute(
         """
         SELECT base_centavos, lineas, cuentas, sin_clasificar
           FROM puente_contabilidad
-         WHERE factura_uuid = %s
+         WHERE factura_uuid = %s AND periodo_anio = %s AND periodo_mes = %s
         """,
-        (uuid,),
+        (uuid, anio, mes),
     ).fetchone()
     verdad_txt = f"XML declara base {_fmt_dinero(Decimal(base_decl_c) / 100)} (tipo {tipo})"
     if not registro:
@@ -1314,15 +1367,48 @@ def _hecho_contabilidad_puente(con, uuid: str, tipo: str, factura_xml, evidencia
                      f"cuentas: {', '.join(cuentas[:8])}" + ("…" if len(cuentas) > 8 else ""),
             "referencia": f"Pólizas de resultados {mes:02d}/{anio} (recibidas por el puente)",
             "sin_clasificar": sin_clasificar,
+            "mes_completo": mes_completo,
+            "pendientes_mes": pendientes_mes,
+            "paquete_sin_marca": sin_marca,
+            "marca_periodo": marca_completo,
             "origen": "puente_contabilidad",
         },
         evidencia_xml,
     ]
     afirmado = f"Pólizas del mes: base {_fmt_dinero(Decimal(aporte_c) / 100)} en {lineas} línea(s)"
     if aporte_c == base_decl_c:
+        if not mes_completo:
+            if sin_marca:
+                detalle_incompleto = (
+                    "el paquete de Contabilidad no trae marca explícita de mes completo "
+                    "(versión anterior del puente); no se asume completo"
+                )
+                if pendientes_mes or sin_clasificar_mes:
+                    detalle_incompleto += (
+                        f" y se contabilizan {max(pendientes_mes, sin_clasificar_mes)} renglón(es) "
+                        "sin clasificar (SIN-CLASIFICAR)"
+                    )
+            elif marca_completo is True:
+                detalle_incompleto = (
+                    "el paquete se marcó completo pero sus filas o el conteo de pendientes "
+                    "no son coherentes"
+                )
+            else:
+                detalle_incompleto = "el mes está marcado como incompleto"
+                if pendientes_mes or sin_clasificar_mes:
+                    detalle_incompleto += (
+                        f": quedan {max(pendientes_mes, sin_clasificar_mes)} renglón(es) "
+                        "pendientes de clasificar (SIN-CLASIFICAR)"
+                    )
+                else:
+                    detalle_incompleto += " por Contabilidad"
+            motivo = (
+                "Las pólizas del mes (servicio de Contabilidad) registran la misma base con signo que "
+                f"declara el XML, pero {detalle_incompleto}. El hecho no se confirma hasta que el mes "
+                "esté completo y se vuelva a sincronizar."
+            )
+            return _hecho(clave, etiqueta, afirmado, verdad_txt, "consistente", "contabilidad", None, motivo, evidencia)
         motivo = "Las pólizas del mes (servicio de Contabilidad) registran la misma base con signo que declara el XML."
-        if sin_clasificar:
-            motivo += f" Quedan {sin_clasificar} renglón(es) sin clasificar (SIN-CLASIFICAR) en el borrador; la base ya cuadra."
         return _hecho(clave, etiqueta, afirmado, verdad_txt, "confirmado", "contabilidad", None, motivo, evidencia)
     diferencia_c = aporte_c - base_decl_c
     return _hecho(
@@ -1417,6 +1503,7 @@ def _hecho_contabilidad(con, tenant_id, factura, factura_xml, empresa_rfc: str |
             + ("…" if len(codigos) > 8 else ""),
             "referencia": f"Pólizas de resultados {mes:02d}/{anio}",
             "sin_clasificar": sin_clasificar,
+            "mes_completo": sin_clasificar == 0,
             "estado_periodo": estado.get("estado"),
         },
         evidencia_xml,
@@ -1426,7 +1513,11 @@ def _hecho_contabilidad(con, tenant_id, factura, factura_xml, empresa_rfc: str |
     if aporte_c == base_decl_c:
         motivo = "Las pólizas del mes registran la misma base con signo que declara el XML."
         if sin_clasificar:
-            motivo += f" Quedan {sin_clasificar} renglón(es) sin clasificar (SIN-CLASIFICAR) en el borrador; la base ya cuadra."
+            motivo += (
+                f" Quedan {sin_clasificar} renglón(es) sin clasificar (SIN-CLASIFICAR) en el borrador; "
+                "la base ya cuadra, pero el hecho no se confirma hasta completar la clasificación."
+            )
+            return _hecho(clave, etiqueta, afirmado, verdad, "consistente", "contabilidad", None, motivo, evidencia)
         return _hecho(clave, etiqueta, afirmado, verdad, "confirmado", "contabilidad", None, motivo, evidencia)
     diferencia_c = aporte_c - base_decl_c
     return _hecho(

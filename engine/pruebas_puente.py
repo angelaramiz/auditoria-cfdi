@@ -193,6 +193,46 @@ def probar_unidad() -> None:
     import puente
 
     print("Validaciones sin red")
+    completo = puente._marca_paquete_contabilidad(
+        {"completo": True, "incompleto": False, "pendientes": 0, "resumen": {"pendientes": 0}},
+        [{"sin_clasificar": 0}],
+    )
+    revisar(completo["completo"] is True and completo["incompleto"] is False and completo["marca_presente"], "un paquete con marca explícita completa y sin pendientes se acepta como completo")
+    viejo = puente._marca_paquete_contabilidad(
+        {"servicio": "contabilidad", "resumen": {"pendientes": 0}},
+        [{"sin_clasificar": 0}],
+    )
+    revisar(viejo["completo"] is False and viejo["incompleto"] is True and viejo["marca_presente"] is False and "marca" in viejo["motivo"], "un paquete de la versión anterior sin marca no se asume completo")
+    marcado_incompleto = puente._marca_paquete_contabilidad(
+        {"completo": False, "incompleto": True, "pendientes": 2, "resumen": {"pendientes": 2}},
+        [{"sin_clasificar": 2}],
+    )
+    revisar(marcado_incompleto["completo"] is False and marcado_incompleto["incompleto"] is True and marcado_incompleto["pendientes"] == 2, "un paquete marcado incompleto conserva el número de pendientes")
+    inconsistente = puente._marca_paquete_contabilidad(
+        {"completo": True, "pendientes": 0, "resumen": {"pendientes": 0}},
+        [{"sin_clasificar": 1}],
+    )
+    revisar(inconsistente["completo"] is False and inconsistente["incompleto"] is True, "aunque diga completo, una línea SIN-CLASIFICAR deja el paquete incompleto")
+    contradictorio = puente._marca_paquete_contabilidad(
+        {"completo": True, "pendientes": 2, "resumen": {"pendientes": 2}},
+        [{"sin_clasificar": 0}],
+    )
+    revisar(contradictorio["completo"] is False and contradictorio["incompleto"] is True and contradictorio["pendientes"] == 2 and "dice completo pero reporta pendientes" in contradictorio["motivo"], "completo con pendientes mayores que cero no se guarda como completo")
+    negativo = puente._marca_paquete_contabilidad(
+        {"completo": True, "pendientes": -1, "resumen": {"pendientes": 0}},
+        [{"sin_clasificar": 0}],
+    )
+    revisar(negativo["completo"] is False and negativo["incompleto"] is True and "negativo" in negativo["motivo"], "pendientes negativos no se guardan como mes completo")
+    resumen_pendiente = puente._marca_paquete_contabilidad(
+        {"completo": True, "pendientes": 0, "resumen": {"pendientes": 2}},
+        [{"sin_clasificar": 0}],
+    )
+    revisar(resumen_pendiente["completo"] is False and resumen_pendiente["pendientes"] == 2, "el conteo de pendientes del resumen también impide marcar completo")
+    marcas_rotas = puente._marca_paquete_contabilidad(
+        {"completo": True, "incompleto": True, "pendientes": 0},
+        [{"sin_clasificar": 0}],
+    )
+    revisar(marcas_rotas["completo"] is False and marcas_rotas["incompleto"] is True, "un paquete con completo e incompleto a la vez no se guarda como completo")
     for anio, mes in ((1999, 1), (2026, 0), (2026, 13), ("x", 1)):
         try:
             puente._validar_periodo(anio, mes)
@@ -453,7 +493,7 @@ def probar_integracion() -> None:
         revisar(all("verdad_expedientes" in (p.get("resultado") or {}) for p in procesados_aud), "el worker de Auditoría crea los expedientes de verdad")
         estado, exp01 = _http("GET", url_aud + f"/api/v1/verdad/facturas/{UUID_01}", token=tok_aud_admin)
         hecho_local = next((h for h in (exp01 or {}).get("hechos", []) if h["clave"] == "contabilidad"), {})
-        revisar(estado == 200 and hecho_local.get("veredicto") == "confirmado" and "SIN-CLASIFICAR" in hecho_local.get("motivo", ""), "sin puente, Auditoría usa su borrador local de contabilidad (SIN-CLASIFICAR)")
+        revisar(estado == 200 and hecho_local.get("veredicto") == "consistente" and "SIN-CLASIFICAR" in hecho_local.get("motivo", ""), "sin puente, Auditoría usa su borrador local de contabilidad y lo deja consistente mientras haya SIN-CLASIFICAR")
 
         estado, sync = _http("POST", url_cont + "/api/v1/puente/sincronizar", token=tok_cont_admin, cuerpo={"anio": 2026, "mes": 11})
         revisar(estado == 200 and (sync or {}).get("resultado", {}).get("facturas_nuevas") == 2, "Contabilidad sincroniza y recibe 2 facturas nuevas de Auditoría")
@@ -698,6 +738,7 @@ def probar_integracion() -> None:
         estado, paquete_cont = _http("GET", url_cont + f"/api/v1/puente/datos/contabilidad?anio=2026&mes=11", token=clave_cont["token"])
         revisar(estado == 200 and paquete_cont.get("servicio") == "contabilidad" and len(paquete_cont.get("facturas", [])) == 3, "el paquete de Contabilidad trae la base por factura de las 3 facturas del mes")
         revisar("resumen" in paquete_cont and "alertas" in paquete_cont["resumen"] and "pendientes" in paquete_cont["resumen"], "el paquete de Contabilidad incluye resumen de alertas y pendientes")
+        revisar(paquete_cont.get("incompleto") is True and paquete_cont.get("completo") is False and paquete_cont.get("exportable") is False and paquete_cont.get("pendientes", 0) >= 1, "el paquete de un mes con pendientes viaja 200 con marca explícita de incompleto y pendientes")
         estado, _ = _http(
             "PUT", url_aud + "/api/v1/puente/conexiones", token=tok_aud_admin,
             cuerpo={"servicio_remoto": "contabilidad", "url": "http://127.0.0.1:9", "token": clave_cont["token"]},
@@ -712,30 +753,194 @@ def probar_integracion() -> None:
         estado, sync_cont = _http("POST", url_aud + "/api/v1/puente/sincronizar", token=tok_aud_admin, cuerpo={"anio": 2026, "mes": 11})
         resultado_cont = (sync_cont or {}).get("resultado", {})
         revisar(estado == 200 and resultado_cont.get("facturas") == 3, "Auditoría sincroniza y recibe la base contable de las 3 facturas del mes")
+        revisar(resultado_cont.get("incompleto") is True and resultado_cont.get("completo") is False and resultado_cont.get("marca_paquete_presente") is True, "la sincronización de un paquete incompleto conserva la marca y los pendientes")
         with psycopg.connect(aud_dsn) as con:
-            filas_puente = con.execute("SELECT factura_uuid, base_centavos FROM puente_contabilidad WHERE tenant_id = %s ORDER BY factura_uuid", (aud_tenant,)).fetchall()
+            filas_puente = con.execute("SELECT factura_uuid, base_centavos, paquete_completo, paquete_pendientes FROM puente_contabilidad WHERE tenant_id = %s ORDER BY factura_uuid", (aud_tenant,)).fetchall()
         base_por_uuid = {str(f[0]): int(f[1]) for f in filas_puente}
         revisar(base_por_uuid.get(UUID_01) == 100000 and base_por_uuid.get(UUID_06) == -100000, "la base con signo de la nota de crédito (06) llega negativa y la de la factura 01 positiva, al centavo")
+        revisar(all(f[2] is False for f in filas_puente), "las filas del paquete incompleto quedan marcadas como no completas")
 
         estado, exp01 = _http("GET", url_aud + f"/api/v1/verdad/facturas/{UUID_01}", token=tok_aud_admin)
         hecho = next((h for h in (exp01 or {}).get("hechos", []) if h["clave"] == "contabilidad"), {})
-        revisar(hecho.get("veredicto") == "confirmado" and "servicio de Contabilidad" in hecho.get("motivo", ""), "la verdad de Auditoría confirma la base con la contabilidad recibida del puente")
-        revisar(any(e.get("origen") == "puente_contabilidad" for e in hecho.get("evidencia", [])), "la evidencia del hecho contabilidad dice que viene del puente")
+        revisar(hecho.get("veredicto") == "consistente" and "servicio de Contabilidad" in hecho.get("motivo", "") and "sin clasificar" in hecho.get("motivo", "").lower() and "no se confirma" in hecho.get("motivo", ""), "con base igual pero mes incompleto, el hecho contabilidad queda consistente con motivo claro y no confirmado")
+        revisar(any(e.get("origen") == "puente_contabilidad" and e.get("mes_completo") is False for e in hecho.get("evidencia", [])), "la evidencia del hecho contabilidad dice que viene del puente y que el mes está incompleto")
         estado, exp06 = _http("GET", url_aud + f"/api/v1/verdad/facturas/{UUID_06}", token=tok_aud_admin)
         hecho06 = next((h for h in (exp06 or {}).get("hechos", []) if h["clave"] == "contabilidad"), {})
-        revisar(hecho06.get("veredicto") == "confirmado", "la nota de crédito también confirma su base negativa contra la contabilidad")
+        revisar(hecho06.get("veredicto") == "consistente", "la nota de crédito con base negativa tampoco confirma mientras el mes tiene pendientes")
 
         _sql(aud_dsn, "UPDATE puente_contabilidad SET base_centavos = base_centavos + 100 WHERE tenant_id = %s AND factura_uuid = %s", (aud_tenant, UUID_01))
         estado, exp01_mal = _http("GET", url_aud + f"/api/v1/verdad/facturas/{UUID_01}", token=tok_aud_admin)
         hecho_mal = next((h for h in (exp01_mal or {}).get("hechos", []) if h["clave"] == "contabilidad"), {})
         revisar(hecho_mal.get("veredicto") == "contradicho" and hecho_mal.get("causante") == "sistema" and "diferencia 1.00" in hecho_mal.get("motivo", ""), "si la contabilidad registra un peso distinto, la verdad lo marca contradicción del sistema con la diferencia")
-        revisar((exp01_mal or {}).get("veredicto") == "con_contradicciones", "el expediente completo queda con contradicciones")
+        revisar((exp01_mal or {}).get("veredicto") == "con_contradicciones", "el expediente completo queda con contradicciones aun con el mes incompleto")
 
-        # Corregir en Contabilidad (re-sincronizar) restaura la base y la verdad.
+        print("Mes completo: transición de incompleto a confirmado")
+        for patron in ("Licencia", "Bonificacion"):
+            estado_regla, _ = _http(
+                "POST", url_cont + "/api/v1/contabilidad/reglas", token=tok_cont_admin,
+                cuerpo={"ambito": "recibida", "tipo": "descripcion", "patron": patron, "cuenta_id": cuenta_607["id"], "prioridad": 100, "nota": "Completa la prueba del puente"},
+            )
+            revisar(estado_regla in (200, 201), f"Contabilidad crea una regla para completar el mes: {patron}")
+        estado, prep_completo = _http("POST", url_cont + "/api/v1/contabilidad/periodos/2026/11/preparar", token=tok_cont_admin)
+        revisar(estado == 200 and (prep_completo or {}).get("pendientes") == 0, "Contabilidad completa la clasificación del mes: quedan 0 pendientes")
+        estado, paquete_completo = _http("GET", url_cont + "/api/v1/puente/datos/contabilidad?anio=2026&mes=11", token=clave_cont["token"])
+        revisar(estado == 200 and paquete_completo.get("completo") is True and paquete_completo.get("incompleto") is False and paquete_completo.get("exportable") is True and paquete_completo.get("pendientes") == 0, "el paquete del mes completo lleva marca explícita completa y 0 pendientes")
+
+        paquete_viejo = {k: v for k, v in paquete_completo.items() if k not in {"completo", "incompleto", "exportable", "pendientes", "motivo_incompleto"}}
+        paquete_viejo["resumen"] = {k: v for k, v in (paquete_completo.get("resumen") or {}).items() if k not in {"completo", "incompleto", "sin_clasificar"}}
+        with psycopg.connect(aud_dsn, row_factory=dict_row) as con_aud:
+            con_aud.execute("SET ROLE rol_app")
+            con_aud.execute("SELECT set_config('app.tenant_id', %s, true)", (str(aud_tenant),))
+            resultado_viejo = puente.importar_paquete_contabilidad(con_aud, aud_tenant, paquete_viejo)
+            con_aud.commit()
+        revisar(resultado_viejo.get("incompleto") is True and resultado_viejo.get("completo") is False and resultado_viejo.get("marca_paquete_presente") is False and "marca" in resultado_viejo.get("motivo_estado", ""), "un paquete de la versión anterior sin marca se importa como incompleto, no se asume completo")
+        estado, exp01_viejo = _http("GET", url_aud + f"/api/v1/verdad/facturas/{UUID_01}", token=tok_aud_admin)
+        hecho_viejo = next((h for h in (exp01_viejo or {}).get("hechos", []) if h["clave"] == "contabilidad"), {})
+        revisar(hecho_viejo.get("veredicto") == "consistente" and "marca" in hecho_viejo.get("motivo", "") and "sin clasificar" not in hecho_viejo.get("motivo", ""), "la verdad no confirma un paquete sin marca aunque no tenga pendientes")
+        revisar(any(e.get("paquete_sin_marca") is True for e in hecho_viejo.get("evidencia", [])), "la evidencia identifica el paquete sin marca de versión anterior")
+
+        print("Base distinta con el mes completo y vuelta a confirmar")
         estado, sync_cont2 = _http("POST", url_aud + "/api/v1/puente/sincronizar", token=tok_aud_admin, cuerpo={"anio": 2026, "mes": 11})
         estado, exp01_ok = _http("GET", url_aud + f"/api/v1/verdad/facturas/{UUID_01}", token=tok_aud_admin)
         hecho_ok = next((h for h in (exp01_ok or {}).get("hechos", []) if h["clave"] == "contabilidad"), {})
-        revisar(hecho_ok.get("veredicto") == "confirmado" and (exp01_ok or {}).get("veredicto") != "con_contradicciones", "al resincronizar la contabilidad corregida, la contradicción desaparece sola")
+        revisar(hecho_ok.get("veredicto") == "confirmado" and (exp01_ok or {}).get("veredicto") != "con_contradicciones" and "servicio de Contabilidad" in hecho_ok.get("motivo", ""), "al sincronizar el mes ya completo con la misma base, el hecho contabilidad pasa a confirmado y la contradicción desaparece")
+        _sql(aud_dsn, "UPDATE puente_contabilidad SET base_centavos = base_centavos + 100 WHERE tenant_id = %s AND factura_uuid = %s", (aud_tenant, UUID_01))
+        estado, exp01_mal_completo = _http("GET", url_aud + f"/api/v1/verdad/facturas/{UUID_01}", token=tok_aud_admin)
+        hecho_mal_completo = next((h for h in (exp01_mal_completo or {}).get("hechos", []) if h["clave"] == "contabilidad"), {})
+        revisar(hecho_mal_completo.get("veredicto") == "contradicho" and "diferencia 1.00" in hecho_mal_completo.get("motivo", ""), "con el mes completo, una base distinta sigue siendo contradicho")
+        estado, sync_cont3 = _http("POST", url_aud + "/api/v1/puente/sincronizar", token=tok_aud_admin, cuerpo={"anio": 2026, "mes": 11})
+        estado, exp01_final = _http("GET", url_aud + f"/api/v1/verdad/facturas/{UUID_01}", token=tok_aud_admin)
+        hecho_final = next((h for h in (exp01_final or {}).get("hechos", []) if h["clave"] == "contabilidad"), {})
+        revisar(hecho_final.get("veredicto") == "confirmado", "al volver a sincronizar el mes completo corregido, el hecho vuelve a confirmado")
+
+        print("Marca 040: mes vacío, contradictorios, cambio de mes, aislamiento y compatibilidad")
+        from types import SimpleNamespace
+        import verdad
+
+        def abrir_aud(tenant_id, row_factory=dict_row):
+            con = psycopg.connect(aud_dsn, row_factory=row_factory)
+            con.execute("SET ROLE rol_app")
+            con.execute("SELECT set_config('app.tenant_id', %s, true)", (str(tenant_id),))
+            return con
+
+        def paquete_marca(anio: int, mes: int, facturas: list, *, empresa_rfc: str = RFC, completo=None, incompleto=None, pendientes=None, resumen_pendientes: int = 0) -> dict:
+            paquete = {
+                "servicio": "contabilidad", "version": 1,
+                "empresa": {"rfc": empresa_rfc, "nombre": "Prueba de marca"},
+                "periodo": {"anio": anio, "mes": mes, "desde": f"{anio}-{mes:02d}-01", "hasta": f"{anio}-{mes:02d}-28"},
+                "generado_en": "2027-01-15T10:00:00+00:00",
+                "facturas": facturas,
+                "resumen": {"pendientes": resumen_pendientes},
+            }
+            if completo is not None:
+                paquete["completo"] = completo
+            if incompleto is not None:
+                paquete["incompleto"] = incompleto
+            if pendientes is not None:
+                paquete["pendientes"] = pendientes
+            return paquete
+
+        def factura_marca(uuid_cfdi: str, sin_clasificar: int = 0) -> dict:
+            return {
+                "factura_uuid": uuid_cfdi, "base_centavos": 100000, "lineas": 1,
+                "cuentas": ["607-001"], "sin_clasificar": sin_clasificar,
+            }
+
+        def hecho_marca(con, uuid_cfdi: str, anio: int, mes: int):
+            return verdad._hecho_contabilidad_puente(
+                con, uuid_cfdi, "I",
+                SimpleNamespace(sub_total=Decimal("1000.00"), descuento=Decimal("0.00")),
+                [{"fuente": "xml_original"}], anio, mes,
+            )
+
+        with abrir_aud(aud_tenant) as con:
+            resultado_vacio = puente.importar_paquete_contabilidad(con, aud_tenant, paquete_marca(2027, 7, [], completo=True, pendientes=0, resumen_pendientes=0))
+            marca_vacia = con.execute(
+                "SELECT paquete_completo, paquete_pendientes FROM puente_contabilidad_periodos WHERE periodo_anio = 2027 AND periodo_mes = 7"
+            ).fetchone()
+            filas_vacias = con.execute(
+                "SELECT count(*) AS n FROM puente_contabilidad WHERE periodo_anio = 2027 AND periodo_mes = 7"
+            ).fetchone()["n"]
+            hecho_vacio = hecho_marca(con, "77777777-7777-7777-7777-777777777777", 2027, 7)
+            con.commit()
+        revisar(resultado_vacio["facturas"] == 0 and filas_vacias == 0 and marca_vacia is not None and marca_vacia["paquete_completo"] is True and marca_vacia["paquete_pendientes"] == 0, "un paquete vacío completo guarda la marca del mes aunque no haya filas de factura")
+        revisar(hecho_vacio is not None and hecho_vacio["veredicto"] == "contradicho" and "Sin pólizas" in hecho_vacio["valor_afirmado"], "un mes sincronizado vacío no vuelve al cruce local: una factura del XML sin pólizas es contradicción")
+
+        with abrir_aud(aud_tenant) as con:
+            resultado_vacio_viejo = puente.importar_paquete_contabilidad(con, aud_tenant, paquete_marca(2027, 7, [], resumen_pendientes=0))
+            marca_vacia_vieja = con.execute(
+                "SELECT paquete_completo, paquete_pendientes FROM puente_contabilidad_periodos WHERE periodo_anio = 2027 AND periodo_mes = 7"
+            ).fetchone()
+            hecho_vacio_viejo = hecho_marca(con, "77777777-7777-7777-7777-777777777777", 2027, 7)
+            hecho_no_sincronizado = hecho_marca(con, "77777777-7777-7777-7777-777777777777", 2027, 8)
+            con.commit()
+        revisar(resultado_vacio_viejo.get("marca_paquete_presente") is False and marca_vacia_vieja is not None and marca_vacia_vieja["paquete_completo"] is None, "un paquete vacío de la versión anterior deja la marca del periodo en NULL")
+        revisar(hecho_vacio_viejo is not None and hecho_vacio_viejo["veredicto"] == "contradicho" and hecho_no_sincronizado is None, "sin marca el periodo sigue sincronizado como legado; un mes sin filas ni marca vuelve al cruce local")
+
+        uuid_contradictorio = "77777777-7777-7777-7777-777777777705"
+        with abrir_aud(aud_tenant) as con:
+            puente.importar_paquete_contabilidad(con, aud_tenant, paquete_marca(2027, 5, [factura_marca(uuid_contradictorio)], completo=True, pendientes=2, resumen_pendientes=2))
+            fila_c1 = con.execute("SELECT paquete_completo, paquete_pendientes FROM puente_contabilidad WHERE factura_uuid = %s", (uuid_contradictorio,)).fetchone()
+            marca_c1 = con.execute("SELECT paquete_completo, paquete_pendientes FROM puente_contabilidad_periodos WHERE periodo_anio = 2027 AND periodo_mes = 5").fetchone()
+            r_negativo = puente.importar_paquete_contabilidad(con, aud_tenant, paquete_marca(2027, 5, [factura_marca(uuid_contradictorio)], completo=True, pendientes=-1, resumen_pendientes=0))
+            fila_c2 = con.execute("SELECT paquete_completo, paquete_pendientes FROM puente_contabilidad WHERE factura_uuid = %s", (uuid_contradictorio,)).fetchone()
+            marca_c2 = con.execute("SELECT paquete_completo, paquete_pendientes FROM puente_contabilidad_periodos WHERE periodo_anio = 2027 AND periodo_mes = 5").fetchone()
+            r_resumen = puente.importar_paquete_contabilidad(con, aud_tenant, paquete_marca(2027, 5, [factura_marca(uuid_contradictorio)], completo=True, pendientes=0, resumen_pendientes=1))
+            fila_c3 = con.execute("SELECT paquete_completo, paquete_pendientes FROM puente_contabilidad WHERE factura_uuid = %s", (uuid_contradictorio,)).fetchone()
+            marca_c3 = con.execute("SELECT paquete_completo, paquete_pendientes FROM puente_contabilidad_periodos WHERE periodo_anio = 2027 AND periodo_mes = 5").fetchone()
+            con.commit()
+        revisar(fila_c1["paquete_completo"] is False and fila_c1["paquete_pendientes"] == 2 and marca_c1["paquete_completo"] is False and marca_c1["paquete_pendientes"] == 2, "completo con pendientes mayores que cero se guarda como incompleto en fila y periodo")
+        revisar(r_negativo["completo"] is False and r_negativo["incompleto"] is True and fila_c2["paquete_completo"] is False and marca_c2["paquete_completo"] is False, "pendientes negativos no se guardan como completo")
+        revisar(r_resumen["completo"] is False and r_resumen["incompleto"] is True and fila_c3["paquete_completo"] is False and fila_c3["paquete_pendientes"] == 1 and marca_c3["paquete_pendientes"] == 1, "un resumen con pendientes contradice completo y se guarda como incompleto")
+
+        uuid_viejo_despues = "77777777-7777-7777-7777-777777777704"
+        with abrir_aud(aud_tenant) as con:
+            puente.importar_paquete_contabilidad(con, aud_tenant, paquete_marca(2027, 4, [factura_marca(uuid_viejo_despues)], completo=True, pendientes=0, resumen_pendientes=0))
+            fila_nueva = con.execute("SELECT paquete_completo, paquete_pendientes FROM puente_contabilidad WHERE factura_uuid = %s", (uuid_viejo_despues,)).fetchone()
+            r_viejo_despues = puente.importar_paquete_contabilidad(con, aud_tenant, paquete_marca(2027, 4, [factura_marca(uuid_viejo_despues)], resumen_pendientes=0))
+            fila_vieja = con.execute("SELECT paquete_completo, paquete_pendientes FROM puente_contabilidad WHERE factura_uuid = %s", (uuid_viejo_despues,)).fetchone()
+            marca_vieja = con.execute("SELECT paquete_completo, paquete_pendientes FROM puente_contabilidad_periodos WHERE periodo_anio = 2027 AND periodo_mes = 4").fetchone()
+            con.commit()
+        revisar(fila_nueva["paquete_completo"] is True and r_viejo_despues.get("marca_paquete_presente") is False and fila_vieja["paquete_completo"] is None and marca_vieja["paquete_completo"] is None, "un paquete viejo después de uno nuevo actualiza las dos columnas y la marca del periodo a NULL")
+
+        uuid_mueve = "77777777-7777-7777-7777-777777777703"
+        with abrir_aud(aud_tenant) as con:
+            puente.importar_paquete_contabilidad(con, aud_tenant, paquete_marca(2027, 3, [factura_marca(uuid_mueve)], completo=True, pendientes=0, resumen_pendientes=0))
+            puente.importar_paquete_contabilidad(con, aud_tenant, paquete_marca(2027, 2, [factura_marca(uuid_mueve, sin_clasificar=1)], incompleto=True, pendientes=1, resumen_pendientes=1))
+            filas_mueve = con.execute("SELECT periodo_anio, periodo_mes, paquete_completo, paquete_pendientes FROM puente_contabilidad WHERE factura_uuid = %s", (uuid_mueve,)).fetchall()
+            marca_mueve = con.execute("SELECT paquete_completo, paquete_pendientes FROM puente_contabilidad_periodos WHERE periodo_anio = 2027 AND periodo_mes = 2").fetchone()
+            con.commit()
+        revisar(len(filas_mueve) == 1 and filas_mueve[0]["periodo_anio"] == 2027 and filas_mueve[0]["periodo_mes"] == 2 and filas_mueve[0]["paquete_completo"] is False and filas_mueve[0]["paquete_pendientes"] == 1 and marca_mueve["paquete_completo"] is False, "una factura que cambia de mes actualiza periodo, marca y pendientes sin duplicar fila")
+
+        with _entorno("auditoria", aud_dsn, str(archivos_aud)):
+            aud_otra = api_cli.crear_empresa("Otra Auditoría", "OTA200101AB1")
+        with abrir_aud(aud_otra) as con_otra:
+            puente.importar_paquete_contabilidad(con_otra, aud_otra, paquete_marca(2027, 7, [], empresa_rfc="OTA200101AB1", completo=True, pendientes=0, resumen_pendientes=0))
+            marca_otra = con_otra.execute("SELECT paquete_completo, paquete_pendientes FROM puente_contabilidad_periodos WHERE periodo_anio = 2027 AND periodo_mes = 7").fetchone()
+            marca_ajena = con_otra.execute("SELECT paquete_completo FROM puente_contabilidad_periodos WHERE periodo_anio = 2027 AND periodo_mes = 3").fetchone()
+            con_otra.commit()
+        with abrir_aud(aud_tenant) as con:
+            marca_propia = con.execute("SELECT paquete_completo FROM puente_contabilidad_periodos WHERE periodo_anio = 2027 AND periodo_mes = 7").fetchone()
+            con.commit()
+        revisar(marca_otra is not None and marca_otra["paquete_completo"] is True and marca_ajena is None and marca_propia is not None and marca_propia["paquete_completo"] is None, "la marca del periodo está aislada por empresa y cada empresa ve solo la suya")
+
+        uuid_compat = "77777777-7777-7777-7777-777777777709"
+        with abrir_aud(aud_tenant) as con:
+            con.execute(
+                """
+                INSERT INTO puente_contabilidad
+                    (tenant_id, factura_uuid, periodo_anio, periodo_mes, base_centavos,
+                     lineas, cuentas, sin_clasificar, origen)
+                VALUES (%s, %s, 2027, 9, 50000, 1, %s, 0, 'contabilidad')
+                """,
+                (str(aud_tenant), uuid_compat, ["607-001"]),
+            )
+            fila_compat = con.execute(
+                "SELECT base_centavos, paquete_completo, paquete_pendientes FROM puente_contabilidad WHERE factura_uuid = %s",
+                (uuid_compat,),
+            ).fetchone()
+            con.commit()
+        revisar(fila_compat is not None and fila_compat["base_centavos"] == 50000 and fila_compat["paquete_completo"] is None and fila_compat["paquete_pendientes"] is None, "un INSERT con las columnas anteriores sigue funcionando después de la 040 y deja la marca en NULL")
 
         estado, estado_puente = _http("GET", url_aud + "/api/v1/puente/estado", token=tok_aud_admin)
         conexiones = (estado_puente or {}).get("conexiones", [])
@@ -751,6 +956,8 @@ def probar_integracion() -> None:
                     proceso.kill()
         with contextlib.suppress(Exception):
             _limpiar(aud_dsn)
+        with contextlib.suppress(Exception):
+            _sql(aud_dsn, "DELETE FROM tenants WHERE rfc = %s", ("OTA200101AB1",))
         with contextlib.suppress(Exception):
             _limpiar(cont_dsn)
         with contextlib.suppress(Exception):
