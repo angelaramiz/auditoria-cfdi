@@ -20,6 +20,7 @@ except ImportError as error:  # pragma: no cover
 import flujo
 import webhooks
 from cargador import Lote
+from conceptos import sincronizar_conceptos
 from configuracion import Setup
 from dominio import Factura
 from gates import auditar
@@ -103,34 +104,15 @@ def _insertar_factura(cursor, tenant_id, factura: Factura) -> UUID:
 
 
 def _guardar_conceptos(cursor, tenant_id, factura_id, factura: Factura) -> int:
-    """Reescribe los conceptos. Un CFDI sustituido puede cambiar sus líneas."""
-    cursor.execute("DELETE FROM conceptos WHERE factura_id = %s", (str(factura_id),))
-    for concepto in factura.conceptos:
-        cursor.execute(
-            """
-            INSERT INTO conceptos (
-                tenant_id, factura_id, clave_prod_serv, clave_unidad, objeto_imp,
-                descripcion, cantidad, valor_unitario, descuento, tasa_iva,
-                iva_exento, tasa_ieps, importe
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            """,
-            (
-                str(tenant_id),
-                str(factura_id),
-                concepto.clave_prod_serv,
-                concepto.clave_unidad or "",
-                concepto.objeto_imp or "",
-                concepto.descripcion,
-                concepto.cantidad,
-                concepto.valor_unitario,
-                concepto.descuento,
-                concepto.tasa_iva,
-                concepto.iva_exento,
-                concepto.tasa_ieps,
-                concepto.importe,
-            ),
-        )
-    return len(factura.conceptos)
+    """Sincroniza los conceptos conservando ids de los que no cambiaron.
+
+    Un CFDI sustituido puede cambiar sus líneas. La reconciliación vive en
+    ``conceptos.py`` y es la misma que usa el puente: los conceptos idénticos
+    conservan su id (y su clasificación manual); los cambiados se reemplazan
+    por filas nuevas y vuelven a la cola de dudas.
+    """
+    resultado = sincronizar_conceptos(cursor, tenant_id, factura_id, factura.conceptos)
+    return int(resultado["total"])
 
 
 def _guardar_complementos(cursor, tenant_id, resultado, empresa_nombre: str | None = None) -> tuple[int, int]:

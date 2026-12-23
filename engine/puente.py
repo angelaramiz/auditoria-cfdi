@@ -26,6 +26,7 @@ from typing import Any
 
 import red_segura
 from boveda import cifrar_secreto, descifrar_secreto
+from conceptos import sincronizar_conceptos
 from seguridad import huella_token
 from servicio import NOMBRES, SERVICIO_PAR, SERVICIOS, nombre_servicio, servicio_actual
 
@@ -392,33 +393,6 @@ ON CONFLICT (tenant_id, uuid_cfdi) DO UPDATE SET
 RETURNING id, (xmax = 0) AS creada
 """
 
-_INSERT_CONCEPTO = """
-INSERT INTO conceptos (
-    tenant_id, factura_id, clave_prod_serv, clave_unidad, objeto_imp, descripcion,
-    cantidad, valor_unitario, descuento, tasa_iva, iva_exento, tasa_ieps, importe
-) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-"""
-
-
-def _concepto_valores(c: dict) -> tuple:
-    try:
-        return (
-            str(c["clave_prod_serv"])[:50],
-            str(c.get("clave_unidad") or "")[:20],
-            str(c.get("objeto_imp") or "")[:2],
-            str(c["descripcion"]),
-            Decimal(str(c["cantidad"])),
-            Decimal(str(c["valor_unitario"])),
-            Decimal(str(c.get("descuento") or "0")),
-            Decimal(str(c.get("tasa_iva") or "0")),
-            bool(c.get("iva_exento", False)),
-            Decimal(str(c.get("tasa_ieps") or "0")),
-            Decimal(str(c["importe"])),
-        )
-    except (KeyError, ValueError, ArithmeticError) as error:
-        raise ErrorPuente("El paquete de Auditoría trae un concepto incompleto o inválido.") from error
-
-
 def importar_paquete_auditoria(con, tenant_id, paquete: dict) -> dict:
     """Guarda en la base de Contabilidad las facturas que comparte Auditoría."""
     if not isinstance(paquete, dict) or paquete.get("servicio") != "auditoria":
@@ -476,30 +450,15 @@ def importar_paquete_auditoria(con, tenant_id, paquete: dict) -> dict:
             actualizadas += 1
         factura_id = fila["id"]
         nuevos = f.get("conceptos") or []
-        existentes = con.execute(
-            "SELECT id FROM conceptos WHERE factura_id = %s ORDER BY id", (factura_id,)
-        ).fetchall()
-        if len(existentes) == len(nuevos):
-            # Se actualizan en su sitio para conservar los ids: las preguntas y
-            # clasificaciones manuales de Contabilidad se amarran a ellos.
-            for actual, c in zip(existentes, nuevos):
-                valores = _concepto_valores(c)
-                con.execute(
-                    """
-                    UPDATE conceptos
-                       SET clave_prod_serv = %s, clave_unidad = %s, objeto_imp = %s,
-                           descripcion = %s, cantidad = %s, valor_unitario = %s,
-                           descuento = %s, tasa_iva = %s, iva_exento = %s,
-                           tasa_ieps = %s, importe = %s
-                     WHERE id = %s
-                    """,
-                    (*valores, actual["id"]),
-                )
-        else:
-            con.execute("DELETE FROM conceptos WHERE factura_id = %s", (factura_id,))
-            for c in nuevos:
-                con.execute(_INSERT_CONCEPTO, (str(tenant_id), factura_id, *_concepto_valores(c)))
-        conceptos_guardados += len(nuevos)
+        if not isinstance(nuevos, list):
+            raise ErrorPuente("El paquete de Auditoría trae conceptos inválidos.")
+        try:
+            # Misma reconciliación que la ingesta local: ids estables por
+            # contenido, sin reutilizar el id de un concepto cambiado.
+            resultado = sincronizar_conceptos(con, tenant_id, factura_id, nuevos)
+        except (KeyError, ValueError, TypeError, ArithmeticError) as error:
+            raise ErrorPuente("El paquete de Auditoría trae un concepto incompleto o inválido.") from error
+        conceptos_guardados += int(resultado["total"])
         periodos.add((fecha.year, fecha.month))
     return {
         "facturas_nuevas": nuevas,

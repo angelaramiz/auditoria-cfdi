@@ -1,0 +1,119 @@
+"""Pruebas puras de la reconciliación de conceptos (sin PostgreSQL).
+
+Prueban la regla que comparten ``ingesta.py`` y ``puente.py``:
+- mismo contenido conserva id, aunque cambie el orden;
+- un concepto cambiado no reutiliza el id de otro;
+- conceptos idénticos con clasificaciones distintas se emparejan en orden estable;
+- los impuestos guardados (tasa IVA, exento, IEPS) forman parte del contenido.
+
+    python engine/pruebas_conceptos.py
+"""
+
+from __future__ import annotations
+
+import sys
+
+sys.stdout.reconfigure(encoding="utf-8")
+
+from conceptos import huella_concepto, normalizar_concepto, planificar_reconciliacion
+
+FALLOS: list[str] = []
+
+
+def revisar(condicion: bool, mensaje: str) -> None:
+    print(("  ok    " if condicion else "  FALLA ") + mensaje)
+    if not condicion:
+        FALLOS.append(mensaje)
+
+
+def concepto(descripcion: str = "Concepto A", **cambios) -> dict:
+    base = {
+        "clave_prod_serv": "81111500",
+        "clave_unidad": "E48",
+        "objeto_imp": "02",
+        "descripcion": descripcion,
+        "cantidad": "1",
+        "valor_unitario": "250.00",
+        "descuento": "0",
+        "tasa_iva": "0.16",
+        "iva_exento": False,
+        "tasa_ieps": "0",
+        "importe": "250.00",
+    }
+    base.update(cambios)
+    return base
+
+
+def existentes() -> list[dict]:
+    return [
+        {**concepto("Concepto A"), "id": 1},
+        {**concepto("Concepto B"), "id": 2},
+        {**concepto("Concepto C"), "id": 3},
+        {**concepto("Concepto D"), "id": 4},
+    ]
+
+
+def main() -> None:
+    print("Reconciliación por contenido")
+    mismo = [concepto("Concepto A"), concepto("Concepto B"), concepto("Concepto C"), concepto("Concepto D")]
+    plan = planificar_reconciliacion(existentes(), mismo)
+    revisar([p["id"] for p in plan["pares"]] == [1, 2, 3, 4] and not plan["eliminar"] and not plan["insertar"], "mismo XML conserva los cuatro ids")
+
+    reordenado = [concepto("Concepto D"), concepto("Concepto B"), concepto("Concepto A"), concepto("Concepto C")]
+    plan = planificar_reconciliacion(existentes(), reordenado)
+    pares = {p["concepto"]["descripcion"]: p["id"] for p in plan["pares"]}
+    revisar(pares == {"Concepto A": 1, "Concepto B": 2, "Concepto C": 3, "Concepto D": 4} and not plan["eliminar"], "el orden cambiado conserva el id de cada contenido")
+
+    agregado = mismo + [concepto("Concepto E")]
+    plan = planificar_reconciliacion(existentes(), agregado)
+    revisar([p["id"] for p in plan["pares"]] == [1, 2, 3, 4] and [i["concepto"]["descripcion"] for i in plan["insertar"]] == ["Concepto E"] and not plan["eliminar"], "un concepto agregado se inserta sin tocar los ids existentes")
+
+    quitado = [concepto("Concepto A"), concepto("Concepto B"), concepto("Concepto D")]
+    plan = planificar_reconciliacion(existentes(), quitado)
+    revisar([p["id"] for p in plan["pares"]] == [1, 2, 4] and plan["eliminar"] == [3] and not plan["insertar"], "un concepto quitado elimina solo su id")
+
+    cambiado = [concepto("Concepto A"), concepto("Concepto B", valor_unitario="300.00", importe="300.00"), concepto("Concepto C"), concepto("Concepto D")]
+    plan = planificar_reconciliacion(existentes(), cambiado)
+    revisar([p["id"] for p in plan["pares"]] == [1, 3, 4] and plan["eliminar"] == [2], "un importe distinto reemplaza el id anterior")
+    revisar([i["concepto"]["descripcion"] for i in plan["insertar"]] == ["Concepto B"], "el concepto cambiado entra como concepto nuevo")
+
+    impuesto = [concepto("Concepto A"), concepto("Concepto B", iva_exento=True, tasa_iva="0"), concepto("Concepto C"), concepto("Concepto D")]
+    plan = planificar_reconciliacion(existentes(), impuesto)
+    revisar(plan["eliminar"] == [2] and len(plan["insertar"]) == 1, "cambiar el tratamiento de IVA cuenta como contenido distinto")
+
+    equivalente = [concepto("Concepto A", cantidad="1.0000", valor_unitario="250.0000", importe="250.0000"), concepto("Concepto B"), concepto("Concepto C"), concepto("Concepto D")]
+    plan = planificar_reconciliacion(existentes(), equivalente)
+    revisar(not plan["eliminar"] and not plan["insertar"], "la misma cantidad e importe con ceros de escala distinta son iguales")
+
+    print("Duplicados idénticos y errores de entrada")
+    duplicados = [
+        {**concepto("Concepto igual"), "id": 10},
+        {**concepto("Concepto igual"), "id": 11},
+    ]
+    plan = planificar_reconciliacion(duplicados, [concepto("Concepto igual"), concepto("Concepto igual")])
+    revisar([p["id"] for p in plan["pares"]] == [10, 11] and not plan["eliminar"] and not plan["insertar"], "dos renglones idénticos conservan sus ids en orden estable para mantener clasificaciones distintas")
+
+    try:
+        normalizar_concepto(concepto("Sin importe", importe="no-numero"))
+        revisar(False, "un importe no numérico se rechaza")
+    except ValueError:
+        revisar(True, "un importe no numérico se rechaza")
+    try:
+        normalizar_concepto({"clave_prod_serv": "", "descripcion": "x", "cantidad": "1", "valor_unitario": "1", "importe": "1"})
+        revisar(False, "un concepto sin clave se rechaza")
+    except ValueError:
+        revisar(True, "un concepto sin clave se rechaza")
+
+    h1 = huella_concepto(normalizar_concepto(concepto("A", tasa_ieps="0.08")))
+    h2 = huella_concepto(normalizar_concepto(concepto("A", tasa_ieps="0")))
+    revisar(h1 != h2, "la tasa de IEPS forma parte de la huella de contenido")
+
+    print()
+    if FALLOS:
+        print(f"{len(FALLOS)} prueba(s) fallaron")
+        raise SystemExit(1)
+    print("Reconciliación de conceptos verificada")
+
+
+if __name__ == "__main__":
+    main()

@@ -476,6 +476,206 @@ def probar_integracion() -> None:
             ids_despues = [fila[0] for fila in con.execute("SELECT id FROM conceptos WHERE tenant_id = %s ORDER BY id", (cont_tenant,)).fetchall()]
             total_cont2 = con.execute("SELECT count(*) FROM facturas WHERE tenant_id = %s", (cont_tenant,)).fetchone()[0]
         revisar(ids_antes == ids_despues and total_cont2 == 3, "la sincronización repetida conserva los ids de conceptos (no rompe preguntas ni clasificaciones) y no duplica facturas")
+
+        print("Puente: reconciliación de conceptos con clasificaciones manuales")
+        from decimal import Decimal
+        from psycopg.rows import dict_row
+
+        def concepto_paquete(descripcion: str, importe: str = "250.00", **cambios) -> dict:
+            base = {
+                "clave_prod_serv": "81111500", "clave_unidad": "E48", "objeto_imp": "02",
+                "descripcion": descripcion, "cantidad": "1", "valor_unitario": importe,
+                "descuento": "0.00", "tasa_iva": "0.16", "iva_exento": False,
+                "tasa_ieps": "0", "importe": importe,
+            }
+            base.update(cambios)
+            return base
+
+        def paquete_conceptos(conceptos: list[dict], uuid: str, empresa_rfc: str = RFC, fecha: str = "2027-01-15") -> dict:
+            subtotal = sum((Decimal(str(c["importe"])) for c in conceptos), Decimal("0"))
+            iva = sum((Decimal("0") if c.get("iva_exento") else Decimal(str(c["importe"])) * Decimal(str(c.get("tasa_iva", "0.16"))) for c in conceptos), Decimal("0"))
+            return {
+                "servicio": "auditoria", "version": 1,
+                "empresa": {"rfc": empresa_rfc, "nombre": "Prueba puente"},
+                "periodo": {"anio": 2027, "mes": 1, "desde": "2027-01-01", "hasta": "2027-01-31"},
+                "generado_en": "2027-01-15T10:00:00+00:00",
+                "facturas": [{
+                    "uuid_cfdi": uuid, "tipo": "I", "rfc_emisor": "NDI150203K21",
+                    "nombre_emisor": "NUBE DIGITAL SA DE CV", "rfc_receptor": empresa_rfc,
+                    "nombre_receptor": "Receptor de prueba", "fecha": fecha,
+                    "fecha_hora": f"{fecha}T10:00:00", "moneda": "MXN", "tipo_cambio": "1",
+                    "metodo_pago": "PUE", "forma_pago": "03", "uso_cfdi": "G03", "exportacion": "01",
+                    "regimen_emisor": "601", "regimen_receptor": "601",
+                    "subtotal": f"{subtotal:.2f}", "descuento": "0.00", "total": f"{subtotal + iva:.2f}",
+                    "iva_trasladado": f"{iva:.2f}", "iva_retenido": "0.00", "isr_retenido": "0.00",
+                    "ieps": "0.00", "estatus_sat": "vigente", "uuid_relacionado": None,
+                    "xml_hash": "a" * 64, "conceptos": conceptos,
+                }],
+                "verificacion": {},
+            }
+
+        def abrir_cont(tenant_id, row_factory=dict_row):
+            con = psycopg.connect(cont_dsn, row_factory=row_factory)
+            con.execute("SET ROLE rol_app")
+            con.execute("SELECT set_config('app.tenant_id', %s, true)", (str(tenant_id),))
+            return con
+
+        def conceptos_bridge(con, uuid_cfdi: str) -> list[dict]:
+            return [dict(f) for f in con.execute(
+                """
+                SELECT c.id, c.descripcion, c.importe, c.cantidad, c.valor_unitario
+                  FROM conceptos c JOIN facturas f ON f.id = c.factura_id
+                 WHERE f.uuid_cfdi = %s ORDER BY c.id
+                """,
+                (uuid_cfdi,),
+            ).fetchall()]
+
+        def overrides_bridge(con, uuid_cfdi: str) -> dict[int, str]:
+            filas = con.execute(
+                """
+                SELECT cm.item_clave, cm.cuenta_id::text AS cuenta_id
+                  FROM clasificaciones_manuales cm JOIN facturas f ON f.id = cm.factura_id
+                 WHERE f.uuid_cfdi = %s AND cm.item_clave ~ '^[0-9]+$'
+                 ORDER BY cm.item_clave
+                """,
+                (uuid_cfdi,),
+            ).fetchall()
+            return {int(f["item_clave"]): f["cuenta_id"] for f in filas}
+
+        def clasificar_bridge(con, uuid_cfdi: str, concepto_id: int, cuenta_id) -> None:
+            con.execute(
+                """
+                INSERT INTO clasificaciones_manuales (tenant_id, factura_id, item_clave, cuenta_id, justificacion)
+                SELECT tenant_id, id, %s, %s, 'Clasificación de prueba del puente'
+                  FROM facturas WHERE uuid_cfdi = %s
+                ON CONFLICT (tenant_id, factura_id, item_clave) DO UPDATE
+                   SET cuenta_id = EXCLUDED.cuenta_id, justificacion = EXCLUDED.justificacion
+                """,
+                (str(concepto_id), str(cuenta_id), uuid_cfdi),
+            )
+
+        uuid_puente = "14141414-1414-1414-1414-141414141414"
+        uuid_puente_dup = "15151515-1515-1515-1515-151515151515"
+        uuid_puente_otra = "16161616-1616-1616-1616-161616161616"
+        with abrir_cont(cont_tenant) as con:
+            cuentas_puente = [str(f["id"]) for f in con.execute(
+                "SELECT id FROM cuentas_contables ORDER BY codigo LIMIT 5"
+            ).fetchall()]
+            import puente
+            base_puente = [concepto_paquete("Puente A"), concepto_paquete("Puente B"), concepto_paquete("Puente C"), concepto_paquete("Puente D")]
+            con.execute("DELETE FROM conceptos WHERE factura_id IN (SELECT id FROM facturas WHERE uuid_cfdi = %s)", (uuid_puente,))
+            resultado_puente = puente.importar_paquete_auditoria(con, cont_tenant, paquete_conceptos(base_puente, uuid_puente))
+            revisar(resultado_puente["facturas_nuevas"] == 1 and resultado_puente["conceptos"] == 4, "el puente importa una factura de cuatro conceptos")
+            filas_puente = conceptos_bridge(con, uuid_puente)
+            ids_puente = {f["descripcion"]: int(f["id"]) for f in filas_puente}
+            for indice, descripcion in enumerate(("Puente A", "Puente B", "Puente C", "Puente D")):
+                clasificar_bridge(con, uuid_puente, ids_puente[descripcion], cuentas_puente[indice])
+            overrides_puente = overrides_bridge(con, uuid_puente)
+            estado_puente_antes = __import__("cola_contable").estado_resultados(con, cont_tenant, 2027, 1)
+            revisar(len(ids_puente) == 4 and len(overrides_puente) == 4, "el puente permite clasificar manualmente los cuatro conceptos")
+
+            puente.importar_paquete_auditoria(con, cont_tenant, paquete_conceptos(base_puente, uuid_puente))
+            revisar({f["descripcion"]: int(f["id"]) for f in conceptos_bridge(con, uuid_puente)} == ids_puente, "por el puente, el mismo paquete conserva los ids de los cuatro conceptos")
+            revisar(overrides_bridge(con, uuid_puente) == overrides_puente, "por el puente, el mismo paquete conserva las clasificaciones manuales")
+            revisar(__import__("cola_contable").estado_resultados(con, cont_tenant, 2027, 1)["resultado"] == estado_puente_antes["resultado"], "por el puente, el mismo paquete no cambia el estado de resultados")
+
+            reordenado_puente = [base_puente[3], base_puente[1], base_puente[0], base_puente[2]]
+            puente.importar_paquete_auditoria(con, cont_tenant, paquete_conceptos(reordenado_puente, uuid_puente))
+            revisar({f["descripcion"]: int(f["id"]) for f in conceptos_bridge(con, uuid_puente)} == ids_puente and overrides_bridge(con, uuid_puente) == overrides_puente, "por el puente, cambiar el orden conserva ids y clasificaciones por contenido")
+
+            agregado_puente = base_puente + [concepto_paquete("Puente E")]
+            puente.importar_paquete_auditoria(con, cont_tenant, paquete_conceptos(agregado_puente, uuid_puente))
+            ids_agregado_puente = {f["descripcion"]: int(f["id"]) for f in conceptos_bridge(con, uuid_puente)}
+            id_e_puente = ids_agregado_puente.get("Puente E")
+            revisar(all(ids_agregado_puente.get(d) == ids_puente[d] for d in ids_puente) and id_e_puente is not None and id_e_puente not in ids_puente.values(), "por el puente, agregar un concepto conserva los ids anteriores y crea uno nuevo")
+            revisar(overrides_bridge(con, uuid_puente) == overrides_puente, "por el puente, agregar un concepto no toca las clasificaciones anteriores")
+            prep_puente = __import__("cola_contable").preparar_periodo(con, cont_tenant, 2027, 1)
+            pregunta_e_puente = con.execute(
+                "SELECT estado FROM preguntas_contables WHERE factura_uuid = %s AND item_clave = %s ORDER BY creada_en DESC LIMIT 1",
+                (uuid_puente, str(id_e_puente)),
+            ).fetchone()
+            revisar(prep_puente["pendientes"] == 1 and pregunta_e_puente is not None and pregunta_e_puente["estado"] == "abierta", "por el puente, el concepto agregado queda en la cola de dudas")
+
+            puente.importar_paquete_auditoria(con, cont_tenant, paquete_conceptos(base_puente, uuid_puente))
+            ids_sin_e_puente = {f["descripcion"]: int(f["id"]) for f in conceptos_bridge(con, uuid_puente)}
+            revisar("Puente E" not in ids_sin_e_puente and all(ids_sin_e_puente.get(d) == ids_puente[d] for d in ids_puente), "por el puente, quitar un concepto conserva los ids restantes")
+            revisar(overrides_bridge(con, uuid_puente) == overrides_puente, "por el puente, quitar un concepto no toca las clasificaciones restantes")
+            revisar(con.execute("SELECT count(*) AS n FROM clasificaciones_manuales WHERE item_clave = %s", (str(id_e_puente),)).fetchone()["n"] == 0, "por el puente no queda suelta la clasificación del concepto quitado")
+            revisar(con.execute("SELECT estado, cierre_motivo FROM preguntas_contables WHERE factura_uuid = %s AND item_clave = %s ORDER BY creada_en DESC LIMIT 1", (uuid_puente, str(id_e_puente))).fetchone()["cierre_motivo"] == "concepto_eliminado", "por el puente la pregunta del concepto quitado se cierra con motivo")
+
+            cambiado_puente = [base_puente[0], concepto_paquete("Puente B", importe="300.00"), base_puente[2], base_puente[3]]
+            id_b_puente = ids_puente["Puente B"]
+            puente.importar_paquete_auditoria(con, cont_tenant, paquete_conceptos(cambiado_puente, uuid_puente))
+            ids_cambiado_puente = {f["descripcion"]: int(f["id"]) for f in conceptos_bridge(con, uuid_puente)}
+            id_b_nuevo_puente = ids_cambiado_puente.get("Puente B")
+            revisar(id_b_nuevo_puente is not None and id_b_nuevo_puente != id_b_puente and all(ids_cambiado_puente.get(d) == ids_puente[d] for d in ("Puente A", "Puente C", "Puente D")), "por el puente, un importe distinto reemplaza solo el id cambiado")
+            overrides_cambiado_puente = overrides_bridge(con, uuid_puente)
+            revisar(id_b_puente not in overrides_cambiado_puente and id_b_nuevo_puente not in overrides_cambiado_puente, "por el puente, la clasificación del concepto cambiado no se asigna al nuevo")
+            __import__("cola_contable").preparar_periodo(con, cont_tenant, 2027, 1)
+            revisar(con.execute("SELECT estado FROM preguntas_contables WHERE factura_uuid = %s AND item_clave = %s ORDER BY creada_en DESC LIMIT 1", (uuid_puente, str(id_b_nuevo_puente))).fetchone()["estado"] == "abierta", "por el puente, el concepto cambiado vuelve a la cola de dudas")
+            con.commit()
+
+        with abrir_cont(cont_tenant) as con:
+            duplicados_puente = [concepto_paquete("Puente igual"), concepto_paquete("Puente igual"), concepto_paquete("Puente C"), concepto_paquete("Puente D")]
+            puente.importar_paquete_auditoria(con, cont_tenant, paquete_conceptos(duplicados_puente, uuid_puente_dup))
+            filas_dup_puente = conceptos_bridge(con, uuid_puente_dup)
+            ids_dup_puente = [int(f["id"]) for f in filas_dup_puente]
+            clasificar_bridge(con, uuid_puente_dup, ids_dup_puente[0], cuentas_puente[0])
+            clasificar_bridge(con, uuid_puente_dup, ids_dup_puente[1], cuentas_puente[1])
+            puente.importar_paquete_auditoria(con, cont_tenant, paquete_conceptos(duplicados_puente, uuid_puente_dup))
+            overrides_dup_puente = overrides_bridge(con, uuid_puente_dup)
+            revisar([int(f["id"]) for f in conceptos_bridge(con, uuid_puente_dup)] == ids_dup_puente and overrides_dup_puente.get(ids_dup_puente[0]) == cuentas_puente[0] and overrides_dup_puente.get(ids_dup_puente[1]) == cuentas_puente[1], "por el puente, dos conceptos idénticos con clasificaciones distintas conservan ids y clasificaciones al recargar")
+            con.commit()
+
+        ids_antes_error_puente = []
+        overrides_antes_error_puente = {}
+        with abrir_cont(cont_tenant) as con:
+            ids_antes_error_puente = conceptos_bridge(con, uuid_puente)
+            overrides_antes_error_puente = overrides_bridge(con, uuid_puente)
+            con.commit()
+        con_error = psycopg.connect(cont_dsn, row_factory=dict_row)
+        try:
+            con_error.execute("SET ROLE rol_app")
+            con_error.execute("SELECT set_config('app.tenant_id', %s, true)", (str(cont_tenant),))
+            fallo_error_puente = False
+            try:
+                with con_error.transaction():
+                    roto = paquete_conceptos(
+                        [concepto_paquete("Puente A\x00"), concepto_paquete("Puente B", importe="300.00"), base_puente[2], base_puente[3]],
+                        uuid_puente,
+                    )
+                    puente.importar_paquete_auditoria(con_error, cont_tenant, roto)
+            except Exception:
+                fallo_error_puente = True
+            revisar(fallo_error_puente, "por el puente, un error a media carga se reporta como error")
+        finally:
+            con_error.close()
+        with abrir_cont(cont_tenant) as con:
+            revisar(conceptos_bridge(con, uuid_puente) == ids_antes_error_puente and overrides_bridge(con, uuid_puente) == overrides_antes_error_puente, "por el puente, un error a media carga no pierde conceptos ni clasificaciones")
+            con.commit()
+
+        with _entorno("contabilidad", cont_dsn, str(archivos_cont)):
+            cont_otra = api_cli.crear_empresa("Otra Puente", "OTR200101AB1")
+        with abrir_cont(cont_otra) as con_otra:
+            cuenta_otra = con_otra.execute(
+                "INSERT INTO cuentas_contables (tenant_id, codigo, nombre, tipo) VALUES (%s, '601-001', 'Gasto otra', 'gasto') RETURNING id",
+                (str(cont_otra),),
+            ).fetchone()["id"]
+            paquete_otra = paquete_conceptos(base_puente, uuid_puente_otra, empresa_rfc="OTR200101AB1")
+            puente.importar_paquete_auditoria(con_otra, cont_otra, paquete_otra)
+            filas_otra_puente = conceptos_bridge(con_otra, uuid_puente_otra)
+            ids_otra_puente = [int(f["id"]) for f in filas_otra_puente]
+            clasificar_bridge(con_otra, uuid_puente_otra, ids_otra_puente[0], cuenta_otra)
+            overrides_otra_puente = overrides_bridge(con_otra, uuid_puente_otra)
+            con_otra.commit()
+        with abrir_cont(cont_tenant) as con:
+            puente.importar_paquete_auditoria(con, cont_tenant, paquete_conceptos(base_puente, uuid_puente))
+            con.commit()
+        with abrir_cont(cont_otra) as con_otra:
+            revisar([int(f["id"]) for f in conceptos_bridge(con_otra, uuid_puente_otra)] == ids_otra_puente and overrides_bridge(con_otra, uuid_puente_otra) == overrides_otra_puente, "por el puente, importar en una empresa no cambia conceptos ni clasificaciones de otra")
+            con_otra.commit()
+        _sql(cont_dsn, "DELETE FROM tenants WHERE rfc = %s", ("OTR200101AB1",))
+
         estado, _ = _http("POST", url_cont + "/api/v1/contabilidad/periodos/2026/11/preparar", token=tok_cont_admin)
         revisar(estado == 200, "Contabilidad puede volver a preparar el periodo manualmente")
 
@@ -553,6 +753,8 @@ def probar_integracion() -> None:
             _limpiar(aud_dsn)
         with contextlib.suppress(Exception):
             _limpiar(cont_dsn)
+        with contextlib.suppress(Exception):
+            _sql(cont_dsn, "DELETE FROM tenants WHERE rfc = %s", ("OTR200101AB1",))
         shutil.rmtree(tmp, ignore_errors=True)
 
 
