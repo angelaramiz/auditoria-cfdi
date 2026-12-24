@@ -437,9 +437,10 @@ Contabilidad no copia datos bancarios ni tiene tablas de banco propias: la
 fuente sigue siendo `banco.reporte_conciliacion` en Auditoría. Esta lectura no
 crea pólizas de banco y no influye en IVA, cierre, foto, hash, resultados ni
 pólizas contables. No requiere migración. El reporte de Auditoría se optimizó
-solo en rendimiento (agrupa candidatos, prepara referencias una vez y agrupa
-movimientos parecidos por importe), conservando la misma salida JSON y las
-mismas reglas de conciliación.
+solo en rendimiento (agrupa candidatos por dirección/moneda/importe, acota los
+grupos de reparto por fecha e importe y comprueba por mitades si la suma es
+alcanzable antes de enumerar combinaciones), conservando la misma salida JSON,
+el mismo orden y las mismas reglas de conciliación.
 
 ### Rutas del puente
 
@@ -450,11 +451,18 @@ mismas reglas de conciliación.
 
 - **Saneo en Auditoría:** todas las cuentas salen como `****` + últimos 4
   dígitos, nunca `clabe` ni su valor; el reemplazo cubre también descripciones,
-  nombres de archivo, `filas_ignoradas`, sugerencias de `sin_conciliar` y
-  `movimientos_parecidos` de facturas/REP sin respaldo. El texto libre se
-  limpia con las cuentas/CLABE conocidas de la empresa y secuencias de 18 o más
-  dígitos; los folios de 10 a 17 dígitos que no son cuentas se conservan. El
-  token de enlace no se imprime ni viaja en la respuesta.
+  referencias, nombres de archivo, `filas_ignoradas`, sugerencias de
+  `sin_conciliar` y `movimientos_parecidos` de facturas/REP sin respaldo. El
+  texto libre se limpia primero con las cuentas/CLABE conocidas de la empresa
+  por reemplazo exacto y después oculta toda secuencia de 10 o más dígitos,
+  aunque venga agrupada con espacios o guiones o pegada a una etiqueta
+  (`CTA0123456789`, `CLABE...`, `TRAB...`), dejando solo `****` y los últimos
+  4. Un número de 10+ dígitos sin letras en texto libre se oculta siempre,
+  aunque pudiera ser folio o clave numérica; los folios de 9 o menos dígitos
+  siguen visibles. Se conservan sin alterar los UUID con formato
+  8-4-4-4-12, las fechas ISO, los campos de importe o fecha, las claves de
+  rastreo SPEI alfanuméricas y las que vienen en su campo propio
+  (`clave_rastreo`). El token de enlace no se imprime ni viaja en la respuesta.
 - **Solo lectura y sin transacción durante la espera:** Contabilidad abre dos
   lecturas cortas (empresa/conexión antes, facturas locales/estado de cierre
   después) y las cierra antes y después de llamar a Auditoría. La llamada usa
@@ -496,18 +504,26 @@ mismas reglas de conciliación.
 ### Pruebas
 
 - `engine/pruebas_banco_contabilidad.py` (sin red ni base): sanitización de
-  cuenta/CLABE y folios, sobre, validación, estados `En Contabilidad`,
-  orquestación sin conexión abierta durante la espera, uso real de
+  cuenta/CLABE, enmascarado de 10+ dígitos con espacios, guiones o etiquetas
+  pegadas, conservación de UUID, fechas ISO, importes, 9 dígitos y claves de
+  rastreo, sobre, validación, estados `En Contabilidad`, orquestación sin
+  conexión abierta durante la espera, uso real de
   `boveda.descifrar_secreto` sin inyectar `descifrar`, mensaje de tiempo agotado,
   solo `SELECT` y medición local de 5,000 movimientos sintéticos.
 - `engine/pruebas_banco_rendimiento.py` (sin PostgreSQL): compara el JSON del
   reporte contra la salida de referencia de `da5808e` en un caso con importes
   repetidos, sugerencias, repartos, parecidos, enlace y multi-moneda, y exige
-  menos de 3 s para 1,000 movimientos ambiguos y 5,000 sin sugerencias.
+  menos de 3 s para 1,000 movimientos ambiguos, 5,000 sin sugerencias y 5,000
+  de un mismo tercero con importes distintos (el caso que antes recorría todas
+  las combinaciones).
 - `engine/pruebas_puente.py`: ruta de servicio y endpoint de Contabilidad,
-  autenticación, token revocado, saneo, comparación al centavo por moneda,
-  reparto de 3 facturas, estados con diferencia de saldo, mes cerrado, mes sin
-  estados, sin escrituras en Contabilidad y los cinco casos de «no disponible».
+  autenticación, token revocado, saneo en ambos GET (números de terceros y
+  conservación de UUID, 9 dígitos, fechas y claves de rastreo), comparación al
+  centavo por moneda, reparto de 3 facturas, estados con diferencia de saldo,
+  mes cerrado, mes sin estados, sin escrituras en Contabilidad y los cinco
+  casos de «no disponible».
 - `escritorio/e2e/contabilidad.spec.ts`: pantalla Banco en Contabilidad a 1280
-  y 430 px, estados, filtros, CSV sin fórmulas ejecutables y estados no
-  disponibles / sin estados.
+  y 430 px, estados, filtros, CSV sin fórmulas ejecutables, textos libres sin
+  números completos (en pantalla y CSV) con últimos 4, UUID, 9 dígitos y claves
+  de rastreo visibles, selector de mes exacto y estados no disponibles / sin
+  estados.

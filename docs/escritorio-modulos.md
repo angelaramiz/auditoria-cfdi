@@ -293,7 +293,11 @@ Pantalla `Banco` de Contabilidad (`escritorio/src/BancoContabilidadVista.tsx`):
   estado (todos, conciliados, sin conciliar) y moneda; botón **Descargar CSV**
   con las filas filtradas. Las celdas que inician con `=`, `+`, `-`, `@` o
   tabulador se neutralizan con apóstrofo salvo importes numéricos, para evitar
-  fórmulas ejecutables en hoja de cálculo.
+  fórmulas ejecutables en hoja de cálculo. La descripción y la referencia que
+  llegan del puente ya vienen saneadas: los números de 10 o más dígitos solo
+  muestran `****` y los últimos 4, mientras UUID, claves de rastreo, fechas y
+  folios de hasta 9 dígitos quedan visibles; pantalla y CSV usan esos mismos
+  textos sin volver a exponer los números completos.
 - Tablas de **Facturas PUE sin respaldo** y **REP sin respaldo** con sus
   movimientos parecidos (cuenta enmascarada), y de **Estados de cuenta y
   diferencia de saldo** con chip **Diferencia de saldo** cuando
