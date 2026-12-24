@@ -290,6 +290,238 @@ def main() -> int:
         "B2b: una factura cancelada en ambos lados no marca discrepancia",
     )
 
+    print("D1: autofacturas y notas de crédito propias comparadas por lado")
+
+    libro_emitida = libro_con(
+        causado=[fila_libro("uuid-emitida", base="100.00", iva="16.00")],
+    )
+    filas_emitida = [
+        factura_cont("uuid-emitida", emisor="R", receptor="C", subtotal="100.00", iva="16.00"),
+    ]
+    revisar(
+        conflicto_b2(filas_emitida, libro_emitida) is None,
+        "D1: una factura emitida normal (solo causado) sigue cerrando sin bloqueo",
+    )
+
+    libro_auto_pue = libro_con(
+        causado=[fila_libro("uuid-auto-pue", base="100.00", iva="16.00")],
+        acreditable=[fila_libro("uuid-auto-pue", base="100.00", iva="16.00")],
+    )
+    filas_auto_pue = [
+        factura_cont("uuid-auto-pue", emisor="R", receptor="R", subtotal="100.00", iva="16.00"),
+    ]
+    revisar(
+        conflicto_b2(filas_auto_pue, libro_auto_pue) is None,
+        "D1: una autofactura PUE (empresa emisora y receptora) cierra sin falso bloqueo",
+    )
+
+    libro_auto_ppd = libro_con(
+        causado=[fila_libro("uuid-auto-ppd", base="100.00", iva="16.00")],
+        acreditable=[fila_libro("uuid-auto-ppd", base="100.00", iva="16.00", momento="pago")],
+    )
+    filas_auto_ppd = [
+        factura_cont("uuid-auto-ppd", emisor="R", receptor="R", metodo="PPD", subtotal="100.00", iva="16.00"),
+    ]
+    revisar(
+        conflicto_b2(filas_auto_ppd, libro_auto_ppd) is None,
+        "D1: una autofactura PPD cierra sin falso bloqueo; la recibida no se espera hasta el pago",
+    )
+
+    libro_nc_propia = libro_con(
+        causado=[fila_libro("uuid-nc-propia", base="-100.00", iva="-16.00")],
+        acreditable=[fila_libro("uuid-nc-propia", base="-100.00", iva="-16.00")],
+    )
+    filas_nc_propia = [
+        factura_cont("uuid-nc-propia", tipo="E", emisor="R", receptor="R", subtotal="100.00", iva="16.00"),
+    ]
+    revisar(
+        conflicto_b2(filas_nc_propia, libro_nc_propia) is None,
+        "D1: una nota de crédito propia (tipo E emitida y recibida) cierra sin falso bloqueo",
+    )
+
+    libro_auto_split = libro_con(
+        causado=[fila_libro("uuid-auto-split", base="100.00", iva="16.00")],
+        acreditable=[fila_libro("uuid-auto-split", base="60.00", iva="9.60")],
+        no_acreditable=[fila_libro("uuid-auto-split", base="40.00", iva="6.40")],
+    )
+    filas_auto_split = [
+        factura_cont("uuid-auto-split", emisor="R", receptor="R", subtotal="100.00", iva="16.00"),
+    ]
+    revisar(
+        conflicto_b2(filas_auto_split, libro_auto_split) is None,
+        "D1: la recibida suma acreditable y no_acreditable contra la fila de Contabilidad",
+    )
+
+    libro_auto_emitida = libro_con(
+        causado=[fila_libro("uuid-auto-emitida", base="100.01", iva="16.00")],
+        acreditable=[fila_libro("uuid-auto-emitida", base="100.00", iva="16.00")],
+    )
+    filas_auto_emitida = [
+        factura_cont("uuid-auto-emitida", emisor="R", receptor="R", subtotal="100.00", iva="16.00"),
+    ]
+    error_auto_emitida = conflicto_b2(filas_auto_emitida, libro_auto_emitida)
+    revisar(
+        error_auto_emitida is not None
+        and error_auto_emitida.codigo == "libro_desactualizado"
+        and "uuid-auto-emitida" in error_auto_emitida.detalles.get("importes_distintos", [])
+        and "uuid-auto-emitida" in str(error_auto_emitida),
+        "D1: autofactura con diferencia de 0.01 en el lado emitida da 409 con su UUID",
+    )
+
+    libro_auto_recibida = libro_con(
+        causado=[fila_libro("uuid-auto-recibida", base="100.00", iva="16.00")],
+        acreditable=[fila_libro("uuid-auto-recibida", base="100.00", iva="15.99")],
+    )
+    filas_auto_recibida = [
+        factura_cont("uuid-auto-recibida", emisor="R", receptor="R", subtotal="100.00", iva="16.00"),
+    ]
+    error_auto_recibida = conflicto_b2(filas_auto_recibida, libro_auto_recibida)
+    revisar(
+        error_auto_recibida is not None
+        and error_auto_recibida.codigo == "libro_desactualizado"
+        and "uuid-auto-recibida" in error_auto_recibida.detalles.get("importes_distintos", [])
+        and "uuid-auto-recibida" in str(error_auto_recibida),
+        "D1: autofactura con diferencia de 0.01 en el lado recibida da 409 con su UUID",
+    )
+
+    libro_sin_causado = libro_con(
+        acreditable=[fila_libro("uuid-sin-causado", base="100.00", iva="16.00")],
+    )
+    filas_sin_causado = [
+        factura_cont("uuid-sin-causado", emisor="R", receptor="R", subtotal="100.00", iva="16.00"),
+    ]
+    error_sin_causado = conflicto_b2(filas_sin_causado, libro_sin_causado)
+    revisar(
+        error_sin_causado is not None
+        and error_sin_causado.codigo == "libro_desactualizado"
+        and "uuid-sin-causado" in error_sin_causado.detalles.get("faltan_en_libro", [])
+        and "uuid-sin-causado" in str(error_sin_causado),
+        "D1: una autofactura ausente en causado da 409 con su UUID en faltan_en_libro",
+    )
+
+    libro_sin_acreditable = libro_con(
+        causado=[fila_libro("uuid-sin-acreditable", base="100.00", iva="16.00")],
+    )
+    filas_sin_acreditable = [
+        factura_cont("uuid-sin-acreditable", emisor="R", receptor="R", subtotal="100.00", iva="16.00"),
+    ]
+    error_sin_acreditable = conflicto_b2(filas_sin_acreditable, libro_sin_acreditable)
+    revisar(
+        error_sin_acreditable is not None
+        and error_sin_acreditable.codigo == "libro_desactualizado"
+        and "uuid-sin-acreditable" in error_sin_acreditable.detalles.get("faltan_en_libro", [])
+        and "uuid-sin-acreditable" in str(error_sin_acreditable),
+        "D1: una autofactura ausente en acreditable da 409 con su UUID en faltan_en_libro",
+    )
+
+    libro_auto_vigente = libro_con(
+        causado=[fila_libro("uuid-auto-cancel", base="100.00", iva="16.00")],
+        acreditable=[fila_libro("uuid-auto-cancel", base="100.00", iva="16.00")],
+    )
+    filas_auto_cancelada = [
+        factura_cont(
+            "uuid-auto-cancel", emisor="R", receptor="R",
+            subtotal="100.00", iva="16.00", estatus="cancelada",
+        ),
+    ]
+    error_auto_cancelada = conflicto_b2(filas_auto_cancelada, libro_auto_vigente)
+    revisar(
+        error_auto_cancelada is not None
+        and error_auto_cancelada.codigo == "libro_desactualizado"
+        and "uuid-auto-cancel" in error_auto_cancelada.detalles.get("faltan_en_contabilidad", [])
+        and "uuid-auto-cancel" in str(error_auto_cancelada),
+        "D1: autofactura vigente en el Libro y cancelada en Contabilidad da 409 con su UUID",
+    )
+
+    print("D2: moneda extranjera vigente en un lado y cancelada en el otro")
+
+    libro_usd_cancel_cont = libro_con(
+        acreditable=[fila_libro("uuid-otra", base="100.00", iva="16.00")],
+        excluidas=[{
+            "factura_uuid": "uuid-usd-cancel-cont",
+            "fecha": "2026-11-06",
+            "tipo": "I",
+            "moneda": "USD",
+            "motivo": "moneda extranjera (USD); el libro solo procesa MXN",
+        }],
+    )
+    filas_usd_cancel_cont = [
+        factura_cont("uuid-otra", subtotal="100.00", iva="16.00"),
+        factura_cont("uuid-usd-cancel-cont", estatus="cancelada", subtotal="100.00", iva="16.00"),
+    ]
+    error_d2_usd_cancel_cont = conflicto_b2(filas_usd_cancel_cont, libro_usd_cancel_cont)
+    revisar(
+        error_d2_usd_cancel_cont is not None
+        and error_d2_usd_cancel_cont.codigo == "libro_desactualizado"
+        and "uuid-usd-cancel-cont" in error_d2_usd_cancel_cont.detalles.get("faltan_en_contabilidad", [])
+        and "uuid-usd-cancel-cont" in str(error_d2_usd_cancel_cont),
+        "D2: USD vigente en Auditoría y cancelada en Contabilidad da 409 con su UUID en faltan_en_contabilidad",
+    )
+
+    libro_usd_vigente = libro_con(
+        acreditable=[fila_libro("uuid-otra", base="100.00", iva="16.00")],
+        excluidas=[{
+            "factura_uuid": "uuid-usd-vigente",
+            "fecha": "2026-11-06",
+            "tipo": "I",
+            "moneda": "USD",
+            "motivo": "moneda extranjera (USD); el libro solo procesa MXN",
+        }],
+    )
+    filas_usd_vigente = [
+        factura_cont("uuid-otra", subtotal="100.00", iva="16.00"),
+        factura_cont("uuid-usd-vigente", subtotal="100.00", iva="16.00"),
+    ]
+    revisar(
+        conflicto_b2(filas_usd_vigente, libro_usd_vigente) is None,
+        "D2: USD vigente en ambos lados sigue sin marcar discrepancia",
+    )
+
+    libro_usd_ppd = libro_con(
+        acreditable=[fila_libro("uuid-otra", base="100.00", iva="16.00")],
+        excluidas=[{
+            "factura_uuid": "uuid-usd-ppd",
+            "fecha": "2026-11-06",
+            "tipo": "I",
+            "moneda": "USD",
+            "motivo": "moneda extranjera (USD); el libro solo procesa MXN",
+        }],
+    )
+    filas_usd_ppd = [
+        factura_cont("uuid-otra", subtotal="100.00", iva="16.00"),
+        factura_cont(
+            "uuid-usd-ppd", emisor="P", receptor="R", metodo="PPD",
+            subtotal="100.00", iva="16.00",
+        ),
+    ]
+    revisar(
+        conflicto_b2(filas_usd_ppd, libro_usd_ppd) is None,
+        "D2: USD recibida PPD vigente en Contabilidad y excluida en el Libro no marca discrepancia",
+    )
+
+    libro_usd_cancel_aud = libro_con(
+        acreditable=[fila_libro("uuid-otra", base="100.00", iva="16.00")],
+        excluidas=[{
+            "factura_uuid": "uuid-usd-cancel-aud",
+            "fecha": "2026-11-06",
+            "tipo": "I",
+            "moneda": "USD",
+            "motivo": "factura cancelada ante el SAT",
+        }],
+    )
+    filas_usd_cancel_aud = [
+        factura_cont("uuid-otra", subtotal="100.00", iva="16.00"),
+        factura_cont("uuid-usd-cancel-aud", subtotal="100.00", iva="16.00"),
+    ]
+    error_d2_usd_cancel_aud = conflicto_b2(filas_usd_cancel_aud, libro_usd_cancel_aud)
+    revisar(
+        error_d2_usd_cancel_aud is not None
+        and error_d2_usd_cancel_aud.codigo == "libro_desactualizado"
+        and "uuid-usd-cancel-aud" in error_d2_usd_cancel_aud.detalles.get("faltan_en_libro", [])
+        and "uuid-usd-cancel-aud" in str(error_d2_usd_cancel_aud),
+        "D2: USD cancelada en Auditoría y vigente en Contabilidad da 409 con su UUID en faltan_en_libro",
+    )
+
     print("A5 y P2: hash de la foto y cierre sin IVA con Libro vigente")
 
     class _CursorFalso:
