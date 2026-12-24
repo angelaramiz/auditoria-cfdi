@@ -807,7 +807,10 @@ test("administrador: webhooks de salida se crean, muestran el secreto una vez y 
     await checkEstatus.uncheck();
     await checkConciliacion.uncheck();
     await checkRep.uncheck();
-    await dialogo.getByLabel("URL del webhook").fill("https://example.com/webhook");
+    // IP pública literal: evita que la prueba dependa de que el DNS del runner
+    // resuelva un dominio externo; la validación de URL pública no consulta red.
+    const urlWebhook = "https://93.184.216.34/webhook";
+    await dialogo.getByLabel("URL del webhook").fill(urlWebhook);
     await dialogo.getByLabel("Descripción").fill("ERP de pruebas E2E");
     await dialogo.getByRole("button", { name: "Guardar webhook" }).click();
     await expect(dialogo).toHaveCount(0);
@@ -819,7 +822,7 @@ test("administrador: webhooks de salida se crean, muestran el secreto una vez y 
     expect(secreto.startsWith("whsec_")).toBe(true);
 
     const tarjeta = page.locator("section.panel").filter({ hasText: "ERP de pruebas E2E" });
-    await expect(tarjeta).toContainText("example.com/webhook");
+    await expect(tarjeta).toContainText("93.184.216.34/webhook");
     await expect(tarjeta).not.toContainText("whsec_");
     await expect(tarjeta).toContainText("Activo");
     await expect(tarjeta).toContainText("Factura auditada");
@@ -832,7 +835,7 @@ test("administrador: webhooks de salida se crean, muestran el secreto una vez y 
     await tarjeta.getByRole("button", { name: "Editar" }).click();
     const edicion = page.getByRole("dialog");
     await expect(edicion.getByRole("heading", { name: "Editar webhook" })).toBeVisible();
-    await expect(edicion.getByLabel("URL del webhook")).toHaveValue("https://example.com/webhook");
+    await expect(edicion.getByLabel("URL del webhook")).toHaveValue(urlWebhook);
     const editarAuditada = edicion.getByLabel(/Factura auditada \(factura\.auditada\)/);
     const editarEstatus = edicion.getByLabel(/Cambio de estatus en el SAT \(factura\.estatus_cambio\)/);
     const editarConciliacion = edicion.getByLabel(/Factura conciliada \(factura\.conciliada\)/);
@@ -851,7 +854,7 @@ test("administrador: webhooks de salida se crean, muestran el secreto una vez y 
     await expect(edicion).toHaveCount(0);
     const tarjeta2 = page.locator("section.panel").filter({ hasText: "ERP producción" });
     await expect(tarjeta2).toBeVisible();
-    await expect(tarjeta2).toContainText("example.com/webhook");
+    await expect(tarjeta2).toContainText("93.184.216.34/webhook");
     await expect(tarjeta2).toContainText("Factura auditada");
     await expect(tarjeta2).toContainText("Cambio de estatus SAT");
 
@@ -999,8 +1002,10 @@ test("capturista: consulta la fuente de verdad en solo lectura", async () => {
     await expect(page.getByRole("button", { name: /Configurar correo|Editar correo|Editar|Reintentar/ })).toHaveCount(0);
 
     await irAFuenteDeVerdad(page, datos.fixture.anio, datos.fixture.mes);
-    await expect(tarjetaResumen(page, "Facturas del mes")).toHaveText("1", { timeout: 20_000 });
-    const item = page.locator(".expediente-item");
+    // No depende del orden: otras pruebas pueden haber cargado más facturas en
+    // el mismo mes; basta que exista al menos una y localizar la del fixture.
+    await expect(tarjetaResumen(page, "Facturas del mes")).toHaveText(/^[1-9]\d*$/, { timeout: 20_000 });
+    const item = page.locator(".expediente-item").filter({ hasText: datos.fixture.uuid.slice(0, 8) });
     await expect(item).toHaveCount(1);
     await item.click();
     await expect(page.getByRole("heading", { name: new RegExp(`Expediente\\s*${datos.fixture.uuid}`) })).toBeVisible({ timeout: 20_000 });
@@ -1098,8 +1103,9 @@ test("Libro de IVA: la factura en USD excluida se lista con importe y motivo, y 
     await expect(tarjeta.getByText("terminado", { exact: true })).toBeVisible({ timeout: 90_000 });
 
     await irASeccion(page, "Libro de IVA", "Libro de IVA");
-    await page.getByLabel("Mes").selectOption(String(datos.fixture.mes));
-    await page.getByLabel("Año").fill(String(datos.fixture.anio));
+    const filtroIva = page.locator(".filtro-periodo").first();
+    await filtroIva.getByLabel("Mes").selectOption(String(datos.fixture.mes));
+    await filtroIva.getByLabel("Año").fill(String(datos.fixture.anio));
     await expect(page.getByText("55555555-5555-5555-5555-555555555555")).toBeVisible({ timeout: 20_000 });
     const panel = page.locator("section.panel").first();
     await expect(panel.locator(".aviso-warn")).toContainText("El total de este libro está incompleto");
