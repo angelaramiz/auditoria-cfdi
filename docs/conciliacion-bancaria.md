@@ -430,3 +430,73 @@ Las acciones de escritura quedan en la bitácora firmada:
   exacta, rechazos, desconciliación de todos los enlaces, catálogo de
   documentos con claves del SAT, filtros de disponibles/dirección y buscador
   del estado de cuenta por descripción, referencia e importe).
+
+## Conciliación bancaria en Contabilidad (solo lectura, sin migración)
+
+Contabilidad no copia datos bancarios ni tiene tablas de banco propias: la
+fuente sigue siendo `banco.reporte_conciliacion` en Auditoría. Esta lectura no
+toca `banco.py`, no crea pólizas de banco y no influye en IVA, cierre, foto,
+hash, resultados ni pólizas contables. No requiere migración.
+
+### Rutas del puente
+
+| Método y ruta | Quién | Qué hace |
+|---|---|---|
+| `GET /api/v1/puente/banco/conciliacion?anio=&mes=` | token de enlace de Auditoría (`Authorization: Bearer`) | Devuelve `servicio`, `empresa`, `periodo`, `generado_en` y `reporte` de `banco.reporte_conciliacion`, ya saneado. Solo se monta en Auditoría. |
+| `GET /api/v1/contabilidad/banco/conciliacion?anio=&mes=` | cualquier sesión de la empresa en Contabilidad | Consulta la ruta anterior con la conexión cifrada del puente y devuelve el reporte con `disponible: true`, o `503` con `disponible: false` y `motivo`. |
+
+- **Saneo en Auditoría:** todas las cuentas salen como `****` + últimos 4
+  dígitos, nunca `clabe` ni su valor; el reemplazo cubre también descripciones,
+  nombres de archivo, `filas_ignoradas`, sugerencias de `sin_conciliar` y
+  `movimientos_parecidos` de facturas/REP sin respaldo. El texto libre se
+  limpia con las cuentas/CLABE de la empresa y secuencias numéricas largas; el
+  token de enlace no se imprime ni viaja en la respuesta.
+- **Solo lectura y sin transacción durante la espera:** Contabilidad abre dos
+  lecturas cortas (empresa/conexión antes, facturas locales/estado de cierre
+  después) y las cierra antes y después de llamar a Auditoría. La llamada usa
+  un tiempo límite corto (`TIMEOUT_SEGUNDOS = 6.0`). En Contabilidad solo se
+  ejecutan `SELECT`: no guarda copia del banco ni modifica la conexión; en
+  Auditoría la única escritura es `usado_en` del token de enlace.
+- **Validación de la respuesta:** se exige sobre `servicio: auditoria`,
+  empresa con el mismo RFC, periodo del mes solicitado (año, mes, desde y
+  hasta), `generado_en` ISO válido y reporte con `periodo`, `cuentas`,
+  `resumen` por moneda, `conciliados`, `sin_conciliar`,
+  `rep_sin_respaldo`, `facturas_pue_sin_respaldo`, `estados` y
+  `estados_con_diferencia_saldo`. Una respuesta de otra empresa u otro periodo,
+  o malformada, se rechaza con motivo.
+- **No disponible:** si no hay conexión activa, el token es ilegible/revocado o
+  rechazado, Auditoría está caída, la versión anterior no tiene la ruta (404),
+  o la respuesta es inválida, Contabilidad responde `503` con `disponible:
+  false`, `motivo`, `detail` y el periodo; nunca un reporte con ceros ni listas
+  vacías.
+- **Mes sin estados:** si `estados` viene vacío, el reporte sigue disponible
+  (`disponible: true`, movimientos 0) y la pantalla lo distingue como «Sin
+  estados cargados»; no lo presenta como «Todo conciliado».
+- **Comparación «En Contabilidad» por factura enlazada:** para cada enlace
+  directo a factura en `conciliados`, Contabilidad busca su UUID en sus propias
+  `facturas` y agrega `en_contabilidad`:
+  - `coincide` / `Está`: existe vigente con el mismo total y moneda al centavo.
+  - `no_existe` / `No está`: no existe en Contabilidad.
+  - `cancelada` / `Cancelada`: existe con estatus cancelado.
+  - `importe_distinto` / `Importe distinto`: total o moneda distinto (el
+    detalle muestra ambos importes); una diferencia de 0.01 ya avisa.
+  Es solo un aviso de lectura; no modifica facturas ni la conciliación. Los
+  enlaces a REP dejan `en_contabilidad: null` y la pantalla indica «No aplica
+  (REP)». La comparación de UUID ignora mayúsculas/minúsculas.
+- **Mes cerrado:** la respuesta trae `mes_cerrado: true` y `aviso_cierre`
+  indicando que el banco es información actual de Auditoría y no forma parte de
+  la foto ni del hash del cierre.
+
+### Pruebas
+
+- `engine/pruebas_banco_contabilidad.py` (sin red ni base): sanitización de
+  cuenta/CLABE, sobre, validación, estados `En Contabilidad`, orquestación sin
+  conexión abierta durante la espera, solo `SELECT` y medición local de 5,000
+  movimientos sintéticos.
+- `engine/pruebas_puente.py`: ruta de servicio y endpoint de Contabilidad,
+  autenticación, token revocado, saneo, comparación al centavo por moneda,
+  reparto de 3 facturas, estados con diferencia de saldo, mes cerrado, mes sin
+  estados, sin escrituras en Contabilidad y los cinco casos de «no disponible».
+- `escritorio/e2e/contabilidad.spec.ts`: pantalla Banco en Contabilidad a 1280
+  y 430 px, estados, filtros, CSV sin fórmulas ejecutables y estados no
+  disponibles / sin estados.

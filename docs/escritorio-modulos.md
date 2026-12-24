@@ -266,6 +266,42 @@ Pantalla `Banco` (`escritorio/src/BancoVista.tsx`):
   el chip **reparto**, lista todos los documentos con su importe y **Quitar
   enlace** elimina todos los enlaces del movimiento.
 
+## Banco en Contabilidad
+
+Pantalla `Banco` de Contabilidad (`escritorio/src/BancoContabilidadVista.tsx`):
+
+- Menú **Cierre mensual → Banco**. Selector de mes y año, sin cuenta editable:
+  consulta `GET /api/v1/contabilidad/banco/conciliacion?anio=&mes=`.
+- Texto fijo **«Se concilia en Auditoría»** y chip **Solo lectura**; no hay
+  botones ni endpoints para conciliar, repartir, conciliar automáticamente ni
+  quitar enlaces.
+- Si la consulta responde `503` o `disponible: false`, muestra **«No
+  disponible»** con el motivo y no dibuja ceros, tarjetas ni listas vacías.
+- Si el reporte no trae estados de cuenta, muestra **«Sin estados cargados»**,
+  distinto de **«Todo conciliado»**; si el mes está cerrado en Contabilidad,
+  avisa que el banco es información actual y no forma parte de la foto.
+- Resumen por moneda (MXN, USD u otras por separado, nunca sumadas): abonos,
+  cargos, conciliados, sin conciliar, diferencia y al centavo; tarjetas de
+  movimientos, conciliados, sin conciliar, documentos sin respaldo y estados.
+- Tabla de movimientos conciliados y sin conciliar: emite una fila por enlace
+  (un reparto 1:N se marca `Conciliado (reparto 1:N)`), muestra banco/cuenta
+  enmascarada, documento, UUID, contraparte, importes, diferencia y la columna
+  **En Contabilidad** con chip **Está**, **No está**, **Cancelada** o
+  **Importe distinto** (o **No aplica (REP)** en enlaces a complemento de pago).
+- Filtros por texto (descripción, referencia, UUID, contraparte o cuenta),
+  estado (todos, conciliados, sin conciliar) y moneda; botón **Descargar CSV**
+  con las filas filtradas. Las celdas que inician con `=`, `+`, `-`, `@` o
+  tabulador se neutralizan con apóstrofo salvo importes numéricos, para evitar
+  fórmulas ejecutables en hoja de cálculo.
+- Tablas de **Facturas PUE sin respaldo** y **REP sin respaldo** con sus
+  movimientos parecidos (cuenta enmascarada), y de **Estados de cuenta y
+  diferencia de saldo** con chip **Diferencia de saldo** cuando
+  `cuadre_saldo.cuadra` es falso. También lista las cuentas bancarias
+  consultadas con cuenta enmascarada.
+- Responsive revisado a 1280 y 430 px: las tablas anchas se desplazan dentro
+  de su contenedor, el documento no gana ancho horizontal y el botón CSV queda
+  visible.
+
 ## Contabilidad y resultados
 
 Pantalla `Contabilidad` (`escritorio/src/ContabilidadVista.tsx` y

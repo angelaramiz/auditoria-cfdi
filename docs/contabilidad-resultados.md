@@ -34,6 +34,7 @@ el renglón queda pendiente con su pregunta. El sistema nunca adivina una cuenta
 | `GET /api/v1/contabilidad/estado-resultados?anio=…&mes=…` | cualquier sesión de la empresa | Estado de resultados del mes con detalle, pendientes, cuadre y contexto |
 | `GET /api/v1/contabilidad/exportacion?anio=…&mes=…&tipo=polizas\|balanza&formato=csv\|json` | cualquier sesión de la empresa | Descarga pólizas o balanza de cuentas de resultados |
 | `GET /api/v1/contabilidad/alertas?anio=…&mes=…` | cualquier sesión de la empresa | Alertas fiscales del mes con evidencia y resumen |
+| `GET /api/v1/contabilidad/banco/conciliacion?anio=…&mes=…` | cualquier sesión de la empresa | Consulta de solo lectura de la conciliación bancaria calculada en Auditoría, con estados «En Contabilidad» por factura enlazada. No copia datos bancarios ni escribe en la base; responde `503` con `disponible: false` y motivo si Auditoría no está disponible. |
 
 Los errores de negocio responden `400` con el motivo en español; un recurso
 inexistente o de otra empresa responde `404`; un duplicado o una pregunta ya

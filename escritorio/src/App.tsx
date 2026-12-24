@@ -20,6 +20,7 @@ import SatVista from "./SatVista";
 import IvaVista from "./IvaVista";
 import IvaContabilidadVista from "./IvaContabilidadVista";
 import BancoVista from "./BancoVista";
+import BancoContabilidadVista from "./BancoContabilidadVista";
 import ContabilidadVista from "./ContabilidadVista";
 import VerdadVista from "./VerdadVista";
 import PuenteVista from "./PuenteVista";
@@ -1912,7 +1913,9 @@ export default function App() {
     carga: { titulo: "Cargar archivos", sub: "XML, ZIP, PDF, Excel o CSV; el servidor decide y procesa." },
     sat: { titulo: "Módulo SAT / PAC", sub: "Descargas de CFDI emitidos y recibidos con e.firma, programación mensual y estatus." },
     iva: { titulo: "Libro de IVA", sub: "IVA causado, acreditable y no acreditable del mes con evidencia." },
-    banco: { titulo: "Conciliación bancaria", sub: "Cuentas, estados de cuenta y comparación del cruce bancario contra facturas y REP." },
+    banco: ES_AUDITORIA
+      ? { titulo: "Conciliación bancaria", sub: "Cuentas, estados de cuenta y comparación del cruce bancario contra facturas y REP." }
+      : { titulo: "Conciliación bancaria", sub: "Consulta de solo lectura de la conciliación bancaria calculada en Auditoría." },
     contabilidad: { titulo: "Contabilidad y resultados", sub: "Estado de resultados, pólizas del mes, cola de dudas, catálogo, reglas y alertas fiscales del mes." },
     verdad: { titulo: "Fuente de verdad", sub: "Expediente por factura: sello, XML, SAT, pagos, banco, IVA y contabilidad; descarta falsos positivos con motivo." },
     puente: { titulo: "Puente entre servicios", sub: "Enlace con el servicio par: comparte facturas verificadas y la base contable del mes." },
@@ -1939,6 +1942,7 @@ export default function App() {
   const navegacionContabilidad: Array<{ grupo: string; clave: Vista; etiqueta: string; descripcion: string; contador: string | number }> = [
     { grupo: "Cierre mensual", clave: "contabilidad", etiqueta: "Resultados", descripcion: "Estado de resultados, pólizas, cola de dudas, catálogo, reglas y alertas", contador: "" },
     { grupo: "Cierre mensual", clave: "iva", etiqueta: "Libro de IVA", descripcion: "Libro de IVA calculado en Auditoría, con su huella y avisos", contador: "" },
+    { grupo: "Cierre mensual", clave: "banco", etiqueta: "Banco", descripcion: "Conciliación bancaria de solo lectura calculada en Auditoría", contador: "" },
     { grupo: "Día a día", clave: "carga", etiqueta: "Cargar archivo", descripcion: "Subir XML, ZIP o CSV de facturas", contador: "↑" },
     { grupo: "SAT", clave: "sat", etiqueta: "SAT / PAC", descripcion: "Descarga masiva con e.firma, programación mensual y estatus", contador: "" },
     { grupo: "Conexiones", clave: "puente", etiqueta: "Puente", descripcion: "Enlace con el servicio de Auditoría", contador: "" },
@@ -2330,7 +2334,9 @@ export default function App() {
         {vista === "iva" && (ES_AUDITORIA
           ? <IvaVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />
           : <IvaContabilidadVista servidor={config.servidor} token={sesion.token} recarga={recarga} />)}
-        {vista === "banco" && <BancoVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />}
+        {vista === "banco" && (ES_AUDITORIA
+          ? <BancoVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />
+          : <BancoContabilidadVista servidor={config.servidor} token={sesion.token} recarga={recarga} />)}
         {vista === "contabilidad" && <ContabilidadVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />}
         {vista === "verdad" && <VerdadVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />}
         {vista === "puente" && <PuenteVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />}

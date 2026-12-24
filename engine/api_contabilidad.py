@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
 import alertas
+import banco_puente
 import cierre_mes
 import cola_contable
 import contabilidad
@@ -764,6 +765,36 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             return iva_contabilidad.obtener_libro(conexion, sesion["tenant_id"], anio, mes)
         except iva_contabilidad.ErrorIvaContabilidad as error:
             raise HTTPException(status_code=503, detail=str(error)) from error
+
+    # --- Conciliación bancaria: solo lectura desde Auditoría (sin copia) -----
+    @router.get("/banco/conciliacion")
+    def obtener_conciliacion_bancaria(
+        anio: int = Query(..., ge=2000, le=2100),
+        mes: int = Query(..., ge=1, le=12),
+        sesion: dict = Depends(sesion_actual),
+    ):
+        try:
+            return banco_puente.obtener_conciliacion(
+                conexion, sesion["tenant_id"], anio, mes
+            )
+        except banco_puente.ErrorBancoContabilidad as error:
+            motivo = str(error).strip() or "No disponible."
+            return JSONResponse(
+                status_code=503,
+                content=banco_puente.respuesta_no_disponible(anio, mes, motivo),
+            )
+        except Exception as error:  # noqa: BLE001 - no se filtra detalle ni secretos
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "No se pudo obtener la conciliación bancaria: %s", type(error).__name__
+            )
+            return JSONResponse(
+                status_code=503,
+                content=banco_puente.respuesta_no_disponible(
+                    anio, mes, "No se pudo consultar la conciliación bancaria en Auditoría."
+                ),
+            )
 
     @router.get("/alertas")
     def obtener_alertas(

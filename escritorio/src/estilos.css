@@ -3498,3 +3498,38 @@ select:focus {
     max-width: 100%;
   }
 }
+
+/* ---------- Banco en Contabilidad: solo lectura y sin desbordar ---------- */
+.banco-contabilidad {
+  min-width: 0;
+}
+
+.banco-contabilidad > .panel,
+.banco-contabilidad .filtros,
+.banco-contabilidad .fila-tres,
+.banco-contabilidad .acciones-fila,
+.banco-contabilidad .tabla-envoltura {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.banco-contabilidad .tabla-detalle-banco {
+  min-width: 1120px;
+}
+
+.banco-contabilidad h4 {
+  margin: 4px 0 8px;
+  font-size: 13px;
+  color: var(--tinta);
+}
+
+@media (max-width: 760px) {
+  .banco-contabilidad .filtro-periodo {
+    grid-template-columns: minmax(0, 1fr);
+    width: 100%;
+  }
+
+  .banco-contabilidad .tabla-envoltura {
+    overflow-x: auto;
+  }
+}
