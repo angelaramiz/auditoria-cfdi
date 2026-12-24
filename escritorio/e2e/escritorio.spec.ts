@@ -772,6 +772,39 @@ test("administrador: correo entrante IMAP se crea, se edita conservando la contr
     await expect(tarjetaRevision).not.toContainText("hallazgo(s)");
     await irASeccion(page, "Correo entrante", "Correo entrante");
 
+    await test.step("cambiar de buzón rápido no muestra los correos del anterior", async () => {
+      await page.getByRole("button", { name: "Nuevo buzón" }).click();
+      const dialogoB = page.getByRole("dialog");
+      await dialogoB.getByLabel("Nombre del buzón").fill("Compras E2E B");
+      await dialogoB.getByLabel("Servidor IMAP").fill("imap.ejemplo.mx");
+      await dialogoB.getByLabel("Usuario (dirección del buzón)").fill("comprasb@ejemplo.mx");
+      await dialogoB.getByLabel("Contraseña", { exact: true }).fill("Clave-Imap-B");
+      await dialogoB.getByLabel("Remitentes o dominios permitidos (separados por coma)").fill("proveedor.mx");
+      await dialogoB.getByRole("button", { name: "Guardar buzón" }).click();
+      await expect(dialogoB).toHaveCount(0);
+      const selectorBuzon = page.getByLabel("Buzón de la bandeja");
+      await expect(selectorBuzon.locator("option")).toHaveCount(2, { timeout: 15_000 });
+      const idA = await selectorBuzon.locator("option", { hasText: "Compras E2E renombrada" }).getAttribute("value");
+      const idB = await selectorBuzon.locator("option", { hasText: "Compras E2E B" }).getAttribute("value");
+      expect(idA).toBeTruthy();
+      expect(idB).toBeTruthy();
+      await selectorBuzon.selectOption(idA as string);
+      await expect(bandeja.locator("details.correo-mensaje")).toHaveCount(2, { timeout: 15_000 });
+      await expect(bandeja).toContainText("Facturas de noviembre");
+      await selectorBuzon.selectOption(idB as string);
+      // Los correos del buzón A desaparecen de inmediato y no aparecen en B.
+      await expect(bandeja.locator("details.correo-mensaje")).toHaveCount(0, { timeout: 5_000 });
+      await expect(bandeja).toContainText("Todavía no hay correos revisados en este buzón", { timeout: 15_000 });
+      await expect(bandeja).not.toContainText("Facturas de noviembre");
+      await selectorBuzon.selectOption(idA as string);
+      await expect(bandeja.locator("details.correo-mensaje")).toHaveCount(2, { timeout: 15_000 });
+      const tarjetaB = page.locator("section.panel").filter({ hasText: "Compras E2E B" });
+      await tarjetaB.getByRole("button", { name: "Eliminar" }).click();
+      await tarjetaB.getByRole("button", { name: "Confirmar eliminación" }).click();
+      await expect(page.locator(".aviso-info")).toContainText("Buzón “Compras E2E B” eliminado");
+      await expect(tarjetaB).toHaveCount(0);
+    });
+
     await tarjeta.getByRole("button", { name: "Eliminar" }).click();
     await tarjeta.getByRole("button", { name: "Confirmar eliminación" }).click();
     await expect(page.locator(".aviso-info")).toContainText("Buzón “Compras E2E renombrada” eliminado");

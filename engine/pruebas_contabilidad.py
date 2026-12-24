@@ -569,15 +569,16 @@ def probar_con_base() -> None:
             "el estado expone las pólizas como incompletas, no contabilizar",
         )
         for tipo_export in ("polizas", "balanza"):
-            r_borrador = cliente.get(
-                "/api/v1/contabilidad/exportacion",
-                params={"anio": 2026, "mes": 11, "tipo": tipo_export, "formato": "json"},
-                headers=cab(tok_admin),
-            )
-            revisar(
-                r_borrador.status_code == 409 and "incompleta" in r_borrador.text and "no se contabilizan" in r_borrador.text,
-                f"con dudas pendientes la exportación de {tipo_export} responde 409 y explica que las pólizas están incompletas",
-            )
+            for formato in ("json", "csv"):
+                r_borrador = cliente.get(
+                    "/api/v1/contabilidad/exportacion",
+                    params={"anio": 2026, "mes": 11, "tipo": tipo_export, "formato": formato},
+                    headers=cab(tok_admin),
+                )
+                revisar(
+                    r_borrador.status_code == 409 and "incompleta" in r_borrador.text and "no se contabilizan" in r_borrador.text,
+                    f"con dudas pendientes la exportación de {tipo_export} en {formato} responde 409 y explica que las pólizas están incompletas",
+                )
         revisar(cliente.get("/api/v1/contabilidad/estado-resultados", params={"anio": 2026, "mes": 11}).status_code == 401, "sin sesión el estado de resultados responde 401")
         revisar(cliente.get("/api/v1/contabilidad/alertas", params={"anio": 2026, "mes": 11}).status_code == 401, "sin sesión las alertas responden 401")
         revisar(get_json("/api/v1/contabilidad/estado-resultados", tok_admin, {"anio": 2026, "mes": 13}).status_code in (400, 422), "un mes inválido se rechaza")
@@ -999,11 +1000,23 @@ def probar_con_base() -> None:
             and est_abierto["numero_diferencias"] == 0,
             "un mes abierto recalcula como antes y se identifica como borrador",
         )
-        filas_pol_antes = cliente.get(
+        resp_pol_abierto = cliente.get(
             "/api/v1/contabilidad/exportacion",
             params={"anio": 2026, "mes": 11, "tipo": "polizas", "formato": "csv"},
             headers=cab(tok_admin),
-        ).content
+        )
+        filas_pol_antes = resp_pol_abierto.content
+        polizas_abierto_json = json_ok(get_json(
+            "/api/v1/contabilidad/exportacion", tok_admin,
+            {"anio": 2026, "mes": 11, "tipo": "polizas", "formato": "json"},
+        ))
+        revisar(
+            resp_pol_abierto.status_code == 200 and polizas_abierto_json["completo"] is True
+            and polizas_abierto_json["polizas"]["completa"] is True
+            and polizas_abierto_json["polizas"]["exportable"] is True
+            and len(polizas_abierto_json["filas"]) == 10,
+            "un borrador completo exporta 200 en CSV y JSON y marca las pólizas como completas y exportables",
+        )
         paquete_antes = _paquete_cont(rec_id)
         revisar(
             put_json("/api/v1/contabilidad/clasificaciones", tok_auditor, {"factura_uuid": UUID_16, "item_clave": item_16, "cuenta_id": cuentas["609-001"]["id"]}).status_code == 403,
@@ -1107,14 +1120,23 @@ def probar_con_base() -> None:
             and est_tras_regla["gastos"]["total"] == est_cerrado["gastos"]["total"],
             "editar una regla después del cierre se acepta y no mueve las cifras de la foto",
         )
-        filas_pol_cerrado = cliente.get(
+        resp_pol_cerrado = cliente.get(
             "/api/v1/contabilidad/exportacion",
             params={"anio": 2026, "mes": 11, "tipo": "polizas", "formato": "csv"},
             headers=cab(tok_admin),
-        ).content
+        )
+        filas_pol_cerrado = resp_pol_cerrado.content
+        polizas_cerrado_json = json_ok(get_json(
+            "/api/v1/contabilidad/exportacion", tok_admin,
+            {"anio": 2026, "mes": 11, "tipo": "polizas", "formato": "json"},
+        ))
         revisar(
-            filas_pol_cerrado == filas_pol_antes,
-            "la exportación CSV de un mes cerrado sale de la foto y conserva columnas nuevas al final",
+            resp_pol_cerrado.status_code == 200 and filas_pol_cerrado == filas_pol_antes
+            and polizas_cerrado_json["cerrado"] is True and polizas_cerrado_json["version"] == 1
+            and polizas_cerrado_json["hash"] == cierre_v1["hash"]
+            and polizas_cerrado_json["hash_verificado"] is True
+            and polizas_cerrado_json["filas"] == polizas_abierto_json["filas"],
+            "la exportación CSV y JSON de un mes cerrado sale de la foto con el mismo hash verificado y no recalcula aunque cambie la regla",
         )
         paquete_cerrado = _paquete_cont(rec_id)
         revisar(
@@ -1292,14 +1314,76 @@ def probar_con_base() -> None:
         # Reabrir exige motivo y permiso; volver a cerrar crea versión 2 conservando la 1.
         revisar(
             post_json("/api/v1/contabilidad/periodos/2026/11/reabrir", tok_auditor, {"motivo": "sin permiso"}).status_code == 403
+            and post_json("/api/v1/contabilidad/periodos/2026/11/reabrir", tok_captura, {"motivo": "sin permiso"}).status_code == 403
             and post_json("/api/v1/contabilidad/periodos/2026/11/reabrir", tok_fiscal, {}).status_code in (400, 422),
-            "reabrir exige rol autorizado y motivo",
+            "reabrir exige rol autorizado y motivo; capturista y auditor reciben 403",
         )
         reabierto = json_ok(post_json("/api/v1/contabilidad/periodos/2026/11/reabrir", tok_fiscal, {"motivo": "Reclasificar servicios profesionales"}))
         revisar(
             reabierto["reabierto"] is True and reabierto["version_reabierta"] == 1
             and estado(tok_admin)["borrador"] is True and estado(tok_admin)["cerrado"] is False,
             "reabrir con motivo deja el mes como borrador sin borrar la versión 1",
+        )
+        reabierto_export = cliente.get(
+            "/api/v1/contabilidad/exportacion",
+            params={"anio": 2026, "mes": 11, "tipo": "polizas", "formato": "json"},
+            headers=cab(tok_admin),
+        )
+        revisar(
+            reabierto_export.status_code == 200 and reabierto_export.json()["cerrado"] is False
+            and reabierto_export.json()["completo"] is True
+            and reabierto_export.json()["polizas"]["completa"] is True
+            and reabierto_export.json()["polizas"]["exportable"] is True,
+            "un mes reabierto sin pendientes vuelve a exportar 200 como borrador completo",
+        )
+        # Reabierto con un pendiente nuevo: la guarda 409 de Filtros vuelve a aplicar.
+        uuid_pendiente_temporal = "00000000-0000-4000-8000-00000000dead"
+        with _psycopg.connect(dsn) as con_pend:
+            factura_tmp_id = con_pend.execute(
+                """
+                INSERT INTO facturas
+                    (tenant_id, uuid_cfdi, tipo, rfc_emisor, nombre_emisor, rfc_receptor, fecha,
+                     moneda, metodo_pago, forma_pago, subtotal, total, iva_trasladado)
+                VALUES (%s, %s, 'I', 'ZZZ990101AB1', 'Proveedor temporal', 'GHA180912Q34', '2026-11-25',
+                        'MXN', 'PUE', '03', 1000.00, 1160.00, 160.00)
+                RETURNING id
+                """,
+                (str(rec_id), uuid_pendiente_temporal),
+            ).fetchone()[0]
+            con_pend.execute(
+                """
+                INSERT INTO conceptos
+                    (tenant_id, factura_id, clave_prod_serv, descripcion, cantidad, valor_unitario, importe)
+                VALUES (%s, %s, '00000000', 'Concepto temporal sin regla alguna', 1, 1000.00, 1000.00)
+                """,
+                (str(rec_id), factura_tmp_id),
+            )
+            con_pend.commit()
+        try:
+            reabierto_409 = [
+                cliente.get(
+                    "/api/v1/contabilidad/exportacion",
+                    params={"anio": 2026, "mes": 11, "tipo": tipo_export, "formato": formato},
+                    headers=cab(tok_admin),
+                )
+                for tipo_export in ("polizas", "balanza")
+                for formato in ("json", "csv")
+            ]
+        finally:
+            with _psycopg.connect(dsn) as con_pend:
+                con_pend.execute(
+                    "DELETE FROM facturas WHERE tenant_id = %s AND uuid_cfdi = %s",
+                    (str(rec_id), uuid_pendiente_temporal),
+                )
+                con_pend.commit()
+        revisar(
+            all(r.status_code == 409 for r in reabierto_409)
+            and cliente.get(
+                "/api/v1/contabilidad/exportacion",
+                params={"anio": 2026, "mes": 11, "tipo": "polizas", "formato": "csv"},
+                headers=cab(tok_admin),
+            ).status_code == 200,
+            "un mes reabierto con pendientes responde 409 en pólizas y balanza (csv/json) y vuelve a 200 al resolverlos",
         )
         revisar(
             post_json("/api/v1/contabilidad/periodos/2026/11/cerrar", tok_fiscal, {}).status_code == 409,
@@ -1677,6 +1761,27 @@ def probar_con_base() -> None:
             and all(r["completo"] for r in ctx_dic_final),
             "las 3 facturas completas cuadran por unidad: 2,100.00 a Unidad 04 y 900.00 a Unidad 07",
         )
+        revisar(
+            json_ok(get_json("/api/v1/contabilidad/contextos-gastos", tok_b, {"anio": 2026, "mes": 12}))["contextos"] == []
+            and all(
+                r["factura_uuid"] not in {UUID_GAS_DIC_1, UUID_GAS_DIC_2, UUID_GAS_DIC_3}
+                for r in json_ok(get_json("/api/v1/contabilidad/contextos-gastos", tok_admin, {"anio": 2026, "mes": 11}))["contextos"]
+            ),
+            "el contexto por factura está aislado por empresa y por mes: otra empresa no ve el de GHA y noviembre no lista el de diciembre",
+        )
+        with psycopg.connect(dsn) as con_dup_mes:
+            dup_nov = con_dup_mes.execute(
+                "SELECT count(*) FROM preguntas_contables WHERE tenant_id = %s AND periodo_anio = 2026 AND periodo_mes = 11 AND tipo = 'duplicado'",
+                (str(rec_id),),
+            ).fetchone()[0]
+            dup_dic = con_dup_mes.execute(
+                "SELECT count(*) FROM preguntas_contables WHERE tenant_id = %s AND periodo_anio = 2026 AND periodo_mes = 12 AND tipo = 'duplicado'",
+                (str(rec_id),),
+            ).fetchone()[0]
+        revisar(
+            dup_nov == 0 and dup_dic == 1,
+            "la pregunta de posible duplicado solo existe en diciembre, no se mezcla con noviembre",
+        )
         avisos_dic_completo = alertas_de(tok_admin, 2026, 12)
         revisar(
             alertas_tipo(avisos_dic_completo, "combustible_sin_contexto") == [],
@@ -1779,6 +1884,22 @@ def probar_con_base() -> None:
         revisar(
             propia_ok and ajena_rechazada,
             "la FK compuesta (tenant_id, factura_id) de la 045 acepta la factura propia y rechaza apuntar a una factura de otra empresa",
+        )
+        # Aislamiento de sesiones entre empresas: cerrar una sesión de B no toca a GHA.
+        tok_b_sesion = json_ok(post_json("/api/v1/sesiones", None, {"empresa": RFC_B, "email": "admin@bcont.mx", "password": PWD}), 201)["token"]
+        revisar(
+            json_ok(get_json("/api/v1/yo", tok_b_sesion)).get("empresa", {}).get("rfc") == RFC_B
+            and cliente.delete("/api/v1/sesiones/actual", headers=cab(tok_b_sesion)).status_code == 200
+            and cliente.get("/api/v1/yo", headers=cab(tok_b_sesion)).status_code == 401
+            and cliente.get("/api/v1/yo", headers=cab(tok_admin)).status_code == 200,
+            "cerrar la sesión de otra empresa solo invalida su token; la sesión de GHA sigue viva",
+        )
+        otra_empresa_cerrada = estado(tok_b)
+        revisar(
+            otra_empresa_cerrada["cuadre"]["base_facturas"] == "0.00"
+            and cliente.get("/api/v1/contabilidad/cierres/2026/11", headers=cab(tok_b_sesion)).status_code == 401
+            and cliente.get("/api/v1/contabilidad/cierres/2026/11", headers=cab(tok_b)).status_code == 404,
+            "otra empresa no lee cifras, cierre ni exportación de GHA; su token revocado da 401 y su sesión activa no ve el cierre ajeno",
         )
     finally:
         limpiar()

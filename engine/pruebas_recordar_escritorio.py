@@ -631,6 +631,39 @@ def main() -> int:
         "demasiadas solicitudes seguidas para la misma cuenta se frenan con 429",
     )
 
+    print("5d. Seguridad + aprobaciones: revocar el dispositivo tras aprobar desde el móvil")
+    with identidad.conexion() as con:
+        fila_dispositivo = con.execute(
+            "SELECT id FROM cuentas_dispositivos WHERE cuenta_id = %s AND nombre = %s ORDER BY creado_en DESC LIMIT 1",
+            (cuenta_id, "Teléfono de prueba"),
+        ).fetchone()
+    revisar(fila_dispositivo is not None, "el dispositivo que aprobó el acceso sigue registrado en la cuenta")
+    dispositivo_movil = str(fila_dispositivo["id"])
+    revocado = cliente.delete(f"/api/v1/cuenta/dispositivos/{dispositivo_movil}", headers=cabecera(token_cuenta))
+    revisar(revocado.status_code == 200, "la cuenta revoca el dispositivo de confianza que aprobó el escritorio")
+    revisar(
+        cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_movil)).status_code == 401
+        and cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_publico)).status_code == 401,
+        "al revocar el dispositivo se cierran las sesiones de escritorio aprobadas desde el móvil",
+    )
+    des_revocado = cliente.post("/api/v1/cuenta/sesiones/passkey/desafio", json={"email": EMAIL})
+    ofertas_revocado = (des_revocado.json().get("publicKey", {}) or {}).get("allowCredentials", []) if des_revocado.status_code == 200 else []
+    revisar(
+        des_revocado.status_code == 401
+        or all(c.get("id") != b64url(auth_movil.credential_id) for c in ofertas_revocado),
+        "la passkey del dispositivo revocado ya no se ofrece para entrar",
+    )
+    r = cliente.post(
+        "/api/v1/cuenta/sesiones",
+        json={"email": EMAIL, "password": PWD, "codigo": S.codigo_totp(secreto_cuenta)},
+    )
+    revisar(
+        r.status_code == 201 and bool(r.json().get("token")) and r.json().get("requiere_configurar_segundo_factor") is False,
+        "tras revocar el dispositivo la cuenta vuelve a entrar con contraseña y TOTP",
+    )
+    token_cuenta = r.json()["token"]
+    token_sesion = token_cuenta
+
     print("6. Revocar al olvidar el equipo y al cambiar la contraseña")
     rec2 = crear_recordado(token_cuenta, "PC secundaria")
     r = cliente.post("/api/v1/cuenta/escritorio/recordar/revocar", json={"token": rec2["token"]})

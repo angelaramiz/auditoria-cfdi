@@ -553,6 +553,8 @@ test("contexto de vehículo por factura y posible duplicado: captura, motivo, al
   const solicitudesDuplicado: Array<Record<string, unknown>> = [];
   let duplicadoRespondido = false;
   let forzarCerrado = false;
+  let retrasoContextoMes: number | null = null;
+  let retrasoPreguntasMes: number | null = null;
 
   function periodoMock(anio: number, mes: number) {
     const mm = String(mes).padStart(2, "0");
@@ -652,10 +654,24 @@ test("contexto de vehículo por factura y posible duplicado: captura, motivo, al
       });
       return;
     }
+    if (route.request().method() === "GET") {
+      if (retrasoContextoMes === mes) {
+        await new Promise((resolve) => setTimeout(resolve, retrasoContextoMes));
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          periodo: periodoMock(anio, mes),
+          contextos: mes === datos.fixture.mes ? contextos : [],
+        }),
+      });
+      return;
+    }
     await route.fulfill({
       status: 200,
       contentType: "application/json",
-      body: JSON.stringify({ periodo: periodoMock(anio, mes), contextos }),
+      body: JSON.stringify({ periodo: periodoMock(anio, mes), contextos: mes === datos.fixture.mes ? contextos : [] }),
     });
   });
 
@@ -677,10 +693,15 @@ test("contexto de vehículo por factura y posible duplicado: captura, motivo, al
       });
       return;
     }
+    if (retrasoPreguntasMes === mes) {
+      await new Promise((resolve) => setTimeout(resolve, retrasoPreguntasMes));
+    }
     await route.fulfill({
       status: 200,
       contentType: "application/json",
-      body: JSON.stringify({ preguntas: duplicadoRespondido ? [] : [preguntaDuplicado(anio, mes)] }),
+      body: JSON.stringify({
+        preguntas: duplicadoRespondido || mes !== datos.fixture.mes ? [] : [preguntaDuplicado(anio, mes)],
+      }),
     });
   });
 
@@ -762,6 +783,34 @@ test("contexto de vehículo por factura y posible duplicado: captura, motivo, al
       await expect(panelDuplicado.locator("form.pregunta-duplicado select")).toBeEnabled();
       await expect(panelDuplicado.locator("form.pregunta-duplicado input")).toBeEnabled();
       await expect(panelDuplicado.getByRole("button", { name: "Responder", exact: true })).toBeVisible();
+    });
+
+    await test.step("cambiar de mes rápido no pinta contexto ni duplicado del periodo anterior", async () => {
+      const filtro = page.locator(".filtro-periodo").first();
+      const otroMes = datos.fixture.mes === 1 ? 2 : datos.fixture.mes - 1;
+      const panelContexto = page.locator("section.panel").filter({ hasText: "Contexto de vehículo por factura" });
+      const panelDuplicado = page.locator("section.panel").filter({ hasText: "Posible duplicado de facturas" });
+      await expect(panelContexto).toContainText("3 de 3 con contexto", { timeout: 20_000 });
+      await expect(panelDuplicado).toBeVisible({ timeout: 20_000 });
+      retrasoContextoMes = otroMes;
+      retrasoPreguntasMes = otroMes;
+      try {
+        await filtro.locator("select").selectOption(String(otroMes));
+        // Al cambiar de mes la tabla y los avisos anteriores se limpian de inmediato.
+        await expect(page.getByText("Unidad 04", { exact: true })).toHaveCount(0, { timeout: 800 });
+        await expect(page.getByText(uuidDup1)).toHaveCount(0);
+        // Volver antes de que lleguen las respuestas viejas: al llegar tarde no deben pisar el mes actual.
+        await filtro.locator("select").selectOption(String(datos.fixture.mes));
+        await page.waitForTimeout(1500);
+        await expect(panelContexto).toContainText("3 de 3 con contexto", { timeout: 20_000 });
+        await expect(panelContexto).toContainText("2,100.00 en Unidad 04");
+        await expect(panelDuplicado).toBeVisible({ timeout: 20_000 });
+        await expect(panelDuplicado).toContainText(uuidDup1);
+        await expect(page.locator("section.panel").filter({ hasText: "Contexto de vehículo por factura" })).not.toContainText("0 de 3 con contexto");
+      } finally {
+        retrasoContextoMes = null;
+        retrasoPreguntasMes = null;
+      }
     });
 
     await test.step("posible duplicado: sin elegir decisión o motivo no avanza; gasto distinto con motivo apaga la alerta sin excluir", async () => {
