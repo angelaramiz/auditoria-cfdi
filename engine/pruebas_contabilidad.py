@@ -1102,6 +1102,13 @@ def probar_con_base() -> None:
             and est_tras_regla2["numero_diferencias"] == difs["numero_diferencias"],
             "el estado del mes cerrado sigue con las cifras de la foto y reporta el número de diferencias",
         )
+        # B1: refrescar el catálogo antes de A7; 501-100 se creó después de leer
+        # cuentas y sorted(codigos_foto) lo toma primero, así que sin refrescar
+        # el diccionario falla con KeyError.
+        cuentas = {
+            c["codigo"]: c
+            for c in json_ok(get_json("/api/v1/contabilidad/cuentas", tok_auditor))["cuentas"]
+        }
         # A7: renombrar una cuenta usada en la foto no lista un cambio de cuenta con antes y ahora iguales.
         est_foto = detalle_v1["foto"]["estado_resultados"]
         codigos_foto = {
@@ -1293,6 +1300,223 @@ def probar_con_base() -> None:
             "cerrar y reabrir quedan registrados en la bitácora",
         )
         put_json(f"/api/v1/contabilidad/reglas/{r1['id']}", tok_admin, {"cuenta_id": cuentas["601-001"]["id"], "prioridad": 100})
+
+        print("B2: comparación de importes y canceladas contra el Libro")
+        import copy as _copy
+        import cierre_mes as _cierre_b2
+        import iva as _iva_b2
+
+        with _psycopg.connect(dsn, row_factory=_dict_row) as con_b2:
+            con_b2.execute("SET ROLE rol_app")
+            con_b2.execute("SELECT set_config('app.tenant_id', %s, true)", (str(rec_id),))
+            libro_b2 = _iva_b2.libro_iva(con_b2, rec_id, 2026, 11)
+            sin_discrepancia_b2 = True
+            try:
+                _cierre_b2._comparar_facturas_libro(con_b2, rec_id, 2026, 11, libro_b2)
+            except _cierre_b2.ConflictoCierre:
+                sin_discrepancia_b2 = False
+            con_b2.execute(
+                "UPDATE facturas SET subtotal = subtotal + 1.00, iva_trasladado = iva_trasladado + 0.16 "
+                "WHERE tenant_id = %s AND uuid_cfdi = %s",
+                (str(rec_id), UUID_01),
+            )
+            error_importe_b2 = None
+            try:
+                _cierre_b2._comparar_facturas_libro(con_b2, rec_id, 2026, 11, libro_b2)
+            except _cierre_b2.ConflictoCierre as error_b2:
+                error_importe_b2 = error_b2
+            con_b2.rollback()
+        revisar(
+            sin_discrepancia_b2 and error_importe_b2 is not None
+            and error_importe_b2.codigo == "libro_desactualizado"
+            and UUID_01 in error_importe_b2.detalles.get("importes_distintos", []),
+            "B2a: en PostgreSQL, las facturas actuales cuadran con su Libro y cambiar subtotal/IVA de una factura da 409 libro_desactualizado con su UUID",
+        )
+        with _psycopg.connect(dsn, row_factory=_dict_row) as con_b2:
+            con_b2.execute("SET ROLE rol_app")
+            con_b2.execute("SELECT set_config('app.tenant_id', %s, true)", (str(rec_id),))
+            libro_cancelado_b2 = _copy.deepcopy(_iva_b2.libro_iva(con_b2, rec_id, 2026, 11))
+            for bloque_b2 in ("causado", "acreditable", "no_acreditable"):
+                libro_cancelado_b2[bloque_b2]["filas"] = [
+                    fila for fila in libro_cancelado_b2[bloque_b2]["filas"]
+                    if fila.get("factura_uuid") != UUID_01
+                ]
+            libro_cancelado_b2.setdefault("excluidas", []).append({
+                "factura_uuid": UUID_01,
+                "fecha": "2026-11-20",
+                "tipo": "I",
+                "moneda": "MXN",
+                "motivo": "factura cancelada ante el SAT",
+            })
+            error_cancelada_b2 = None
+            try:
+                _cierre_b2._comparar_facturas_libro(con_b2, rec_id, 2026, 11, libro_cancelado_b2)
+            except _cierre_b2.ConflictoCierre as error_b2:
+                error_cancelada_b2 = error_b2
+            con_b2.rollback()
+        revisar(
+            error_cancelada_b2 is not None and error_cancelada_b2.codigo == "libro_desactualizado"
+            and UUID_01 in error_cancelada_b2.detalles.get("faltan_en_libro", []),
+            "B2b: en PostgreSQL, una factura cancelada en el Libro (excluidas) y vigente en Contabilidad da 409 libro_desactualizado con su UUID",
+        )
+
+        print("B3: carrera de cierre y reapertura sin respuestas 500")
+        import threading
+        import time as _tiempo
+        import cierre_mes as _cierre_b3
+
+        def _forzar_carrera(ruta_b3: str, cuerpo_b3: dict, etiqueta_b3: str) -> dict:
+            salida_b3: dict = {}
+            listo_b3 = threading.Event()
+
+            def _correr() -> None:
+                try:
+                    respuesta = TestClient(aplicacion).post(
+                        ruta_b3, json=cuerpo_b3,
+                        headers={"Authorization": f"Bearer {tok_fiscal}"},
+                    )
+                    try:
+                        datos = respuesta.json()
+                    except ValueError:
+                        datos = {}
+                    salida_b3.update(status=respuesta.status_code, datos=datos, texto=respuesta.text)
+                except Exception as error:  # noqa: BLE001
+                    salida_b3.update(status=0, datos={}, texto=repr(error))
+                finally:
+                    listo_b3.set()
+
+            with _psycopg.connect(dsn, row_factory=_dict_row) as con_bloqueo:
+                con_bloqueo.execute("SET ROLE rol_app")
+                con_bloqueo.execute("SELECT set_config('app.tenant_id', %s, true)", (str(rec_id),))
+                fila_estado = con_bloqueo.execute(
+                    """
+                    SELECT estado, version_actual, version_ultima
+                      FROM cierres_contables_estado
+                     WHERE tenant_id = %s AND periodo_anio = 2026 AND periodo_mes = 11
+                     FOR UPDATE
+                    """,
+                    (str(rec_id),),
+                ).fetchone()
+                version_b3 = int(fila_estado["version_actual"])
+                hilo = threading.Thread(target=_correr, daemon=True)
+                hilo.start()
+                esperando = False
+                limite = _tiempo.time() + 6.0
+                while _tiempo.time() < limite and not esperando:
+                    with _psycopg.connect(dsn, autocommit=True) as con_mon:
+                        fila_mon = con_mon.execute(
+                            "SELECT count(*) FROM pg_stat_activity "
+                            "WHERE datname = current_database() AND wait_event_type = 'Lock' "
+                            "AND query ILIKE %s",
+                            ("%cierres_contables_estado%",),
+                        ).fetchone()
+                    esperando = bool(fila_mon and fila_mon[0])
+                    if not esperando:
+                        _tiempo.sleep(0.05)
+                # El trigger diferido exige un evento de la misma transacción al tocar el estado.
+                evento_id = con_bloqueo.execute(
+                    """
+                    INSERT INTO cierres_contables_eventos
+                        (tenant_id, periodo_anio, periodo_mes, version, evento, usuario_email, motivo)
+                    VALUES (%s, 2026, 11, %s, 'cerrado', 'prueba.b3@gha.mx', %s)
+                    RETURNING id
+                    """,
+                    (str(rec_id), version_b3, etiqueta_b3),
+                ).fetchone()["id"]
+                con_bloqueo.execute(
+                    """
+                    UPDATE cierres_contables_estado
+                       SET actualizado_en = now()
+                     WHERE tenant_id = %s AND periodo_anio = 2026 AND periodo_mes = 11
+                    """,
+                    (str(rec_id),),
+                )
+                con_bloqueo.commit()
+            listo_b3.wait(timeout=15)
+            hilo.join(timeout=15)
+            with _psycopg.connect(dsn) as con_lim:
+                con_lim.execute("SELECT set_config('app.tenant_id', %s, true)", (str(rec_id),))
+                con_lim.execute("DELETE FROM cierres_contables_eventos WHERE id = %s", (int(evento_id),))
+                con_lim.commit()
+            salida_b3["esperando"] = esperando
+            return salida_b3
+
+        carrera_reabrir = _forzar_carrera(
+            "/api/v1/contabilidad/periodos/2026/11/reabrir",
+            {"motivo": "Carrera B3 de reapertura"},
+            "Carrera B3 reabrir",
+        )
+        revisar(
+            carrera_reabrir.get("esperando") is True
+            and carrera_reabrir.get("status") == 409
+            and carrera_reabrir.get("datos", {}).get("codigo") == "cierre_concurrente",
+            "B3: reabrir en carrera con una transacción concurrente responde 409 cierre_concurrente y nunca 500",
+        )
+        carrera_cerrar = _forzar_carrera(
+            "/api/v1/contabilidad/periodos/2026/11/cerrar",
+            {"sin_iva": True, "motivo_sin_iva": "Carrera B3 de cierre"},
+            "Carrera B3 cerrar",
+        )
+        revisar(
+            carrera_cerrar.get("esperando") is True
+            and carrera_cerrar.get("status") == 409
+            and carrera_cerrar.get("datos", {}).get("codigo") == "cierre_concurrente",
+            "B3: cerrar en carrera con una transacción concurrente responde 409 cierre_concurrente y nunca 500",
+        )
+        cierre_b3_tras = json_ok(get_json("/api/v1/contabilidad/cierres/2026/11", tok_admin))
+        versiones_b3_tras = json_ok(get_json("/api/v1/contabilidad/cierres/2026/11/versiones", tok_admin))
+        revisar(
+            cierre_b3_tras["version"] == 2 and cierre_b3_tras["vigente"] is True
+            and len(versiones_b3_tras["versiones"]) == 2,
+            "B3: las carreras forzadas no crean versiones extra ni mueven la versión 2",
+        )
+
+        clave_b3 = _cierre_b3.clave_bloqueo_cierre(rec_id, 2026, 11)
+        salida_candado: dict = {}
+        listo_candado = threading.Event()
+
+        def _reabrir_tras_candado() -> None:
+            try:
+                respuesta = TestClient(aplicacion).post(
+                    "/api/v1/contabilidad/periodos/2026/11/reabrir",
+                    json={"motivo": "Reapertura tras esperar el candado B3"},
+                    headers={"Authorization": f"Bearer {tok_fiscal}"},
+                )
+                try:
+                    datos = respuesta.json()
+                except ValueError:
+                    datos = {}
+                salida_candado.update(status=respuesta.status_code, datos=datos)
+            except Exception as error:  # noqa: BLE001
+                salida_candado.update(status=0, texto=repr(error))
+            finally:
+                listo_candado.set()
+
+        with _psycopg.connect(dsn, autocommit=True) as con_candado:
+            con_candado.execute("SELECT pg_advisory_lock(%s)", (clave_b3,))
+            hilo_candado = threading.Thread(target=_reabrir_tras_candado, daemon=True)
+            hilo_candado.start()
+            esperando_candado = False
+            limite_candado = _tiempo.time() + 6.0
+            while _tiempo.time() < limite_candado and not esperando_candado:
+                with _psycopg.connect(dsn, autocommit=True) as con_mon:
+                    fila_mon = con_mon.execute(
+                        "SELECT count(*) FROM pg_stat_activity "
+                        "WHERE datname = current_database() AND wait_event_type = 'Lock' "
+                        "AND query ILIKE %s",
+                        ("%pg_advisory_lock%",),
+                    ).fetchone()
+                esperando_candado = bool(fila_mon and fila_mon[0])
+                if not esperando_candado:
+                    _tiempo.sleep(0.05)
+            con_candado.execute("SELECT pg_advisory_unlock(%s)", (clave_b3,))
+        listo_candado.wait(timeout=15)
+        hilo_candado.join(timeout=15)
+        revisar(
+            esperando_candado and salida_candado.get("status") == 200
+            and salida_candado.get("datos", {}).get("reabierto") is True,
+            "B3: reabrir espera el mismo candado por empresa y periodo que cerrar y luego completa 200",
+        )
     finally:
         limpiar()
         shutil.rmtree(tmp, ignore_errors=True)

@@ -1715,6 +1715,82 @@ def probar_integracion() -> None:
             and estado_tras_intento == 200 and (versiones_tras_intento or {}).get("versiones") == [],
             "P2: con el Libro de IVA vigente disponible, sin_iva: true responde 409 y no crea una foto sin IVA",
         )
+        # B2: el cierre compara también importes por UUID y no perdona canceladas.
+        print("B2: importes por factura y canceladas entre Libro y Contabilidad")
+        with psycopg.connect(cont_dsn, row_factory=dict_row) as con_b2:
+            factura_b2 = con_b2.execute(
+                "SELECT iva_trasladado, moneda FROM facturas "
+                "WHERE tenant_id = %s AND uuid_cfdi = %s",
+                (str(cont_tenant), UUID_01),
+            ).fetchone()
+            con_b2.commit()
+        revisar(
+            factura_b2 is not None and factura_b2.get("moneda") == "MXN",
+            "B2: la factura 01 en MXN existe en Contabilidad",
+        )
+        iva_original = factura_b2["iva_trasladado"]
+        with psycopg.connect(cont_dsn) as con_b2:
+            con_b2.execute(
+                "UPDATE facturas SET iva_trasladado = %s "
+                "WHERE tenant_id = %s AND uuid_cfdi = %s",
+                (iva_original + Decimal("1.00"), str(cont_tenant), UUID_01),
+            )
+            con_b2.commit()
+        try:
+            estado_b2a, cuerpo_b2a = _http(
+                "POST", url_cont + "/api/v1/contabilidad/periodos/2026/11/cerrar",
+                token=tok_cont_fiscal, cuerpo={},
+            )
+        finally:
+            with psycopg.connect(cont_dsn) as con_b2:
+                con_b2.execute(
+                    "UPDATE facturas SET iva_trasladado = %s "
+                    "WHERE tenant_id = %s AND uuid_cfdi = %s",
+                    (iva_original, str(cont_tenant), UUID_01),
+                )
+                con_b2.commit()
+        estado_vers_b2a, versions_b2a = _http(
+            "GET", url_cont + "/api/v1/contabilidad/cierres/2026/11/versiones", token=tok_cont_admin,
+        )
+        revisar(
+            estado_b2a == 409
+            and (cuerpo_b2a or {}).get("codigo") == "libro_desactualizado"
+            and UUID_01 in (cuerpo_b2a or {}).get("importes_distintos", [])
+            and UUID_01 in str((cuerpo_b2a or {}).get("detail", ""))
+            and estado_vers_b2a == 200 and (versions_b2a or {}).get("versiones") == [],
+            "B2a: el mismo UUID con IVA distinto entre Libro y Contabilidad responde 409 libro_desactualizado con su UUID y no crea foto",
+        )
+        with psycopg.connect(aud_dsn) as con_b2b:
+            con_b2b.execute(
+                "UPDATE facturas SET estatus_sat = 'cancelada' "
+                "WHERE tenant_id = %s AND uuid_cfdi = %s",
+                (str(aud_tenant), UUID_01),
+            )
+            con_b2b.commit()
+        try:
+            estado_b2b, cuerpo_b2b = _http(
+                "POST", url_cont + "/api/v1/contabilidad/periodos/2026/11/cerrar",
+                token=tok_cont_fiscal, cuerpo={},
+            )
+        finally:
+            with psycopg.connect(aud_dsn) as con_b2b:
+                con_b2b.execute(
+                    "UPDATE facturas SET estatus_sat = 'vigente' "
+                    "WHERE tenant_id = %s AND uuid_cfdi = %s",
+                    (str(aud_tenant), UUID_01),
+                )
+                con_b2b.commit()
+        estado_vers_b2b, versions_b2b = _http(
+            "GET", url_cont + "/api/v1/contabilidad/cierres/2026/11/versiones", token=tok_cont_admin,
+        )
+        revisar(
+            estado_b2b == 409
+            and (cuerpo_b2b or {}).get("codigo") == "libro_desactualizado"
+            and UUID_01 in (cuerpo_b2b or {}).get("faltan_en_libro", [])
+            and UUID_01 in str((cuerpo_b2b or {}).get("detail", ""))
+            and estado_vers_b2b == 200 and (versions_b2b or {}).get("versiones") == [],
+            "B2b: una factura cancelada en Auditoría y vigente en Contabilidad responde 409 libro_desactualizado con su UUID y no crea foto",
+        )
         estado, cierre_v1 = _http(
             "POST", url_cont + "/api/v1/contabilidad/periodos/2026/11/cerrar", token=tok_cont_fiscal, cuerpo={}
         )

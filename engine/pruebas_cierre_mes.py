@@ -147,6 +147,149 @@ def main() -> int:
         "A3: de Contabilidad cuentan emitidas y recibidas PUE o notas de crédito; no las recibidas PPD ni canceladas ni ajenas",
     )
 
+    print("B2: importes por factura y canceladas entre Libro y Contabilidad")
+
+    class _CursorFacturasFalso:
+        def __init__(self, *, fila=None, filas=None):
+            self._fila = fila
+            self._filas = filas or []
+
+        def fetchone(self):
+            return self._fila
+
+        def fetchall(self):
+            return self._filas
+
+    class _ConexionFacturasFalsa:
+        def __init__(self, filas):
+            self._filas = filas
+
+        def execute(self, sql, params=None):
+            if "FROM tenants" in sql:
+                return _CursorFacturasFalso(fila={"rfc": "R"})
+            if "FROM facturas" in sql:
+                return _CursorFacturasFalso(filas=self._filas)
+            raise AssertionError(f"Consulta inesperada en la prueba: {sql}")
+
+    def factura_cont(uuid, *, tipo="I", emisor="P", receptor="R", metodo="PUE",
+                     subtotal="1000.00", descuento="0.00", iva="160.00", estatus="vigente"):
+        return {
+            "uuid_cfdi": uuid, "tipo": tipo, "rfc_emisor": emisor, "rfc_receptor": receptor,
+            "metodo_pago": metodo, "estatus_sat": estatus,
+            "subtotal": Decimal(subtotal), "descuento": Decimal(descuento),
+            "iva_trasladado": Decimal(iva),
+        }
+
+    def fila_libro(uuid, *, base="1000.00", iva="160.00", momento="factura"):
+        return {"factura_uuid": uuid, "base": base, "iva": iva, "momento": momento}
+
+    def libro_con(causado=None, acreditable=None, no_acreditable=None, excluidas=None):
+        return {
+            "causado": {"filas": list(causado or [])},
+            "acreditable": {"filas": list(acreditable or [])},
+            "no_acreditable": {"filas": list(no_acreditable or [])},
+            "excluidas": list(excluidas or []),
+        }
+
+    def conflicto_b2(filas, libro):
+        try:
+            cierre_mes._comparar_facturas_libro(
+                _ConexionFacturasFalsa(filas), "tenant-1", 2026, 11, libro
+            )
+        except cierre_mes.ConflictoCierre as error:
+            return error
+        return None
+
+    libro_ok = libro_con(
+        acreditable=[
+            fila_libro("uuid-pue", base="1000.00", iva="160.00"),
+            fila_libro("uuid-exenta", base="800.00", iva="0.00"),
+            fila_libro("uuid-nota", base="-500.00", iva="-80.00"),
+            fila_libro("uuid-ppd-viejo", base="500.00", iva="80.00", momento="pago"),
+        ],
+        excluidas=[
+            {"factura_uuid": "uuid-usd", "motivo": "moneda extranjera (USD); el libro solo procesa MXN"},
+        ],
+    )
+    filas_ok = [
+        factura_cont("uuid-pue"),
+        factura_cont("uuid-exenta", subtotal="800.00", iva="0.00"),
+        factura_cont("uuid-nota", tipo="E", subtotal="500.00", iva="80.00"),
+        factura_cont("uuid-usd", subtotal="100.00", iva="16.00"),
+        factura_cont("uuid-nomina", tipo="N", subtotal="900.00", iva="0.00"),
+        factura_cont("uuid-rep", tipo="P", subtotal="1000.00", iva="160.00"),
+        factura_cont("uuid-ppd-mes", metodo="PPD", subtotal="300.00", iva="48.00"),
+    ]
+    revisar(
+        conflicto_b2(filas_ok, libro_ok) is None,
+        "B2: USD excluida, nómina (N), REP (P), exenta, nota de crédito y PPD de otro mes pagada en este no marcan discrepancia",
+    )
+
+    libro_importe = libro_con(acreditable=[fila_libro("uuid-mal", base="999.00", iva="159.84")])
+    filas_importe = [factura_cont("uuid-mal", subtotal="700.00", iva="112.00")]
+    error_importe = conflicto_b2(filas_importe, libro_importe)
+    revisar(
+        error_importe is not None and error_importe.codigo == "libro_desactualizado"
+        and "uuid-mal" in error_importe.detalles.get("importes_distintos", [])
+        and "uuid-mal" in str(error_importe),
+        "B2a: el mismo UUID con subtotal/IVA distinto en Libro y Contabilidad da 409 libro_desactualizado con su UUID",
+    )
+    libro_iva = libro_con(acreditable=[fila_libro("uuid-iva", base="1000.00", iva="160.00")])
+    filas_iva = [factura_cont("uuid-iva", subtotal="1000.00", iva="112.00")]
+    error_iva = conflicto_b2(filas_iva, libro_iva)
+    revisar(
+        error_iva is not None and error_iva.codigo == "libro_desactualizado"
+        and "uuid-iva" in error_iva.detalles.get("importes_distintos", []),
+        "B2a: el mismo UUID con IVA distinto en Libro y Contabilidad da 409 libro_desactualizado",
+    )
+    libro_desc = libro_con(acreditable=[fila_libro("uuid-desc", base="700.00", iva="112.00")])
+    filas_desc = [factura_cont("uuid-desc", subtotal="1000.00", descuento="300.00", iva="112.00")]
+    revisar(
+        conflicto_b2(filas_desc, libro_desc) is None,
+        "B2a: la base de Contabilidad compara subtotal menos descuento contra la base del Libro",
+    )
+
+    libro_cancelada = libro_con(
+        acreditable=[fila_libro("uuid-otra")],
+        excluidas=[{
+            "factura_uuid": "uuid-cancel",
+            "fecha": "2026-11-05",
+            "tipo": "I",
+            "moneda": "MXN",
+            "motivo": "factura cancelada ante el SAT",
+        }],
+    )
+    filas_cancelada = [
+        factura_cont("uuid-otra"),
+        factura_cont("uuid-cancel", subtotal="400.00", iva="64.00"),
+    ]
+    error_cancelada = conflicto_b2(filas_cancelada, libro_cancelada)
+    revisar(
+        error_cancelada is not None and error_cancelada.codigo == "libro_desactualizado"
+        and "uuid-cancel" in error_cancelada.detalles.get("faltan_en_libro", []),
+        "B2b: una factura cancelada en Auditoría pero vigente en Contabilidad da 409 libro_desactualizado con su UUID",
+    )
+    libro_vigente = libro_con(acreditable=[fila_libro("uuid-cancel-cont")])
+    filas_cancelada_cont = [factura_cont("uuid-cancel-cont", estatus="cancelada")]
+    error_viceversa = conflicto_b2(filas_cancelada_cont, libro_vigente)
+    revisar(
+        error_viceversa is not None and error_viceversa.codigo == "libro_desactualizado"
+        and "uuid-cancel-cont" in error_viceversa.detalles.get("faltan_en_contabilidad", []),
+        "B2b: una factura vigente en el Libro y cancelada en Contabilidad da 409 libro_desactualizado con su UUID",
+    )
+    libro_ambas_cancel = libro_con(
+        acreditable=[fila_libro("uuid-otra")],
+        excluidas=[{"factura_uuid": "uuid-cancel", "motivo": "factura cancelada ante el SAT"}],
+    )
+    filas_ambas_cancel = [
+        factura_cont("uuid-otra"),
+        factura_cont("uuid-cancel", estatus="cancelada", subtotal="400.00", iva="64.00"),
+    ]
+    revisar(
+        conflicto_b2(filas_ambas_cancel, libro_ambas_cancel) is None,
+        "B2b: una factura cancelada en ambos lados no marca discrepancia",
+    )
+
     print("A5 y P2: hash de la foto y cierre sin IVA con Libro vigente")
 
     class _CursorFalso:
