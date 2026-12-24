@@ -2015,6 +2015,13 @@ def probar_integracion() -> None:
                 f"2027-03-15,PAGO TRES FACTURAS,SPLIT-BANCO,{banco_split},\n"
                 "2027-03-16,COMISION BANCARIA,COM-1,999.99,\n"
                 "2027-03-16,ABONO SIN IDENTIFICAR,ABO-1,,250.00\n"
+                "2027-03-17,TRANSF A TERCERO CTA 0123456789,0123456789,10.00,\n"
+                "2027-03-17,TRANSF A TERCERO CTA 01234567890,REF 01234567890,11.00,\n"
+                "2027-03-18,PAGO TARJETA 4152313412341234,REF-TARJ,12.00,\n"
+                "2027-03-18,PAGO TARJETA AMEX 378282246310005,REF-AMEX,13.00,\n"
+                "2027-03-19,SPEI TERCERO CLABE 032 180 00098765432 1,SPEI-CLABE,14.00,\n"
+                "2027-03-19,FACT 12345678901234,REF-FACT,15.00,\n"
+                "2027-03-20,DEPOSITO REF 123456789 FECHA 2026-11-20 UUID 12345678-1234-4123-8123-123456789012 RASTREO MBAN0101260000000012345678,123456789,16.00,\n"
             ).encode("utf-8")
             _banco_mod.importar_estado(
                 con_bco, aud_tenant, usuario_admin_banco, "banco_puente_mxn.csv", csv_mxn,
@@ -2166,6 +2173,20 @@ def probar_integracion() -> None:
             and clave_aud2["token"] not in texto_cont_bco and clave_cont["token"] not in texto_cont_bco,
             "consultar banco en Contabilidad no escribe en ninguna tabla ni filtra cuenta, CLABE o token",
         )
+        sensibles_texto_bco = (
+            "0123456789", "01234567890", "4152313412341234", "378282246310005",
+            "00098765432", "032 180 00098765432 1", "032180000118359719", "12345678901234",
+        )
+        for texto_bco in (texto_aud_bco, texto_cont_bco):
+            revisar(all(numero not in texto_bco for numero in sensibles_texto_bco),
+                    "ambos GET del puente enmascaran números largos de terceros en descripción y referencia")
+            revisar(all(fragmento in texto_bco for fragmento in (
+                        "CTA ****6789", "CTA ****7890", "REF ****7890", "TARJETA ****1234",
+                        "AMEX ****0005", "CLABE ****4321", "FACT ****1234",
+                        "DEPOSITO REF 123456789", "12345678-1234-4123-8123-123456789012",
+                        "MBAN0101260000000012345678", "2026-11-20",
+                    )),
+                    "ambos GET conservan últimos 4, folios de 9 dígitos, fechas, UUID y claves de rastreo")
 
         def _enlaces_banco(rep: dict, uuid_f: str) -> list[dict]:
             return [

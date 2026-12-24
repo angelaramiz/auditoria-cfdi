@@ -352,6 +352,25 @@ def prueba_rendimiento() -> None:
     db = FakeDB(cuentas=cuentas, movimientos=movimientos, facturas=facturas)
     _medir("5,000 movimientos sin sugerencias", db, 5000, 5000)
 
+    # 5,000 movimientos con un mismo tercero e importes distintos: cada uno
+    # revisa el grupo de reparto (12 candidatos, 4,083 combinaciones posibles).
+    movimientos = [
+        _movimiento(
+            f"m{i:05d}", date(2026, 11, 20), "cargo", f"{2000 + i}.00", "MXN",
+            f"PAGO PROVEEDOR {i}", f"REF-{i}",
+        )
+        for i in range(5000)
+    ]
+    facturas = [
+        _factura(
+            f"f{i:05d}", f"{i:08d}-3333-4333-8333-{i:012d}",
+            "PROV010101AB1", RFC, date(2026, 11, 20), f"{100 + i}.00",
+        )
+        for i in range(5000)
+    ]
+    db = FakeDB(cuentas=cuentas, movimientos=movimientos, facturas=facturas)
+    _medir("5,000 movimientos de un mismo tercero con importes distintos", db, 5000, 5000)
+
 
 def main() -> int:
     prueba_igualdad_da5808e()

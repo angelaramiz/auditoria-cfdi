@@ -719,7 +719,15 @@ test("banco en Contabilidad: consulta de solo lectura, estados, CSV seguro, no d
     const m2 = mov("m2", "cargo", "120.00", "MXN", "PAGO REP PPD", "****3456");
     const m3 = mov("m3", "cargo", "1500.00", "MXN", "PAGO FACTURA CON DIFERENCIA", "****3456");
     const m4 = mov("m4", "cargo", "1000.00", "MXN", '=HYPERLINK("http://malo.mx","clic")', "****3456");
-    const m5 = mov("m5", "abono", "250.00", "MXN", "ABONO SIN IDENTIFICAR", "****3456");
+    const m5 = mov(
+      "m5", "abono", "250.00", "MXN",
+      "TRANSF A TERCERO CTA 0123456789 PAGO TARJETA 4152313412341234 AMEX 378282246310005 " +
+        "CLABE 032 180 00098765432 1 FACT 12345678901234 " +
+        "UUID aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa RASTREO MBAN0101260000000012345678 " +
+        "FECHA 2026-11-20 DEPOSITO REF 123456789",
+      "****3456",
+    );
+    m5.referencia = "REF 01234567890";
     const m6 = mov("m6", "cargo", "25.00", "USD", "CARGO USD SIN CONCILIAR", "****6677");
     const m7 = mov("m7", "abono", "10.00", "USD", "ABONO USD SIN CONCILIAR", "****6677");
     const m8 = mov("m8", "cargo", "999.99", "MXN", "COMISION BANCARIA", "****3456");
@@ -910,11 +918,26 @@ test("banco en Contabilidad: consulta de solo lectura, estados, CSV seguro, no d
       await expect(page.getByText("REP sin respaldo").first()).toBeVisible();
       await expect(page.getByText("dddd0000-0000-4000-8000-000000000007").first()).toBeVisible();
       await expect(page.getByText("****3456").first()).toBeVisible();
+      const principal = page.locator(".principal");
+      for (const numero of [
+        "0123456789", "01234567890", "4152313412341234", "378282246310005",
+        "00098765432", "032 180 00098765432 1", "12345678901234",
+      ]) {
+        await expect(principal).not.toContainText(numero);
+      }
+      for (const visible of [
+        "CTA ****6789", "TARJETA ****1234", "AMEX ****0005", "CLABE ****4321",
+        "FACT ****1234", "DEPOSITO REF 123456789", "FECHA 2026-11-20",
+        "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "MBAN0101260000000012345678",
+        "REF ****7890",
+      ]) {
+        await expect(principal).toContainText(visible);
+      }
     });
 
     await test.step("volver a elegir el mismo mes conserva el panel cargado", async () => {
-      const mesActual = await page.getByLabel("Mes").inputValue();
-      await page.getByLabel("Mes").selectOption(mesActual);
+      const mesActual = await page.getByLabel("Mes", { exact: true }).inputValue();
+      await page.getByLabel("Mes", { exact: true }).selectOption(mesActual);
       await expect(page.locator(".resumen-factura").first()).toBeVisible();
       await expect(page.getByText("Resumen por moneda").first()).toBeVisible();
       await expect(page.locator("table.tabla-detalle-banco tbody tr").first()).toBeVisible();
@@ -946,6 +969,20 @@ test("banco en Contabilidad: consulta de solo lectura, estados, CSV seguro, no d
       expect(csv).toContain("'=HYPERLINK");
       expect(csv).not.toMatch(/(^|\n)"?=HYPERLINK/);
       expect(csv).not.toContain("9876543210123456");
+      for (const numero of [
+        "0123456789", "01234567890", "4152313412341234", "378282246310005",
+        "00098765432", "032 180 00098765432 1", "12345678901234",
+      ]) {
+        expect(csv).not.toContain(numero);
+      }
+      for (const visible of [
+        "CTA ****6789", "TARJETA ****1234", "AMEX ****0005", "CLABE ****4321",
+        "FACT ****1234", "DEPOSITO REF 123456789", "FECHA 2026-11-20",
+        "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "MBAN0101260000000012345678",
+        "REF ****7890",
+      ]) {
+        expect(csv).toContain(visible);
+      }
     });
 
     await test.step("responsive sin desbordamiento a 1280 y 430 px", async () => {
@@ -969,7 +1006,7 @@ test("banco en Contabilidad: consulta de solo lectura, estados, CSV seguro, no d
 
     await test.step("no disponible con motivo, nunca ceros ni listas vacías; mes sin estados distinto", async () => {
       escenario = "no_disponible";
-      await page.getByLabel("Mes").selectOption("12");
+      await page.getByLabel("Mes", { exact: true }).selectOption("12");
       await expect(page.locator(".aviso-error")).toContainText("No disponible", { timeout: 15_000 });
       await expect(page.locator(".aviso-error")).toContainText("token de enlace");
       await expect(page.locator(".resumen-factura")).toHaveCount(0);
@@ -978,7 +1015,7 @@ test("banco en Contabilidad: consulta de solo lectura, estados, CSV seguro, no d
       await expect(page.getByText("Todo conciliado")).toHaveCount(0);
 
       escenario = "sin_estados";
-      await page.getByLabel("Mes").selectOption("10");
+      await page.getByLabel("Mes", { exact: true }).selectOption("10");
       await expect(page.locator(".vacio").filter({ hasText: "Sin estados cargados" })).toBeVisible({ timeout: 15_000 });
       await expect(page.getByText("Todo conciliado")).toHaveCount(0);
       await expect(page.locator(".aviso-error")).toHaveCount(0);

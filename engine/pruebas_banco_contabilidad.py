@@ -178,9 +178,10 @@ def prueba_sanitizacion() -> None:
             and saneado["estados_con_diferencia_saldo"] == ["x1"],
             "los demás campos del reporte se conservan íntegros")
     descripcion = saneado["conciliados"][0]["movimiento"]["descripcion"]
-    revisar("FOLIO 0001234567890 FACT 12345678901234" in descripcion
+    revisar("FOLIO ****7890 FACT ****1234" in descripcion
+            and "0001234567890" not in descripcion and "12345678901234" not in descripcion
             and CUENTA_COMPLETA not in descripcion and CLABE not in descripcion,
-            "el enmascarado no tapa folios de 10 a 17 dígitos que no son cuentas")
+            "el enmascarado tapa folios y números largos en texto libre y conserva solo los últimos 4")
 
     print("Sobre de servicio de Auditoría")
     momento = datetime(2026, 12, 23, 18, 30, tzinfo=timezone.utc)
@@ -197,6 +198,91 @@ def prueba_sanitizacion() -> None:
             "el sobre completo nunca contiene cuenta completa ni CLABE")
     revisar(sobre["reporte"]["cuentas"][0]["cuenta"] == "****3456",
             "el reporte dentro del sobre sale enmascarado")
+
+
+def prueba_enmascarado_textos_libres() -> None:
+    print("Enmascarado de números largos en descripciones, referencias y textos libres")
+    reporte = reporte_base()
+    casos = [
+        ("transf_10_ref", "TRANSF A TERCERO CTA 0123456789", "0123456789",
+         "TRANSF A TERCERO CTA ****6789", "****6789"),
+        ("transf_11", "TRANSF A TERCERO CTA 01234567890", "REF 01234567890",
+         "TRANSF A TERCERO CTA ****7890", "REF ****7890"),
+        ("tarjeta", "PAGO TARJETA 4152313412341234", "4152313412341234",
+         "PAGO TARJETA ****1234", "****1234"),
+        ("amex", "PAGO TARJETA AMEX 378282246310005", "378282246310005",
+         "PAGO TARJETA AMEX ****0005", "****0005"),
+        ("clabe_grupos", "SPEI TERCERO CLABE 032 180 00098765432 1", "032 180 00098765432 1",
+         "SPEI TERCERO CLABE ****4321", "****4321"),
+        ("pegados_etiqueta", "CTA0123456789 CLABE032180000118359718 TRAB01234567890 "
+         f"CLABE_CONOCIDA {CLABE}",
+         "CTA0123456789", "CTA****6789 CLABE****9718 TRAB****7890 CLABE_CONOCIDA ****",
+         "CTA****6789"),
+        ("fact", "FACT 12345678901234", "FACT 12345678901234", "FACT ****1234", "FACT ****1234"),
+        ("folio", "FOLIO 0001234567890", "0001234567890", "FOLIO ****7890", "****7890"),
+        ("seguro", "DEPOSITO REF 123456789 FECHA 2026-11-20 IMPORTE 1160.00",
+         "REF 123456789", "DEPOSITO REF 123456789 FECHA 2026-11-20 IMPORTE 1160.00", "REF 123456789"),
+        ("uuid_y_rastreo",
+         "UUID 12345678-1234-4123-8123-123456789012 RASTREO MBAN0101260000000012345678 "
+         "CLAVE 2026010140014TRAPP",
+         "2026010140014TRAPP",
+         "UUID 12345678-1234-4123-8123-123456789012 RASTREO MBAN0101260000000012345678 "
+         "CLAVE 2026010140014TRAPP", "2026010140014TRAPP"),
+    ]
+    movimientos = []
+    for indice, (_clave, descripcion, referencia, _desc_esperada, _ref_esperada) in enumerate(casos):
+        movimientos.append({
+            "id": f"m{indice}", "cuenta_id": "c1", "banco": "Banco Uno",
+            "cuenta": CUENTA_COMPLETA, "cuenta_nombre": "Operativa",
+            "fecha": "2026-11-20", "tipo": "cargo", "importe": "100.00", "moneda": "MXN",
+            "descripcion": descripcion, "referencia": referencia, "saldo": "900.00",
+        })
+    movimientos.append({
+        "id": "m_seguro", "cuenta_id": "c1", "banco": "Banco Uno",
+        "cuenta": CUENTA_COMPLETA, "cuenta_nombre": "Operativa",
+        "fecha": "2026-11-20", "fecha_valor": "2026-11-20", "tipo": "cargo",
+        "importe": "123456789012.34", "moneda": "MXN",
+        "descripcion": "MOVIMIENTO CON FECHA 2026-11-20 Y UUID 12345678-1234-4123-8123-123456789012",
+        "referencia": "UUID 12345678-1234-4123-8123-123456789012",
+        "clave_rastreo": "99887766554433221100", "saldo": "900.00",
+    })
+    reporte["sin_conciliar"] = [
+        {"movimiento": mov, "sugerencias": [], "repartos_sugeridos": []} for mov in movimientos
+    ]
+    saneado = banco_puente.sanitizar_reporte(reporte, [CUENTA_COMPLETA, CLABE])
+    filas = [item["movimiento"] for item in saneado["sin_conciliar"]]
+    for indice, (clave, _descripcion, _referencia, desc_esperada, ref_esperada) in enumerate(casos):
+        fila = filas[indice]
+        revisar(fila["descripcion"] == desc_esperada and fila["referencia"] == ref_esperada,
+                f"enmascarado de texto libre ({clave}) deja solo los últimos 4")
+    fila_segura = filas[len(casos)]
+    revisar(fila_segura["fecha"] == "2026-11-20"
+            and fila_segura["fecha_valor"] == "2026-11-20"
+            and fila_segura["importe"] == "123456789012.34"
+            and fila_segura["clave_rastreo"] == "99887766554433221100"
+            and fila_segura["referencia"] == "UUID 12345678-1234-4123-8123-123456789012",
+            "fechas ISO, importes y clave de rastreo en su campo propio no se alteran")
+    texto = json.dumps(saneado, ensure_ascii=False)
+    prohibidos = (
+        "0123456789", "01234567890", "4152313412341234", "378282246310005",
+        "00098765432", "032 180 00098765432 1", "032180000118359719",
+        "12345678901234", "0001234567890",
+    )
+    revisar(all(numero not in texto for numero in prohibidos),
+            "ningún número sensible de 10+ dígitos completo queda en el JSON saneado")
+    revisar("CTA ****6789" in texto and "TARJETA ****1234" in texto
+            and "AMEX ****0005" in texto and "CLABE ****4321" in texto
+            and "FACT ****1234" in texto and "FOLIO ****7890" in texto,
+            "los números largos de terceros quedan con prefijo **** y últimos 4")
+    revisar("DEPOSITO REF 123456789" in texto and "FECHA 2026-11-20" in texto
+            and "12345678-1234-4123-8123-123456789012" in texto
+            and "MBAN0101260000000012345678" in texto and "2026010140014TRAPP" in texto,
+            "folios de 9 dígitos, fechas, UUID y claves de rastreo siguen visibles")
+    validado = banco_puente.validar_respuesta_remota(sobre_valido(reporte), 2026, 11, RFC)
+    texto_validado = json.dumps(validado, ensure_ascii=False)
+    revisar(all(numero not in texto_validado for numero in prohibidos)
+            and "CTA ****6789" in texto_validado and "DEPOSITO REF 123456789" in texto_validado,
+            "la validación remota de Contabilidad también aplica el enmascarado corregido")
 
 
 def prueba_validacion() -> None:
@@ -722,6 +808,7 @@ def prueba_cinco_mil() -> None:
 
 def main() -> int:
     prueba_sanitizacion()
+    prueba_enmascarado_textos_libres()
     prueba_validacion()
     prueba_estado_en_contabilidad()
     prueba_orquestacion()
