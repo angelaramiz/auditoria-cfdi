@@ -3533,3 +3533,25 @@ select:focus {
     overflow-x: auto;
   }
 }
+
+/* Encabezado y menú dentro del ancho en ventanas angostas */
+@media (max-width: 760px) {
+  .app,
+  .app.menu-colapsado {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .principal,
+  .nav,
+  .cabecera > div {
+    min-width: 0;
+  }
+
+  .cabecera {
+    flex-wrap: wrap;
+  }
+
+  .cabecera > div {
+    flex: 1 1 100%;
+  }
+}

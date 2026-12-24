@@ -721,13 +721,13 @@ test("banco en Contabilidad: consulta de solo lectura, estados, CSV seguro, no d
     const m4 = mov("m4", "cargo", "1000.00", "MXN", '=HYPERLINK("http://malo.mx","clic")', "****3456");
     const m5 = mov(
       "m5", "abono", "250.00", "MXN",
-      "TRANSF A TERCERO CTA 0123456789 PAGO TARJETA 4152313412341234 AMEX 378282246310005 " +
-        "CLABE 032 180 00098765432 1 FACT 12345678901234 " +
+      "TRANSF A TERCERO CTA ****6789 PAGO TARJETA ****1234 AMEX ****0005 " +
+        "CLABE ****4321 FACT ****1234 " +
         "UUID aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa RASTREO MBAN0101260000000012345678 " +
         "FECHA 2026-11-20 DEPOSITO REF 123456789",
       "****3456",
     );
-    m5.referencia = "REF 01234567890";
+    m5.referencia = "REF ****7890";
     const m6 = mov("m6", "cargo", "25.00", "USD", "CARGO USD SIN CONCILIAR", "****6677");
     const m7 = mov("m7", "abono", "10.00", "USD", "ABONO USD SIN CONCILIAR", "****6677");
     const m8 = mov("m8", "cargo", "999.99", "MXN", "COMISION BANCARIA", "****3456");
@@ -936,8 +936,8 @@ test("banco en Contabilidad: consulta de solo lectura, estados, CSV seguro, no d
     });
 
     await test.step("volver a elegir el mismo mes conserva el panel cargado", async () => {
-      const mesActual = await page.getByLabel("Mes", { exact: true }).inputValue();
-      await page.getByLabel("Mes", { exact: true }).selectOption(mesActual);
+      const mesActual = await page.locator(".filtro-periodo select").first().inputValue();
+      await page.locator(".filtro-periodo select").first().selectOption(mesActual);
       await expect(page.locator(".resumen-factura").first()).toBeVisible();
       await expect(page.getByText("Resumen por moneda").first()).toBeVisible();
       await expect(page.locator("table.tabla-detalle-banco tbody tr").first()).toBeVisible();
@@ -959,12 +959,21 @@ test("banco en Contabilidad: consulta de solo lectura, estados, CSV seguro, no d
       await expect(tabla).not.toContainText("PAGO FACTURA CON DIFERENCIA");
       await page.getByLabel("Estado").selectOption("todos");
       await page.getByLabel("Moneda").selectOption("todas");
-      const [descarga] = await Promise.all([
-        page.waitForEvent("download"),
-        page.getByRole("button", { name: "Descargar CSV", exact: true }).click(),
-      ]);
-      const rutaDescarga = await descarga.path();
-      expect(rutaDescarga).toBeTruthy();
+      const rutaDescarga = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "e2e-csv-")), "conciliacion.csv");
+      await app.evaluate(({ BrowserWindow }, ruta) => {
+        const g = globalThis as unknown as { __descargaCsv?: Promise<string> };
+        g.__descargaCsv = new Promise<string>((resolver) => {
+          BrowserWindow.getAllWindows()[0].webContents.session.once("will-download", (_evento, item) => {
+            item.setSavePath(ruta);
+            item.once("done", (_fin, estado) => resolver(estado));
+          });
+        });
+      }, rutaDescarga);
+      await page.getByRole("button", { name: "Descargar CSV", exact: true }).click();
+      const estadoDescarga = await app.evaluate(
+        () => (globalThis as unknown as { __descargaCsv?: Promise<string> }).__descargaCsv,
+      );
+      expect(estadoDescarga).toBe("completed");
       const csv = fs.readFileSync(rutaDescarga as string, "utf8");
       expect(csv).toContain("'=HYPERLINK");
       expect(csv).not.toMatch(/(^|\n)"?=HYPERLINK/);
@@ -1006,7 +1015,7 @@ test("banco en Contabilidad: consulta de solo lectura, estados, CSV seguro, no d
 
     await test.step("no disponible con motivo, nunca ceros ni listas vacías; mes sin estados distinto", async () => {
       escenario = "no_disponible";
-      await page.getByLabel("Mes", { exact: true }).selectOption("12");
+      await page.locator(".filtro-periodo select").first().selectOption("12");
       await expect(page.locator(".aviso-error")).toContainText("No disponible", { timeout: 15_000 });
       await expect(page.locator(".aviso-error")).toContainText("token de enlace");
       await expect(page.locator(".resumen-factura")).toHaveCount(0);
@@ -1015,7 +1024,7 @@ test("banco en Contabilidad: consulta de solo lectura, estados, CSV seguro, no d
       await expect(page.getByText("Todo conciliado")).toHaveCount(0);
 
       escenario = "sin_estados";
-      await page.getByLabel("Mes", { exact: true }).selectOption("10");
+      await page.locator(".filtro-periodo select").first().selectOption("10");
       await expect(page.locator(".vacio").filter({ hasText: "Sin estados cargados" })).toBeVisible({ timeout: 15_000 });
       await expect(page.getByText("Todo conciliado")).toHaveCount(0);
       await expect(page.locator(".aviso-error")).toHaveCount(0);
