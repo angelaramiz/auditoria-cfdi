@@ -178,12 +178,21 @@ migraciones. El orden es obligatorio: la `045` debe revertirse antes que la
 único `facturas_tenant_id_id_uidx` de la `043`; al revés PostgreSQL falla con
 `DependentObjectsStillExist`.
 
-En cada base de servicio (Auditoría y Contabilidad), en una transacción:
+En cada base de servicio (Auditoría y Contabilidad), en una transacción y
+conectado con el **usuario dueño de las tablas** (`auditoria` en producción,
+que no es superusuario ni tiene `BYPASSRLS`). En la `045`, el `DELETE` de
+preguntas de tipo `duplicado` suelta `FORCE` de RLS (sin deshabilitar RLS) y lo
+restaura justo después, dentro de la misma transacción; con `FORCE` activo y
+sin `app.tenant_id`, el dueño no vería ninguna fila.
 
 ```sql
 -- 045_contexto_gastos_duplicados.sql
 DROP TABLE IF EXISTS contextos_gastos;
+-- Dueño de las tablas en producción (no superusuario ni BYPASSRLS): se suelta
+-- FORCE (RLS sigue habilitado) para que el DELETE vea las filas y se restaura.
+ALTER TABLE preguntas_contables NO FORCE ROW LEVEL SECURITY;
 DELETE FROM preguntas_contables WHERE tipo = 'duplicado';
+ALTER TABLE preguntas_contables FORCE ROW LEVEL SECURITY;
 ALTER TABLE preguntas_contables DROP CONSTRAINT IF EXISTS preguntas_contables_tipo_check;
 ALTER TABLE preguntas_contables
     ADD CONSTRAINT preguntas_contables_tipo_check
