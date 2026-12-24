@@ -378,7 +378,9 @@ parámetros**.
   **Es duplicado, excluir (revisión manual)** y responde por
   `POST /api/v1/contabilidad/preguntas/{id}/responder`. Es una alerta no
   bloqueante y la interfaz no tiene botones para excluir facturas
-  automáticamente; el resultado y motivo quedan como evidencia.
+  automáticamente; el resultado y motivo quedan como evidencia. Con el mes
+  cerrado, el formulario queda en solo lectura, con controles deshabilitados y
+  sin botón **Responder**, igual que el contexto por factura.
 - **Cola de dudas:** una tarjeta por pregunta abierta. En preguntas de
   clasificación se elige una cuenta compatible con el ámbito, se escribe la
   justificación y se marca si se recuerda la regla; en la pregunta de contexto

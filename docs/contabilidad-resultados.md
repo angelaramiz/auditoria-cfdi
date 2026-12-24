@@ -306,7 +306,9 @@ vacíos). `PUT /api/v1/contabilidad/contextos-gastos/{factura_uuid}` recibe
 opcionales; valida el periodo abierto, que la factura tenga gasto de vehículo
 en el mes y el rol administrador/fiscalista. Guarda por factura en
 `contextos_gastos` (con RLS por empresa), actualiza en sitio si ya existía y
-deja `contabilidad_contexto_factura_guardado` en la bitácora.
+deja `contabilidad_contexto_factura_guardado` en la bitácora. Cada `PUT`
+reemplaza el contexto completo de la factura: si se omite `kilometraje`, el
+campo queda `null` y se borra un kilometraje previo.
 
 La pregunta mensual de contexto se conserva como resumen, pero la alerta
 `combustible_sin_contexto` solo se apaga cuando **todas** las facturas de
@@ -536,7 +538,9 @@ curl "http://127.0.0.1:8080/api/v1/contabilidad/alertas?anio=2026&mes=11" -H "Au
 - El contexto de vehículo se captura por factura en `contextos_gastos` y no se
   comparte entre meses. La pregunta mensual queda como resumen; el contexto
   por factura exige unidad, placas y uso, y opcionalmente kilometraje,
-  responsable y nota. No se valida contra el odómetro ni contra otro mes.
+  responsable y nota. No se valida contra el odómetro ni contra otro mes. Un
+  `PUT` sin `kilometraje` borra el valor previo porque reemplaza el contexto
+  completo de la factura.
 - El detector de posibles duplicados es determinista y local (RFC, fecha,
   moneda, total e IVA exactos con UUID distinto); no consulta al SAT ni
   detecta por sí solo pagos duplicados o facturas semejantes con otro importe.
@@ -565,8 +569,10 @@ TSV para Excel. Ver [escritorio-modulos.md](escritorio-modulos.md).
   `reglas_contables`, `preguntas_contables`, `clasificaciones_manuales`,
   `parametros_contables` y `proveedores_vigilancia`, todas con RLS forzado por
   empresa; agrega `fecha_hora` a `facturas`). La `045_contexto_gastos_duplicados.sql`
-  agrega `contextos_gastos` con RLS y amplía `preguntas_contables.tipo` para
-  aceptar `duplicado`.
+  agrega `contextos_gastos` con RLS y FK compuesta `(tenant_id, factura_id)`
+  contra `facturas (tenant_id, id)` —reutiliza el índice único de la 043 para no
+  aceptar facturas de otra empresa— y amplía `preguntas_contables.tipo` para
+  aceptar `duplicado`; sigue siendo la única migración nueva de esta entrega.
 - Código: `engine/contabilidad.py` (catálogo, reglas, parámetros y vigilancia),
   `engine/cola_contable.py` (periodo, cola de dudas, respuestas, contexto por
   factura, clasificación manual y estado), `engine/contexto_gastos.py` (lógica
