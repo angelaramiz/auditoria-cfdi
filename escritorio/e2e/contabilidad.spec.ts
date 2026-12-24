@@ -722,6 +722,7 @@ test("banco en Contabilidad: consulta de solo lectura, estados, CSV seguro, no d
     const m5 = mov("m5", "abono", "250.00", "MXN", "ABONO SIN IDENTIFICAR", "****3456");
     const m6 = mov("m6", "cargo", "25.00", "USD", "CARGO USD SIN CONCILIAR", "****6677");
     const m7 = mov("m7", "abono", "10.00", "USD", "ABONO USD SIN CONCILIAR", "****6677");
+    const m8 = mov("m8", "cargo", "999.99", "MXN", "COMISION BANCARIA", "****3456");
     const conciliadoReparto = {
       movimiento: m1,
       conciliacion: null,
@@ -784,14 +785,14 @@ test("banco en Contabilidad: consulta de solo lectura, estados, CSV seguro, no d
           { id: "cuenta-usd", banco: "Banco USD", nombre: "Dólares", cuenta: "****6677", moneda: "USD" },
         ],
         resumen: {
-          movimientos: 7,
+          movimientos: 8,
           conciliados: 3,
-          sin_conciliar: 4,
+          sin_conciliar: 5,
           por_moneda: {
             MXN: {
-              abonos: { count: 1, importe: "250.00" }, cargos: { count: 4, importe: "2920.00" },
-              conciliados: 3, sin_conciliar: 2, conciliados_importe: "1920.00",
-              sin_conciliar_importe: "1250.00", diferencia_absoluta: "0.00", conciliado_al_centavo: true,
+              abonos: { count: 1, importe: "250.00" }, cargos: { count: 5, importe: "3919.99" },
+              conciliados: 3, sin_conciliar: 3, conciliados_importe: "1920.00",
+              sin_conciliar_importe: "2249.99", diferencia_absoluta: "0.00", conciliado_al_centavo: true,
             },
             USD: {
               abonos: { count: 1, importe: "10.00" }, cargos: { count: 1, importe: "25.00" },
@@ -806,6 +807,7 @@ test("banco en Contabilidad: consulta de solo lectura, estados, CSV seguro, no d
           { movimiento: m5, sugerencias: [], repartos_sugeridos: [] },
           { movimiento: m6, sugerencias: [], repartos_sugeridos: [] },
           { movimiento: m7, sugerencias: [], repartos_sugeridos: [] },
+          { movimiento: m8, sugerencias: [], repartos_sugeridos: [] },
         ],
         rep_sin_respaldo: [{
           tipo_objetivo: "rep", uuid: "cccc0000-0000-4000-8000-000000000006", direccion: "pago",
@@ -892,7 +894,7 @@ test("banco en Contabilidad: consulta de solo lectura, estados, CSV seguro, no d
       const panelMonedas = page.locator("section.panel").filter({ hasText: "Resumen por moneda" });
       const filasMoneda = panelMonedas.locator("tbody tr");
       await expect(filasMoneda).toHaveCount(2);
-      await expect(filasMoneda.filter({ hasText: "MXN" })).toContainText("2920.00");
+      await expect(filasMoneda.filter({ hasText: "MXN" })).toContainText("3919.99");
       await expect(filasMoneda.filter({ hasText: "USD" })).toContainText("25.00");
       await expect(page.locator(".principal")).not.toContainText("1525.00");
       await expect(page.getByText("Conciliado (reparto 1:3)").first()).toBeVisible();
@@ -908,6 +910,15 @@ test("banco en Contabilidad: consulta de solo lectura, estados, CSV seguro, no d
       await expect(page.getByText("REP sin respaldo").first()).toBeVisible();
       await expect(page.getByText("dddd0000-0000-4000-8000-000000000007").first()).toBeVisible();
       await expect(page.getByText("****3456").first()).toBeVisible();
+    });
+
+    await test.step("volver a elegir el mismo mes conserva el panel cargado", async () => {
+      const mesActual = await page.getByLabel("Mes").inputValue();
+      await page.getByLabel("Mes").selectOption(mesActual);
+      await expect(page.locator(".resumen-factura").first()).toBeVisible();
+      await expect(page.getByText("Resumen por moneda").first()).toBeVisible();
+      await expect(page.locator("table.tabla-detalle-banco tbody tr").first()).toBeVisible();
+      await expect(page.locator(".aviso-error")).toHaveCount(0);
     });
 
     await test.step("filtros y CSV sin fórmulas ejecutables", async () => {

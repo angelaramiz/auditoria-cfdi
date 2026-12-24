@@ -102,7 +102,10 @@ def prueba_sanitizacion() -> None:
         "id": "m1", "cuenta_id": "c1", "banco": "Banco Uno",
         "cuenta": CUENTA_COMPLETA, "cuenta_nombre": "Operativa",
         "fecha": "2026-11-20", "tipo": "cargo", "importe": "100.00", "moneda": "MXN",
-        "descripcion": f"PAGO A CUENTA {CUENTA_COMPLETA} CLABE {CLABE}",
+        "descripcion": (
+            f"PAGO A CUENTA {CUENTA_COMPLETA} CLABE {CLABE} "
+            "FOLIO 0001234567890 FACT 12345678901234"
+        ),
         "referencia": "REF-1", "saldo": "900.00",
     }
     enlace = {
@@ -174,6 +177,10 @@ def prueba_sanitizacion() -> None:
             and saneado["resumen"]["movimientos"] == 1
             and saneado["estados_con_diferencia_saldo"] == ["x1"],
             "los demás campos del reporte se conservan íntegros")
+    descripcion = saneado["conciliados"][0]["movimiento"]["descripcion"]
+    revisar("FOLIO 0001234567890 FACT 12345678901234" in descripcion
+            and CUENTA_COMPLETA not in descripcion and CLABE not in descripcion,
+            "el enmascarado no tapa folios de 10 a 17 dígitos que no son cuentas")
 
     print("Sobre de servicio de Auditoría")
     momento = datetime(2026, 12, 23, 18, 30, tzinfo=timezone.utc)
@@ -252,7 +259,10 @@ def prueba_validacion() -> None:
             banco_puente.validar_respuesta_remota(malo, 2026, 11, RFC)
             revisar(False, f"respuesta inválida ({nombre}) debe rechazarse")
         except banco_puente.ErrorBancoContabilidad as error:
-            revisar(bool(str(error).strip()), f"respuesta inválida ({nombre}) se rechaza con motivo")
+            motivo = str(error)
+            revisar(bool(motivo.strip())
+                    and (nombre != "sin empresa" or "inválida" in motivo.lower()),
+                    f"respuesta inválida ({nombre}) se rechaza con motivo")
 
     for nombre, respuesta in (("None", None), ("lista", []), ("texto", "no json")):
         try:
@@ -477,6 +487,33 @@ def prueba_orquestacion() -> None:
     revisar(abierto["mes_cerrado"] is False and abierto["aviso_cierre"] is None,
             "un mes abierto no muestra aviso de cierre")
 
+    # Ruta real por defecto: no se inyecta descifrar; se usa boveda.descifrar_secreto.
+    # Se simula la fachada de bóveda para no depender de cryptography en esta prueba local.
+    import types
+
+    vistos: dict = {}
+    falso_boveda = types.ModuleType("boveda")
+    falso_boveda.descifrar_secreto = lambda sobre: (vistos.__setitem__("sobre", sobre), TOKEN)[1]
+    boveda_anterior = sys.modules.get("boveda")
+    sys.modules["boveda"] = falso_boveda
+    try:
+        est_defecto = Estado(config=estado.config, filas=[], cierre=None)
+        por_defecto = banco_puente.obtener_conciliacion(
+            est_defecto.conexion, "tenant-1", 2026, 11,
+            traer=lambda *a, **k: copy.deepcopy(respuesta),
+            ahora=lambda: datetime(2026, 12, 23, 19, 0, tzinfo=timezone.utc),
+        )
+        revisar(vistos.get("sobre") == "sobre" and por_defecto["disponible"] is True
+                and TOKEN not in json.dumps(por_defecto, ensure_ascii=False),
+                "la ruta por defecto descifra con boveda.descifrar_secreto sin inyectar descifrar")
+    except Exception as error:  # noqa: BLE001 - el rojo debe verse como fallo de prueba
+        revisar(False, f"la ruta por defecto usa boveda.descifrar_secreto (falló: {type(error).__name__})")
+    finally:
+        if boveda_anterior is None:
+            sys.modules.pop("boveda", None)
+        else:
+            sys.modules["boveda"] = boveda_anterior
+
     def falla_sin_traer(*_a, **_k):
         raise AssertionError("no debe llamar a Auditoría si falta conexión")
 
@@ -579,6 +616,65 @@ def prueba_orquestacion() -> None:
                     f"{nombre} distinto en la respuesta se rechaza sin abrir la segunda conexión")
 
 
+def prueba_tiempo_agotado() -> None:
+    print("Mensaje del puente cuando Auditoría tarda demasiado")
+    import types
+
+    if "puente" not in sys.modules:
+        falso_boveda = types.ModuleType("boveda")
+        falso_boveda.cifrar_secreto = lambda texto: texto
+        falso_boveda.descifrar_secreto = lambda texto: texto
+        boveda_anterior = sys.modules.get("boveda")
+        sys.modules["boveda"] = falso_boveda
+        try:
+            import puente as _puente
+        finally:
+            if boveda_anterior is None:
+                sys.modules.pop("boveda", None)
+            else:
+                sys.modules["boveda"] = boveda_anterior
+    else:
+        import puente as _puente
+    import red_segura as _red
+
+    original = _puente.red_segura.pedir_http_publica
+    try:
+        def lenta(*_a, **_k):
+            try:
+                raise TimeoutError("timed out")
+            except TimeoutError as error:
+                raise _red.ErrorRed("No se pudo conectar con el servidor remoto.") from error
+
+        _puente.red_segura.pedir_http_publica = lenta
+        try:
+            _puente.traer_conciliacion_banco(
+                "https://auditoria.ejemplo.mx", TOKEN, 2026, 11, timeout=6.0
+            )
+            revisar(False, "el tiempo agotado debe dar no disponible")
+        except _puente.ErrorPuente as error:
+            mensaje = str(error).lower()
+            revisar("tardó demasiado" in mensaje and "no se pudo conectar" not in mensaje,
+                    "tiempo agotado: el motivo dice que Auditoría tardó demasiado, no que no conectó")
+
+        def caida(*_a, **_k):
+            try:
+                raise ConnectionRefusedError("refused")
+            except ConnectionRefusedError as error:
+                raise _red.ErrorRed("No se pudo conectar con el servidor remoto.") from error
+
+        _puente.red_segura.pedir_http_publica = caida
+        try:
+            _puente.traer_conciliacion_banco(
+                "https://auditoria.ejemplo.mx", TOKEN, 2026, 11, timeout=6.0
+            )
+            revisar(False, "una caída de conexión debe dar no disponible")
+        except _puente.ErrorPuente as error:
+            revisar("no se pudo conectar" in str(error).lower(),
+                    "una caída sin tiempo agotado conserva el aviso de conexión")
+    finally:
+        _puente.red_segura.pedir_http_publica = original
+
+
 def prueba_cinco_mil() -> None:
     print("Rendimiento de procesamiento con 5,000 movimientos")
     reporte = reporte_base()
@@ -629,6 +725,7 @@ def main() -> int:
     prueba_validacion()
     prueba_estado_en_contabilidad()
     prueba_orquestacion()
+    prueba_tiempo_agotado()
     prueba_cinco_mil()
     print()
     if FALLOS:
