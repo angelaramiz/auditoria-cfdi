@@ -72,6 +72,11 @@ UUID_PAPEL_1 = "b2000000-0000-4000-8000-000000000001"
 UUID_PAPEL_2 = "b2000000-0000-4000-8000-000000000002"
 UUID_PAPEL_3 = "b2000000-0000-4000-8000-000000000003"
 UUID_PAPEL_GRANDE = "b2000000-0000-4000-8000-000000000004"
+UUID_GAS_DIC_1 = "a1000000-0000-4000-8000-000000000011"
+UUID_GAS_DIC_2 = "a1000000-0000-4000-8000-000000000012"
+UUID_GAS_DIC_3 = "a1000000-0000-4000-8000-000000000013"
+UUID_DUP_DIC_1 = "d1000000-0000-4000-8000-000000000011"
+UUID_DUP_DIC_2 = "d1000000-0000-4000-8000-000000000012"
 
 FIXTURES_GHA = (
     "01_pue_correcta.xml", "02_iva_tasa_invalida.xml", "03_exento.xml",
@@ -733,9 +738,16 @@ def probar_con_base() -> None:
         revisar(post_json(f"/api/v1/contabilidad/preguntas/{q_contexto['id']}/responder", tok_fiscal, {"unidad": "Otra", "placas": "XYZ", "uso": "Otro"}).status_code == 409, "responder otra vez la pregunta de contexto da 409")
         est = estado(tok_auditor)
         revisar(est["contexto_vehiculo"] is not None and est["contexto_vehiculo"]["respuesta"]["unidad"] == "Unidad 04" and est["contexto_vehiculo"]["respuesta"]["responsable"] == "Juan Pérez" and est["contexto_vehiculo"]["pregunta_id"] == q_contexto["id"], "el estado del mes muestra el contexto del vehículo respondido")
-        revisar(est["estado_clasificacion"]["completo"] is True and est["estado_clasificacion"]["cola_en_cero"] is True and est["estado_clasificacion"]["preguntas_abiertas"] == 0 and abiertas(tok_auditor) == [], "con clasificación y contexto resueltos la cola de dudas queda en cero")
+        revisar(est["estado_clasificacion"]["completo"] is True and est["estado_clasificacion"]["cola_en_cero"] is True and est["estado_clasificacion"]["preguntas_abiertas"] == 0 and abiertas(tok_auditor) == [], "con clasificación y contexto mensual resueltos la cola de dudas queda en cero")
         avisos = alertas_de(tok_fiscal)
-        revisar(alertas_tipo(avisos, "combustible_sin_contexto") == [] and avisos["contexto_vehiculo"]["respuesta"]["placas"] == "ABC-123-D" and avisos["resumen"]["total"] == 5, "al responder el contexto se apaga la alerta de combustible y quedan 5 alertas (presupuesto y horario)")
+        revisar(len(alertas_tipo(avisos, "combustible_sin_contexto")) == 1 and avisos["contexto_vehiculo"]["respuesta"]["placas"] == "ABC-123-D" and avisos["resumen"]["total"] == 6, "la respuesta mensual queda como resumen y no apaga la alerta de combustible sin contexto por factura")
+        ctx_factura_gas = json_ok(put_json(
+            f"/api/v1/contabilidad/contextos-gastos/{UUID_GASOLINA}", tok_fiscal,
+            {"unidad": "Unidad 04", "placas": "abc-123-d", "uso": "Reparto de mercancías", "responsable": "Juan Pérez"},
+        ))
+        revisar(ctx_factura_gas["contexto"]["unidad"] == "Unidad 04" and ctx_factura_gas["contexto"]["placas"] == "ABC-123-D" and ctx_factura_gas["contexto"]["completo"] is True, "el contexto de vehículo por factura se guarda con placas en mayúsculas")
+        avisos = alertas_de(tok_fiscal)
+        revisar(alertas_tipo(avisos, "combustible_sin_contexto") == [] and avisos["contexto_vehiculo"]["respuesta"]["placas"] == "ABC-123-D" and avisos["resumen"]["total"] == 5, "al registrar el contexto de la factura se apaga la alerta de combustible y quedan 5 alertas (presupuesto y horario)")
         revisar(est["ingresos"]["cuentas"] == [] and est["ingresos"]["total"] == "0.00" and est["costos"]["total"] == "1000.00", "GHA no tiene ingresos emitidos y sus costos son 1,000.00")
         gastos = est["gastos"]["cuentas"]
         revisar([c["codigo"] for c in gastos] == ["601-001", "604-001", "608-001", "610-001"] and [c["importe"] for c in gastos] == ["1000.00", "36160.00", "800.00", "1000.00"] and est["gastos"]["total"] == "38960.00", "gastos por cuenta: software 1,000.00, servicios 36,160.00, gasolina 800.00 y refacciones 1,000.00; total 38,960.00")
@@ -1516,6 +1528,187 @@ def probar_con_base() -> None:
             esperando_candado and salida_candado.get("status") == 200
             and salida_candado.get("datos", {}).get("reabierto") is True,
             "B3: reabrir espera el mismo candado por empresa y periodo que cerrar y luego completa 200",
+        )
+
+        print("Contexto de vehículo por factura y posibles duplicados (diciembre)")
+        for indice, (uuid_dic, fecha_dic, importe_dic, folio_dic) in enumerate([
+            (UUID_GAS_DIC_1, "2026-12-04T10:00:00", "1500.00", "101"),
+            (UUID_GAS_DIC_2, "2026-12-05T10:00:00", "900.00", "102"),
+            (UUID_GAS_DIC_3, "2026-12-06T10:00:00", "600.00", "103"),
+        ], 1):
+            subir(tok_admin, f"gasolina_dic_{indice}.xml", xml_factura(
+                uuid=uuid_dic, fecha=fecha_dic, rfc_emisor="GAS990101AB1",
+                nombre_emisor="GASOLINERA DEL NORTE SA DE CV",
+                descripcion=f"Gasolina Magna {indice} unidad", importe=importe_dic,
+                clave="15101500", folio=folio_dic,
+            ))
+        for indice, (uuid_dic, folio_dic) in enumerate([(UUID_DUP_DIC_1, "201"), (UUID_DUP_DIC_2, "202")], 1):
+            subir(tok_admin, f"duplicado_dic_{indice}.xml", xml_factura(
+                uuid=uuid_dic, fecha="2026-12-10T11:00:00", rfc_emisor="DUP990101AB1",
+                nombre_emisor="PAPELERIA DUPLICADA SA DE CV",
+                descripcion="Licencia duplicada de software", importe="1000.00",
+                clave="81111500", folio=folio_dic,
+            ))
+        procesados_dic = worker.procesar_todos(tenant_id=rec_id, limite=100)
+        revisar(
+            len(procesados_dic) == 5 and all(p["estado"] == "terminado" for p in procesados_dic),
+            "el worker procesa las 3 facturas de gasolina y las 2 posibles duplicadas de diciembre",
+        )
+        json_ok(post_json("/api/v1/contabilidad/periodos/2026/12/preparar", tok_fiscal))
+        preg_dic = json_ok(get_json("/api/v1/contabilidad/preguntas", tok_admin, {
+            "estado": "abierta", "anio": 2026, "mes": 12,
+        }))["preguntas"]
+        q_dup_dic = [p for p in preg_dic if p["tipo"] == "duplicado"]
+        q_ctx_dic = [p for p in preg_dic if p["tipo"] == "contexto"]
+        revisar(
+            len(q_dup_dic) == 1 and q_dup_dic[0]["clave"].startswith("duplicado:")
+            and q_dup_dic[0]["motivo"] == "posible_duplicado"
+            and UUID_DUP_DIC_1 in q_dup_dic[0]["pregunta"] and UUID_DUP_DIC_2 in q_dup_dic[0]["pregunta"]
+            and [o["valor"] for o in q_dup_dic[0]["opciones"]] == ["gasto_distinto", "duplicado"],
+            "preparar diciembre crea una pregunta de posible duplicado con ambos UUID y opciones",
+        )
+        revisar(
+            len(q_ctx_dic) == 1 and q_ctx_dic[0]["clave"] == "contexto:vehiculo:2026:12"
+            and q_ctx_dic[0]["importe"] == "3000.00",
+            "preparar diciembre conserva la pregunta mensual de contexto como resumen por 3,000.00",
+        )
+        reprep_dic = json_ok(post_json("/api/v1/contabilidad/periodos/2026/12/preparar", tok_fiscal))
+        q_dup_repetida = [
+            p for p in json_ok(get_json("/api/v1/contabilidad/preguntas", tok_admin, {
+                "estado": "abierta", "anio": 2026, "mes": 12,
+            }))["preguntas"] if p["tipo"] == "duplicado"
+        ]
+        revisar(
+            len(q_dup_repetida) == 1 and q_dup_repetida[0]["id"] == q_dup_dic[0]["id"]
+            and reprep_dic["preguntas_abiertas_duplicados"] == 1 and reprep_dic["pendientes"] == 0,
+            "preparar de nuevo no duplica la pregunta de duplicado y esta no bloquea la clasificación",
+        )
+        ctx_dic = json_ok(get_json("/api/v1/contabilidad/contextos-gastos", tok_admin, {"anio": 2026, "mes": 12}))
+        filas_ctx_dic = ctx_dic["contextos"]
+        revisar(
+            len(filas_ctx_dic) == 3 and all(r["contexto"] is None and r["completo"] is False for r in filas_ctx_dic)
+            and sum(Decimal(r["importe"]) for r in filas_ctx_dic) == Decimal("3000.00"),
+            "diciembre lista las 3 facturas de vehículo por 3,000.00 sin contexto todavía",
+        )
+        avisos_dic = alertas_de(tok_admin, 2026, 12)
+        comb_dic = alertas_tipo(avisos_dic, "combustible_sin_contexto")
+        dup_alertas_dic = alertas_tipo(avisos_dic, "posible_duplicado")
+        revisar(
+            len(comb_dic) == 1 and comb_dic[0]["importe"] == "3000.00"
+            and comb_dic[0]["evidencia"]["facturas"] == 3,
+            "la alerta de combustible de diciembre agrupa 3 facturas por 3,000.00",
+        )
+        revisar(
+            len(dup_alertas_dic) == 1 and dup_alertas_dic[0]["gravedad"] == "REVISAR"
+            and dup_alertas_dic[0]["importe"] == "1160.00"
+            and sorted(f["factura_uuid"] for f in dup_alertas_dic[0]["evidencia"]["facturas"]) == [UUID_DUP_DIC_1, UUID_DUP_DIC_2],
+            "la alerta de posible duplicado muestra 1,160.00 y los dos UUID sin excluir ninguna factura",
+        )
+        revisar(
+            put_json(f"/api/v1/contabilidad/contextos-gastos/{UUID_GAS_DIC_1}", tok_captura, {
+                "unidad": "Unidad 04", "placas": "ABC-123-D", "uso": "Reparto",
+            }).status_code == 403,
+            "un capturista no registra contexto de vehículo por factura",
+        )
+        revisar(
+            put_json(f"/api/v1/contabilidad/contextos-gastos/{UUID_GAS_DIC_1}", tok_b, {
+                "unidad": "Unidad 04", "placas": "ABC-123-D", "uso": "Reparto",
+            }).status_code == 404,
+            "otra empresa no registra contexto sobre una factura ajena",
+        )
+        revisar(
+            put_json(f"/api/v1/contabilidad/contextos-gastos/{UUID_GAS_DIC_1}", tok_admin, {
+                "unidad": "Unidad 04", "placas": "ABC-123-D",
+            }).status_code == 400
+            and put_json(f"/api/v1/contabilidad/contextos-gastos/{UUID_GAS_DIC_1}", tok_admin, {
+                "unidad": "Unidad 04", "placas": "ABC-123-D", "uso": "Reparto", "kilometraje": "-1",
+            }).status_code == 400,
+            "el contexto por factura exige unidad, placas y uso y rechaza kilometraje negativo",
+        )
+        ctx_dic_1 = json_ok(put_json(f"/api/v1/contabilidad/contextos-gastos/{UUID_GAS_DIC_1}", tok_fiscal, {
+            "unidad": "Unidad 04", "placas": "abc-123-d", "uso": "Reparto de mercancías",
+            "kilometraje": "1200.5", "responsable": "Juan Pérez",
+        }))
+        revisar(
+            ctx_dic_1["contexto"]["unidad"] == "Unidad 04" and ctx_dic_1["contexto"]["placas"] == "ABC-123-D"
+            and ctx_dic_1["contexto"]["kilometraje"] == "1200.5" and ctx_dic_1["contexto"]["completo"] is True,
+            "el contexto de la factura 1 se guarda con placas en mayúsculas, kilometraje y responsable",
+        )
+        avisos_parcial = alertas_de(tok_admin, 2026, 12)
+        comb_parcial = alertas_tipo(avisos_parcial, "combustible_sin_contexto")
+        revisar(
+            len(comb_parcial) == 1 and comb_parcial[0]["importe"] == "1500.00"
+            and comb_parcial[0]["evidencia"]["facturas"] == 2,
+            "con una factura contextualizada quedan pendientes las otras dos por 1,500.00",
+        )
+        json_ok(put_json(f"/api/v1/contabilidad/contextos-gastos/{UUID_GAS_DIC_2}", tok_fiscal, {
+            "unidad": "Unidad 07", "placas": "XYZ-789-A", "uso": "Ventas",
+        }))
+        json_ok(put_json(f"/api/v1/contabilidad/contextos-gastos/{UUID_GAS_DIC_3}", tok_fiscal, {
+            "unidad": "Unidad 04", "placas": "ABC-123-D", "uso": "Reparto de mercancías",
+        }))
+        ctx_dic_final = json_ok(get_json("/api/v1/contabilidad/contextos-gastos", tok_admin, {"anio": 2026, "mes": 12}))["contextos"]
+        importe_u04 = sum(Decimal(r["importe"]) for r in ctx_dic_final if r["contexto"]["unidad"] == "Unidad 04")
+        importe_u07 = sum(Decimal(r["importe"]) for r in ctx_dic_final if r["contexto"]["unidad"] == "Unidad 07")
+        revisar(
+            importe_u04 == Decimal("2100.00") and importe_u07 == Decimal("900.00")
+            and all(r["completo"] for r in ctx_dic_final),
+            "las 3 facturas completas cuadran por unidad: 2,100.00 a Unidad 04 y 900.00 a Unidad 07",
+        )
+        avisos_dic_completo = alertas_de(tok_admin, 2026, 12)
+        revisar(
+            alertas_tipo(avisos_dic_completo, "combustible_sin_contexto") == [],
+            "al registrar unidad, placas y uso por las 3 facturas se apaga la alerta de combustible",
+        )
+        revisar(
+            post_json(f"/api/v1/contabilidad/preguntas/{q_dup_dic[0]['id']}/responder", tok_captura, {
+                "decision": "gasto_distinto", "motivo": "Intento sin permiso",
+            }).status_code == 403,
+            "un capturista no responde la pregunta de posible duplicado",
+        )
+        revisar(
+            post_json(f"/api/v1/contabilidad/preguntas/{q_dup_dic[0]['id']}/responder", tok_b, {
+                "decision": "gasto_distinto", "motivo": "Empresa ajena",
+            }).status_code == 404,
+            "otra empresa no responde la pregunta de duplicado ajena",
+        )
+        revisar(
+            post_json(f"/api/v1/contabilidad/preguntas/{q_dup_dic[0]['id']}/responder", tok_fiscal, {
+                "decision": "gasto_distinto", "motivo": "",
+            }).status_code == 400
+            and post_json(f"/api/v1/contabilidad/preguntas/{q_dup_dic[0]['id']}/responder", tok_fiscal, {
+                "decision": "otra",
+            }).status_code == 400,
+            "responder gasto distinto exige motivo y la decisión debe ser gasto_distinto o duplicado",
+        )
+        estado_dic_antes = estado(tok_admin, 2026, 12)
+        resp_dup_dic = json_ok(post_json(f"/api/v1/contabilidad/preguntas/{q_dup_dic[0]['id']}/responder", tok_fiscal, {
+            "decision": "gasto_distinto",
+            "motivo": "Facturas de dos sucursales distintas, mismo importe por promoción",
+        }))
+        revisar(
+            resp_dup_dic["pregunta"]["estado"] == "respondida"
+            and resp_dup_dic["pregunta"]["respuesta"]["decision"] == "gasto_distinto"
+            and resp_dup_dic["pregunta"]["respuesta"]["motivo"].startswith("Facturas de dos sucursales")
+            and resp_dup_dic["regla"] is None,
+            "el fiscalista responde gasto distinto con motivo y la pregunta queda respondida",
+        )
+        estado_dic_despues = estado(tok_admin, 2026, 12)
+        revisar(
+            estado_dic_antes["cuadre"] == estado_dic_despues["cuadre"]
+            and estado_dic_antes["resultado"] == estado_dic_despues["resultado"]
+            and estado_dic_antes["conteos"] == estado_dic_despues["conteos"],
+            "responder el posible duplicado no excluye facturas ni mueve el estado de resultados",
+        )
+        revisar(
+            alertas_tipo(alertas_de(tok_admin, 2026, 12), "posible_duplicado") == [],
+            "responder gasto distinto con motivo apaga la alerta de posible duplicado",
+        )
+        revisar(
+            post_json(f"/api/v1/contabilidad/preguntas/{q_dup_dic[0]['id']}/responder", tok_fiscal, {
+                "decision": "duplicado",
+            }).status_code == 409,
+            "responder otra vez la pregunta de duplicado da 409",
         )
     finally:
         limpiar()
