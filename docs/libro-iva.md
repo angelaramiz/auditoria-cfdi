@@ -26,12 +26,12 @@ tratamiento queda en la bitácora como `iva_tratamiento_cambiado` o
 
 | Concepto | Regla |
 |---|---|
-| Causado | Facturas emitidas tipo I suman y tipo E (nota de crédito) restan, en el mes de su fecha. Excepción 24-dic-2026: la venta PUE con cobro conciliado en banco por el total, diferencia 0, se causa en el mes del cobro; si la factura y el cobro caen en meses distintos, entra en el mes del cobro y sale del mes de la factura. Cada factura cuenta una sola vez. Cobro parcial, excedido o sin cobro conciliado conserva el cálculo anterior con su aviso |
+| Causado | Facturas emitidas tipo I suman y tipo E (nota de crédito) restan, en el mes de su fecha. Excepción 24-dic-2026: la venta PUE con cobro conciliado en banco cuyo `importe_objetivo` es el total de la factura, con diferencia 0 y con el reparto completo del movimiento (la suma asignada por movimiento coincide con su importe), se causa en el mes del cobro; si la factura y el cobro caen en meses distintos, entra en el mes del cobro y sale del mes de la factura. Un abono puede estar repartido entre varias facturas PUE y cada una se mueve por su asignación. Cada factura cuenta una sola vez. Cobro parcial, excedido o sin cobro conciliado conserva el cálculo anterior con su aviso |
 | Acreditable PUE | Facturas recibidas tipo I suman y tipo E restan, en el mes de su fecha; las marcadas no acreditables van aparte. Excepción 24-dic-2026: una PUE recibida sin pago conciliado en banco, con la empresa con banco cargado y forma de pago bancaria (02, 03, 04, 28, 29 o 31), no se acredita en el mes; su IVA queda en `pendiente_pue` con aviso `pue_sin_pago_conciliado`. Si no hay banco cargado o la forma de pago no pasa por banco (por ejemplo efectivo), se conserva el cálculo actual con aviso `pue_pago_no_verificable`. Si el pago está conciliado en otro mes, caso 3 pendiente de criterio, se conserva el cálculo actual con aviso `pue_pago_otro_mes` |
 | Acreditable PPD | Se acredita en el mes del pago del complemento (REP), en proporción al importe pagado del total original de la factura |
-| Nota de crédito sobre PPD | Si una nota recibida está relacionada con una PPD (`uuid_relacionado`), nota y pago caen en el mismo mes, la nota es anterior al pago y no excede el saldo, la nota reduce el saldo pendiente de la PPD: no se resta otra vez como fila negativa y el pago conserva su proporción sobre el total original. Fuera de ese caso se conserva la regla general de la nota |
-| Pagos parciales | Se usa un acumulado por factura y reparto por mayor residuo: la suma de pagos nunca deriva centavos y al pagar todo se acredita exactamente el IVA de la factura |
-| Pendiente PPD | Las facturas PPD con IVA aún no acreditado aparecen en `pendiente_ppd` con lo pagado y lo que falta; no se acreditan dos veces en meses posteriores. Si hay notas aplicadas se descuentan del pendiente y se reportan en `notas_ppd_aplicadas` |
+| Nota de crédito sobre PPD | Si una nota recibida está relacionada con una PPD (`uuid_relacionado`), nota y pago caen en el mismo mes, la nota es anterior al pago, no excede el saldo, es del mismo RFC emisor que la PPD y su proporción de IVA coincide con la de la PPD, la nota reduce el saldo pendiente: no se resta otra vez como fila negativa y el pago conserva su proporción sobre el total original. Si el emisor es distinto o la proporción de IVA difiere, la regla no se aplica: la nota sigue como fila negativa general y se emite `nota_ppd_no_aplicada` con `motivo_no_aplicacion` (`emisor_distinto` o `proporcion_iva_distinta`); el reparto de tasas mezcladas queda para el fiscalista. Los pagos acumulados más las notas aplicadas nunca acreditan más que el total de la PPD: el exceso no se acredita y se emite `ppd_pago_excede_total`. El pendiente negativo no se oculta |
+| Pagos parciales | Se usa un acumulado por factura y reparto por mayor residuo: la suma de pagos nunca deriva centavos y al pagar todo se acredita exactamente el IVA de la factura. Con notas aplicadas, la capacidad de pago acumulada se limita al total menos las notas |
+| Pendiente PPD | Las facturas PPD con IVA aún no acreditado aparecen en `pendiente_ppd` con lo pagado y lo que falta; no se acreditan dos veces en meses posteriores. Si hay notas aplicadas se descuentan del pendiente y se reportan en `notas_ppd_aplicadas`. Un pendiente negativo no se convierte en cero: se muestra para revisión |
 | Pendiente PUE | Las PUE recibidas sin pago conciliado que no se acreditaron aparecen en `pendiente_pue` con su base, IVA total e IVA pendiente; no se mandan a `no_acreditable`. `pendiente_pue_iva` totaliza ese IVA |
 | Tasa y ObjetoImp | Se agrupa por 16%, 8%, 0%, exento, no objeto (`ObjetoImp 01`), objeto 03 (`objeto_imp_03`) y objeto 04 (`objeto_imp_04`). Cualquier otra tasa se agrupa con su porcentaje y se marca `revisar: true`. Los conceptos 01, 03 y 04 no trasladan IVA al libro |
 | Sin conceptos | La factura se reporta en el grupo `sin_desglose` con su cabecera y se marca para revisar |
@@ -65,21 +65,28 @@ tratamiento queda en la bitácora como `iva_tratamiento_cambiado` o
 ```
 
 Cada aviso de `avisos` trae `tipo` (`pue_pago_otro_mes`,
-`pue_sin_pago_conciliado`, `pue_pago_no_verificable` o `rep_estatus_sin_consultar`),
-`factura_uuid`, `direccion` (`pago` o `cobro`), `bloque` (`acreditable` o
-`causado`), `fecha_factura`, contraparte, `base`, `iva`, `total` y `mensaje`.
+`pue_sin_pago_conciliado`, `pue_pago_no_verificable`,
+`nota_ppd_no_aplicada`, `ppd_pago_excede_total` o
+`rep_estatus_sin_consultar`), `factura_uuid` y `mensaje`; los de PUE agregan
+`direccion` (`pago` o `cobro`), `bloque` (`acreditable` o `causado`),
+`fecha_factura`, contraparte, `base`, `iva` y `total`.
 En otro mes trae `fecha_pago` y `fechas_pago` con la fecha del movimiento
-bancario conciliado, `importe_movimiento` (suma de los movimientos conciliados
-en otro mes), `diferencia` (suma de la diferencia de esas conciliaciones) y
-`coincide_monto` (`false` si el movimiento no cubre el total de la factura o
-hay diferencia); el `mensaje` indica el importe del movimiento y la diferencia,
-y aclara cuando no cubre el total. Sin respaldo trae `fecha_corte`; si la PUE
-recibida quedó en `pendiente_pue`, trae `en_pendiente_pue: true`. Sin banco o
-con forma de pago no bancaria, `pue_pago_no_verificable` trae
-`motivo_no_verificacion`. El aviso de otro mes de los casos que no se mueven se
-publica solo en el mes de la factura. En la venta PUE que sí se mueve al mes
-del cobro no queda el aviso de otro mes: la factura aparece en el causado del
-mes del cobro.
+bancario conciliado, `importe_movimiento` (suma de los importes asignados a la
+factura; en un reparto 1:N es su `importe_objetivo`), `diferencia` (suma de la
+diferencia de esas conciliaciones) y `coincide_monto` (`false` si el importe
+asignado no cubre el total de la factura o hay diferencia); el `mensaje` indica
+el importe y la diferencia, y aclara cuando no cubre o excede el total. Sin
+respaldo trae `fecha_corte`; si la PUE recibida quedó en `pendiente_pue`, trae
+`en_pendiente_pue: true`. Sin banco o con forma de pago no bancaria,
+`pue_pago_no_verificable` trae `motivo_no_verificacion`. El aviso de otro mes de
+los casos que no se mueven se publica solo en el mes de la factura. En la venta
+PUE que sí se mueve al mes del cobro no queda el aviso de otro mes: la factura
+aparece en el causado del mes del cobro. `nota_ppd_no_aplicada` trae
+`factura_uuid` (la nota), `uuid_relacionado`, `fecha`, `base`, `iva`, `total`,
+`motivo_no_aplicacion` y `mensaje`; se publica en el mes de la nota.
+`ppd_pago_excede_total` trae `fecha_factura`, `rfc_contraparte`,
+`nombre_contraparte`, `total`, `pagado_acumulado`, `notas_aplicadas` y
+`exceso`; se publica en el mes en que hay pagos y el acumulado supera el total.
 
 En la Fuente de verdad, el cruce `iva_libro` de una PUE con aviso
 `pue_pago_otro_mes` o `pue_pago_no_verificable` queda `consistente`, no
@@ -112,9 +119,11 @@ evidencia.
 
 `notas_ppd_aplicadas` lista las notas de crédito recibidas que redujeron el
 saldo de una PPD relacionada (`factura_uuid`, `uuid_relacionado`, `fecha`,
-`base`, `iva`, `total`, `motivo`). `pendiente_ppd` incluye `iva_notas_credito`
-cuando hay notas aplicadas. `reclasificados.causado` documenta las ventas PUE
-que salen o entran al causado del mes.
+`base`, `iva`, `total`, `motivo`). Las notas rechazadas por emisor o proporción
+de IVA no entran ahí y se conservan como fila negativa general más su aviso.
+`pendiente_ppd` incluye `iva_notas_credito` cuando hay notas aplicadas.
+`reclasificados.causado` documenta las ventas PUE que salen o entran al causado
+del mes, incluidas las que forman parte de un abono repartido entre varias.
 
 ### Mensajes de criterios pendientes
 
@@ -122,9 +131,12 @@ Se conserva el aviso y el cálculo anterior para los casos aún no decididos:
 PUE recibida pagada en otro mes (caso 3), venta PUE con cobro parcial, excedido
 o sin cobro conciliado, PUE recibida en efectivo o sin banco cargado, y las
 notas fuera del límite del caso 4 (sin relación, en otro mes, después del pago
-o mayores que el saldo). El mensaje de `pue_pago_otro_mes` sigue diciendo que
-el cambio de periodo queda pendiente del criterio del fiscalista. En los casos
-ya decididos el mensaje se ajustó para no presentarlos como pendientes.
+o mayores que el saldo). Las notas de otro emisor o con proporción de IVA
+distinta no aplican la regla del caso 4 y salen con `nota_ppd_no_aplicada`; el
+exceso de pagos más notas sale con `ppd_pago_excede_total`. El mensaje de
+`pue_pago_otro_mes` sigue diciendo que el cambio de periodo queda pendiente del
+criterio del fiscalista. En los casos ya decididos el mensaje se ajustó para no
+presentarlos como pendientes.
 
 ## Limitaciones de esta rebanada
 

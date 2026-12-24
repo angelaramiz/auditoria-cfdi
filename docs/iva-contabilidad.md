@@ -33,8 +33,9 @@ aplicadas en producción. 1A y 1B quedan congeladas en
   bancarios (existencia de movimientos, extractos con su hash, movimientos y
   conciliaciones con fecha, importe y diferencia). SHA-256 de esa
   serialización. `iva.libro_iva` devuelve `procedencia.hash_entradas`,
-  `procedencia.generado_en` y `procedencia.base_fiscal` (`c4a7e21`; cambió
-  desde `9bd48a6` al modificar las reglas de IVA el 24-dic-2026).
+  `procedencia.generado_en` y `procedencia.base_fiscal` (`675a406`; cambió
+  desde `c4a7e21` al corregir las reglas de IVA H1–H4 el 24-dic-2026, y antes
+  desde `9bd48a6`).
 - **REP sin estatus SAT:** la migración 042 y el cambio de cifras por REP
   cancelado **no se incluyen** en la Entrega 2; quedan aparte hasta el criterio
   del fiscalista. `iva.libro_iva` agrega en `avisos` una entrada por cada REP
