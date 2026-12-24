@@ -1710,6 +1710,54 @@ def probar_con_base() -> None:
             }).status_code == 409,
             "responder otra vez la pregunta de duplicado da 409",
         )
+        print("Llave foránea compuesta de contextos_gastos")
+        with psycopg.connect(dsn) as con_fk:
+            factura_propia = con_fk.execute(
+                "SELECT id FROM facturas WHERE tenant_id = %s ORDER BY id LIMIT 1", (rec_id,)
+            ).fetchone()[0]
+            factura_ajena = con_fk.execute(
+                "SELECT id FROM facturas WHERE tenant_id = %s ORDER BY id LIMIT 1", (emi_id,)
+            ).fetchone()[0]
+        with psycopg.connect(dsn) as con_fk:
+            con_fk.execute("SET ROLE rol_app")
+            con_fk.execute("SELECT set_config('app.tenant_id', %s, true)", (rec_id,))
+            propia_ok = True
+            try:
+                con_fk.execute(
+                    """
+                    INSERT INTO contextos_gastos
+                        (tenant_id, factura_id, factura_uuid, item_clave, unidad, placas, uso)
+                    VALUES (%s, %s, %s, 'prueba-fk', 'Unidad 04', 'ABC-123-D', 'Reparto')
+                    """,
+                    (rec_id, factura_propia, UUID_GAS_DIC_1),
+                )
+            except Exception:
+                propia_ok = False
+            con_fk.rollback()
+        with psycopg.connect(dsn) as con_fk:
+            con_fk.execute("SET ROLE rol_app")
+            con_fk.execute("SELECT set_config('app.tenant_id', %s, true)", (rec_id,))
+            ajena_rechazada = False
+            try:
+                con_fk.execute(
+                    """
+                    INSERT INTO contextos_gastos
+                        (tenant_id, factura_id, factura_uuid, item_clave, unidad, placas, uso)
+                    VALUES (%s, %s, %s, 'prueba-fk', 'Unidad 04', 'ABC-123-D', 'Reparto')
+                    """,
+                    (rec_id, factura_ajena, UUID_GAS_DIC_1),
+                )
+                con_fk.commit()
+            except psycopg.errors.ForeignKeyViolation:
+                con_fk.rollback()
+                ajena_rechazada = True
+            except Exception:
+                con_fk.rollback()
+                raise
+        revisar(
+            propia_ok and ajena_rechazada,
+            "la FK compuesta (tenant_id, factura_id) de la 045 acepta la factura propia y rechaza apuntar a una factura de otra empresa",
+        )
     finally:
         limpiar()
         shutil.rmtree(tmp, ignore_errors=True)

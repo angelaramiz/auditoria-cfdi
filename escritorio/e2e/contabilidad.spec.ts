@@ -522,6 +522,7 @@ test("contexto de vehículo por factura y posible duplicado: captura, motivo, al
   const solicitudesContexto: Array<Record<string, unknown>> = [];
   const solicitudesDuplicado: Array<Record<string, unknown>> = [];
   let duplicadoRespondido = false;
+  let forzarCerrado = false;
 
   function periodoMock(anio: number, mes: number) {
     const mm = String(mes).padStart(2, "0");
@@ -592,7 +593,7 @@ test("contexto de vehículo por factura y posible duplicado: captura, motivo, al
     return { alertas, resumen: { total: alertas.length }, nota: "Las alertas son señales para revisar con evidencia." };
   }
 
-  await page.route("**/api/v1/contabilidad/contextos-gastos*", async (route) => {
+  await page.route("**/api/v1/contabilidad/contextos-gastos**", async (route) => {
     const url = new URL(route.request().url());
     const anio = Number(url.searchParams.get("anio") || datos.fixture.anio);
     const mes = Number(url.searchParams.get("mes") || datos.fixture.mes);
@@ -628,7 +629,7 @@ test("contexto de vehículo por factura y posible duplicado: captura, motivo, al
     });
   });
 
-  await page.route("**/api/v1/contabilidad/preguntas*", async (route) => {
+  await page.route("**/api/v1/contabilidad/preguntas**", async (route) => {
     const url = new URL(route.request().url());
     const anio = Number(url.searchParams.get("anio") || datos.fixture.anio);
     const mes = Number(url.searchParams.get("mes") || datos.fixture.mes);
@@ -655,6 +656,19 @@ test("contexto de vehículo por factura y posible duplicado: captura, motivo, al
 
   await page.route("**/api/v1/contabilidad/alertas*", async (route) => {
     await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(alertasMock()) });
+  });
+
+  await page.route("**/api/v1/contabilidad/estado-resultados*", async (route) => {
+    const respuesta = await route.fetch();
+    const cuerpo = (await respuesta.json()) as Record<string, unknown>;
+    if (forzarCerrado) {
+      cuerpo.cerrado = true;
+      cuerpo.estado = "cerrado";
+      cuerpo.estado_cierre = "cerrado";
+      cuerpo.version = cuerpo.version ?? 1;
+      cuerpo.fecha = cuerpo.fecha ?? "2026-11-30";
+    }
+    await route.fulfill({ response: respuesta, json: cuerpo });
   });
 
   try {
@@ -692,6 +706,34 @@ test("contexto de vehículo por factura y posible duplicado: captura, motivo, al
       expect(solicitudesContexto.map((s) => s.placas)).toEqual(["ABC-123-D", "XYZ-789-A", "ABC-123-D"]);
     });
 
+    await test.step("con el mes cerrado, contexto y posible duplicado quedan en solo lectura", async () => {
+      forzarCerrado = true;
+      await page.getByRole("button", { name: "Pólizas del mes" }).click();
+      await page.getByRole("button", { name: "Estado de resultados, cola y alertas" }).click();
+
+      const panelContexto = page.locator("section.panel").filter({ hasText: "Contexto de vehículo por factura" });
+      await expect(panelContexto).toContainText("Mes cerrado: el contexto por factura es de solo lectura.", { timeout: 20_000 });
+      await expect(panelContexto.locator("form.contexto-factura input:enabled")).toHaveCount(0);
+      await expect(panelContexto.getByRole("button", { name: "Guardar contexto", exact: true })).toHaveCount(0);
+
+      const panelDuplicado = page.locator("section.panel").filter({ hasText: "Posible duplicado de facturas" });
+      await expect(panelDuplicado).toBeVisible({ timeout: 20_000 });
+      await expect(panelDuplicado).toContainText("Mes cerrado: la revisión de posibles duplicados es de solo lectura.");
+      const forma = panelDuplicado.locator("form.pregunta-duplicado");
+      await expect(forma).toHaveCount(1);
+      await expect(forma.locator("select")).toBeDisabled();
+      await expect(forma.locator("input")).toBeDisabled();
+      await expect(forma.getByRole("button", { name: "Responder", exact: true })).toHaveCount(0);
+
+      forzarCerrado = false;
+      await page.getByRole("button", { name: "Pólizas del mes" }).click();
+      await page.getByRole("button", { name: "Estado de resultados, cola y alertas" }).click();
+      await expect(panelDuplicado).toBeVisible({ timeout: 20_000 });
+      await expect(panelDuplicado.locator("form.pregunta-duplicado select")).toBeEnabled();
+      await expect(panelDuplicado.locator("form.pregunta-duplicado input")).toBeEnabled();
+      await expect(panelDuplicado.getByRole("button", { name: "Responder", exact: true })).toBeVisible();
+    });
+
     await test.step("posible duplicado: sin elegir decisión o motivo no avanza; gasto distinto con motivo apaga la alerta sin excluir", async () => {
       const panel = page.locator("section.panel").filter({ hasText: "Posible duplicado de facturas" });
       await expect(panel).toBeVisible({ timeout: 20_000 });
@@ -701,7 +743,7 @@ test("contexto de vehículo por factura y posible duplicado: captura, motivo, al
       await expect(forma).toHaveCount(1);
       await forma.getByRole("button", { name: "Responder", exact: true }).click();
       await expect(page.locator(".aviso-error")).toContainText("Elige si es un gasto distinto o un duplicado");
-      await forma.getByLabel("Decisión", { exact: true }).selectOption("gasto_distinto");
+      await forma.getByLabel("Decisión").selectOption("gasto_distinto");
       await forma.getByRole("button", { name: "Responder", exact: true }).click();
       await expect(page.locator(".aviso-error")).toContainText("Explica por qué es un gasto distinto");
       await forma.getByLabel("Motivo", { exact: true }).fill("Compras de dos sucursales distintas");
