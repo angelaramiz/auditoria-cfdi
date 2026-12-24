@@ -435,8 +435,11 @@ Las acciones de escritura quedan en la bitácora firmada:
 
 Contabilidad no copia datos bancarios ni tiene tablas de banco propias: la
 fuente sigue siendo `banco.reporte_conciliacion` en Auditoría. Esta lectura no
-toca `banco.py`, no crea pólizas de banco y no influye en IVA, cierre, foto,
-hash, resultados ni pólizas contables. No requiere migración.
+crea pólizas de banco y no influye en IVA, cierre, foto, hash, resultados ni
+pólizas contables. No requiere migración. El reporte de Auditoría se optimizó
+solo en rendimiento (agrupa candidatos, prepara referencias una vez y agrupa
+movimientos parecidos por importe), conservando la misma salida JSON y las
+mismas reglas de conciliación.
 
 ### Rutas del puente
 
@@ -449,7 +452,8 @@ hash, resultados ni pólizas contables. No requiere migración.
   dígitos, nunca `clabe` ni su valor; el reemplazo cubre también descripciones,
   nombres de archivo, `filas_ignoradas`, sugerencias de `sin_conciliar` y
   `movimientos_parecidos` de facturas/REP sin respaldo. El texto libre se
-  limpia con las cuentas/CLABE de la empresa y secuencias numéricas largas; el
+  limpia con las cuentas/CLABE conocidas de la empresa y secuencias de 18 o más
+  dígitos; los folios de 10 a 17 dígitos que no son cuentas se conservan. El
   token de enlace no se imprime ni viaja en la respuesta.
 - **Solo lectura y sin transacción durante la espera:** Contabilidad abre dos
   lecturas cortas (empresa/conexión antes, facturas locales/estado de cierre
@@ -466,9 +470,11 @@ hash, resultados ni pólizas contables. No requiere migración.
   o malformada, se rechaza con motivo.
 - **No disponible:** si no hay conexión activa, el token es ilegible/revocado o
   rechazado, Auditoría está caída, la versión anterior no tiene la ruta (404),
-  o la respuesta es inválida, Contabilidad responde `503` con `disponible:
-  false`, `motivo`, `detail` y el periodo; nunca un reporte con ceros ni listas
-  vacías.
+  la respuesta es inválida o Auditoría tarda más que el tiempo límite,
+  Contabilidad responde `503` con `disponible: false`, `motivo`, `detail` y el
+  periodo; nunca un reporte con ceros ni listas vacías. Cuando se agota el
+  tiempo, el motivo dice que Auditoría tardó demasiado en responder y no que no
+  se pudo conectar.
 - **Mes sin estados:** si `estados` viene vacío, el reporte sigue disponible
   (`disponible: true`, movimientos 0) y la pantalla lo distingue como «Sin
   estados cargados»; no lo presenta como «Todo conciliado».
@@ -490,9 +496,14 @@ hash, resultados ni pólizas contables. No requiere migración.
 ### Pruebas
 
 - `engine/pruebas_banco_contabilidad.py` (sin red ni base): sanitización de
-  cuenta/CLABE, sobre, validación, estados `En Contabilidad`, orquestación sin
-  conexión abierta durante la espera, solo `SELECT` y medición local de 5,000
-  movimientos sintéticos.
+  cuenta/CLABE y folios, sobre, validación, estados `En Contabilidad`,
+  orquestación sin conexión abierta durante la espera, uso real de
+  `boveda.descifrar_secreto` sin inyectar `descifrar`, mensaje de tiempo agotado,
+  solo `SELECT` y medición local de 5,000 movimientos sintéticos.
+- `engine/pruebas_banco_rendimiento.py` (sin PostgreSQL): compara el JSON del
+  reporte contra la salida de referencia de `da5808e` en un caso con importes
+  repetidos, sugerencias, repartos, parecidos, enlace y multi-moneda, y exige
+  menos de 3 s para 1,000 movimientos ambiguos y 5,000 sin sugerencias.
 - `engine/pruebas_puente.py`: ruta de servicio y endpoint de Contabilidad,
   autenticación, token revocado, saneo, comparación al centavo por moneda,
   reparto de 3 facturas, estados con diferencia de saldo, mes cerrado, mes sin

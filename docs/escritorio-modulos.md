@@ -272,6 +272,7 @@ Pantalla `Banco` de Contabilidad (`escritorio/src/BancoContabilidadVista.tsx`):
 
 - Menú **Cierre mensual → Banco**. Selector de mes y año, sin cuenta editable:
   consulta `GET /api/v1/contabilidad/banco/conciliacion?anio=&mes=`.
+  Volver a elegir el mismo mes no vacía el panel ya cargado.
 - Texto fijo **«Se concilia en Auditoría»** y chip **Solo lectura**; no hay
   botones ni endpoints para conciliar, repartir, conciliar automáticamente ni
   quitar enlaces.
