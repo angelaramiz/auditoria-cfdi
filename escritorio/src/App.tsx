@@ -1663,6 +1663,7 @@ export default function App() {
   const [recarga, setRecarga] = useState(0);
   const [recargaTrabajos, setRecargaTrabajos] = useState(0);
   const [aviso, setAviso] = useState("");
+  const [errorBandeja, setErrorBandeja] = useState("");
   const [cargando, setCargando] = useState(false);
   const [subiendo, setSubiendo] = useState(false);
   const [notas, setNotas] = useState<Record<number, string>>({});
@@ -1795,6 +1796,8 @@ export default function App() {
     setSesion(null);
     setDetalle(null);
     setFacturas([]);
+    setTotalFacturas(0);
+    setErrorBandeja("");
     setExcepciones([]);
     setTrabajos([]);
   }
@@ -1805,17 +1808,49 @@ export default function App() {
     setAviso("");
     if (vista === "facturas") {
       setCargando(true);
+      setAviso("");
+      setErrorBandeja("");
+      // Al cambiar de filtro no se muestran las filas del filtro anterior:
+      // se limpia la tabla y se muestra «Cargando…» hasta que llegue la respuesta.
+      setFacturas([]);
+      setTotalFacturas(0);
+      const control = new AbortController();
+      let vencido = false;
+      const limite = window.setTimeout(() => {
+        vencido = true;
+        control.abort();
+      }, 30000);
       const params = new URLSearchParams();
       if (filtroEstado) params.set("estado", filtroEstado);
       if (textoAplicado.trim()) params.set("texto", textoAplicado.trim());
-      pedir<{ facturas: Factura[]; total: number }>(config.servidor, sesion.token, `/api/v1/facturas?${params.toString()}`)
+      pedir<{ facturas: Factura[]; total: number }>(
+        config.servidor,
+        sesion.token,
+        `/api/v1/facturas?${params.toString()}`,
+        { signal: control.signal },
+      )
         .then((datos) => {
           if (!activo) return;
           setFacturas(datos.facturas);
           setTotalFacturas(datos.total);
         })
-        .catch((e) => activo && setAviso(mensajeDe(e)))
-        .finally(() => activo && setCargando(false));
+        .catch((e) => {
+          if (!activo) return;
+          if (vencido) {
+            setErrorBandeja("La bandeja de facturas tardó más de 30 segundos en responder. Revisa la conexión e inténtalo de nuevo.");
+          } else {
+            setErrorBandeja(mensajeDe(e));
+          }
+        })
+        .finally(() => {
+          window.clearTimeout(limite);
+          if (activo) setCargando(false);
+        });
+      return () => {
+        activo = false;
+        window.clearTimeout(limite);
+        control.abort();
+      };
     } else if (vista === "excepciones") {
       setCargando(true);
       const params = new URLSearchParams();
@@ -2108,6 +2143,14 @@ export default function App() {
                 <button className="boton boton-secundario" type="submit">Buscar</button>
               </form>
             </div>
+            {errorBandeja && (
+              <div className="aviso aviso-error espacio-arriba" role="alert">
+                {errorBandeja}{" "}
+                <button type="button" className="boton boton-secundario" onClick={() => setRecarga((r) => r + 1)}>
+                  Reintentar
+                </button>
+              </div>
+            )}
             <div className="tabla-envoltura">
               <table className="tabla">
                 <thead>
@@ -2138,7 +2181,13 @@ export default function App() {
                   ))}
                 </tbody>
               </table>
-              {!cargando && facturas.length === 0 && (
+              {cargando && facturas.length === 0 && !errorBandeja && (
+                <div className="vacio">
+                  <strong>Cargando…</strong>
+                  <span>Consultando las facturas de este filtro.</span>
+                </div>
+              )}
+              {!cargando && !errorBandeja && facturas.length === 0 && (
                 <div className="vacio">
                   <strong>No hay facturas con este filtro.</strong>
                   <span>Sube un XML o ZIP desde «Cargar archivo» para empezar.</span>

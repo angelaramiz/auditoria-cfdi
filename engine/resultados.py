@@ -422,6 +422,16 @@ def armar_estado(
     return {
         "estado": "completo" if conteos["pendientes"] == 0 else "borrador",
         "completo": conteos["pendientes"] == 0,
+        "polizas": {
+            "completa": conteos["pendientes"] == 0,
+            "etiqueta": (
+                "clasificación completa (póliza de resultados, un solo lado)"
+                if conteos["pendientes"] == 0 else "incompleta, no contabilizar"
+            ),
+            "exportable": conteos["pendientes"] == 0 and cuadre["cuadra"],
+            "contabilizable": False,
+            "alcance": "resultados_un_solo_lado",
+        },
         "ingresos": {"cuentas": secciones["ingresos"], "total": fmt_centavos(ingresos_c)},
         "costos": {"cuentas": secciones["costos"], "total": fmt_centavos(costos_c)},
         "gastos": {"cuentas": secciones["gastos"], "total": fmt_centavos(gastos_c)},

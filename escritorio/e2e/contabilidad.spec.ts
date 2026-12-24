@@ -401,6 +401,36 @@ test("contabilidad: login, carga con e.firma/XML, cola de dudas, clasificación,
     await expect(panel.locator(".hoja-barra-estado")).toContainText("Hoja copiada: 1 fila(s) × 12 columna(s)");
   });
 
+  await test.step("cambiar a un mes con pólizas incompletas limpia la tabla y el mensaje al volver", async () => {
+    const filtro = page.locator(".filtro-periodo").first();
+    const otroMes = datos.fixture.mes === 12 ? 11 : datos.fixture.mes + 1;
+    const ruta = "**/api/v1/contabilidad/exportacion**";
+    await page.route(ruta, async (route) => {
+      const url = route.request().url();
+      if (url.includes(`mes=${otroMes}`) && url.includes("tipo=polizas")) {
+        await route.fulfill({
+          status: 409,
+          contentType: "application/json",
+          body: JSON.stringify({ detail: "Las pólizas están incompletas, no se contabilizan: hay 1.00 pendiente(s)." }),
+        });
+      } else {
+        await route.continue();
+      }
+    });
+    try {
+      await filtro.getByLabel("Mes").selectOption(String(otroMes));
+      const panel = page.locator("section.panel").filter({ hasText: "Póliza de resultados del mes" });
+      await expect(panel.locator(".aviso-error")).toContainText("incompletas", { timeout: 15_000 });
+      await expect(panel.locator("table.tabla-polizas")).toHaveCount(0);
+      await expect(panel).not.toContainText("renglón(es)");
+      await filtro.getByLabel("Mes").selectOption(String(datos.fixture.mes));
+      await expect(panel.locator(".aviso-error")).toHaveCount(0, { timeout: 15_000 });
+      await expect(panel.locator("table.tabla-polizas")).toHaveCount(1, { timeout: 20_000 });
+    } finally {
+      await page.unroute(ruta);
+    }
+  });
+
   await test.step("el puente de Contabilidad muestra su par Auditoría y genera tokens", async () => {
     await irASeccion(page, "Puente", "Puente entre servicios");
     await expect(page.locator(".principal")).toContainText("Su servicio par es Auditoría CFDI");

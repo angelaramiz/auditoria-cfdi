@@ -251,6 +251,7 @@ export default function CorreoEntranteVista({ servidor, token, rol, recarga }: P
   const [cargandoMensajes, setCargandoMensajes] = useState(false);
   const [errorMensajes, setErrorMensajes] = useState("");
   const seleccionRef = useRef("");
+  const peticionMensajesRef = useRef<AbortController | null>(null);
 
   function avisar(texto: string, tipo: "ok" | "error" = "ok") {
     setMensaje({ tipo, texto });
@@ -280,11 +281,25 @@ export default function CorreoEntranteVista({ servidor, token, rol, recarga }: P
   }
 
   async function cargarMensajes(id: string) {
+    peticionMensajesRef.current?.abort();
     if (!id) {
+      peticionMensajesRef.current = null;
       setMensajes([]);
       setTotalMensajes(0);
+      setCargandoMensajes(false);
+      setErrorMensajes("");
       return;
     }
+    const control = new AbortController();
+    peticionMensajesRef.current = control;
+    // Al cambiar de buzón no se muestran los correos del anterior mientras carga.
+    setMensajes([]);
+    setTotalMensajes(0);
+    let vencido = false;
+    const limite = window.setTimeout(() => {
+      vencido = true;
+      control.abort();
+    }, 30000);
     setCargandoMensajes(true);
     setErrorMensajes("");
     try {
@@ -292,15 +307,23 @@ export default function CorreoEntranteVista({ servidor, token, rol, recarga }: P
         servidor,
         token,
         `/api/v1/canales/correo/${id}/mensajes?limite=50`,
+        { signal: control.signal },
       );
-      if (seleccionRef.current !== id) return;
+      if (seleccionRef.current !== id || peticionMensajesRef.current !== control) return;
       setMensajes(datos.mensajes || []);
       setTotalMensajes(datos.total || 0);
     } catch (e) {
-      if (seleccionRef.current !== id) return;
-      setErrorMensajes(mensajeDe(e));
+      if (seleccionRef.current !== id || peticionMensajesRef.current !== control) return;
+      setErrorMensajes(
+        vencido
+          ? "La bandeja de correos tardó más de 30 segundos en responder. Revisa la conexión e inténtalo de nuevo."
+          : mensajeDe(e),
+      );
     } finally {
-      setCargandoMensajes(false);
+      window.clearTimeout(limite);
+      if (peticionMensajesRef.current === control) {
+        setCargandoMensajes(false);
+      }
     }
   }
 
@@ -321,6 +344,11 @@ export default function CorreoEntranteVista({ servidor, token, rol, recarga }: P
 
   useEffect(() => {
     if (buzonBandeja) void cargarMensajes(buzonBandeja);
+    return () => {
+      const actual = peticionMensajesRef.current;
+      peticionMensajesRef.current = null;
+      actual?.abort();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [buzonBandeja, servidor, token, recarga]);
 
@@ -679,10 +707,18 @@ export default function CorreoEntranteVista({ servidor, token, rol, recarga }: P
           </div>
           {errorMensajes && (
             <div className="aviso aviso-error espacio-arriba" role="alert">
-              {errorMensajes}
+              {errorMensajes}{" "}
+              <button
+                type="button"
+                className="boton boton-secundario"
+                onClick={() => void cargarMensajes(buzonBandeja)}
+                disabled={!buzonBandeja || cargandoMensajes}
+              >
+                Reintentar
+              </button>
             </div>
           )}
-          {cargandoMensajes && mensajes.length === 0 ? (
+          {!errorMensajes && (cargandoMensajes && mensajes.length === 0 ? (
             <p className="nota espacio-arriba">Cargando correos revisados…</p>
           ) : mensajes.length === 0 ? (
             <div className="vacio espacio-arriba">
@@ -705,7 +741,7 @@ export default function CorreoEntranteVista({ servidor, token, rol, recarga }: P
                 ))}
               </ul>
             </>
-          )}
+          ))}
         </section>
       )}
 

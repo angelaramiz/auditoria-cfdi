@@ -79,6 +79,7 @@ type EstadoResultados = {
   periodo: { anio: number; mes: number; desde: string; hasta: string; empresa_rfc: string; empresa_nombre: string };
   estado?: string;
   completo: boolean;
+  polizas?: { completa: boolean; etiqueta: string; exportable: boolean; contabilizable?: boolean };
   cerrado?: boolean;
   version?: number | null;
   usuario?: string | null;
@@ -153,6 +154,7 @@ type PolizasRespuesta = {
   tipo: string;
   periodo: { anio: number; mes: number; desde: string; hasta: string; empresa_rfc?: string; empresa_nombre?: string };
   completo: boolean;
+  polizas?: { completa: boolean; etiqueta: string; exportable: boolean; contabilizable?: boolean };
   cola_en_cero: boolean;
   cuadre: EstadoResultados["cuadre"];
   columnas: string[];
@@ -423,6 +425,9 @@ export default function ContabilidadVista({
   useEffect(() => {
     if (pestana !== "polizas") return;
     let activo = true;
+    setPolizas(null);
+    setMensaje("");
+    setMensajeTipo("info");
     setCargandoPolizas(true);
     pedir<PolizasRespuesta>(
       servidor, token, `/api/v1/contabilidad/exportacion?anio=${anio}&mes=${mes}&tipo=polizas&formato=json`,
@@ -430,7 +435,11 @@ export default function ContabilidadVista({
       .then((r) => {
         if (activo && r.periodo?.anio === anio && r.periodo?.mes === mes) setPolizas(r);
       })
-      .catch((e) => activo && informar(mensajeDe(e), "error"))
+      .catch((e) => {
+        if (!activo) return;
+        setPolizas(null);
+        informar(mensajeDe(e), "error");
+      })
       .finally(() => activo && setCargandoPolizas(false));
     return () => {
       activo = false;
@@ -645,6 +654,9 @@ export default function ContabilidadVista({
   const gruposEstado: Array<[string, BloqueEstado]> = estado
     ? [["Ingresos", estado.ingresos], ["Costos", estado.costos], ["Gastos", estado.gastos]]
     : [];
+  const cuentasConMovimiento = estado
+    ? estado.ingresos.cuentas.length + estado.costos.cuentas.length + estado.gastos.cuentas.length
+    : 0;
   const filasEstadoCuentas: FilaCuentaHoja[] = [];
   const filasDetalleEstado: FilaHoja[] = [];
   if (estado) {
@@ -907,9 +919,17 @@ export default function ContabilidadVista({
                   <span className={polizas.pendientes.filas === 0 ? "chip chip-ok" : "chip chip-warn"}>
                     {polizas.pendientes.filas === 0 ? "Sin pendientes" : `Pendientes ${polizas.pendientes.importe} (${polizas.pendientes.filas})`}
                   </span>
+                  {!polizas.completo && (
+                    <span className="chip chip-bad">Incompleta, no contabilizar</span>
+                  )}
                 </>
               )}
-              <button className="boton boton-secundario" onClick={() => void exportarCsv("polizas")} disabled={exportando !== ""}>
+              <button
+                className="boton boton-secundario"
+                onClick={() => void exportarCsv("polizas")}
+                disabled={exportando !== "" || !polizas?.completo}
+                title={polizas && !polizas.completo ? "Pólizas incompletas, no contabilizar: responde las dudas pendientes." : undefined}
+              >
                 {exportando === "polizas" ? "Descargando." : "Descargar pólizas CSV"}
               </button>
             </div>
@@ -954,7 +974,10 @@ export default function ContabilidadVista({
                 )}
               </div>
               <p className="nota espacio-arriba">
-                Periodo {dosDigitos(polizas.periodo.mes)}/{polizas.periodo.anio} ({polizas.periodo.desde} a {polizas.periodo.hasta}) · {polizas.completo ? "estado completo" : "borrador con pendientes"} · {polizas.cuadre.cuadra ? "cuadre al centavo" : "cuadre con diferencia"}.
+                Periodo {dosDigitos(polizas.periodo.mes)}/{polizas.periodo.anio} ({polizas.periodo.desde} a {polizas.periodo.hasta}) · {polizas.completo ? (polizas.polizas?.etiqueta || "clasificación completa (póliza de resultados, un solo lado)") : "incompleta, no contabilizar"} · {polizas.cuadre.cuadra ? "cuadre al centavo" : "cuadre con diferencia"}.
+                {polizas.completo
+                  ? " Es una póliza de resultados de una sola parte (sin cuentas de balance, IVA, retenciones ni proveedores); el cruce bancario se consulta en Auditoría CFDI."
+                  : " Responde las dudas pendientes para completar la clasificación; mientras tanto no se exporta ni se contabiliza."}
               </p>
             </>
           )}
@@ -982,6 +1005,7 @@ export default function ContabilidadVista({
             {estado && (
               <>
                 <span className={estado.completo ? "chip chip-ok" : "chip chip-warn"}>{estado.completo ? "Estado completo" : "Borrador con pendientes"}</span>
+                {!estado.completo && <span className="chip chip-bad">Incompleta, no contabilizar</span>}
                 {estado.cerrado ? (
                   <span className="chip chip-ok chip-cierre">Cerrado v{estado.version}{estado.usuario ? ` · ${estado.usuario}` : ""}{estado.fecha ? ` · ${estado.fecha}` : ""}</span>
                 ) : (
@@ -996,10 +1020,20 @@ export default function ContabilidadVista({
                 <span className={estado.cuadre.cuadra ? "chip chip-ok" : "chip chip-bad"}>{estado.cuadre.cuadra ? "Cuadre al centavo" : "No cuadra"}</span>
               </>
             )}
-            <button className="boton boton-secundario" onClick={() => void exportarCsv("polizas")} disabled={exportando !== ""}>
+            <button
+              className="boton boton-secundario"
+              onClick={() => void exportarCsv("polizas")}
+              disabled={exportando !== "" || !estado?.completo}
+              title={estado && !estado.completo ? "Pólizas incompletas, no contabilizar: responde las dudas pendientes." : undefined}
+            >
               {exportando === "polizas" ? "Descargando." : "Pólizas CSV"}
             </button>
-            <button className="boton boton-secundario" onClick={() => void exportarCsv("balanza")} disabled={exportando !== ""}>
+            <button
+              className="boton boton-secundario"
+              onClick={() => void exportarCsv("balanza")}
+              disabled={exportando !== "" || !estado?.completo}
+              title={estado && !estado.completo ? "Pólizas incompletas, no contabilizar: responde las dudas pendientes." : undefined}
+            >
               {exportando === "balanza" ? "Descargando." : "Balanza CSV"}
             </button>
             {estado && puedeEditar && !estado.cerrado && (
@@ -1138,9 +1172,9 @@ export default function ContabilidadVista({
         <section className="panel separado">
           <div className="filtros">
             <h3 className="subtitulo">Cuentas con movimiento</h3>
-            <span className="chip chip-muted">{filasEstadoCuentas.length} renglón(es)</span>
+            <span className="chip chip-muted">{cuentasConMovimiento} renglón(es)</span>
           </div>
-          {estado.ingresos.cuentas.length + estado.costos.cuentas.length + estado.gastos.cuentas.length === 0 ? (
+          {cuentasConMovimiento === 0 ? (
             <div className="vacio">
               <strong>Sin cuentas con movimiento en el mes.</strong>
               <span>Descarga o carga facturas del periodo y prepara el periodo.</span>
@@ -1165,7 +1199,7 @@ export default function ContabilidadVista({
         </section>
       )}
 
-      {estado && estado.ingresos.cuentas.length + estado.costos.cuentas.length + estado.gastos.cuentas.length > 0 && (
+      {estado && cuentasConMovimiento > 0 && (
         <section className="panel separado">
           <div className="filtros">
             <h3 className="subtitulo">Detalle por factura y concepto</h3>

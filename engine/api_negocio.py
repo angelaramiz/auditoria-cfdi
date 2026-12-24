@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import os
+import sys
+import time
 from decimal import Decimal
 from typing import Any
 from uuid import uuid4
@@ -272,6 +274,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
             valores.extend([patron, patron, patron, patron])
         donde = (" WHERE " + " AND ".join(condiciones)) if condiciones else ""
         sql = _SQL_FACTURA + donde + " ORDER BY f.fecha DESC, f.creado_en DESC LIMIT %s OFFSET %s"
+        inicio_log = time.perf_counter()
         with conexion(sesion["tenant_id"]) as con:
             filas = con.execute(sql, (*valores, limite, offset)).fetchall()
             total = con.execute(
@@ -280,6 +283,11 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
                 " ORDER BY au.ejecutada_en DESC, au.id DESC LIMIT 1) a ON TRUE" + donde,
                 valores,
             ).fetchone()["n"]
+        print(
+            f"GET /api/v1/facturas estado={estado or 'TODAS'} filas={len(filas)} total={total} "
+            f"limite={limite} offset={offset} duracion_ms={(time.perf_counter() - inicio_log) * 1000:.1f}",
+            file=sys.stderr, flush=True,
+        )
         return {"facturas": [_factura_lista(f) for f in filas], "total": total, "limite": limite, "offset": offset}
 
     @router.get("/api/v1/facturas/{uuid_cfdi}")

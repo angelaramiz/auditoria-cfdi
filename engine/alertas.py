@@ -204,6 +204,7 @@ def alertas_fuera_de_horario(facturas: list[dict], parametros: dict) -> tuple[li
                 "hora_inicio": parametros["hora_inicio"],
                 "hora_fin": parametros["hora_fin"],
                 "dias_laborales": sorted(dias),
+                "zona_horaria": "fecha_hora local del CFDI (atributo Fecha), sin conversión de zona",
                 "rfc_emisor": factura.get("rfc_emisor"),
                 "nombre_emisor": factura.get("nombre_emisor"),
                 "tipo_cfdi": factura.get("tipo"),
