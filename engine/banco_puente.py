@@ -28,7 +28,31 @@ AVISO_MES_CERRADO = (
     "de Auditoría y no forma parte de la foto ni del hash del cierre."
 )
 CLAVES_CUENTA = ("cuenta", "cuenta_numero", "numero_cuenta")
-_RE_CLABE = re.compile(r"(?<![0-9A-Za-z-])\d{18,}(?![0-9A-Za-z-])")
+CLAVES_FECHA = {
+    "fecha", "fecha_valor", "fecha_pago", "periodo_desde", "periodo_hasta",
+    "generado_en", "consultado_en", "conciliado_en", "importado_en",
+}
+CLAVES_IMPORTE = {
+    "importe", "importe_objetivo", "importe_movimiento", "importe_total",
+    "diferencia", "diferencia_absoluta", "saldo", "saldo_inicial", "saldo_final",
+    "saldo_anterior", "saldo_insoluto", "total", "subtotal", "monto_total",
+    "total_abonos", "total_cargos", "conciliados_importe", "sin_conciliar_importe",
+    "importe_objetivo_total", "imp_pagado",
+}
+ETIQUETAS_NUMERO = {
+    "CTA", "CLABE", "CUENTA", "CLAVE", "RASTREO", "TRAB", "TARJ", "TARJETA",
+    "AMEX", "VISA", "MASTERCARD", "MC", "BANAMEX", "BANORTE", "SANTANDER",
+    "REF", "REFERENCIA", "FOLIO", "FACT", "FACTURA", "AUT", "AUTORIZACION",
+    "OPERACION", "TRANSFER", "TRANSF", "TRANSFERENCIA", "DEPOSITO", "CHEQUE",
+    "PAGO", "COBRO", "ORDEN", "PEDIDO", "POLIZA", "CONTRATO", "NUM", "ID",
+}
+_RE_UUID = re.compile(
+    r"(?<![0-9A-Za-z])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![0-9A-Za-z])"
+)
+_RE_FECHA_ISO = re.compile(r"(?<!\d)\d{4}-\d{2}-\d{2}")
+_RE_ALFANUMERICO = re.compile(r"(?<![0-9A-Za-z])[0-9A-Za-z]{6,30}(?![0-9A-Za-z])")
+_RE_SECUENCIA_DIGITOS = re.compile(r"\d(?:[ \t-]*\d){9,}")
 
 
 class ErrorBancoContabilidad(ValueError):
@@ -63,12 +87,74 @@ def ultimos4(valor: Any) -> str:
     return "****" + texto[-4:]
 
 
+def _marcador(indice: int) -> str:
+    letras = ""
+    numero = indice
+    while True:
+        letras = chr(ord("a") + (numero % 26)) + letras
+        numero //= 26
+        if numero == 0:
+            break
+    return f"\x1e{letras}\x1f"
+
+
+def _parece_clave_rastreo(token: str) -> bool:
+    """Clave SPEI alfanumérica (hasta 30); no confunde etiquetas como CTA o CLABE."""
+    if not (6 <= len(token) <= 30):
+        return False
+    if not (any(c.isalpha() for c in token) and any(c.isdigit() for c in token)):
+        return False
+    prefijo = re.match(r"[A-Za-z]+", token)
+    if prefijo and prefijo.group(0).upper() in ETIQUETAS_NUMERO:
+        return False
+    return True
+
+
 def _limpiar_texto(texto: str, reemplazos: list[tuple[str, str]]) -> str:
     resultado = texto
     for original, mascara in reemplazos:
         if original and original in resultado:
             resultado = resultado.replace(original, mascara)
-    return _RE_CLABE.sub("****", resultado)
+    salvados: list[str] = []
+
+    def guardar(coincidencia: re.Match[str]) -> str:
+        salvados.append(coincidencia.group(0))
+        return _marcador(len(salvados) - 1)
+
+    resultado = _RE_UUID.sub(guardar, resultado)
+    resultado = _RE_FECHA_ISO.sub(guardar, resultado)
+    resultado = _RE_ALFANUMERICO.sub(
+        lambda coincidencia: (
+            guardar(coincidencia)
+            if _parece_clave_rastreo(coincidencia.group(0))
+            else coincidencia.group(0)
+        ),
+        resultado,
+    )
+
+    def enmascarar(coincidencia: re.Match[str]) -> str:
+        digitos = re.sub(r"\D", "", coincidencia.group(0))
+        return "****" + digitos[-4:]
+
+    resultado = _RE_SECUENCIA_DIGITOS.sub(enmascarar, resultado)
+    for indice, valor in enumerate(salvados):
+        resultado = resultado.replace(_marcador(indice), valor)
+    return resultado
+
+
+def _es_clave_rastreo(minuscula: str) -> bool:
+    compacta = minuscula.replace("_", "")
+    return compacta in (
+        "claverastreo", "claverastreospei", "rastreo", "referenciaspei",
+    )
+
+
+def _es_clave_importe(minuscula: str) -> bool:
+    return (
+        minuscula in CLAVES_IMPORTE
+        or minuscula.startswith("importe_")
+        or minuscula.endswith("_importe")
+    )
 
 
 def _reemplazos(cuentas_sensibles: Any) -> list[tuple[str, str]]:
@@ -100,7 +186,15 @@ def sanitizar_reporte(reporte: Any, cuentas_sensibles: Any = ()) -> Any:
                 if minuscula in CLAVES_CUENTA and isinstance(dato, (str, int)):
                     salida[clave] = ultimos4(dato)
                 elif isinstance(dato, str):
-                    salida[clave] = _limpiar_texto(dato, reemplazos)
+                    if (
+                        _es_clave_rastreo(minuscula)
+                        or minuscula in CLAVES_FECHA
+                        or minuscula.startswith("fecha_")
+                        or _es_clave_importe(minuscula)
+                    ):
+                        salida[clave] = dato
+                    else:
+                        salida[clave] = _limpiar_texto(dato, reemplazos)
                 else:
                     salida[clave] = limpiar(dato)
             return salida

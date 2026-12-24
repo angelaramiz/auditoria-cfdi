@@ -34,6 +34,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
+from bisect import bisect_left, bisect_right
 from datetime import date, timedelta
 from decimal import Decimal
 from itertools import combinations
@@ -1217,6 +1218,78 @@ def _pista_por_referencia(
     return any(needle in texto for needle in needles)
 
 
+class _GrupoReparto:
+    """Candidatos de un mismo tercero con acceso acotado por fecha e importe."""
+
+    def __init__(self, rfc: str, items: list[tuple[int, dict]]):
+        self.rfc = rfc
+        self.items = items
+        self._por_fecha = sorted(items, key=lambda par: (par[1]["fecha"], par[0]))
+        self._fechas = [par[1]["fecha"] for par in self._por_fecha]
+        self._por_importe = sorted(items, key=lambda par: (par[1]["importe_c"], par[0]))
+        self._importes = [par[1]["importe_c"] for par in self._por_importe]
+        self._orden_por_mov_fecha: dict[date, list[tuple[int, dict]]] = {}
+
+    @staticmethod
+    def _clave_cercania(mov_fecha: date):
+        return lambda par: (
+            abs((par[1]["fecha"] - mov_fecha).days),
+            par[1]["importe_c"],
+            par[1]["uuid"],
+            par[0],
+        )
+
+    def candidatos(
+        self, mov_fecha: date, importe: int, vinculados: set[tuple[str, str]]
+    ) -> list[dict]:
+        desde = mov_fecha - timedelta(
+            days=max(VENTANA_FACTURA_PUE[0], VENTANA_REP[0])
+        )
+        hasta = mov_fecha + timedelta(
+            days=max(VENTANA_FACTURA_PUE[1], VENTANA_REP[1])
+        )
+        ini = bisect_left(self._fechas, desde)
+        fin = bisect_right(self._fechas, hasta)
+        por_fecha = self._por_fecha[ini:fin]
+        imp_ini = bisect_right(self._importes, 0)
+        imp_fin = bisect_left(self._importes, importe)
+        por_importe = self._por_importe[imp_ini:imp_fin]
+        if len(por_fecha) <= 64 or len(por_importe) <= 64:
+            base = por_fecha if len(por_fecha) <= len(por_importe) else por_importe
+            grupo: list[tuple[int, dict]] = []
+            for orden, objetivo in base:
+                if (objetivo["tipo"], objetivo["id"]) in vinculados:
+                    continue
+                if not _en_ventana(objetivo, mov_fecha):
+                    continue
+                if objetivo["importe_c"] <= 0 or objetivo["importe_c"] >= importe:
+                    continue
+                grupo.append((orden, objetivo))
+            grupo.sort(key=self._clave_cercania(mov_fecha))
+            return [objetivo for _orden, objetivo in grupo[:MAX_CANDIDATOS_REPARTO]]
+        if not por_fecha or not por_importe:
+            return []
+        ordenados = self._orden_por_mov_fecha.get(mov_fecha)
+        if ordenados is None:
+            ordenados = sorted(self.items, key=self._clave_cercania(mov_fecha))
+            self._orden_por_mov_fecha[mov_fecha] = ordenados
+        limite_dias = max(VENTANA_FACTURA_PUE[0], VENTANA_REP[0])
+        grupo = []
+        for _orden, objetivo in ordenados:
+            if abs((objetivo["fecha"] - mov_fecha).days) > limite_dias:
+                break
+            if (objetivo["tipo"], objetivo["id"]) in vinculados:
+                continue
+            if not _en_ventana(objetivo, mov_fecha):
+                continue
+            if objetivo["importe_c"] <= 0 or objetivo["importe_c"] >= importe:
+                continue
+            grupo.append(objetivo)
+            if len(grupo) >= MAX_CANDIDATOS_REPARTO:
+                break
+        return grupo
+
+
 class _IndiceCandidatos:
     """Índices de candidatos para no recorrer todos por cada movimiento.
 
@@ -1244,11 +1317,12 @@ class _IndiceCandidatos:
                 objetivo["contraparte_rfc"] or "", []
             ).append((orden, objetivo))
         # Un tercero con un solo candidato nunca puede formar un reparto de 2 o más.
-        self.grupos_reparto: dict[tuple[str, str], list[tuple[str, list[tuple[int, dict]]]]] = {
-            clave: sorted(
-                ((rfc, grupo) for rfc, grupo in por_rfc.items() if len(grupo) >= 2),
-                key=lambda par: par[0],
-            )
+        self.grupos_reparto: dict[tuple[str, str], list[_GrupoReparto]] = {
+            clave: [
+                _GrupoReparto(rfc, grupo)
+                for rfc, grupo in sorted(por_rfc.items())
+                if len(grupo) >= 2
+            ]
             for clave, por_rfc in grupos_por_rfc.items()
         }
 
@@ -1289,11 +1363,15 @@ def _sugerencias_para(
     if texto is None:
         texto = _texto_pista(mov)
     ordenes: set[int] = set()
+    restantes = 10
     for orden, objetivo in indice.por_dir_moneda_importe.get((direccion, moneda, importe), ()):
         if (objetivo["tipo"], objetivo["id"]) in vinculados:
             continue
         if _en_ventana(objetivo, mov["fecha"]):
             ordenes.add(orden)
+            restantes -= 1
+            if restantes == 0:
+                break
     ordenes.update(indice.ordenes_por_referencia(texto))
     salida: list[dict] = []
     for orden in sorted(ordenes):
@@ -1329,6 +1407,23 @@ MAX_CANDIDATOS_REPARTO = 12
 MAX_REPARTOS_SUGERIDOS = 3
 
 
+def _suma_alcanzable(importes: list[int], objetivo: int) -> bool:
+    """Comprueba por mitades si algún subconjunto suma el importe al centavo."""
+    mitad = len(importes) // 2
+
+    def sumas(parte: list[int]) -> set[int]:
+        resultado = {0}
+        for valor in parte:
+            resultado |= {acumulado + valor for acumulado in tuple(resultado)}
+        return resultado
+
+    izquierda = sumas(importes[:mitad])
+    derecha = sumas(importes[mitad:])
+    if len(izquierda) > len(derecha):
+        izquierda, derecha = derecha, izquierda
+    return any((objetivo - suma) in derecha for suma in izquierda)
+
+
 def _repartos_sugeridos_para(
     mov: dict,
     candidatos: list[dict],
@@ -1348,23 +1443,13 @@ def _repartos_sugeridos_para(
     if importe <= 0:
         return []
     salida: list[dict] = []
-    for rfc, grupo_base in indice.grupos_reparto.get((direccion, moneda), ()):
-        grupo: list[dict] = []
-        for _orden, o in grupo_base:
-            if (o["tipo"], o["id"]) in vinculados:
-                continue
-            if not _en_ventana(o, mov["fecha"]):
-                continue
-            if o["importe_c"] <= 0 or o["importe_c"] >= importe:
-                continue
-            grupo.append(o)
+    for grupo_base in indice.grupos_reparto.get((direccion, moneda), ()):
+        grupo = grupo_base.candidatos(mov["fecha"], importe, vinculados)
         if len(grupo) < 2:
             continue
-        # Se acota el número de candidatos por tercero para que la búsqueda sea corta y determinista.
-        grupo = sorted(
-            grupo,
-            key=lambda o: (abs((o["fecha"] - mov["fecha"]).days), o["importe_c"], o["uuid"]),
-        )[:MAX_CANDIDATOS_REPARTO]
+        if not _suma_alcanzable([o["importe_c"] for o in grupo], importe):
+            continue
+        rfc = grupo_base.rfc
         propuestas: dict[tuple[tuple[str, str], ...], dict] = {}
         for tamano in range(2, len(grupo) + 1):
             for combo in combinations(grupo, tamano):
