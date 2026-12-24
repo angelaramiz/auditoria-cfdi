@@ -523,8 +523,10 @@ def _notas_ppd_aplicables(
     ``uuid_relacionado``), no está cancelada, está en MXN, tiene un pago
     posterior en el mismo mes, su total no excede el saldo insoluto a su fecha,
     es del mismo RFC emisor que la PPD y su proporción de IVA coincide con la
-    de la PPD. Las notas que cumplen lo anterior salvo emisor o proporción se
-    rechazan con un aviso visible; el resto conserva la regla general.
+    de la PPD (con tolerancia de un centavo de IVA, porque el IVA de cada CFDI
+    ya viene redondeado al centavo). Las notas que cumplen lo anterior salvo
+    emisor o proporción se rechazan con un aviso visible; el resto conserva la
+    regla general.
     """
     if _estatus_cancelado(factura.get("estatus_sat")) or (factura.get("moneda") or "") != "MXN":
         return {}, []
@@ -574,7 +576,11 @@ def _notas_ppd_aplicables(
             base_nota_c = _cargos(base_nota)
             iva_nota_c = _cargos(iva_nota)
             if base_ppd_c > 0 and base_nota_c > 0:
-                proporcion_igual = iva_nota_c * base_ppd_c == iva_ppd_c * base_nota_c
+                # El IVA de cada CFDI ya está redondeado al centavo: se admite
+                # hasta un centavo de diferencia en la proporción implícita.
+                proporcion_igual = (
+                    abs(iva_nota_c * base_ppd_c - iva_ppd_c * base_nota_c) <= base_ppd_c
+                )
             else:
                 proporcion_igual = iva_ppd_c == 0 and iva_nota_c == 0
             if not proporcion_igual:
