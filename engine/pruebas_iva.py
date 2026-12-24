@@ -69,7 +69,7 @@ def probar_unidad() -> None:
     print("Aritmética de centavos y reparto")
     revisar(iva._cargos(Decimal("1379.310344827")) == 137931, "convierte 1379.3103 a 137931 centavos")
     revisar(
-        iva_huella.BASE_FISCAL == "4c9d2a7"
+        iva_huella.BASE_FISCAL == "b8e5f31"
         and iva_huella.serializar({"b": Decimal("1.20"), "a": date(2026, 11, 20)})
         == '{"a":"2026-11-20","b":"1.20"}',
         "la serialización canónica de la huella ordena claves y conserva decimales y fechas",

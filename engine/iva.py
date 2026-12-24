@@ -516,6 +516,8 @@ def _aviso_pue_no_verificable(candidata: dict, fin: date, motivo: str) -> dict:
 
 def _notas_ppd_aplicables(
     factura: dict, pagos: list[dict], notas: list[dict],
+    num_conceptos_ppd: int = 0,
+    num_conceptos_notas: dict[str, int] | None = None,
 ) -> tuple[dict[str, dict], list[dict]]:
     """Notas de crédito recibidas que reducen el saldo de una PPD antes del pago.
 
@@ -523,13 +525,15 @@ def _notas_ppd_aplicables(
     ``uuid_relacionado``), no está cancelada, está en MXN, tiene un pago
     posterior en el mismo mes, su total no excede el saldo insoluto a su fecha,
     es del mismo RFC emisor que la PPD y su proporción de IVA coincide con la
-    de la PPD (con tolerancia de un centavo de IVA, porque el IVA de cada CFDI
-    ya viene redondeado al centavo). Las notas que cumplen lo anterior salvo
-    emisor o proporción se rechazan con un aviso visible; el resto conserva la
-    regla general.
+    de la PPD. La proporción se compara con tolerancia de medio centavo de IVA
+    por cada concepto de la PPD y de la nota (mínimo un centavo), porque el
+    IVA se redondea al centavo por concepto y la suma puede desviarse. Las
+    notas que cumplen lo anterior salvo emisor o proporción se rechazan con un
+    aviso visible; el resto conserva la regla general.
     """
     if _estatus_cancelado(factura.get("estatus_sat")) or (factura.get("moneda") or "") != "MXN":
         return {}, []
+    conteo_notas = num_conceptos_notas or {}
     total = q(Decimal(factura["total"]))
     base_ppd = q(Decimal(factura["subtotal"]) - Decimal(factura["descuento"]))
     iva_ppd = q(Decimal(factura["iva_trasladado"]))
@@ -576,10 +580,15 @@ def _notas_ppd_aplicables(
             base_nota_c = _cargos(base_nota)
             iva_nota_c = _cargos(iva_nota)
             if base_ppd_c > 0 and base_nota_c > 0:
-                # El IVA de cada CFDI ya está redondeado al centavo: se admite
-                # hasta un centavo de diferencia en la proporción implícita.
+                # El IVA se redondea al centavo por concepto: la suma puede
+                # desviarse hasta medio centavo por concepto. Se compara con
+                # tolerancia equivalente en centavos, mínimo un centavo.
+                conceptos_ppd = max(1, int(num_conceptos_ppd or 0))
+                conceptos_nota = max(1, int(conteo_notas.get(str(nota["uuid_cfdi"]), 0) or 0))
+                tolerancia_doble = max(2, conceptos_ppd + conceptos_nota)
                 proporcion_igual = (
-                    abs(iva_nota_c * base_ppd_c - iva_ppd_c * base_nota_c) <= base_ppd_c
+                    2 * abs(iva_nota_c * base_ppd_c - iva_ppd_c * base_nota_c)
+                    <= base_ppd_c * tolerancia_doble
                 )
             else:
                 proporcion_igual = iva_ppd_c == 0 and iva_nota_c == 0
@@ -832,6 +841,19 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
         ).fetchall():
             notas_ppd_por_factura.setdefault(str(nota["uuid_relacionado"]).strip().lower(), []).append(nota)
 
+    conceptos_nota_conteo: dict[str, int] = {}
+    if notas_ppd_por_factura:
+        notas_relacionadas = [
+            nota for lista in notas_ppd_por_factura.values() for nota in lista
+        ]
+        conceptos_notas_ppd = _conceptos_por_factura(
+            con, [nota["id"] for nota in notas_relacionadas],
+        )
+        conceptos_nota_conteo = {
+            str(nota["uuid_cfdi"]): len(conceptos_notas_ppd.get(nota["id"], []))
+            for nota in notas_relacionadas
+        }
+
     notas_ppd_elegibles: dict[str, dict] = {}
     notas_aplicadas_por_factura: dict[str, list[dict]] = {}
     notas_ppd_aplicadas: list[dict] = []
@@ -841,6 +863,8 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
             factura_ppd,
             pagos_por_factura.get(factura_ppd["uuid_cfdi"], []),
             notas_ppd_por_factura.get(str(factura_ppd["uuid_cfdi"]).strip().lower(), []),
+            len(conceptos_ppd.get(factura_ppd["id"], [])),
+            conceptos_nota_conteo,
         )
         for aviso in rechazos:
             fecha_aviso = date.fromisoformat(aviso["fecha"])

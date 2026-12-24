@@ -793,6 +793,76 @@ def probar_con_base() -> None:
         finally:
             _limpiar(con, rfc)
 
+        # N3a (dictamen c-my26s2dv-a41e): PPD de 40 conceptos al 16% con IVA
+        # redondeado uno por uno y nota por una parte de ellos.
+        rfc = "N3A240101AA1"
+        _limpiar(con, rfc)
+        try:
+            t = _crear_empresa(con, rfc)
+            _, ppd_uuid = _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 10), subtotal="4001.25", iva="640.05", total="4641.30",
+                metodo="PPD", forma="99",
+                conceptos=(
+                    [{"importe": "100.03", "tasa_iva": "0.1600"} for _ in range(35)]
+                    + [{"importe": "100.04", "tasa_iva": "0.1600"} for _ in range(5)]
+                ),
+            )
+            _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 15), tipo="E", subtotal="1000.30", iva="160.00",
+                total="1160.30", metodo="PUE", forma="30", uuid_relacionado=ppd_uuid,
+                conceptos=[{"importe": "100.03", "tasa_iva": "0.1600"} for _ in range(10)],
+            )
+            _insertar_pago(con, t, uuid_factura=ppd_uuid, fecha_pago=date(2026, 11, 25),
+                           imp_pagado="3481.00", rfc_emisor=rfc_prov, rfc_receptor=rfc,
+                           monto_total="3481.00")
+            libro = _libro(con, t, 2026, 11)
+            revisar(len(libro.get("notas_ppd_aplicadas", [])) == 1
+                    and libro["notas_ppd_aplicadas"][0]["base"] == "1000.30"
+                    and libro["notas_ppd_aplicadas"][0]["iva"] == "160.00",
+                    "N3a: PPD de 40 conceptos al 16% con nota de parte se aplica al saldo")
+            revisar(not any(a.get("tipo") in ("nota_ppd_no_aplicada", "ppd_pago_excede_total")
+                            for a in libro["avisos"]),
+                    "N3a: la nota de la misma tasa no recibe aviso falso")
+            revisar(libro["acreditable"]["total_iva"] == "480.04"
+                    and libro["acreditable"]["total_base"] == "3000.96"
+                    and libro["pendiente_ppd_iva"] in ("0.00", "0.01"),
+                    "N3a: acredita IVA 480.04, base 3000.96 y pendiente 0.01 (salvo un centavo)")
+        finally:
+            _limpiar(con, rfc)
+
+        # N3b: 40 conceptos al 8% contra nota al 16% sigue rechazada con aviso.
+        rfc = "N3B240101AA1"
+        _limpiar(con, rfc)
+        try:
+            t = _crear_empresa(con, rfc)
+            _, ppd_uuid = _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 10), subtotal="4001.20", iva="320.00", total="4321.20",
+                metodo="PPD", forma="99",
+                conceptos=[{"importe": "100.03", "tasa_iva": "0.0800"} for _ in range(40)],
+            )
+            _, nota_uuid = _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 15), tipo="E", subtotal="1000.30", iva="160.00",
+                total="1160.30", metodo="PUE", forma="30", uuid_relacionado=ppd_uuid,
+                conceptos=[{"importe": "100.03", "tasa_iva": "0.1600"} for _ in range(10)],
+            )
+            _insertar_pago(con, t, uuid_factura=ppd_uuid, fecha_pago=date(2026, 11, 25),
+                           imp_pagado="3160.90", rfc_emisor=rfc_prov, rfc_receptor=rfc,
+                           monto_total="3160.90")
+            libro = _libro(con, t, 2026, 11)
+            revisar(libro.get("notas_ppd_aplicadas", []) == [],
+                    "N3b: PPD de 40 conceptos al 8% con nota al 16% no se aplica al saldo")
+            revisar(any(a.get("tipo") == "nota_ppd_no_aplicada"
+                        and a.get("factura_uuid") == nota_uuid
+                        and a.get("motivo_no_aplicacion") == "proporcion_iva_distinta"
+                        for a in libro["avisos"]),
+                    "N3b: 8% contra 16% con 40 conceptos sigue rechazada con aviso")
+        finally:
+            _limpiar(con, rfc)
+
         # ------------------------------------------------------------ Casos 9 y 10
         print("Casos 9 y 10: tolerancia de IVA de 1 centavo")
         rfc = "C9A240101AA1"
