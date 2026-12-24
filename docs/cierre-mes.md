@@ -41,15 +41,20 @@ texto. Al consultar una versión se recalcula y se expone `hash_verificado`.
   `409`.
 - **Facturas del periodo:** antes de guardar la foto se comparan las facturas
   del periodo en el Libro de Auditoría (filas con momento `factura`) contra las
-  de Contabilidad (emitidas y recibidas PUE o notas de crédito) por UUID, base
-  e IVA. Si falta alguna de un lado o la base/IVA difiere, responde `409`
-  (`libro_desactualizado`) con `faltan_en_contabilidad`, `faltan_en_libro` o
-  `importes_distintos` y los UUID en el mensaje. Las exclusiones legítimas del
-  Libro que no aplican a MXN (como moneda extranjera) no son discrepancia; una
-  factura cancelada en un lado y vigente en el otro sí lo es, y los pagos PPD
-  de facturas de otro mes no son discrepancia. La base de Contabilidad es
-  `subtotal - descuento` y el IVA es `iva_trasladado`, con signo negativo en
-  notas de crédito `E`.
+  de Contabilidad (emitidas y recibidas PUE o notas de crédito) por lado, UUID,
+  base e IVA: las emitidas contra `causado` y las recibidas contra `acreditable`
+  más `no_acreditable` (una factura puede repartirse entre ambos). Una
+  autofactura (empresa emisora y receptora) se espera en los dos lados; si es
+  PPD, en la recibida no se espera hasta el pago. Si falta alguna de un lado o
+  la base/IVA difiere, responde `409` (`libro_desactualizado`) con
+  `faltan_en_contabilidad`, `faltan_en_libro` o `importes_distintos` y los UUID
+  en el mensaje. Las exclusiones legítimas del Libro que no aplican a MXN (como
+  moneda extranjera) no comparan importes, pero deben seguir vigentes en
+  Contabilidad: si allí están canceladas o ausentes, salen en
+  `faltan_en_contabilidad`. Una factura cancelada en un lado y vigente en el
+  otro da `409`, y los pagos PPD de facturas de otro mes no son discrepancia.
+  La base de Contabilidad es `subtotal - descuento` y el IVA es
+  `iva_trasladado`, con signo negativo en notas de crédito `E`.
 - **Roles:** solo `administrador` y `fiscalista` cierran y reabren; `auditor` y
   `capturista` reciben `403`. Otra empresa no ve ni opera cierres ajenos (RLS
   forzado).

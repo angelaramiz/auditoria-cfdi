@@ -3463,3 +3463,38 @@ select:focus {
     grid-template-columns: 1fr;
   }
 }
+
+/* En pantalla angosta la barra lateral no impone su ancho mínimo al contenido:
+   el menú ya se desplaza por dentro. Así el panel de cierre, su chip y el botón
+   para reabrir caben en el ancho visible y hacen salto de línea. */
+@media (max-width: 760px) {
+  .app,
+  .app.menu-colapsado {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .lateral,
+  .principal,
+  .panel,
+  .filtros,
+  .acciones-fila {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .acciones-fila {
+    width: 100%;
+  }
+
+  .acciones-fila .chip-cierre {
+    flex: 1 1 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .acciones-fila label,
+  .acciones-fila input {
+    min-width: 0;
+    max-width: 100%;
+  }
+}

@@ -319,36 +319,52 @@ def _importe_centavos(valor: Any) -> int | None:
     return int((numero * 100).to_integral_value(rounding=ROUND_HALF_UP))
 
 
-def _importes_facturas_libro(libro: dict | None) -> dict[str, dict]:
-    """Suma base e IVA por factura de las filas del Libro con momento factura.
+_LADOS_FACTURA = ("emitida", "recibida")
+_BLOQUES_LIBRO_LADOS = {
+    "emitida": ("causado",),
+    "recibida": ("acreditable", "no_acreditable"),
+}
 
-    Los pagos PPD (momento ``pago``) pueden corresponder a facturas de otro mes
-    y no se comparan contra las facturas del periodo de Contabilidad. Un importe
+
+def _factura_cancelada(fila: dict) -> bool:
+    return str(fila.get("estatus_sat") or "").strip().lower().startswith("cancelad")
+
+
+def _importes_facturas_libro(libro: dict | None) -> dict[str, dict[str, dict]]:
+    """Suma base e IVA por lado y factura de las filas del Libro con momento factura.
+
+    Las emitidas salen de ``causado`` y las recibidas de ``acreditable`` más
+    ``no_acreditable`` (una factura puede repartirse entre ambos bloques). Así
+    una autofactura, presente en causado y en acreditable, se compara por lado
+    contra la misma factura de Contabilidad y no se suma dos veces. Los pagos
+    PPD (momento ``pago``) pueden corresponder a facturas de otro mes y no se
+    comparan contra las facturas del periodo de Contabilidad. Un importe
     ilegible deja la factura marcada como no válida para que no pase el cierre.
     """
-    importes: dict[str, dict] = {}
+    importes: dict[str, dict[str, dict]] = {lado: {} for lado in _LADOS_FACTURA}
     if not isinstance(libro, dict):
         return importes
-    for bloque in ("causado", "acreditable", "no_acreditable"):
-        filas = (libro.get(bloque) or {}).get("filas") or []
-        if not isinstance(filas, list):
-            continue
-        for fila in filas:
-            if not isinstance(fila, dict):
+    for lado in _LADOS_FACTURA:
+        for bloque in _BLOQUES_LIBRO_LADOS[lado]:
+            filas = (libro.get(bloque) or {}).get("filas") or []
+            if not isinstance(filas, list):
                 continue
-            if str(fila.get("momento") or "factura") == "pago":
-                continue
-            uuid = str(fila.get("factura_uuid") or "").strip()
-            if not uuid:
-                continue
-            datos = importes.setdefault(uuid, {"base": 0, "iva": 0, "valido": True})
-            base = _importe_centavos(fila.get("base"))
-            iva = _importe_centavos(fila.get("iva"))
-            if base is None or iva is None:
-                datos["valido"] = False
-                continue
-            datos["base"] += base
-            datos["iva"] += iva
+            for fila in filas:
+                if not isinstance(fila, dict):
+                    continue
+                if str(fila.get("momento") or "factura") == "pago":
+                    continue
+                uuid = str(fila.get("factura_uuid") or "").strip()
+                if not uuid:
+                    continue
+                datos = importes[lado].setdefault(uuid, {"base": 0, "iva": 0, "valido": True})
+                base = _importe_centavos(fila.get("base"))
+                iva = _importe_centavos(fila.get("iva"))
+                if base is None or iva is None:
+                    datos["valido"] = False
+                    continue
+                datos["base"] += base
+                datos["iva"] += iva
     return importes
 
 
@@ -358,22 +374,26 @@ def _facturas_libro_comparables(libro: dict | None) -> set[str]:
     Los pagos PPD (momento ``pago``) pueden corresponder a facturas de otro mes
     y no son una discrepancia contra las facturas del periodo de Contabilidad.
     """
-    return set(_importes_facturas_libro(libro))
+    por_lado = _importes_facturas_libro(libro)
+    return set(por_lado["emitida"]) | set(por_lado["recibida"])
 
 
-def _importes_facturas_contables(empresa_rfc: Any, filas: list[Any]) -> dict[str, dict]:
-    """Importes por factura de Contabilidad que deben aparecer en el Libro.
+def _importes_facturas_contables(empresa_rfc: Any, filas: list[Any]) -> dict[str, dict[str, dict]]:
+    """Importes por lado y factura de Contabilidad que deben aparecer en el Libro.
 
-    Incluye emitidas (I/E) y recibidas PUE o notas de crédito vigentes y de la
-    empresa; deja fuera las recibidas PPD (su IVA se acredita al pago), las
-    canceladas y las ajenas. Las notas de crédito (E) restan como en el Libro.
+    Las emitidas (I/E) de la empresa se esperan en ``causado``; las recibidas
+    PUE o notas de crédito, en ``acreditable`` o ``no_acreditable``. Las
+    recibidas PPD (tipo I) no se esperan en la recibida hasta el pago, las
+    canceladas y las ajenas no cuentan. Una autofactura (emisor y receptor son
+    la empresa) se espera en los dos lados, salvo que sea PPD en la recibida.
+    Las notas de crédito (E) restan como en el Libro.
     """
     rfc = str(empresa_rfc or "").strip().upper()
-    importes: dict[str, dict] = {}
+    importes: dict[str, dict[str, dict]] = {lado: {} for lado in _LADOS_FACTURA}
     for fila in filas or []:
         if not isinstance(fila, dict):
             continue
-        if str(fila.get("estatus_sat") or "").strip().lower().startswith("cancelad"):
+        if _factura_cancelada(fila):
             continue
         tipo = str(fila.get("tipo") or "").strip().upper()
         if tipo not in ("I", "E"):
@@ -384,24 +404,26 @@ def _importes_facturas_contables(empresa_rfc: Any, filas: list[Any]) -> dict[str
         emisor = str(fila.get("rfc_emisor") or "").strip().upper()
         receptor = str(fila.get("rfc_receptor") or "").strip().upper()
         metodo = str(fila.get("metodo_pago") or "").strip().upper()
-        if emisor == rfc:
-            pass
-        elif receptor == rfc and (tipo == "E" or metodo == "PUE"):
-            pass
-        else:
+        es_emitida = emisor == rfc
+        es_recibida = receptor == rfc and (tipo == "E" or metodo == "PUE")
+        if not es_emitida and not es_recibida:
             continue
         signo = 1 if tipo == "I" else -1
         subtotal = _importe_centavos(fila.get("subtotal"))
         descuento = _importe_centavos(fila.get("descuento"))
         iva = _importe_centavos(fila.get("iva_trasladado"))
         if subtotal is None or descuento is None or iva is None:
-            importes[uuid] = {"base": 0, "iva": 0, "valido": False}
+            dato = {"base": 0, "iva": 0, "valido": False}
         else:
-            importes[uuid] = {
+            dato = {
                 "base": signo * (subtotal - descuento),
                 "iva": signo * iva,
                 "valido": True,
             }
+        if es_emitida:
+            importes["emitida"][uuid] = dict(dato)
+        if es_recibida:
+            importes["recibida"][uuid] = dict(dato)
     return importes
 
 
@@ -411,7 +433,8 @@ def _facturas_contables_comparables(empresa_rfc: Any, filas: list[Any]) -> set[s
     Incluye emitidas (I/E) y recibidas PUE o notas de crédito; deja fuera las
     recibidas PPD (su IVA se acredita al pago), las canceladas y las ajenas.
     """
-    return set(_importes_facturas_contables(empresa_rfc, filas))
+    por_lado = _importes_facturas_contables(empresa_rfc, filas)
+    return set(por_lado["emitida"]) | set(por_lado["recibida"])
 
 
 def _exclusion_libro_legitima(item: Any) -> bool:
@@ -439,9 +462,12 @@ def _importes_coinciden(libro: dict | None, contabilidad: dict | None) -> bool:
 def _comparar_facturas_libro(con, tenant_id, anio: int, mes: int, libro: dict) -> None:
     """Comprueba que Libro de IVA y Contabilidad tengan las mismas facturas del periodo.
 
-    Compara UUID y también base e IVA por factura. Las exclusiones legítimas del
-    Libro que no aplican a MXN (como moneda extranjera) no son discrepancia; las
-    canceladas sí: una cancelada en un lado y vigente en el otro da 409.
+    Compara por lado: emitidas contra ``causado`` y recibidas contra
+    ``acreditable`` + ``no_acreditable``. Una autofactura se espera en los dos
+    lados (salvo PPD en la recibida). Las exclusiones legítimas del Libro que no
+    aplican a MXN (como moneda extranjera) no comparan importes, pero deben
+    seguir vigentes en Contabilidad; una cancelada en un lado y vigente en el
+    otro da 409.
     """
     import resultados
 
@@ -457,26 +483,47 @@ def _comparar_facturas_libro(con, tenant_id, anio: int, mes: int, libro: dict) -
                subtotal, descuento, iva_trasladado
           FROM facturas
          WHERE (rfc_emisor = %s OR rfc_receptor = %s)
-           AND tipo IN ('I', 'E') AND estatus_sat <> 'cancelada'
+           AND tipo IN ('I', 'E')
            AND fecha BETWEEN %s AND %s
         """,
         (rfc, rfc, inicio, fin),
     ).fetchall()
     importes_libro = _importes_facturas_libro(libro)
     importes_cont = _importes_facturas_contables(rfc, filas)
-    excluidas_legitimas = {
-        str(item.get("factura_uuid") or "").strip()
-        for item in (libro.get("excluidas") or [])
-        if _exclusion_libro_legitima(item)
-    }
-    facturas_libro = set(importes_libro)
-    facturas_cont = set(importes_cont) - excluidas_legitimas
-    faltan_en_contabilidad = sorted(facturas_libro - facturas_cont)
-    faltan_en_libro = sorted(facturas_cont - facturas_libro)
-    importes_distintos = sorted(
-        uuid for uuid in (facturas_libro & facturas_cont)
-        if not _importes_coinciden(importes_libro.get(uuid), importes_cont.get(uuid))
-    )
+    excluidas_legitimas: set[str] = set()
+    for item in libro.get("excluidas") or []:
+        if not _exclusion_libro_legitima(item):
+            continue
+        uuid_excluida = str(item.get("factura_uuid") or "").strip()
+        if uuid_excluida:
+            excluidas_legitimas.add(uuid_excluida)
+    faltan_en_contabilidad: set[str] = set()
+    faltan_en_libro: set[str] = set()
+    importes_distintos: set[str] = set()
+    for lado in _LADOS_FACTURA:
+        de_libro = importes_libro[lado]
+        de_cont = importes_cont[lado]
+        faltan_en_contabilidad |= set(de_libro) - set(de_cont)
+        faltan_en_libro |= set(de_cont) - set(de_libro) - excluidas_legitimas
+        for uuid in set(de_libro) & set(de_cont):
+            if uuid in excluidas_legitimas:
+                continue
+            if not _importes_coinciden(de_libro.get(uuid), de_cont.get(uuid)):
+                importes_distintos.add(uuid)
+    # Una factura excluida legítimamente del cálculo MXN del Libro (p. ej.
+    # moneda extranjera) no compara importes, pero Auditoría la tiene vigente;
+    # si en Contabilidad ya no está vigente (cancelada o ausente), es discrepancia.
+    cont_vigentes: set[str] = set()
+    for fila in filas or []:
+        if not isinstance(fila, dict) or _factura_cancelada(fila):
+            continue
+        uuid_vigente = str(fila.get("uuid_cfdi") or "").strip()
+        if uuid_vigente:
+            cont_vigentes.add(uuid_vigente)
+    faltan_en_contabilidad |= excluidas_legitimas - cont_vigentes
+    faltan_en_contabilidad = sorted(faltan_en_contabilidad)
+    faltan_en_libro = sorted(faltan_en_libro)
+    importes_distintos = sorted(importes_distintos)
     if not faltan_en_contabilidad and not faltan_en_libro and not importes_distintos:
         return
     partes = ["El Libro de IVA de Auditoría y las facturas del periodo en Contabilidad no coinciden."]
