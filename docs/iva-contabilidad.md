@@ -33,10 +33,10 @@ aplicadas en producción. 1A y 1B quedan congeladas en
   bancarios (existencia de movimientos, extractos con su hash, movimientos y
   conciliaciones con fecha, importe y diferencia). SHA-256 de esa
   serialización. `iva.libro_iva` devuelve `procedencia.hash_entradas`,
-  `procedencia.generado_en` y `procedencia.base_fiscal` (`b8e5f31`; cambió
-  desde `4c9d2a7` al corregir N3, la tolerancia de medio centavo por concepto
-  en la proporción de IVA de notas PPD el 24-dic-2026; antes `675a406` con N1,
-  `c4a7e21` con H1–H4 y `9bd48a6`).
+  `procedencia.generado_en` y `procedencia.base_fiscal` (`99b4208`; cambió
+  desde `b8e5f31` al corregir O6, tolerancia por concepto solo dentro de la
+  misma tasa única en notas PPD el 24-dic-2026; antes `4c9d2a7` con N3,
+  `675a406` con N1, `c4a7e21` con H1–H4 y `9bd48a6`).
 - **REP sin estatus SAT:** la migración 042 y el cambio de cifras por REP
   cancelado **no se incluyen** en la Entrega 2; quedan aparte hasta el criterio
   del fiscalista. `iva.libro_iva` agrega en `avisos` una entrada por cada REP

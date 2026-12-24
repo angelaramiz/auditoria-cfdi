@@ -863,6 +863,104 @@ def probar_con_base() -> None:
         finally:
             _limpiar(con, rfc)
 
+        # O6 (dictamen c-my27gbv4-af03): la tolerancia por número de conceptos
+        # no debe dejar entrar sin aviso una nota pequeña de otra tasa.
+        rfc = "O6A240101AA1"
+        _limpiar(con, rfc)
+        try:
+            t = _crear_empresa(con, rfc)
+            _, ppd_uuid = _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 10), subtotal="50000.00", iva="8000.00", total="58000.00",
+                metodo="PPD", forma="99",
+                conceptos=[{"importe": "100.00", "tasa_iva": "0.1600"} for _ in range(500)],
+            )
+            _, nota_uuid = _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 15), tipo="E", subtotal="15.00", iva="0.00",
+                total="15.00", metodo="PUE", forma="30", uuid_relacionado=ppd_uuid,
+                conceptos=[{"importe": "15.00", "tasa_iva": "0.0000", "iva_exento": False}],
+            )
+            _insertar_pago(con, t, uuid_factura=ppd_uuid, fecha_pago=date(2026, 11, 25),
+                           imp_pagado="57985.00", rfc_emisor=rfc_prov, rfc_receptor=rfc,
+                           monto_total="57985.00")
+            libro = _libro(con, t, 2026, 11)
+            revisar(libro.get("notas_ppd_aplicadas", []) == [],
+                    "O6a: PPD de 500 conceptos al 16% no aplica nota de 15.00 al 0%")
+            revisar(any(a.get("tipo") == "nota_ppd_no_aplicada"
+                        and a.get("factura_uuid") == nota_uuid
+                        and a.get("motivo_no_aplicacion") == "proporcion_iva_distinta"
+                        for a in libro["avisos"]),
+                    "O6a: aviso visible por proporción de IVA distinta")
+            revisar(libro["acreditable"]["total_iva"] == "7997.93"
+                    and libro["pendiente_ppd_iva"] == "2.07",
+                    "O6a: IVA 7997.93 y pendiente 2.07 (mismo importe con aviso)")
+        finally:
+            _limpiar(con, rfc)
+
+        rfc = "O6B240101AA1"
+        _limpiar(con, rfc)
+        try:
+            t = _crear_empresa(con, rfc)
+            _, ppd_uuid = _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 10), subtotal="4000.00", iva="640.00", total="4640.00",
+                metodo="PPD", forma="99",
+                conceptos=[{"importe": "100.00", "tasa_iva": "0.1600"} for _ in range(40)],
+            )
+            _, nota_uuid = _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 15), tipo="E", subtotal="1.00", iva="0.00",
+                total="1.00", metodo="PUE", forma="30", uuid_relacionado=ppd_uuid,
+                conceptos=[{"importe": "1.00", "tasa_iva": "0.0000", "iva_exento": False}],
+            )
+            _insertar_pago(con, t, uuid_factura=ppd_uuid, fecha_pago=date(2026, 11, 25),
+                           imp_pagado="4639.00", rfc_emisor=rfc_prov, rfc_receptor=rfc,
+                           monto_total="4639.00")
+            libro = _libro(con, t, 2026, 11)
+            revisar(libro.get("notas_ppd_aplicadas", []) == [],
+                    "O6b: PPD de 40 conceptos al 16% no aplica nota de 1.00 al 0%")
+            revisar(any(a.get("tipo") == "nota_ppd_no_aplicada"
+                        and a.get("factura_uuid") == nota_uuid
+                        and a.get("motivo_no_aplicacion") == "proporcion_iva_distinta"
+                        for a in libro["avisos"]),
+                    "O6b: aviso visible por proporción de IVA distinta")
+            revisar(libro["pendiente_ppd_iva"] == "0.14",
+                    "O6b: pendiente 0.14 se conserva")
+        finally:
+            _limpiar(con, rfc)
+
+        rfc = "O6C240101AA1"
+        _limpiar(con, rfc)
+        try:
+            t = _crear_empresa(con, rfc)
+            _, ppd_uuid = _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 10), subtotal="4000.00", iva="640.00", total="4640.00",
+                metodo="PPD", forma="99",
+                conceptos=[{"importe": "100.00", "tasa_iva": "0.1600"} for _ in range(40)],
+            )
+            for indice in range(20):
+                _insertar_factura(
+                    con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                    fecha=date(2026, 11, 15), tipo="E", subtotal="1.00", iva="0.00",
+                    total="1.00", metodo="PUE", forma="30", uuid_relacionado=ppd_uuid,
+                    descripcion=f"Nota 0% {indice + 1}",
+                    conceptos=[{"importe": "1.00", "tasa_iva": "0.0000", "iva_exento": False}],
+                )
+            _insertar_pago(con, t, uuid_factura=ppd_uuid, fecha_pago=date(2026, 11, 25),
+                           imp_pagado="4620.00", rfc_emisor=rfc_prov, rfc_receptor=rfc,
+                           monto_total="4620.00")
+            libro = _libro(con, t, 2026, 11)
+            revisar(libro.get("notas_ppd_aplicadas", []) == [],
+                    "O6c: las 20 notas de 1.00 al 0% no se aplican al saldo")
+            revisar(sum(1 for a in libro["avisos"]
+                        if a.get("tipo") == "nota_ppd_no_aplicada"
+                        and a.get("motivo_no_aplicacion") == "proporcion_iva_distinta") == 20,
+                    "O6c: las 20 notas dejan aviso visible")
+        finally:
+            _limpiar(con, rfc)
+
         # ------------------------------------------------------------ Casos 9 y 10
         print("Casos 9 y 10: tolerancia de IVA de 1 centavo")
         rfc = "C9A240101AA1"
