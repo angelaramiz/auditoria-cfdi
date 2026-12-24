@@ -858,7 +858,7 @@ export default function ContabilidadVista({
               <>
                 <span className={estado.completo ? "chip chip-ok" : "chip chip-warn"}>{estado.completo ? "Estado completo" : "Borrador con pendientes"}</span>
                 {estado.cerrado ? (
-                  <span className="chip chip-ok">Cerrado v{estado.version}{estado.usuario ? ` · ${estado.usuario}` : ""}{estado.fecha ? ` · ${estado.fecha}` : ""}</span>
+                  <span className="chip chip-ok chip-cierre">Cerrado v{estado.version}{estado.usuario ? ` · ${estado.usuario}` : ""}{estado.fecha ? ` · ${estado.fecha}` : ""}</span>
                 ) : (
                   <span className="chip chip-warn">Borrador</span>
                 )}

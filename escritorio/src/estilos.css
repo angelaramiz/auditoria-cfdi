@@ -704,6 +704,12 @@ select:focus {
 .chip-bad { background: var(--rojo-suave); color: var(--rojo); }
 .chip-muted { background: #ece8df; color: #5d686b; }
 
+.chip-cierre {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+
 .tabla-envoltura {
   overflow: auto;
   border: 1px solid var(--linea);

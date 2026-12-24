@@ -41,9 +41,15 @@ texto. Al consultar una versión se recalcula y se expone `hash_verificado`.
   `409`.
 - **Facturas del periodo:** antes de guardar la foto se comparan las facturas
   del periodo en el Libro de Auditoría (filas con momento `factura`) contra las
-  de Contabilidad (emitidas y recibidas PUE o notas de crédito). Si falta alguna
-  de un lado, responde `409` (`libro_desactualizado`) con los UUID faltantes;
-  los pagos PPD de facturas de otro mes no son discrepancia.
+  de Contabilidad (emitidas y recibidas PUE o notas de crédito) por UUID, base
+  e IVA. Si falta alguna de un lado o la base/IVA difiere, responde `409`
+  (`libro_desactualizado`) con `faltan_en_contabilidad`, `faltan_en_libro` o
+  `importes_distintos` y los UUID en el mensaje. Las exclusiones legítimas del
+  Libro que no aplican a MXN (como moneda extranjera) no son discrepancia; una
+  factura cancelada en un lado y vigente en el otro sí lo es, y los pagos PPD
+  de facturas de otro mes no son discrepancia. La base de Contabilidad es
+  `subtotal - descuento` y el IVA es `iva_trasladado`, con signo negativo en
+  notas de crédito `E`.
 - **Roles:** solo `administrador` y `fiscalista` cierran y reabren; `auditor` y
   `capturista` reciben `403`. Otra empresa no ve ni opera cierres ajenos (RLS
   forzado).
@@ -95,12 +101,18 @@ texto. Al consultar una versión se recalcula y se expone `hash_verificado`.
   `REPEATABLE READ`, de modo que todas las lecturas de la foto son una misma
   instantánea y una ingesta concurrente no deja la foto mezclada. El Libro se
   pide antes, sin transacción ni candados abiertos. Un candado asesor de sesión
-  por empresa y periodo serializa dos cierres simultáneos del mismo mes sin
+  por empresa y periodo serializa cierres y reaperturas del mismo mes sin
   bloquear a otras empresas; además se usa `FOR UPDATE` en el estado del
-  periodo. Si algo falla no queda foto ni estado a medias y la API responde un
-  error controlado (`500` con `detail`, `codigo: error_cierre_interno`). La API
-  nunca sirve ni exporta una foto cuyo hash no verifica: responde `409`
-  (`foto_invalida`).
+  periodo y reabrir también corre en `REPEATABLE READ`. Si PostgreSQL detecta
+  una carrera (`SerializationFailure`, SQLSTATE 40001), cerrar y reabrir
+  responden `409` (`cierre_concurrente`), nunca `500`. Si algo falla no queda
+  foto ni estado a medias y la API responde un error controlado (`500` con
+  `detail`, `codigo: error_cierre_interno`). La API nunca sirve ni exporta una
+  foto cuyo hash no verifica: las rutas que la devuelven, exportan o comparan
+  responden `409` (`foto_invalida`). El listado `/cierres/{anio}/{mes}/versiones`
+  devuelve solo metadatos (sin foto) y no valida el hash; la foto y su
+  verificación se consultan en `/versiones/{version}` y en las rutas que la
+  sirven.
 
 ## Endpoints
 
@@ -110,15 +122,16 @@ texto. Al consultar una versión se recalcula y se expone `hash_verificado`.
 | `POST /api/v1/contabilidad/periodos/{anio}/{mes}/reabrir` | administrador, fiscalista | Reabre con `{motivo}` obligatorio; conserva versiones |
 | `GET /api/v1/contabilidad/periodos/{anio}/{mes}/cierre` | cualquier sesión de la empresa | Metadatos y foto de la versión vigente o `?version=N` |
 | `GET /api/v1/contabilidad/cierres/{anio}/{mes}` | cualquier sesión de la empresa | Igual que el anterior (`?version=N`) |
-| `GET /api/v1/contabilidad/cierres/{anio}/{mes}/versiones` | cualquier sesión de la empresa | Versiones y eventos (cierre, reapertura) |
+| `GET /api/v1/contabilidad/cierres/{anio}/{mes}/versiones` | cualquier sesión de la empresa | Versiones y eventos (solo metadatos, sin foto ni validación de hash) |
 | `GET /api/v1/contabilidad/cierres/{anio}/{mes}/versiones/{version}` | cualquier sesión de la empresa | Foto, hash verificado y metadatos de una versión concreta |
 | `GET /api/v1/contabilidad/cierres/{anio}/{mes}/diferencias` | cualquier sesión de la empresa | Diferencias por factura y renglón y avisos de IVA de un mes cerrado |
 
 Las respuestas de negocio del cierre usan `409` (incompleto, ya cerrado, IVA
-no disponible, mes cerrado, Libro no incluido), `404` (versión inexistente),
-`400` (motivo inválido) y `403` (rol sin permiso). Los `409` de cierre incluyen
-`detail`, `motivo`, `codigo` y, cuando aplica, `pendientes`, `numero_pendientes`
-y `preguntas_abiertas`.
+no disponible, mes cerrado, Libro no incluido, libro desactualizado o cierre
+concurrente), `404` (versión inexistente), `400` (motivo inválido) y `403`
+(rol sin permiso). Los `409` de cierre incluyen `detail`, `motivo`, `codigo` y,
+cuando aplica, `pendientes`, `numero_pendientes`, `preguntas_abiertas`,
+`faltan_en_contabilidad`, `faltan_en_libro` e `importes_distintos`.
 
 ## Migración 044
 

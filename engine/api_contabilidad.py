@@ -129,6 +129,20 @@ def _cortar(error: contabilidad.ErrorContabilidad) -> HTTPException:
     return HTTPException(status_code=400, detail=str(error))
 
 
+def _es_error_serializacion(error: BaseException) -> bool:
+    """SerializationFailure de PostgreSQL (SQLSTATE 40001) u homólogo de prueba."""
+    return getattr(error, "sqlstate", None) == "40001" or type(error).__name__ == "SerializationFailure"
+
+
+def _conflicto_concurrente() -> JSONResponse:
+    return _error_cierre(
+        cierre_mes.ConflictoCierre(
+            "Otro proceso está cerrando o reabriendo este periodo; vuelve a intentar en unos segundos.",
+            codigo="cierre_concurrente",
+        )
+    )
+
+
 def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
     router = APIRouter(prefix="/api/v1/contabilidad")
 
@@ -493,7 +507,9 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             return _error_cierre(error)
         except contabilidad.ErrorContabilidad as error:
             raise _cortar(error) from error
-        except Exception:  # noqa: BLE001 - mensaje controlado, sin foto a medias
+        except Exception as error:  # noqa: BLE001 - mensaje controlado, sin foto a medias
+            if _es_error_serializacion(error):
+                return _conflicto_concurrente()
             import logging
 
             logging.getLogger(__name__).exception("Error interno al cerrar el periodo %04d-%02d", anio, mes)
@@ -518,9 +534,14 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
     ):
         _exigir_edicion(sesion, "Solo administrador o fiscalista reabren el mes.")
         try:
-            with conexion(sesion["tenant_id"]) as con:
+            anio_ok, mes_ok = cierre_mes.validar_periodo(anio, mes)
+            with conexion(
+                sesion["tenant_id"],
+                aislamiento="REPEATABLE READ",
+                bloqueo_sesion=cierre_mes.clave_bloqueo_cierre(sesion["tenant_id"], anio_ok, mes_ok),
+            ) as con:
                 resultado = cierre_mes.reabrir_periodo(
-                    con, sesion["tenant_id"], sesion["usuario_id"], anio, mes, entrada.motivo
+                    con, sesion["tenant_id"], sesion["usuario_id"], anio_ok, mes_ok, entrada.motivo
                 )
                 bitacora(
                     con,
@@ -528,8 +549,8 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                     sesion["usuario_id"],
                     "contabilidad_periodo_reabierto",
                     {
-                        "anio": anio,
-                        "mes": mes,
+                        "anio": anio_ok,
+                        "mes": mes_ok,
                         "version_reabierta": resultado["version_reabierta"],
                         "motivo": resultado["motivo"],
                     },
@@ -538,6 +559,10 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             return _error_cierre(error)
         except contabilidad.ErrorContabilidad as error:
             raise _cortar(error) from error
+        except Exception as error:  # noqa: BLE001 - la carrera se informa como 409
+            if _es_error_serializacion(error):
+                return _conflicto_concurrente()
+            raise
         return resultado
 
     @router.get("/periodos/{anio}/{mes}/cierre")
