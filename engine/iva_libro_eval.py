@@ -466,12 +466,16 @@ def _insertar_escenario(con, escenario: dict) -> str:
             con.execute(
                 """
                 INSERT INTO conceptos (
-                    tenant_id, factura_id, clave_prod_serv, descripcion, cantidad,
-                    valor_unitario, descuento, tasa_iva, iva_exento, tasa_ieps, importe
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    tenant_id, factura_id, clave_prod_serv, clave_unidad, objeto_imp,
+                    descripcion, cantidad, valor_unitario, descuento, tasa_iva,
+                    iva_exento, tasa_ieps, importe
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
-                    tenant_id, factura_id, concepto["clave_prod_serv"], concepto["descripcion"],
+                    tenant_id, factura_id, concepto["clave_prod_serv"],
+                    concepto.get("clave_unidad") or "E48",
+                    str(concepto.get("objeto_imp") or "02").strip()[:2],
+                    concepto["descripcion"],
                     str(concepto["cantidad"]), str(concepto["valor_unitario"]),
                     str(concepto.get("descuento") or "0.00"), str(concepto["tasa_iva"]),
                     bool(concepto["iva_exento"]), str(concepto.get("tasa_ieps") or "0.00"),

@@ -36,7 +36,11 @@ from dinero import CERO, q
 
 CENTAVO_ENTERO = Decimal("0.01")
 TOLERANCIA_IVA = Decimal("0.01")
-GRUPOS_BASE = ("16%", "8%", "0%", "exento", "no_objeto", "sin_desglose", "ajuste_cabecera")
+GRUPOS_BASE = (
+    "16%", "8%", "0%", "exento", "no_objeto",
+    "objeto_imp_03", "objeto_imp_04",
+    "sin_desglose", "ajuste_cabecera",
+)
 
 
 def _estatus_cancelado(estatus: object) -> bool:
@@ -92,8 +96,13 @@ def _intervalo_mes(anio: int, mes: int) -> tuple[date, date]:
 
 
 def _grupo(concepto: dict) -> tuple[str, bool]:
-    if str(concepto.get("objeto_imp") or "").strip() == "01":
+    objeto = str(concepto.get("objeto_imp") or "").strip()
+    if objeto == "01":
         return "no_objeto", False
+    if objeto == "03":
+        return "objeto_imp_03", False
+    if objeto == "04":
+        return "objeto_imp_04", False
     if concepto["iva_exento"]:
         return "exento", False
     tasa = Decimal(concepto["tasa_iva"])
@@ -105,6 +114,11 @@ def _grupo(concepto: dict) -> tuple[str, bool]:
         return "0%", False
     etiqueta = format((tasa * 100).normalize(), "f")
     return f"{etiqueta}%", True
+
+
+def _sin_iva_desglosado(objeto_imp: object) -> bool:
+    """ObjetoImp 01, 03 y 04 no trasladan IVA al libro."""
+    return str(objeto_imp or "").strip() in ("01", "03", "04")
 
 
 def _esquema_factura(factura: dict, conceptos: list[dict]) -> dict:
@@ -131,8 +145,8 @@ def _esquema_factura(factura: dict, conceptos: list[dict]) -> dict:
     for concepto in conceptos:
         base = q(Decimal(concepto["importe"]))
         tasa = Decimal(concepto["tasa_iva"])
-        no_objeto = str(concepto.get("objeto_imp") or "").strip() == "01"
-        iva = CERO if (concepto["iva_exento"] or no_objeto) else q(base * tasa)
+        sin_iva = _sin_iva_desglosado(concepto.get("objeto_imp"))
+        iva = CERO if (concepto["iva_exento"] or sin_iva) else q(base * tasa)
         grupo, tasa_rara = _grupo(concepto)
         filas.append({
             "grupo": grupo,
