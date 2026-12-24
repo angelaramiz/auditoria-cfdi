@@ -2,10 +2,10 @@
 (() => {
   "use strict";
 
-  const CLAVE_TOKEN = "cuenta_token";
   const NOMBRES = { auditoria: "Auditoría CFDI", contabilidad: "Contabilidad CFDI" };
+  // El token de cuenta vive en una cookie HttpOnly; no se guarda en localStorage.
+  try { localStorage.removeItem("cuenta_token"); } catch (_) { /* almacenamiento no disponible */ }
   const estado = {
-    token: localStorage.getItem(CLAVE_TOKEN) || "",
     vista: "login",
     resumen: null,
     passkeys: [],
@@ -40,14 +40,13 @@
   async function api(ruta, opciones = {}) {
     const headers = { ...(opciones.headers || {}) };
     if (opciones.body && typeof opciones.body === "string") headers["Content-Type"] = "application/json";
-    if (estado.token) headers.Authorization = "Bearer " + estado.token;
-    const resp = await fetch(ruta, { ...opciones, headers });
+    const resp = await fetch(ruta, { ...opciones, headers, credentials: "same-origin" });
     let datos = null;
     try { datos = await resp.json(); } catch (_) { datos = null; }
     if (!resp.ok) {
       const publicas = ruta.includes("/sesiones") || ruta.endsWith("/registro");
       if (resp.status === 401 && !publicas) {
-        estado.token = ""; localStorage.removeItem(CLAVE_TOKEN); estado.resumen = null; estado.vista = "login";
+        estado.resumen = null; estado.vista = "login";
         estado.error = "Tu sesión expiró. Vuelve a entrar.";
         render();
       }
@@ -311,8 +310,6 @@
     estado.passkeys = (await api("/api/v1/cuenta/yo/passkeys")).passkeys || [];
     estado.vista = "panel";
   }
-  function guardarToken(token) { estado.token = token; localStorage.setItem(CLAVE_TOKEN, token); }
-
   // ------------------------------------------------------------- eventos ----
   app.addEventListener("submit", async (evento) => {
     const form = evento.target.closest("form");
@@ -340,7 +337,7 @@
       const codigo = String(datos.get("codigo") || "").trim();
       if (codigo) cuerpo.codigo = codigo;
       const r = await api("/api/v1/cuenta/sesiones", { method: "POST", body: JSON.stringify(cuerpo) });
-      guardarToken(r.token); poner(null, ""); await cargar(); render(); return;
+      poner(null, ""); await cargar(); render(); return;
     }
     if (form.id === "form-registro") {
       const p1 = String(datos.get("password") || "");
@@ -349,7 +346,7 @@
       const r = await api("/api/v1/cuenta/registro", { method: "POST", body: JSON.stringify({
         nombre: String(datos.get("nombre") || "").trim(), email: String(datos.get("email") || "").trim(), password: p1,
       }) });
-      guardarToken(r.token); poner("ok", "Cuenta base creada. Ahora configura tu MFA y vincula tu teléfono."); estado.vista = "panel"; await cargar(); render(); return;
+      poner("ok", "Cuenta base creada. Ahora configura tu MFA y vincula tu teléfono."); estado.vista = "panel"; await cargar(); render(); return;
     }
     if (form.id === "form-mfa") {
       const codigo = String(datos.get("codigo") || "").trim();
@@ -384,7 +381,7 @@
       if (accion === "ir-login") { estado.vista = "login"; poner(null, ""); render(); return; }
       if (accion === "salir") {
         try { await api("/api/v1/cuenta/sesiones/actual", { method: "DELETE" }); } catch (_) { /* sesión vencida */ }
-        estado.token = ""; localStorage.removeItem(CLAVE_TOKEN); estado.resumen = null; estado.vista = "login"; estado.mfa = null; estado.vinculo = null; poner(null, ""); render(); return;
+        estado.resumen = null; estado.vista = "login"; estado.mfa = null; estado.vinculo = null; poner(null, ""); render(); return;
       }
       if (accion === "passkey-login") {
         const form = document.getElementById("form-login");
@@ -394,7 +391,7 @@
         const des = await api("/api/v1/cuenta/sesiones/passkey/desafio", { method: "POST", body: JSON.stringify({ email }) });
         const credential = await firmarPasskey(des.publicKey);
         const r = await api("/api/v1/cuenta/sesiones/passkey", { method: "POST", body: JSON.stringify({ email, credential }) });
-        guardarToken(r.token); poner(null, ""); await cargar(); render(); return;
+        poner(null, ""); await cargar(); render(); return;
       }
       if (accion === "mfa-iniciar") {
         boton.disabled = true;
@@ -402,7 +399,7 @@
         poner(null, ""); render(); return;
       }
       if (accion === "passkey-borrar") {
-        if (!window.confirm("¿Borrar la passkey «" + boton.dataset.nombre + "»?")) return;
+        if (!window.confirm("¿Borrar la passkey «" + boton.dataset.nombre + "»? Se cerrarán las sesiones ligadas a ella y las de contraseña y TOTP de la cuenta (incluida la actual si entraste así); las sesiones abiertas con otra passkey siguen activas.")) return;
         await api("/api/v1/cuenta/yo/passkeys/" + encodeURIComponent(boton.dataset.id), { method: "DELETE" });
         poner("ok", "Passkey borrada."); await cargar(); render(); return;
       }
@@ -419,7 +416,7 @@
         estado.vinculo = r; poner("ok", "Enlace generado para completar la vinculación en " + (NOMBRES[boton.dataset.servicio] || boton.dataset.servicio) + "."); await cargar(); render(); return;
       }
       if (accion === "revocar-dispositivo") {
-        if (!window.confirm("¿Revocar el dispositivo «" + boton.dataset.nombre + "»? Sus passkeys dejarán de servir para aprobar.")) return;
+        if (!window.confirm("¿Revocar el dispositivo «" + boton.dataset.nombre + "»? Sus passkeys dejarán de servir para aprobar. Se cerrarán las sesiones ligadas a él y las de contraseña y TOTP de la cuenta (incluida la actual si entraste así); las sesiones abiertas con otra passkey siguen activas.")) return;
         await api("/api/v1/cuenta/dispositivos/" + encodeURIComponent(boton.dataset.id), { method: "DELETE" });
         poner("ok", "Dispositivo revocado."); await cargar(); render(); return;
       }
@@ -431,13 +428,15 @@
 
   // ----------------------------------------------------------- arranque -----
   (async function iniciar() {
-    if (!estado.token) { render(); return; }
     try {
       await cargar();
     } catch (e) {
-      if (!estado.token) return;
-      estado.error = e && e.message ? e.message : "No se pudo cargar la cuenta.";
-      estado.vista = "login";
+      if (estado.vista === "login") {
+        estado.error = "";
+      } else {
+        estado.error = e && e.message ? e.message : "No se pudo cargar la cuenta.";
+        estado.vista = "login";
+      }
     }
     render();
   })();

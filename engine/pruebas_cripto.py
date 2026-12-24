@@ -13,6 +13,7 @@ sys.stdout.reconfigure(encoding="utf-8")
 os.environ.setdefault("AUDITORIA_WEBAUTHN_RP_ID", "localhost")
 os.environ.setdefault("AUDITORIA_WEBAUTHN_ORIGENES", "http://localhost:5173")
 
+import cbor2
 import cripto
 import webauthn as W
 from autenticador_prueba import AutenticadorFalso
@@ -112,6 +113,43 @@ def test_webauthn() -> None:
         revisar(False, "rechaza contador retrocedido")
     except W.WebAuthnError:
         revisar(True, "rechaza contador retrocedido")
+
+    # M4b: con userVerification "required" no se acepta UP sin UV.
+    revisar(
+        opciones["authenticatorSelection"].get("userVerification") == "required"
+        and W.opciones_autenticacion("reto")["userVerification"] == "required",
+        "las opciones piden verificación de usuario (UV) obligatoria",
+    )
+    sin_uv = autenticador.afirmacion("reto-sin-uv")
+    ad = bytearray(W.de_b64url(sin_uv["response"]["authenticatorData"]))
+    ad[32] = ad[32] & ~W.BANDERA_UV
+    sin_uv = {
+        **sin_uv,
+        "response": {**sin_uv["response"], "authenticatorData": W.b64url(bytes(ad))},
+    }
+    try:
+        W.verificar_afirmacion(sin_uv, "reto-sin-uv", datos["public_key"], 0)
+        revisar(False, "rechaza aserción con UP=1 y UV=0")
+    except W.WebAuthnError as error:
+        revisar("verificación" in str(error).lower(), "rechaza aserción con UP=1 y UV=0")
+
+    reg_sin_uv = autenticador.registro("registro-sin-uv")
+    attestation = cbor2.loads(W.de_b64url(reg_sin_uv["response"]["attestationObject"]))
+    ad_reg = bytearray(attestation["authData"])
+    ad_reg[32] = ad_reg[32] & ~W.BANDERA_UV
+    attestation["authData"] = bytes(ad_reg)
+    reg_sin_uv = {
+        **reg_sin_uv,
+        "response": {
+            **reg_sin_uv["response"],
+            "attestationObject": W.b64url(cbor2.dumps(attestation)),
+        },
+    }
+    try:
+        W.verificar_registro(reg_sin_uv, "registro-sin-uv", "Sin UV")
+        revisar(False, "rechaza registro con UP=1 y UV=0")
+    except W.WebAuthnError as error:
+        revisar("verificación" in str(error).lower(), "rechaza registro con UP=1 y UV=0")
 
 
 def main() -> int:

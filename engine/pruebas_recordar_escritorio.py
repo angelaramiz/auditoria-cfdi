@@ -131,7 +131,7 @@ def main() -> int:
         "el equipo recordado identifica cuenta, servicio y nombre del equipo, aún sin passkeys",
     )
     revisar(
-        cliente.post("/api/v1/cuenta/escritorio/recordar", json={"nombre_equipo": "X"}).status_code == 401,
+        TestClient(aplicacion).post("/api/v1/cuenta/escritorio/recordar", json={"nombre_equipo": "X"}).status_code == 401,
         "crear el equipo recordado exige la sesión de la cuenta base",
     )
 
@@ -167,8 +167,8 @@ def main() -> int:
     )
     r = cliente.get("/aprobaciones/sw.js")
     revisar(
-        r.status_code == 200 and "aprobaciones-v6" in r.text and "notificationclick" in r.text,
-        "el service worker de la PWA sube a aprobaciones-v6 y atiende el toque de la notificación",
+        r.status_code == 200 and "aprobaciones-v8" in r.text and "notificationclick" in r.text,
+        "el service worker de la PWA sube a aprobaciones-v8 y atiende el toque de la notificación",
     )
 
     print("3. Registrar la passkey de esta PC con un ticket de un solo uso")
@@ -348,8 +348,17 @@ def main() -> int:
     )
     token_movil = r.json()["token"]
     revisar(cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_movil)).status_code == 200, "la sesión aprobada por el móvil también sirve para la cuenta")
+    with identidad.conexion() as con:
+        sesion_movil = con.execute(
+            "SELECT dispositivo_id, credencial_id FROM cuentas_sesiones WHERE token_hash = %s",
+            (S.huella_token(token_movil),),
+        ).fetchone()
+    revisar(
+        sesion_movil["dispositivo_id"] is not None and sesion_movil["credencial_id"] is not None,
+        "M2: la sesión del escritorio aprobada por el móvil queda ligada a su dispositivo y passkey",
+    )
 
-    print("5a. Autorizar el login desde una sesión de alta con la passkey del móvil")
+    print("5a. Tras reinicio de MFA con móvil vinculado, la contraseña sola no abre sesión")
     # Simula el reinicio de MFA de Soporte: la cuenta queda sin TOTP y con su móvil de confianza.
     with identidad.conexion() as con:
         con.execute(
@@ -358,13 +367,19 @@ def main() -> int:
         )
     r = cliente.post("/api/v1/cuenta/sesiones", json={"email": EMAIL, "password": PWD})
     revisar(
-        r.status_code == 201 and r.json().get("requiere_configurar_segundo_factor") is True,
-        "tras el reinicio de MFA, la contraseña sola abre una sesión de alta",
+        r.status_code == 401 and "token" not in r.json(),
+        "A1: tras el reinicio de MFA, con passkey de móvil vigente la contraseña sola no da sesión",
     )
-    token_alta = r.json()["token"]
+    # La sesión de alta ya no autoriza el móvil: el login con el móvil se pide
+    # desde la entrada pública (se prueba en 5c). Se crea una sesión de alta
+    # directa solo para comprobar que no sirve para operar ni para los avisos.
+    with identidad.conexion() as con:
+        cuenta_id = str(con.execute("SELECT id FROM cuentas WHERE email = %s", (EMAIL,)).fetchone()["id"])
+        sesion_alta = identidad.crear_sesion_cuenta(con, cuenta_id, segundo_factor=False)
+    token_alta = sesion_alta["token"]
     revisar(
         cliente.get("/api/v1/cuenta/accesos", headers=cabecera(token_alta)).status_code == 403,
-        "la sesión de alta no sirve para entrar todavía",
+        "la sesión de alta con un segundo factor vigente no sirve para operar",
     )
     r = cliente.post(
         "/api/v1/cuenta/escritorio/autorizar-movil",
@@ -372,39 +387,8 @@ def main() -> int:
         headers=cabecera(token_alta),
     )
     revisar(
-        r.status_code == 201 and r.json()["metodo"] == "movil"
-        and r.json()["url_movil"].startswith(BASE + "/aprobaciones/?escritorio=")
-        and str(r.json()["qr_svg"]).startswith("<svg")
-        and bool(r.json().get("recordado", {}).get("token")),
-        "la sesión de alta pide autorizar el login con la passkey del móvil y recibe enlace, QR y sesión recordada",
-    )
-    sol_login = r.json()
-    r_info = cliente.get(f"/api/v1/cuenta/escritorio/solicitudes/{sol_login['codigo']}")
-    revisar(
-        r_info.status_code == 200 and r_info.json()["metodo"] == "movil"
-        and r_info.json()["nombre_equipo"] == "PC login móvil",
-        "la PWA muestra el equipo que pide autorizar el login",
-    )
-    des_login = cliente.post(f"/api/v1/cuenta/escritorio/solicitudes/{sol_login['codigo']}/passkey/desafio")
-    r = cliente.post(
-        f"/api/v1/cuenta/escritorio/solicitudes/{sol_login['codigo']}/passkey",
-        json={"credential": auth_movil.afirmacion(des_login.json()["desafio"])},
-    )
-    revisar(r.status_code == 200 and r.json()["metodo"] == "movil", "el móvil de confianza autoriza el login desde la sesión de alta")
-    r = cliente.post(
-        f"/api/v1/cuenta/escritorio/solicitudes/{sol_login['codigo']}/resultado",
-        json={"secreto": sol_login["secreto"]},
-    )
-    revisar(
-        r.status_code == 200 and r.json()["estado"] == "aprobado" and r.json()["token"],
-        "el escritorio recibe la sesión completa cuando el móvil aprueba el login",
-    )
-    token_aprobado = r.json()["token"]
-    revisar(cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_aprobado)).status_code == 200, "la sesión aprobada por el móvil para el login es completa")
-    r_estado = cliente.post("/api/v1/cuenta/escritorio/recordar/estado", json={"token": sol_login["recordado"]["token"]})
-    revisar(
-        r_estado.status_code == 200 and r_estado.json()["tiene_movil"] is True,
-        "la sesión recordada creada en el login móvil queda lista para pedir la passkey al móvil",
+        r.status_code == 403,
+        "con una passkey vigente la sesión de alta no autoriza el login con el móvil: se usa la entrada pública por passkey",
     )
     # Restaura el MFA original para el resto de la prueba.
     with identidad.conexion() as con:
@@ -493,7 +477,7 @@ def main() -> int:
     with identidad.conexion() as con:
         cuenta_id = str(con.execute("SELECT id FROM cuentas WHERE email = %s", (EMAIL,)).fetchone()["id"])
     revisar(
-        cliente.get("/api/v1/cuenta/eventos/pendientes").status_code == 401
+        TestClient(aplicacion).get("/api/v1/cuenta/eventos/pendientes").status_code == 401
         and cliente.get("/api/v1/cuenta/eventos/pendientes", headers=cabecera(token_alta)).status_code == 403,
         "la lista de avisos exige una sesión de cuenta completa",
     )

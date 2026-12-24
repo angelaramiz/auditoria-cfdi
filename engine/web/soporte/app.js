@@ -837,7 +837,7 @@
         render(); return;
       }
       if (accion === "revocar-dispositivo") {
-        if (!window.confirm("¿Revocar el dispositivo «" + boton.dataset.nombre + "»? Sus passkeys dejarán de servir para aprobar.")) return;
+        if (!window.confirm("¿Revocar el dispositivo «" + boton.dataset.nombre + "»? Sus passkeys dejarán de servir para aprobar. Se cerrarán las sesiones ligadas a él y las de contraseña y TOTP de la cuenta (incluida la actual si entraste así); las sesiones abiertas con otra passkey siguen activas.")) return;
         await api("/api/v1/soporte/cuentas/" + encodeURIComponent(estado.cuentaId) + "/dispositivos/" + encodeURIComponent(boton.dataset.id), { method: "DELETE" });
         await refrescarDetalle();
         ponerMensaje("ok", "Dispositivo revocado.");

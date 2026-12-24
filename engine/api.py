@@ -1342,3 +1342,34 @@ if (_WEB / "aprobaciones").is_dir():
     )
 if (_WEB / "recordar").is_dir():
     aplicacion.mount("/recordar", _StaticFiles(directory=str(_WEB / "recordar"), html=True), name="recordar")
+
+
+_CSP_APROBACIONES = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "connect-src 'self'; "
+    "worker-src 'self'; "
+    "manifest-src 'self'; "
+    "frame-ancestors 'none'; "
+    "base-uri 'none'; "
+    "form-action 'self'; "
+    "object-src 'none'"
+)
+
+
+@aplicacion.middleware("http")
+async def _cabeceras_aprobaciones(request, call_next):
+    respuesta = await call_next(request)
+    ruta = request.url.path
+    if (
+        ruta in ("/aprobaciones", "/cuenta")
+        or ruta.startswith("/aprobaciones/")
+        or ruta.startswith("/cuenta/")
+    ):
+        respuesta.headers.setdefault("Content-Security-Policy", _CSP_APROBACIONES)
+        respuesta.headers.setdefault("X-Content-Type-Options", "nosniff")
+        respuesta.headers.setdefault("X-Frame-Options", "DENY")
+        respuesta.headers.setdefault("Referrer-Policy", "no-referrer")
+    return respuesta
