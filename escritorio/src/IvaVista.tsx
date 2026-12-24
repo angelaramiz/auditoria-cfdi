@@ -34,8 +34,11 @@ type LibroIva = {
   causado: BloqueIva;
   acreditable: BloqueIva;
   no_acreditable: BloqueIva;
-  pendiente_ppd: Array<{ factura_uuid?: string; uuid?: string; [k: string]: unknown }>;
+  pendiente_ppd: Array<{ factura_uuid?: string; uuid?: string; iva_pendiente?: string; [k: string]: unknown }>;
   pendiente_ppd_iva: string;
+  pendiente_pue?: Array<{ factura_uuid?: string; iva_pendiente?: string; base_total?: string; iva_total?: string; fecha_factura?: string; nombre_emisor?: string; [k: string]: unknown }>;
+  pendiente_pue_iva?: string;
+  notas_ppd_aplicadas?: Array<{ factura_uuid?: string; uuid_relacionado?: string; fecha?: string; base?: string; iva?: string; total?: string; motivo?: string }>;
   excluidas: Array<{
     factura_uuid: string;
     fecha: string;
@@ -203,11 +206,12 @@ export default function IvaVista({
               <div><span>Acreditable · IVA</span><strong>{libro.acreditable.total_iva}</strong></div>
               <div><span>No acreditable · IVA</span><strong>{libro.no_acreditable.total_iva}</strong></div>
               <div><span>Pendiente PPD · IVA</span><strong>{libro.pendiente_ppd_iva}</strong></div>
+              <div><span>Pendiente PUE · IVA</span><strong>{libro.pendiente_pue_iva ?? "0.00"}</strong></div>
             </div>
             <p className="nota espacio-arriba">
               Periodo {dosDigitos(libro.periodo.mes)}/{libro.periodo.anio} ({libro.periodo.desde} a {libro.periodo.hasta}) · empresa {libro.periodo.empresa_rfc}.
               Pagos PPD con respaldo bancario: {libro.cuadre.ppd_pagos_con_respaldo_bancario ?? 0}; sin respaldo: {libro.cuadre.ppd_pagos_sin_respaldo_bancario ?? 0}.
-              Excluidas: {libro.excluidas.length}; pendientes PPD: {libro.pendiente_ppd.length}; avisos: {libro.avisos?.length ?? 0}.
+              Excluidas: {libro.excluidas.length}; pendientes PPD: {libro.pendiente_ppd.length}; pendientes PUE: {libro.pendiente_pue?.length ?? 0}; avisos: {libro.avisos?.length ?? 0}.
             </p>
             {(libro.avisos?.length ?? 0) > 0 && (
               <div className="aviso aviso-info espacio-arriba" role="status">
@@ -365,6 +369,51 @@ export default function IvaVista({
           {!puedeEditar && <p className="nota espacio-arriba">Tu rol es de solo lectura: no puedes cambiar el tratamiento de IVA.</p>}
         </section>
       )}
+      {libro && (libro.pendiente_pue?.length ?? 0) > 0 && (
+        <section className="panel separado">
+          <h3 className="subtitulo">Pendiente PUE por comprobar pago</h3>
+          <p className="nota">IVA pendiente de comprobar contra banco en PUE recibidas: {libro.pendiente_pue_iva ?? "0.00"}. No se manda a no acreditable.</p>
+          <div className="tabla-envoltura">
+            <table className="tabla tabla-compacta">
+              <thead><tr><th>Factura</th><th>Fecha</th><th className="der">Base</th><th className="der">IVA</th><th className="der">Pendiente</th></tr></thead>
+              <tbody>
+                {libro.pendiente_pue!.map((p, i) => (
+                  <tr key={`${p.factura_uuid || "pue"}-${i}`}>
+                    <td className="mono">{String(p.factura_uuid || "-")}</td>
+                    <td>{String(p.fecha_factura ?? "-")}</td>
+                    <td className="der">{String(p.base_total ?? "-")}</td>
+                    <td className="der">{String(p.iva_total ?? "-")}</td>
+                    <td className="der">{String(p.iva_pendiente ?? "-")}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {libro && (libro.notas_ppd_aplicadas?.length ?? 0) > 0 && (
+        <section className="panel separado">
+          <h3 className="subtitulo">Notas de crédito aplicadas al saldo de PPD</h3>
+          <p className="nota">Reducen el saldo pendiente de la PPD relacionada y no se restan dos veces.</p>
+          <div className="tabla-envoltura">
+            <table className="tabla tabla-compacta">
+              <thead><tr><th>Nota</th><th>PPD relacionada</th><th>Fecha</th><th className="der">IVA</th></tr></thead>
+              <tbody>
+                {libro.notas_ppd_aplicadas!.map((n, i) => (
+                  <tr key={`${n.factura_uuid || "nota"}-${i}`}>
+                    <td className="mono">{String(n.factura_uuid || "-")}</td>
+                    <td className="mono">{String(n.uuid_relacionado || "-")}</td>
+                    <td>{String(n.fecha ?? "-")}</td>
+                    <td className="der">{String(n.iva ?? "-")}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
     </>
   );
 }

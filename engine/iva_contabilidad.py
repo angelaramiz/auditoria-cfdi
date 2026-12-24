@@ -341,6 +341,34 @@ def _validar_remoto(respuesta: Any, anio: int, mes: int, empresa_rfc: str) -> tu
             raise ErrorIvaContabilidad("Auditoría devolvió un pendiente PPD inválido en el Libro de IVA.")
     if not _decimal_2(libro.get("pendiente_ppd_iva")):
         raise ErrorIvaContabilidad("Auditoría devolvió el total pendiente PPD inválido en el Libro de IVA.")
+    pendiente_pue = libro.get("pendiente_pue", [])
+    if not isinstance(pendiente_pue, list) or any(not isinstance(item, dict) for item in pendiente_pue):
+        raise ErrorIvaContabilidad("Auditoría devolvió pendiente_pue inválido en el Libro de IVA.")
+    for pendiente in pendiente_pue:
+        if not isinstance(pendiente.get("factura_uuid"), str) or not _decimal_2(pendiente.get("iva_pendiente")):
+            raise ErrorIvaContabilidad("Auditoría devolvió un pendiente PUE inválido en el Libro de IVA.")
+    if "pendiente_pue_iva" in libro and not _decimal_2(libro.get("pendiente_pue_iva")):
+        raise ErrorIvaContabilidad("Auditoría devolvió pendiente_pue_iva inválido en el Libro de IVA.")
+    if "notas_ppd_aplicadas" in libro:
+        notas = libro.get("notas_ppd_aplicadas")
+        if not isinstance(notas, list) or any(not isinstance(item, dict) for item in notas):
+            raise ErrorIvaContabilidad("Auditoría devolvió notas_ppd_aplicadas inválido en el Libro de IVA.")
+        for nota in notas:
+            if not isinstance(nota.get("factura_uuid"), str) or not isinstance(nota.get("uuid_relacionado"), str):
+                raise ErrorIvaContabilidad("Auditoría devolvió una nota PPD aplicada inválida en el Libro de IVA.")
+            if not _decimal_2(nota.get("iva")) or not _decimal_2(nota.get("base")):
+                raise ErrorIvaContabilidad("Auditoría devolvió importes inválidos en una nota PPD aplicada.")
+    if "reclasificados" in libro:
+        reclasificados = libro.get("reclasificados")
+        if not isinstance(reclasificados, dict):
+            raise ErrorIvaContabilidad("Auditoría devolvió reclasificados inválido en el Libro de IVA.")
+        for nombre in ("causado",):
+            lista = reclasificados.get(nombre, [])
+            if not isinstance(lista, list) or any(not isinstance(item, dict) for item in lista):
+                raise ErrorIvaContabilidad(f"Auditoría devolvió reclasificados.{nombre} inválido en el Libro de IVA.")
+            for item in lista:
+                if not isinstance(item.get("factura_uuid"), str):
+                    raise ErrorIvaContabilidad(f"Auditoría devolvió una factura inválida en reclasificados.{nombre}.")
     if "pendiente_causar_iva" in libro and not _decimal_2(libro.get("pendiente_causar_iva")):
         raise ErrorIvaContabilidad("Auditoría devolvió pendiente_causar_iva inválido en el Libro de IVA.")
     if not isinstance(libro.get("cuadre"), dict):

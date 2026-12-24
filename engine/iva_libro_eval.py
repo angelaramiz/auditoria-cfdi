@@ -297,6 +297,7 @@ def evaluar_escenario(escenario: dict, lector) -> dict:
 
         try:
             pendiente = Decimal(actual["pendiente_iva"])
+            pendiente_pue = Decimal(libro.get("pendiente_pue_iva", "0.00") or "0.00")
             pendiente_causar = Decimal(actual["pendiente_causar_iva"])
             acreditable = Decimal(actual["acreditable_iva"])
             causado = Decimal(actual["causado_iva"])
@@ -305,6 +306,8 @@ def evaluar_escenario(escenario: dict, lector) -> dict:
             continue
         if pendiente < 0:
             invariantes.append(f"{clave}: pendiente_iva negativo ({actual['pendiente_iva']})")
+        if pendiente_pue < 0:
+            invariantes.append(f"{clave}: pendiente_pue_iva negativo ({libro.get('pendiente_pue_iva')})")
         if pendiente_causar < 0:
             invariantes.append(f"{clave}: pendiente_causar_iva negativo ({actual['pendiente_causar_iva']})")
         acum_acreditable += acreditable
@@ -312,9 +315,10 @@ def evaluar_escenario(escenario: dict, lector) -> dict:
         fin = _fin_mes(anio, mes)
         neto_recibido = _iva_neto_hasta(escenario, "recibido", fin)
         neto_emitido = _iva_neto_hasta(escenario, "emitido", fin)
-        if acum_acreditable + pendiente != neto_recibido:
+        if acum_acreditable + pendiente + pendiente_pue != neto_recibido:
             invariantes.append(
-                f"{clave}: acreditable acumulado {acum_acreditable} + pendiente {pendiente} != IVA neto recibido {neto_recibido}"
+                f"{clave}: acreditable acumulado {acum_acreditable} + pendiente {pendiente} "
+                f"+ pendiente PUE {pendiente_pue} != IVA neto recibido {neto_recibido}"
             )
         if acum_causado + pendiente_causar != neto_emitido:
             invariantes.append(

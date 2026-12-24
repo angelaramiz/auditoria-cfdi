@@ -515,6 +515,13 @@ def _comparar_facturas_libro(con, tenant_id, anio: int, mes: int, libro: dict) -
             for item in (libro.get("reclasificados") or {}).get("causado", []) or []:
                 if isinstance(item, dict) and item.get("direccion") == "sale":
                     faltan_en_libro.discard(str(item.get("factura_uuid") or ""))
+        if lado == "recibida":
+            for item in libro.get("pendiente_pue") or []:
+                if isinstance(item, dict):
+                    faltan_en_libro.discard(str(item.get("factura_uuid") or ""))
+            for item in libro.get("notas_ppd_aplicadas") or []:
+                if isinstance(item, dict):
+                    faltan_en_libro.discard(str(item.get("factura_uuid") or ""))
         for uuid in set(de_libro) & set(de_cont):
             if uuid in excluidas_legitimas:
                 continue
@@ -598,7 +605,7 @@ def _diferencias_iva(foto_libro: dict | None, actual: dict | None) -> tuple[list
                             "importe": datos_ahora.get(campo) if campo in ("base", "iva") else None,
                         }
                     )
-    for campo in ("pendiente_ppd_iva", "pendiente_causar_iva"):
+    for campo in ("pendiente_ppd_iva", "pendiente_pue_iva", "pendiente_causar_iva"):
         if foto_libro.get(campo) != actual.get(campo):
             diferencias.append(
                 {
