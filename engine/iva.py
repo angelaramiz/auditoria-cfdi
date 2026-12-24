@@ -286,7 +286,8 @@ def _conceptos_por_factura(con, ids: list) -> dict:
 
 _SQL_FACTURA = """
     SELECT id, uuid_cfdi, tipo, fecha, metodo_pago, forma_pago, rfc_emisor, nombre_emisor,
-           rfc_receptor, moneda, subtotal, descuento, iva_trasladado, total, estatus_sat
+           rfc_receptor, moneda, subtotal, descuento, iva_trasladado, total, estatus_sat,
+           uuid_relacionado
       FROM facturas
 """
 
@@ -533,6 +534,69 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
         causado_esperado_iva += signo * _cargos(esquema["iva_decl"])
         facturas_causado += 1
 
+    # --- PPD: pagos y notas de crédito relacionadas -----------------------
+    ppd_facturas = con.execute(
+        _SQL_FACTURA
+        + """
+         WHERE rfc_receptor = %s AND tipo = 'I' AND metodo_pago = 'PPD'
+           AND fecha <= %s
+         ORDER BY fecha, uuid_cfdi
+        """,
+        (rfc, fin),
+    ).fetchall()
+    conceptos_ppd = _conceptos_por_factura(con, [f["id"] for f in ppd_facturas])
+    pagos_por_factura: dict[str, list[dict]] = {}
+    notas_ppd_por_factura: dict[str, list[dict]] = {}
+    if ppd_facturas:
+        uuid_ppd = [f["uuid_cfdi"] for f in ppd_facturas]
+        for docto in con.execute(
+            """
+            SELECT d.id AS docto_id, d.uuid_factura, d.moneda_dr, d.equivalencia, d.num_parcialidad,
+                   d.imp_pagado, d.saldo_anterior, d.saldo_insoluto,
+                   c.uuid_rep, c.fecha_pago, c.forma_pago, c.monto_total
+              FROM doctos_pago d
+              JOIN complementos_pago c ON c.id = d.complemento_id
+             WHERE d.uuid_factura = ANY(%s) AND c.fecha_pago <= %s
+             ORDER BY c.fecha_pago, c.uuid_rep, d.num_parcialidad, d.id
+            """,
+            (uuid_ppd, fin),
+        ).fetchall():
+            pagos_por_factura.setdefault(docto["uuid_factura"], []).append(docto)
+        for nota in con.execute(
+            _SQL_FACTURA
+            + """
+             WHERE rfc_receptor = %s AND tipo = 'E'
+               AND uuid_relacionado = ANY(%s) AND fecha <= %s
+             ORDER BY fecha, uuid_cfdi
+            """,
+            (rfc, uuid_ppd, fin),
+        ).fetchall():
+            notas_ppd_por_factura.setdefault(str(nota["uuid_relacionado"]), []).append(nota)
+
+    notas_ppd_elegibles: dict[str, dict] = {}
+    notas_aplicadas_por_factura: dict[str, list[dict]] = {}
+    notas_ppd_aplicadas: list[dict] = []
+    for factura_ppd in ppd_facturas:
+        elegibles = _notas_ppd_aplicables(
+            factura_ppd,
+            pagos_por_factura.get(factura_ppd["uuid_cfdi"], []),
+            notas_ppd_por_factura.get(str(factura_ppd["uuid_cfdi"]), []),
+        )
+        for nota_uuid, datos in elegibles.items():
+            notas_ppd_elegibles[nota_uuid] = datos
+            notas_aplicadas_por_factura.setdefault(str(factura_ppd["uuid_cfdi"]), []).append(datos)
+            nota = datos["factura"]
+            notas_ppd_aplicadas.append({
+                "factura_uuid": nota["uuid_cfdi"],
+                "uuid_relacionado": factura_ppd["uuid_cfdi"],
+                "fecha": nota["fecha"].isoformat(),
+                "base": format(datos["base"], "f"),
+                "iva": format(datos["iva"], "f"),
+                "total": format(datos["total"], "f"),
+                "motivo": "Nota de crédito recibida antes del pago de la PPD en el mismo mes; reduce el saldo pendiente.",
+            })
+    notas_ppd_aplicadas.sort(key=lambda n: (n["fecha"], n["factura_uuid"]))
+
     # --- recibidas del mes (PUE y notas de crédito) -----------------------
     recibidas_mes = con.execute(
         _SQL_FACTURA
@@ -560,6 +624,8 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
         es_nota = factura["tipo"] == "E"
         if not es_nota and factura["metodo_pago"] != "PUE":
             continue  # los PPD se acreditan cuando se pagan
+        if es_nota and str(factura["uuid_cfdi"]) in notas_ppd_elegibles:
+            continue  # ya reduce el saldo y el pendiente de la PPD relacionada
         if not es_nota and factura["metodo_pago"] == "PUE":
             pue_candidatas.append({
                 "factura": factura, "direccion": "pago", "bloque": "acreditable",
@@ -582,33 +648,6 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
         facturas_pue += 1
 
     # --- PPD: IVA acreditable en el mes del pago --------------------------
-    ppd_facturas = con.execute(
-        _SQL_FACTURA
-        + """
-         WHERE rfc_receptor = %s AND tipo = 'I' AND metodo_pago = 'PPD'
-           AND fecha <= %s
-         ORDER BY fecha, uuid_cfdi
-        """,
-        (rfc, fin),
-    ).fetchall()
-    conceptos_ppd = _conceptos_por_factura(con, [f["id"] for f in ppd_facturas])
-    pagos_por_factura: dict[str, list[dict]] = {}
-    if ppd_facturas:
-        uuid_ppd = [f["uuid_cfdi"] for f in ppd_facturas]
-        for docto in con.execute(
-            """
-            SELECT d.id AS docto_id, d.uuid_factura, d.moneda_dr, d.equivalencia, d.num_parcialidad,
-                   d.imp_pagado, d.saldo_anterior, d.saldo_insoluto,
-                   c.uuid_rep, c.fecha_pago, c.forma_pago, c.monto_total
-              FROM doctos_pago d
-              JOIN complementos_pago c ON c.id = d.complemento_id
-             WHERE d.uuid_factura = ANY(%s) AND c.fecha_pago <= %s
-             ORDER BY c.fecha_pago, c.uuid_rep, d.num_parcialidad, d.id
-            """,
-            (uuid_ppd, fin),
-        ).fetchall():
-            pagos_por_factura.setdefault(docto["uuid_factura"], []).append(docto)
-
     ppd_esperado_iva = 0
     libro_ppd_iva = 0
     pagos_ppd_periodo = 0
@@ -711,9 +750,15 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
         if tratamiento != "no_acreditable":
             acum_iva = sum(iva_prev.values())
             acum_base = sum(base_prev.values())
-            iva_pendiente = _cargos(iva_decl) - acum_iva
+            notas_iva = sum(
+                (_cargos(Decimal(d["iva"])) for d in notas_aplicadas_por_factura.get(uuid, [])),
+                0,
+            )
+            iva_pendiente = _cargos(iva_decl) - acum_iva - notas_iva
+            if iva_pendiente < 0:
+                iva_pendiente = 0
             if iva_pendiente > 0:
-                pendiente_ppd.append({
+                pendiente = {
                     "factura_uuid": uuid,
                     "rfc_emisor": factura["rfc_emisor"],
                     "nombre_emisor": factura["nombre_emisor"],
@@ -726,7 +771,10 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
                     "iva_acreditable_acumulado": _monto(acum_iva),
                     "iva_pendiente": _monto(iva_pendiente),
                     "tratamiento": tratamiento,
-                })
+                }
+                if notas_iva:
+                    pendiente["iva_notas_credito"] = _monto(notas_iva)
+                pendiente_ppd.append(pendiente)
 
     movimientos_pue: dict[str, list[dict]] = {}
     if pue_candidatas:
@@ -795,6 +843,7 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
         "no_acreditable": no_acreditable,
         "pendiente_ppd": pendiente_ppd,
         "pendiente_ppd_iva": _fmt(pendiente_total),
+        "notas_ppd_aplicadas": notas_ppd_aplicadas,
         "pendiente_causar_iva": "0.00",
         "excluidas": list(excluidas.values()),
         "avisos": avisos_pue + avisos_rep,

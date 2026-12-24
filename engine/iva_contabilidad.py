@@ -91,7 +91,7 @@ DECISIONES_PENDIENTES: tuple[dict[str, str], ...] = (
     {
         "clave": "notas_credito",
         "titulo": "Mes de las notas de crédito",
-        "detalle": "Hoy las notas de crédito restan en el mes de su propia fecha; falta confirmar si deben aplicarse al mes de la factura original.",
+        "detalle": "La nota recibida antes del pago de una PPD en el mismo mes ya reduce su saldo y deja de restarse dos veces; falta confirmar el mes de las demás notas y los casos fuera de ese límite.",
     },
     {
         "clave": "ppd_fecha_pago",

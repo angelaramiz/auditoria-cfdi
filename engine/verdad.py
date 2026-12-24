@@ -1081,6 +1081,24 @@ def _hecho_iva_libro(con, tenant_id, factura, factura_xml, empresa_rfc: str | No
 
     # Recibidas PUE y notas de crédito: IVA acreditable o no acreditable del mes de la factura.
     if tipo == "E" or metodo == "PUE":
+        if tipo == "E":
+            nota_aplicada = next(
+                (
+                    n for n in libro.get("notas_ppd_aplicadas", []) or []
+                    if isinstance(n, dict) and n.get("factura_uuid") == uuid
+                ),
+                None,
+            )
+            if nota_aplicada is not None:
+                return _hecho(
+                    "iva_libro", etiqueta,
+                    "Nota de crédito aplicada al saldo de la PPD relacionada",
+                    f"XML declara IVA {_fmt_dinero(Decimal(iva_decl_c) / 100)} ({moneda})",
+                    "consistente", "iva_libro", None,
+                    "La nota de crédito se aplica al saldo de la PPD relacionada del mismo mes antes del pago; "
+                    "reduce el IVA pendiente por acreditar y no se resta otra vez como fila independiente.",
+                    [evidencia_xml],
+                )
         filas = [
             f for f in libro["acreditable"]["filas"] + libro["no_acreditable"]["filas"]
             if f.get("factura_uuid") == uuid
@@ -1187,6 +1205,21 @@ def _hecho_iva_libro(con, tenant_id, factura, factura_xml, empresa_rfc: str | No
 
     pendiente = next((p for p in libro.get("pendiente_ppd", []) if p.get("factura_uuid") == uuid), None)
     evidencia_iva = [evidencia_xml, *evidencia_meses]
+    notas_iva_c = sum(
+        (
+            _centavos(n.get("iva"))
+            for n in libro.get("notas_ppd_aplicadas", []) or []
+            if isinstance(n, dict) and n.get("uuid_relacionado") == uuid
+        ),
+        0,
+    )
+    if notas_iva_c:
+        evidencia_iva.append({
+            "fuente": "iva_libro",
+            "valor": f"Notas de crédito aplicadas al saldo de la PPD: IVA {_fmt_dinero(Decimal(notas_iva_c) / 100)}",
+            "referencia": f"Libro de IVA {mes:02d}/{anio}",
+        })
+    iva_neto_decl_c = iva_decl_c - notas_iva_c
     if pendiente is not None:
         evidencia_iva.append(
             {
@@ -1208,13 +1241,14 @@ def _hecho_iva_libro(con, tenant_id, factura, factura_xml, empresa_rfc: str | No
                 f"{_fmt_dinero(Decimal(iva_decl_c) / 100)} ({moneda}).",
                 evidencia_iva,
             )
-        if acumulado_c + pendiente_c != iva_total_c:
+        if acumulado_c + pendiente_c + notas_iva_c != iva_total_c:
             return _hecho(
                 "iva_libro", etiqueta,
-                f"Pendiente PPD: acumulado {_fmt_dinero(Decimal(acumulado_c) / 100)} + pendiente {_fmt_dinero(Decimal(pendiente_c) / 100)}",
+                f"Pendiente PPD: acumulado {_fmt_dinero(Decimal(acumulado_c) / 100)} + pendiente {_fmt_dinero(Decimal(pendiente_c) / 100)}"
+                + (f" + notas {_fmt_dinero(Decimal(notas_iva_c) / 100)}" if notas_iva_c else ""),
                 f"IVA total de la factura {_fmt_dinero(Decimal(iva_total_c) / 100)}",
                 "contradicho", "xml_original", "sistema",
-                "El pendiente PPD del libro no cuadra: el IVA acreditable acumulado más el pendiente no suman el IVA total de la factura.",
+                "El pendiente PPD del libro no cuadra: el IVA acreditable acumulado más el pendiente y las notas aplicadas no suman el IVA total de la factura.",
                 evidencia_iva,
             )
     if iva_decl_c == 0 and filas_totales == 0:
@@ -1251,18 +1285,21 @@ def _hecho_iva_libro(con, tenant_id, factura, factura_xml, empresa_rfc: str | No
         )
     total_iva_txt = _fmt_dinero(Decimal(total_iva_c) / 100)
     decl_iva_txt = _fmt_dinero(Decimal(iva_decl_c) / 100)
-    if total_iva_c > iva_decl_c:
+    neto_iva_txt = _fmt_dinero(Decimal(iva_neto_decl_c) / 100)
+    if total_iva_c > iva_neto_decl_c:
         return _hecho(
             "iva_libro", etiqueta, f"IVA registrado en el libro: {total_iva_txt}",
             f"XML declara IVA {decl_iva_txt} ({moneda})", "contradicho", "xml_original", "sistema",
-            f"El libro de IVA registra {total_iva_txt} de IVA para esta factura PPD a través de sus pagos y excede el IVA declarado en el XML ({decl_iva_txt} {moneda}).",
+            f"El libro de IVA registra {total_iva_txt} de IVA para esta factura PPD a través de sus pagos y excede el IVA neto declarado ({neto_iva_txt} {moneda}).",
             evidencia_iva,
         )
-    if total_iva_c == iva_decl_c:
+    if total_iva_c == iva_neto_decl_c:
         return _hecho(
             "iva_libro", etiqueta, f"IVA registrado en el libro: {total_iva_txt}",
-            f"IVA del XML: {decl_iva_txt} ({moneda})", "confirmado", "iva_libro", None,
+            f"IVA del XML: {decl_iva_txt} ({moneda})" + (f"; neto de notas: {neto_iva_txt}" if notas_iva_c else ""),
+            "confirmado", "iva_libro", None,
             "El libro de IVA registra, a través de los pagos PPD, el IVA total que declara el XML"
+            + (" (neto de notas de crédito aplicadas al saldo)" if notas_iva_c else "")
             + (" (no acreditable)." if tratamiento == "no_acreditable" else "."),
             evidencia_iva,
         )
@@ -1271,17 +1308,17 @@ def _hecho_iva_libro(con, tenant_id, factura, factura_xml, empresa_rfc: str | No
             "iva_libro", etiqueta, f"IVA registrado en el libro: {total_iva_txt}",
             f"XML declara IVA {decl_iva_txt} ({moneda})", "contradicho", "xml_original", "sistema",
             f"El libro registra pagos parciales por {total_iva_txt} de IVA, pero no reporta el IVA pendiente en pendiente_ppd (faltan "
-            f"{_fmt_dinero(Decimal(iva_decl_c - total_iva_c) / 100)}).",
+            f"{_fmt_dinero(Decimal(iva_neto_decl_c - total_iva_c) / 100)}).",
             evidencia_iva,
         )
     if tratamiento == "no_acreditable":
         motivo_parcial = (
-            f"Pagos PPD parciales registrados como no acreditables: el libro registra {total_iva_txt} de {decl_iva_txt} ({moneda}) de IVA; "
+            f"Pagos PPD parciales registrados como no acreditables: el libro registra {total_iva_txt} de {neto_iva_txt} ({moneda}) de IVA; "
             "el resto se registrará conforme se pague. No es una contradicción."
         )
     else:
         motivo_parcial = (
-            f"Pagos PPD parciales: el libro registra {total_iva_txt} de {decl_iva_txt} ({moneda}) de IVA; "
+            f"Pagos PPD parciales: el libro registra {total_iva_txt} de {neto_iva_txt} ({moneda}) de IVA; "
             "el resto queda pendiente de acreditarse conforme se pague. No es una contradicción."
         )
     return _hecho(
