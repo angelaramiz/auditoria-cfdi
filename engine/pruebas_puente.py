@@ -1917,6 +1917,529 @@ def probar_integracion() -> None:
             and v1_tras_v2.get("foto", {}).get("libro_iva", {}).get("acreditable") == libro_aud_antes.get("acreditable"),
             "reabrir y volver a cerrar crea la versión 2 con el Libro actual y conserva intacta la versión 1",
         )
+        print("Banco en Contabilidad: solo lectura, saneo, comparación y no disponible")
+        import copy as _copy
+        import http.server as _http_server
+        import threading as _threading
+        import uuid as _uuid_banco
+        from decimal import Decimal as _DecB
+        import banco as _banco_mod
+
+        r_banco_aud = "/api/v1/puente/banco/conciliacion"
+        r_banco_cont = "/api/v1/contabilidad/banco/conciliacion"
+        revisar(
+            r_banco_aud in rutas_aud and r_banco_aud not in rutas_cont
+            and r_banco_cont in rutas_cont and r_banco_cont not in rutas_aud,
+            "Auditoría expone la ruta de servicio de banco y Contabilidad su consulta de solo lectura",
+        )
+        estado, _ = _http("GET", url_aud + r_banco_aud + "?anio=2027&mes=3")
+        revisar(estado == 401, "la ruta de servicio de banco exige token de enlace")
+        estado, _ = _http("GET", url_aud + r_banco_aud + "?anio=2027&mes=3", token=clave_cont["token"])
+        revisar(estado == 401, "un token emitido por Contabilidad no sirve en la ruta de servicio de banco")
+        estado, _ = _http("GET", url_aud + r_banco_aud + "?anio=2027&mes=3", token="x" * 40)
+        revisar(estado == 401, "un token inválido no entra a la ruta de servicio de banco")
+        estado, _ = _http("GET", url_cont + r_banco_cont + "?anio=2027&mes=3")
+        revisar(estado == 401, "la consulta de banco en Contabilidad exige sesión de usuario")
+
+        BANCO_ANIO, BANCO_MES = 2027, 3
+        banco_u1 = "77777777-7777-4777-8777-000000000001"
+        banco_u2 = "77777777-7777-4777-8777-000000000002"
+        banco_u3 = "77777777-7777-4777-8777-000000000003"
+        banco_u4 = "77777777-7777-4777-8777-000000000004"
+
+        def _total_pue_banco(importe: str) -> str:
+            sub = _DecB(importe)
+            return f"{sub + (sub * _DecB('0.16')).quantize(_DecB('0.01')):.2f}"
+
+        insertar_factura_auditoria(
+            banco_u1,
+            [{"descripcion": "Factura puente banco 1", "importe": "1234.56", "tasa_iva": "0.16"}],
+            fecha="2027-03-15",
+        )
+        insertar_factura_auditoria(
+            banco_u2,
+            [{"descripcion": "Factura puente banco 2", "importe": "111.11", "tasa_iva": "0.16"}],
+            fecha="2027-03-15",
+        )
+        insertar_factura_auditoria(
+            banco_u3,
+            [{"descripcion": "Factura puente banco 3", "importe": "222.23", "tasa_iva": "0.16"}],
+            fecha="2027-03-15",
+        )
+        insertar_factura_auditoria(
+            banco_u4,
+            [{"descripcion": "Factura puente banco 4", "importe": "333.37", "tasa_iva": "0.16"}],
+            fecha="2027-03-15",
+        )
+        banco_total1 = _total_pue_banco("1234.56")
+        banco_split = f"{_DecB(_total_pue_banco('111.11')) + _DecB(_total_pue_banco('222.23')) + _DecB(_total_pue_banco('333.37')):.2f}"
+        estado_sync_banco, sync_banco = _http(
+            "POST", url_cont + "/api/v1/puente/sincronizar", token=tok_cont_admin,
+            cuerpo={"anio": BANCO_ANIO, "mes": BANCO_MES},
+        )
+        with psycopg.connect(cont_dsn) as con_sync_banco:
+            facturas_banco_cont = {
+                fila[0] for fila in con_sync_banco.execute(
+                    "SELECT uuid_cfdi FROM facturas WHERE tenant_id = %s AND uuid_cfdi = ANY(%s)",
+                    (str(cont_tenant), [banco_u1, banco_u2, banco_u3, banco_u4]),
+                ).fetchall()
+            }
+        revisar(
+            estado_sync_banco == 200 and facturas_banco_cont == {banco_u1, banco_u2, banco_u3, banco_u4},
+            "las facturas sintéticas del mes de banco se sincronizan a Contabilidad",
+        )
+
+        cuenta_mxn_banco = "9876543210123456"
+        clabe_mxn_banco = "032180000118359719"
+        cuenta_usd_banco = "0011223344556677"
+        with psycopg.connect(aud_dsn, row_factory=dict_row) as con_bco:
+            con_bco.execute("SET ROLE rol_app")
+            con_bco.execute("SELECT set_config('app.tenant_id', %s, true)", (str(aud_tenant),))
+            usuario_admin_banco = con_bco.execute(
+                "SELECT id FROM usuarios WHERE tenant_id = %s AND email = %s",
+                (str(aud_tenant), "admin@puente.mx"),
+            ).fetchone()["id"]
+            cuenta_bco_mxn = _banco_mod.crear_cuenta(
+                con_bco, aud_tenant,
+                {"banco": "Banco Puente", "nombre": "Operativa puente", "cuenta": cuenta_mxn_banco,
+                 "clabe": clabe_mxn_banco, "moneda": "MXN"},
+            )
+            cuenta_bco_usd = _banco_mod.crear_cuenta(
+                con_bco, aud_tenant,
+                {"banco": "Banco Puente USD", "nombre": "Dólares puente", "cuenta": cuenta_usd_banco,
+                 "clabe": "", "moneda": "USD"},
+            )
+            csv_mxn = (
+                "Fecha,Descripción,Referencia,Cargo,Abono\n"
+                f"2027-03-15,PAGO FACTURA UNO {cuenta_mxn_banco} CLABE {clabe_mxn_banco},REF-F1,{banco_total1},\n"
+                f"2027-03-15,PAGO TRES FACTURAS,SPLIT-BANCO,{banco_split},\n"
+                "2027-03-16,COMISION BANCARIA,COM-1,999.99,\n"
+                "2027-03-16,ABONO SIN IDENTIFICAR,ABO-1,,250.00\n"
+            ).encode("utf-8")
+            _banco_mod.importar_estado(
+                con_bco, aud_tenant, usuario_admin_banco, "banco_puente_mxn.csv", csv_mxn,
+                cuenta_bco_mxn["id"], None,
+            )
+            csv_usd = (
+                "Fecha,Descripción,Referencia,Cargo,Abono,Saldo\n"
+                "2027-03-15,CARGO USD,USD-1,25.00,,100.00\n"
+                "2027-03-16,ABONO USD,USD-2,,10.00,120.00\n"
+            ).encode("utf-8")
+            _banco_mod.importar_estado(
+                con_bco, aud_tenant, usuario_admin_banco, "banco_puente_usd.csv", csv_usd,
+                cuenta_bco_usd["id"], None,
+            )
+            reporte_tmp_banco = _banco_mod.reporte_conciliacion(con_bco, aud_tenant, BANCO_ANIO, BANCO_MES)
+
+            def _enlazada_banco(rep: dict, uuid_f: str) -> bool:
+                for item in rep.get("conciliados", []):
+                    for enlace in item.get("conciliaciones", []):
+                        if (enlace.get("objetivo") or {}).get("uuid") == uuid_f:
+                            return True
+                return False
+
+            def _movimiento_sin_conciliar(rep: dict, referencia: str) -> str | None:
+                for item in rep.get("sin_conciliar", []):
+                    mov = item.get("movimiento") or {}
+                    if mov.get("referencia") == referencia:
+                        return mov.get("id")
+                return None
+
+            if not _enlazada_banco(reporte_tmp_banco, banco_u1):
+                mov_f1 = _movimiento_sin_conciliar(reporte_tmp_banco, "REF-F1")
+                if mov_f1:
+                    _banco_mod.conciliar_manual(con_bco, aud_tenant, usuario_admin_banco, mov_f1, "factura", banco_u1)
+            if not _enlazada_banco(reporte_tmp_banco, banco_u2):
+                mov_split = _movimiento_sin_conciliar(reporte_tmp_banco, "SPLIT-BANCO")
+                if mov_split:
+                    _banco_mod.repartir_manual(
+                        con_bco, aud_tenant, usuario_admin_banco, mov_split,
+                        [{"tipo_objetivo": "factura", "objetivo_uuid": u} for u in (banco_u2, banco_u3, banco_u4)],
+                    )
+            con_bco.commit()
+
+        estado_uso, clave_uso = _http(
+            "POST", url_aud + "/api/v1/puente/claves", token=tok_aud_admin, cuerpo={"etiqueta": "Uso banco"}
+        )
+        estado_uso_get, _ = _http("GET", url_aud + r_banco_aud + "?anio=2027&mes=3", token=(clave_uso or {}).get("token"))
+        with psycopg.connect(aud_dsn) as con_token_banco:
+            usado_en_banco = con_token_banco.execute(
+                "SELECT usado_en FROM puente_claves WHERE id = %s", (clave_uso["id"],)
+            ).fetchone()[0]
+        _http("DELETE", url_aud + f"/api/v1/puente/claves/{clave_uso['id']}", token=tok_aud_admin)
+        revisar(
+            estado_uso == 201 and estado_uso_get == 200 and usado_en_banco is not None,
+            "la ruta de servicio de banco marca usado_en del token de enlace",
+        )
+
+        estado_aud_bco, sobre_aud_bco = _http(
+            "GET", url_aud + r_banco_aud + "?anio=2027&mes=3", token=clave_aud2["token"]
+        )
+        reporte_aud_bco = (sobre_aud_bco or {}).get("reporte") or {}
+        texto_aud_bco = json.dumps(sobre_aud_bco or {}, ensure_ascii=False)
+        cuentas_mascara = {str(c.get("cuenta")) for c in reporte_aud_bco.get("cuentas", [])}
+        revisar(
+            estado_aud_bco == 200 and (sobre_aud_bco or {}).get("servicio") == "auditoria"
+            and (sobre_aud_bco or {}).get("empresa", {}).get("rfc") == RFC
+            and (sobre_aud_bco or {}).get("periodo", {}).get("mes") == BANCO_MES
+            and bool((sobre_aud_bco or {}).get("generado_en"))
+            and cuentas_mascara == {"****3456", "****6677"}
+            and cuenta_mxn_banco not in texto_aud_bco
+            and cuenta_usd_banco not in texto_aud_bco
+            and clabe_mxn_banco not in texto_aud_bco,
+            "Auditoría devuelve empresa, periodo, hora, cuentas enmascaradas y sin CLABE ni cuenta completa",
+        )
+        por_moneda_aud = reporte_aud_bco.get("resumen", {}).get("por_moneda", {})
+        cargos_mxn_calc = sum(
+            (_DecB(item["movimiento"]["importe"])
+             for item in (reporte_aud_bco.get("conciliados", []) + reporte_aud_bco.get("sin_conciliar", []))
+             if item["movimiento"]["moneda"] == "MXN" and item["movimiento"]["tipo"] == "cargo"),
+            _DecB("0"),
+        )
+        cargos_usd_calc = sum(
+            (_DecB(item["movimiento"]["importe"])
+             for item in (reporte_aud_bco.get("conciliados", []) + reporte_aud_bco.get("sin_conciliar", []))
+             if item["movimiento"]["moneda"] == "USD" and item["movimiento"]["tipo"] == "cargo"),
+            _DecB("0"),
+        )
+        revisar(
+            set(por_moneda_aud) == {"MXN", "USD"}
+            and por_moneda_aud["MXN"]["cargos"]["importe"] == f"{cargos_mxn_calc:.2f}"
+            and por_moneda_aud["USD"]["cargos"]["importe"] == f"{cargos_usd_calc:.2f}"
+            and len(reporte_aud_bco.get("estados_con_diferencia_saldo", [])) == 1
+            and any((e.get("cuadre_saldo") or {}).get("cuadra") is False for e in reporte_aud_bco.get("estados", [])),
+            "el reporte separa MXN y USD, incluye abonos/cargos sin conciliar y un estado que no cuadra",
+        )
+
+        with psycopg.connect(cont_dsn) as con_snap_bco:
+            antes_snap_bco = con_snap_bco.execute(
+                "SELECT (SELECT count(*) FROM facturas WHERE tenant_id = %s), "
+                "(SELECT count(*) FROM contabilidad_iva_libro WHERE tenant_id = %s), "
+                "(SELECT count(*) FROM cierres_contables WHERE tenant_id = %s), "
+                "(SELECT actualizado_en FROM puente_conexiones WHERE tenant_id = %s AND servicio_remoto = 'auditoria')",
+                (str(cont_tenant), str(cont_tenant), str(cont_tenant), str(cont_tenant)),
+            ).fetchone()
+        estado_cont_bco, datos_cont_bco = _http(
+            "GET", url_cont + r_banco_cont + "?anio=2027&mes=3", token=tok_cont_admin
+        )
+        with psycopg.connect(cont_dsn) as con_snap_bco:
+            despues_snap_bco = con_snap_bco.execute(
+                "SELECT (SELECT count(*) FROM facturas WHERE tenant_id = %s), "
+                "(SELECT count(*) FROM contabilidad_iva_libro WHERE tenant_id = %s), "
+                "(SELECT count(*) FROM cierres_contables WHERE tenant_id = %s), "
+                "(SELECT actualizado_en FROM puente_conexiones WHERE tenant_id = %s AND servicio_remoto = 'auditoria')",
+                (str(cont_tenant), str(cont_tenant), str(cont_tenant), str(cont_tenant)),
+            ).fetchone()
+        reporte_cont_bco = (datos_cont_bco or {}).get("reporte") or {}
+        texto_cont_bco = json.dumps(datos_cont_bco or {}, ensure_ascii=False)
+        revisar(
+            estado_cont_bco == 200 and (datos_cont_bco or {}).get("disponible") is True
+            and (datos_cont_bco or {}).get("texto_fijo") == "Se concilia en Auditoría"
+            and (datos_cont_bco or {}).get("se_concilia_en") == "Auditoría"
+            and (datos_cont_bco or {}).get("empresa", {}).get("rfc") == RFC
+            and (datos_cont_bco or {}).get("periodo", {}).get("mes") == BANCO_MES
+            and (datos_cont_bco or {}).get("mes_cerrado") is False
+            and (datos_cont_bco or {}).get("aviso_cierre") is None,
+            "Contabilidad consulta Auditoría por el puente y devuelve disponible el mismo mes en solo lectura",
+        )
+
+        def _sin_en_contabilidad(rep: dict) -> dict:
+            copia = _copy.deepcopy(rep)
+            for item in copia.get("conciliados", []):
+                for enlace in item.get("conciliaciones", []):
+                    enlace.pop("en_contabilidad", None)
+                if isinstance(item.get("conciliacion"), dict):
+                    item["conciliacion"].pop("en_contabilidad", None)
+            return copia
+
+        revisar(
+            _sin_en_contabilidad(reporte_cont_bco) == reporte_aud_bco
+            and reporte_cont_bco.get("resumen") == reporte_aud_bco.get("resumen")
+            and reporte_cont_bco.get("cuentas") == reporte_aud_bco.get("cuentas")
+            and reporte_cont_bco.get("estados") == reporte_aud_bco.get("estados"),
+            "mismos movimientos, enlaces e importes al centavo por moneda entre Auditoría y Contabilidad",
+        )
+        revisar(
+            antes_snap_bco == despues_snap_bco
+            and cuenta_mxn_banco not in texto_cont_bco and cuenta_usd_banco not in texto_cont_bco
+            and clabe_mxn_banco not in texto_cont_bco
+            and clave_aud2["token"] not in texto_cont_bco and clave_cont["token"] not in texto_cont_bco,
+            "consultar banco en Contabilidad no escribe en ninguna tabla ni filtra cuenta, CLABE o token",
+        )
+
+        def _enlaces_banco(rep: dict, uuid_f: str) -> list[dict]:
+            return [
+                enlace
+                for item in rep.get("conciliados", [])
+                for enlace in item.get("conciliaciones", [])
+                if enlace.get("tipo_objetivo") == "factura" and (enlace.get("objetivo") or {}).get("uuid") == uuid_f
+            ]
+
+        enlaces_u1 = _enlaces_banco(reporte_cont_bco, banco_u1)
+        split_items = [
+            item for item in reporte_cont_bco.get("conciliados", [])
+            if item.get("reparto") is True and len(item.get("conciliaciones", [])) == 3
+        ]
+        revisar(
+            len(enlaces_u1) == 1
+            and enlaces_u1[0].get("en_contabilidad", {}).get("estado") == "coincide"
+            and enlaces_u1[0].get("en_contabilidad", {}).get("etiqueta") == "Está"
+            and len(split_items) == 1
+            and {e.get("en_contabilidad", {}).get("estado") for e in split_items[0]["conciliaciones"]} == {"coincide"},
+            "el movimiento repartido entre 3 facturas conserva sus 3 enlaces y todas están en Contabilidad",
+        )
+
+        estado_cont_fiscal, resp_cont_fiscal = _http(
+            "GET", url_cont + r_banco_cont + "?anio=2027&mes=3", token=tok_cont_fiscal
+        )
+        revisar(
+            estado_cont_fiscal == 200 and (resp_cont_fiscal or {}).get("disponible") is True,
+            "cualquier sesión de la empresa (fiscalista) consulta el banco en Contabilidad",
+        )
+        estado_cont_ajena_bco, resp_cont_ajena_bco = _http(
+            "GET", url_cont + r_banco_cont + "?anio=2027&mes=3", token=tok_cont_ajena
+        )
+        revisar(
+            estado_cont_ajena_bco == 503
+            and (resp_cont_ajena_bco or {}).get("disponible") is False
+            and "reporte" not in (resp_cont_ajena_bco or {})
+            and cuenta_mxn_banco not in json.dumps(resp_cont_ajena_bco or {}, ensure_ascii=False),
+            "otra empresa de Contabilidad no ve el banco de la empresa A (sin conexión propia: no disponible)",
+        )
+
+        with psycopg.connect(cont_dsn) as con_orig_banco:
+            original_banco_u1 = con_orig_banco.execute(
+                "SELECT total, estatus_sat, uuid_cfdi FROM facturas WHERE tenant_id = %s AND uuid_cfdi = %s",
+                (str(cont_tenant), banco_u1),
+            ).fetchone()
+        try:
+            with psycopg.connect(cont_dsn) as con_mut_banco:
+                con_mut_banco.execute(
+                    "UPDATE facturas SET total = %s WHERE tenant_id = %s AND uuid_cfdi = %s",
+                    (original_banco_u1[0] + _DecB("0.01"), str(cont_tenant), banco_u1),
+                )
+            estado_c_bco, datos_c_bco = _http(
+                "GET", url_cont + r_banco_cont + "?anio=2027&mes=3", token=tok_cont_admin
+            )
+            enlace_c_bco = _enlaces_banco((datos_c_bco or {}).get("reporte") or {}, banco_u1)
+            revisar(
+                estado_c_bco == 200 and enlace_c_bco
+                and enlace_c_bco[0]["en_contabilidad"]["estado"] == "importe_distinto"
+                and enlace_c_bco[0]["en_contabilidad"]["etiqueta"] == "Importe distinto"
+                and f"{original_banco_u1[0] + _DecB('0.01'):.2f}" in enlace_c_bco[0]["en_contabilidad"]["detalle"]
+                and f"{original_banco_u1[0]:.2f}" in enlace_c_bco[0]["en_contabilidad"]["detalle"],
+                "factura enlazada con otro importe en Contabilidad (0.01): aviso «Importe distinto» con ambos totales",
+            )
+        finally:
+            with psycopg.connect(cont_dsn) as con_rest_bco:
+                con_rest_bco.execute(
+                    "UPDATE facturas SET total = %s WHERE tenant_id = %s AND uuid_cfdi = %s",
+                    (original_banco_u1[0], str(cont_tenant), banco_u1),
+                )
+        try:
+            with psycopg.connect(cont_dsn) as con_mut_banco:
+                con_mut_banco.execute(
+                    "UPDATE facturas SET estatus_sat = 'cancelada' WHERE tenant_id = %s AND uuid_cfdi = %s",
+                    (str(cont_tenant), banco_u1),
+                )
+            estado_c_bco, datos_c_bco = _http(
+                "GET", url_cont + r_banco_cont + "?anio=2027&mes=3", token=tok_cont_admin
+            )
+            enlace_c_bco = _enlaces_banco((datos_c_bco or {}).get("reporte") or {}, banco_u1)
+            revisar(
+                estado_c_bco == 200 and enlace_c_bco
+                and enlace_c_bco[0]["en_contabilidad"]["estado"] == "cancelada"
+                and enlace_c_bco[0]["en_contabilidad"]["etiqueta"] == "Cancelada",
+                "factura enlazada cancelada en Contabilidad: aviso «Cancelada»",
+            )
+        finally:
+            with psycopg.connect(cont_dsn) as con_rest_bco:
+                con_rest_bco.execute(
+                    "UPDATE facturas SET estatus_sat = %s WHERE tenant_id = %s AND uuid_cfdi = %s",
+                    (original_banco_u1[1], str(cont_tenant), banco_u1),
+                )
+        uuid_fantasma_banco = str(_uuid_banco.uuid4())
+        try:
+            with psycopg.connect(cont_dsn) as con_mut_banco:
+                con_mut_banco.execute(
+                    "UPDATE facturas SET uuid_cfdi = %s WHERE tenant_id = %s AND uuid_cfdi = %s",
+                    (uuid_fantasma_banco, str(cont_tenant), banco_u1),
+                )
+            estado_c_bco, datos_c_bco = _http(
+                "GET", url_cont + r_banco_cont + "?anio=2027&mes=3", token=tok_cont_admin
+            )
+            enlace_c_bco = _enlaces_banco((datos_c_bco or {}).get("reporte") or {}, banco_u1)
+            revisar(
+                estado_c_bco == 200 and enlace_c_bco
+                and enlace_c_bco[0]["en_contabilidad"]["estado"] == "no_existe"
+                and enlace_c_bco[0]["en_contabilidad"]["etiqueta"] == "No está",
+                "factura enlazada que falta en Contabilidad: aviso «No está»",
+            )
+        finally:
+            with psycopg.connect(cont_dsn) as con_rest_bco:
+                con_rest_bco.execute(
+                    "UPDATE facturas SET uuid_cfdi = %s WHERE tenant_id = %s AND uuid_cfdi = %s",
+                    (banco_u1, str(cont_tenant), uuid_fantasma_banco),
+                )
+
+        estado_bco_cerrado, datos_bco_cerrado = _http(
+            "GET", url_cont + r_banco_cont + "?anio=2026&mes=11", token=tok_cont_admin
+        )
+        revisar(
+            estado_bco_cerrado == 200 and (datos_bco_cerrado or {}).get("disponible") is True
+            and (datos_bco_cerrado or {}).get("mes_cerrado") is True
+            and "no forma parte de la foto" in (datos_bco_cerrado or {}).get("aviso_cierre", ""),
+            "mes cerrado en Contabilidad: avisa que el banco es información actual y no parte de la foto",
+        )
+        estado_bco_vacio, datos_bco_vacio = _http(
+            "GET", url_cont + r_banco_cont + "?anio=2027&mes=4", token=tok_cont_admin
+        )
+        revisar(
+            estado_bco_vacio == 200 and (datos_bco_vacio or {}).get("disponible") is True
+            and ((datos_bco_vacio or {}).get("reporte") or {}).get("estados") == []
+            and ((datos_bco_vacio or {}).get("reporte") or {}).get("resumen", {}).get("movimientos") == 0,
+            "un mes sin estados cargados devuelve reporte disponible con estados vacíos, no error ni ceros inventados",
+        )
+
+        def _restaurar_conexion_banco() -> None:
+            _http(
+                "PUT", url_cont + "/api/v1/puente/conexiones", token=tok_cont_admin,
+                cuerpo={"servicio_remoto": "auditoria", "url": url_aud, "token": clave_aud2["token"]},
+            )
+
+        def _no_disponible_banco(etiqueta: str, cuerpo: dict | None, *, motivo_clave: str) -> None:
+            texto = json.dumps(cuerpo or {}, ensure_ascii=False)
+            revisar(
+                bool(cuerpo) and cuerpo.get("disponible") is False
+                and "reporte" not in cuerpo
+                and motivo_clave.lower() in str(cuerpo.get("motivo", "")).lower()
+                and bool(cuerpo.get("detail"))
+                and cuenta_mxn_banco not in texto and clabe_mxn_banco not in texto
+                and clave_aud2["token"] not in texto,
+                etiqueta,
+            )
+
+        # 1. Sin conexión activa.
+        try:
+            _http("DELETE", url_cont + "/api/v1/puente/conexiones/auditoria", token=tok_cont_admin)
+            estado_nd, cuerpo_nd = _http("GET", url_cont + r_banco_cont + "?anio=2027&mes=3", token=tok_cont_admin)
+            _no_disponible_banco(
+                "banco no disponible sin conexión activa del puente (503, motivo, sin reporte)",
+                cuerpo_nd if estado_nd == 503 else None, motivo_clave="conexión activa",
+            )
+        finally:
+            _restaurar_conexion_banco()
+
+        # 2. Token revocado.
+        try:
+            estado_cv, clave_banco_rev = _http(
+                "POST", url_aud + "/api/v1/puente/claves", token=tok_aud_admin, cuerpo={"etiqueta": "Banco revocado"}
+            )
+            _http(
+                "PUT", url_cont + "/api/v1/puente/conexiones", token=tok_cont_admin,
+                cuerpo={"servicio_remoto": "auditoria", "url": url_aud, "token": clave_banco_rev["token"]},
+            )
+            _http("DELETE", url_aud + f"/api/v1/puente/claves/{clave_banco_rev['id']}", token=tok_aud_admin)
+            estado_nd, cuerpo_nd = _http("GET", url_cont + r_banco_cont + "?anio=2027&mes=3", token=tok_cont_admin)
+            _no_disponible_banco(
+                "banco no disponible con token de enlace revocado (503, motivo, sin token)",
+                cuerpo_nd if estado_nd == 503 else None, motivo_clave="token",
+            )
+        finally:
+            _restaurar_conexion_banco()
+
+        # 3. Auditoría caída.
+        try:
+            _http(
+                "PUT", url_cont + "/api/v1/puente/conexiones", token=tok_cont_admin,
+                cuerpo={"servicio_remoto": "auditoria", "url": "http://127.0.0.1:9", "token": clave_aud2["token"]},
+            )
+            estado_nd, cuerpo_nd = _http("GET", url_cont + r_banco_cont + "?anio=2027&mes=3", token=tok_cont_admin)
+            _no_disponible_banco(
+                "banco no disponible con Auditoría caída (503, motivo, sin ceros ni lista vacía)",
+                cuerpo_nd if estado_nd == 503 else None, motivo_clave="no se pudo consultar",
+            )
+        finally:
+            _restaurar_conexion_banco()
+
+        # 4. Versión anterior de Auditoría sin la ruta.
+        try:
+            _http(
+                "PUT", url_cont + "/api/v1/puente/conexiones", token=tok_cont_admin,
+                cuerpo={"servicio_remoto": "auditoria", "url": url_aud + "/version-anterior", "token": clave_aud2["token"]},
+            )
+            estado_nd, cuerpo_nd = _http("GET", url_cont + r_banco_cont + "?anio=2027&mes=3", token=tok_cont_admin)
+            _no_disponible_banco(
+                "banco no disponible con versión anterior sin ruta (503, motivo, sin inventar reporte)",
+                cuerpo_nd if estado_nd == 503 else None, motivo_clave="ruta",
+            )
+        finally:
+            _restaurar_conexion_banco()
+
+        # 5. Respuesta inválida, RFC distinto y periodo distinto con un Auditoría simulado.
+        class _StubBanco(_http_server.BaseHTTPRequestHandler):
+            respuesta: dict = {"servicio": "auditoria", "reporte": {}}
+
+            def do_GET(self):  # noqa: N802
+                cuerpo = json.dumps(type(self).respuesta).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(cuerpo)))
+                self.end_headers()
+                self.wfile.write(cuerpo)
+
+            def log_message(self, formato, *args):  # noqa: A003
+                return
+
+        servidor_stub = _http_server.ThreadingHTTPServer(("127.0.0.1", 0), _StubBanco)
+        puerto_stub = servidor_stub.server_address[1]
+        hilo_stub = _threading.Thread(target=servidor_stub.serve_forever, daemon=True)
+        hilo_stub.start()
+        try:
+            _http(
+                "PUT", url_cont + "/api/v1/puente/conexiones", token=tok_cont_admin,
+                cuerpo={
+                    "servicio_remoto": "auditoria",
+                    "url": f"http://127.0.0.1:{puerto_stub}",
+                    "token": clave_aud2["token"],
+                },
+            )
+            _StubBanco.respuesta = {"servicio": "auditoria", "reporte": {}}
+            estado_nd, cuerpo_nd = _http("GET", url_cont + r_banco_cont + "?anio=2027&mes=3", token=tok_cont_admin)
+            _no_disponible_banco(
+                "banco no disponible con respuesta inválida de Auditoría (503, motivo, sin reporte)",
+                cuerpo_nd if estado_nd == 503 else None, motivo_clave="inválida",
+            )
+            _StubBanco.respuesta = {
+                "servicio": "auditoria",
+                "empresa": {"rfc": "OTR010101AB1", "nombre": "Otra empresa"},
+                "periodo": {"anio": 2027, "mes": 3, "desde": "2027-03-01", "hasta": "2027-03-31"},
+                "generado_en": "2027-04-01T10:00:00+00:00",
+                "reporte": {},
+            }
+            estado_nd, cuerpo_nd = _http("GET", url_cont + r_banco_cont + "?anio=2027&mes=3", token=tok_cont_admin)
+            _no_disponible_banco(
+                "banco rechaza la respuesta con RFC de otra empresa (503, motivo)",
+                cuerpo_nd if estado_nd == 503 else None, motivo_clave="otra empresa",
+            )
+            _StubBanco.respuesta = {
+                "servicio": "auditoria",
+                "empresa": {"rfc": RFC, "nombre": "Grupo Halcón (Contabilidad)"},
+                "periodo": {"anio": 2027, "mes": 4, "desde": "2027-04-01", "hasta": "2027-04-30"},
+                "generado_en": "2027-04-01T10:00:00+00:00",
+                "reporte": {},
+            }
+            estado_nd, cuerpo_nd = _http("GET", url_cont + r_banco_cont + "?anio=2027&mes=3", token=tok_cont_admin)
+            _no_disponible_banco(
+                "banco rechaza la respuesta de otro periodo (503, motivo)",
+                cuerpo_nd if estado_nd == 503 else None, motivo_clave="periodo",
+            )
+        finally:
+            servidor_stub.shutdown()
+            servidor_stub.server_close()
+            hilo_stub.join(timeout=3)
+            _restaurar_conexion_banco()
+
         _http("DELETE", url_aud + f"/api/v1/iva/facturas/{UUID_01}/tratamiento", token=tok_aud_admin)
     finally:
         for proceso in (proc_aud, proc_cont):

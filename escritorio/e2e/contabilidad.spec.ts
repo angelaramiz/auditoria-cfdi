@@ -261,10 +261,10 @@ test("contabilidad: login, carga con e.firma/XML, cola de dudas, clasificación,
 
   await test.step("el menú contable solo muestra las secciones de Contabilidad", async () => {
     await expect(page.locator("nav.nav .nav-grupo")).toHaveText(["Cierre mensual", "Día a día", "SAT", "Conexiones"]);
-    for (const etiqueta of ["Resultados", "Libro de IVA", "Cargar archivo", "SAT / PAC", "Puente"]) {
+    for (const etiqueta of ["Resultados", "Libro de IVA", "Banco", "Cargar archivo", "SAT / PAC", "Puente"]) {
       await expect(page.locator("nav.nav button.nav-item").filter({ hasText: etiqueta })).toHaveCount(1);
     }
-    for (const etiqueta of ["Facturas", "Excepciones", "Banco", "Fuente de verdad"]) {
+    for (const etiqueta of ["Facturas", "Excepciones", "Fuente de verdad"]) {
       await expect(page.getByRole("button", { name: etiqueta, exact: true })).toHaveCount(0);
     }
     await page.getByRole("button", { name: "Contraer menú" }).click();
@@ -658,6 +658,322 @@ test("pantalla de cierre: cambio de mes limpia acciones y avisos, sin IVA solo t
     expect(postsCerrar).toBe(1);
     expect(await page.locator(".aviso-error").count()).toBe(0);
     await expect(page.getByLabel("Confirmar cierre sin IVA si falta el Libro")).toHaveCount(0);
+    expect(erroresPagina, "sin errores no capturados en la interfaz").toEqual([]);
+  } finally {
+    await app.close().catch(() => undefined);
+    appAdmin = null;
+    paginaActual = null;
+  }
+});
+
+test("banco en Contabilidad: consulta de solo lectura, estados, CSV seguro, no disponible y responsive 1280/430", async () => {
+  const erroresPagina: string[] = [];
+  const { app, page } = await abrirApp("admin-banco");
+  appAdmin = app;
+  paginaActual = page;
+  page.on("pageerror", (error) => erroresPagina.push(String(error)));
+  let escenario: "lleno" | "no_disponible" | "sin_estados" = "lleno";
+
+  function fechas(anio: number, mes: number) {
+    const mm = String(mes).padStart(2, "0");
+    const ultimo = new Date(anio, mes, 0).getDate();
+    return { desde: `${anio}-${mm}-01`, hasta: `${anio}-${mm}-${String(ultimo).padStart(2, "0")}` };
+  }
+
+  function reporteVacio(anio: number, mes: number) {
+    const periodo = { anio, mes, ...fechas(anio, mes), empresa_rfc: datos.rfc, empresa_nombre: "Prueba Banco" };
+    return {
+      periodo,
+      cuentas: [],
+      resumen: { movimientos: 0, conciliados: 0, sin_conciliar: 0, por_moneda: {} },
+      conciliados: [],
+      sin_conciliar: [],
+      rep_sin_respaldo: [],
+      facturas_pue_sin_respaldo: [],
+      nota_facturas_pue: "Las facturas PUE sin respaldo son una señal para revisar.",
+      estados: [],
+      estados_con_diferencia_saldo: [],
+    };
+  }
+
+  function sobreLleno(anio: number, mes: number) {
+    const periodo = { anio, mes, ...fechas(anio, mes), empresa_rfc: datos.rfc, empresa_nombre: "Prueba Banco" };
+    const mov = (id: string, tipo: string, importe: string, moneda: string, descripcion: string, cuenta: string) => ({
+      id, cuenta_id: moneda === "USD" ? "cuenta-usd" : "cuenta-mxn",
+      banco: moneda === "USD" ? "Banco USD" : "Banco MXN",
+      cuenta, cuenta_nombre: moneda === "USD" ? "Dólares" : "Operativa",
+      fecha: "2026-11-20", fecha_valor: null, tipo, importe, moneda, descripcion,
+      referencia: `REF-${id}`, saldo: null,
+    });
+    const objetivoFactura = (uuid: string, importe: string, contraparte: string) => ({
+      tipo: "factura", uuid, direccion: "pago", contraparte_rfc: "NUBE010101AB1",
+      contraparte_nombre: contraparte, fecha: "2026-11-20", moneda: "MXN",
+      importe, metodo_pago: "PUE", estado: "vigente",
+    });
+    const enlaceFactura = (id: string, uuid: string, importe: string, contraparte: string, estado: Record<string, unknown>) => ({
+      id, tipo_objetivo: "factura", origen: "manual", importe_objetivo: importe, diferencia: "0.00",
+      conciliado_en: "2026-11-21T10:00:00+00:00", objetivo: objetivoFactura(uuid, importe, contraparte),
+      en_contabilidad: estado,
+    });
+    const m1 = mov("m1", "cargo", "300.00", "MXN", "PAGO REPARTIDO TRES FACTURAS", "****3456");
+    const m2 = mov("m2", "cargo", "120.00", "MXN", "PAGO REP PPD", "****3456");
+    const m3 = mov("m3", "cargo", "1500.00", "MXN", "PAGO FACTURA CON DIFERENCIA", "****3456");
+    const m4 = mov("m4", "cargo", "1000.00", "MXN", '=HYPERLINK("http://malo.mx","clic")', "****3456");
+    const m5 = mov("m5", "abono", "250.00", "MXN", "ABONO SIN IDENTIFICAR", "****3456");
+    const m6 = mov("m6", "cargo", "25.00", "USD", "CARGO USD SIN CONCILIAR", "****6677");
+    const m7 = mov("m7", "abono", "10.00", "USD", "ABONO USD SIN CONCILIAR", "****6677");
+    const conciliadoReparto = {
+      movimiento: m1,
+      conciliacion: null,
+      conciliaciones: [
+        enlaceFactura("e1", "aaaa0000-0000-4000-8000-000000000001", "100.00", "Proveedor Uno", {
+          estado: "coincide", etiqueta: "Está", detalle: "Está en Contabilidad con el mismo total y moneda.",
+        }),
+        enlaceFactura("e2", "aaaa0000-0000-4000-8000-000000000002", "100.00", "Proveedor Dos", {
+          estado: "no_existe", etiqueta: "No está", detalle: "No está en Contabilidad.",
+        }),
+        enlaceFactura("e3", "aaaa0000-0000-4000-8000-000000000003", "100.00", "Proveedor Tres", {
+          estado: "cancelada", etiqueta: "Cancelada", detalle: "Está cancelada en Contabilidad.",
+        }),
+      ],
+      reparto: true,
+    };
+    const conciliacionRep = {
+      id: "e4", tipo_objetivo: "rep", origen: "manual", importe_objetivo: "120.00", diferencia: "0.00",
+      conciliado_en: "2026-11-21T11:00:00+00:00",
+      objetivo: {
+        tipo: "rep", uuid: "bbbb0000-0000-4000-8000-000000000004", direccion: "pago",
+        contraparte_rfc: "NUBE010101AB1", contraparte_nombre: "Nube Digital", fecha: "2026-11-20",
+        moneda: "MXN", importe: "120.00", forma_pago: "03",
+        facturas: [{ factura_uuid: "aaaa0000-0000-4000-8000-000000000004", num_parcialidad: 1, imp_pagado: "120.00" }],
+      },
+      en_contabilidad: null,
+    };
+    const conciliadoRep = {
+      movimiento: m2,
+      conciliacion: conciliacionRep,
+      conciliaciones: [conciliacionRep],
+      reparto: false,
+    };
+    const conciliacionDistinto = enlaceFactura("e5", "aaaa0000-0000-4000-8000-000000000005", "1500.00", "Proveedor Cinco", {
+      estado: "importe_distinto", etiqueta: "Importe distinto",
+      detalle: "En Contabilidad tiene 1500.01 MXN y en Auditoría 1500.00 MXN.",
+    });
+    const conciliadoDistinto = {
+      movimiento: m3,
+      conciliacion: conciliacionDistinto,
+      conciliaciones: [conciliacionDistinto],
+      reparto: false,
+    };
+    return {
+      disponible: true,
+      servicio: "contabilidad",
+      version: 1,
+      empresa: { rfc: datos.rfc, nombre: "Prueba Banco" },
+      periodo: { anio, mes, desde: periodo.desde, hasta: periodo.hasta },
+      generado_en: "2026-12-01T10:00:00+00:00",
+      consultado_en: "2026-12-01T10:00:05+00:00",
+      se_concilia_en: "Auditoría",
+      texto_fijo: "Se concilia en Auditoría",
+      mes_cerrado: true,
+      aviso_cierre: "El mes está cerrado en Contabilidad: la conciliación bancaria es información actual de Auditoría y no forma parte de la foto ni del hash del cierre.",
+      reporte: {
+        periodo,
+        cuentas: [
+          { id: "cuenta-mxn", banco: "Banco MXN", nombre: "Operativa", cuenta: "****3456", moneda: "MXN" },
+          { id: "cuenta-usd", banco: "Banco USD", nombre: "Dólares", cuenta: "****6677", moneda: "USD" },
+        ],
+        resumen: {
+          movimientos: 7,
+          conciliados: 3,
+          sin_conciliar: 4,
+          por_moneda: {
+            MXN: {
+              abonos: { count: 1, importe: "250.00" }, cargos: { count: 4, importe: "2920.00" },
+              conciliados: 3, sin_conciliar: 2, conciliados_importe: "1920.00",
+              sin_conciliar_importe: "1250.00", diferencia_absoluta: "0.00", conciliado_al_centavo: true,
+            },
+            USD: {
+              abonos: { count: 1, importe: "10.00" }, cargos: { count: 1, importe: "25.00" },
+              conciliados: 0, sin_conciliar: 2, conciliados_importe: "0.00",
+              sin_conciliar_importe: "35.00", diferencia_absoluta: "0.00", conciliado_al_centavo: true,
+            },
+          },
+        },
+        conciliados: [conciliadoReparto, conciliadoRep, conciliadoDistinto],
+        sin_conciliar: [
+          { movimiento: m4, sugerencias: [], repartos_sugeridos: [] },
+          { movimiento: m5, sugerencias: [], repartos_sugeridos: [] },
+          { movimiento: m6, sugerencias: [], repartos_sugeridos: [] },
+          { movimiento: m7, sugerencias: [], repartos_sugeridos: [] },
+        ],
+        rep_sin_respaldo: [{
+          tipo_objetivo: "rep", uuid: "cccc0000-0000-4000-8000-000000000006", direccion: "pago",
+          fecha: "2026-11-22", importe: "80.00", moneda: "MXN",
+          contraparte_rfc: "NUBE010101AB1", forma_pago: "03", movimientos_parecidos: [],
+        }],
+        facturas_pue_sin_respaldo: [{
+          tipo_objetivo: "factura", uuid: "dddd0000-0000-4000-8000-000000000007", direccion: "pago",
+          fecha: "2026-11-23", importe: "500.00", moneda: "MXN",
+          contraparte_rfc: "NUBE010101AB1", contraparte_nombre: "Nube Digital", metodo_pago: "PUE",
+          movimientos_parecidos: [{
+            movimiento_id: "m8", fecha: "2026-11-23", tipo: "cargo", importe: "500.00", moneda: "MXN",
+            banco: "Banco MXN", cuenta: "****3456", cuenta_nombre: "Operativa", descripcion: "POSIBLE PAGO",
+          }],
+        }],
+        nota_facturas_pue: "Las facturas PUE sin respaldo pueden haberse pagado por otro medio. Es una señal para revisar, no un error.",
+        estados: [
+          {
+            id: "estado-mxn", cuenta_id: "cuenta-mxn", archivo: "estado_mxn_nov.csv", moneda: "MXN",
+            periodo_desde: "2026-11-01", periodo_hasta: "2026-11-30", saldo_inicial: "10000.00",
+            saldo_final: "7000.00", total_abonos: "250.00", total_cargos: "3250.00",
+            cuadre_saldo: { verificable: true, cuadra: true }, importado_en: "2026-11-30T18:00:00+00:00",
+            banco: "Banco MXN", cuenta: "****3456", cuenta_nombre: "Operativa",
+          },
+          {
+            id: "estado-usd", cuenta_id: "cuenta-usd", archivo: "estado_usd_nov.csv", moneda: "USD",
+            periodo_desde: "2026-11-01", periodo_hasta: "2026-11-30", saldo_inicial: "100.00",
+            saldo_final: "120.00", total_abonos: "10.00", total_cargos: "25.00",
+            cuadre_saldo: { verificable: true, cuadra: false, diferencias: [{ fila: 2, diferencia: "-35.00" }] },
+            importado_en: "2026-11-30T18:05:00+00:00",
+            banco: "Banco USD", cuenta: "****6677", cuenta_nombre: "Dólares",
+          },
+        ],
+        estados_con_diferencia_saldo: ["estado-usd"],
+      },
+    };
+  }
+
+  try {
+    await entrar(page, datos.usuarios.administrador, datos.password);
+    await page.route("**/api/v1/contabilidad/banco/conciliacion*", async (route) => {
+      const url = new URL(route.request().url());
+      const anio = Number(url.searchParams.get("anio") || 2026);
+      const mes = Number(url.searchParams.get("mes") || 11);
+      if (escenario === "no_disponible") {
+        const motivo = "No se pudo consultar la conciliación bancaria en Auditoría: Auditoría rechazó el token de enlace. Revisa que sea la clave correcta y que siga activa.";
+        await route.fulfill({
+          status: 503,
+          contentType: "application/json",
+          body: JSON.stringify({ disponible: false, motivo, detail: motivo }),
+        });
+        return;
+      }
+      if (escenario === "sin_estados") {
+        const periodo = { anio, mes, ...fechas(anio, mes) };
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            disponible: true, servicio: "contabilidad", version: 1,
+            empresa: { rfc: datos.rfc, nombre: "Prueba Banco" }, periodo,
+            generado_en: "2026-12-01T10:00:00+00:00", consultado_en: "2026-12-01T10:00:05+00:00",
+            se_concilia_en: "Auditoría", texto_fijo: "Se concilia en Auditoría",
+            mes_cerrado: false, aviso_cierre: null, reporte: reporteVacio(anio, mes),
+          }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(sobreLleno(anio, mes)),
+      });
+    });
+    await irASeccion(page, "Banco", "Conciliación bancaria");
+    await expect(page.getByText("Se concilia en Auditoría").first()).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByText("Solo lectura", { exact: true }).first()).toBeVisible();
+    await expect(page.getByText("no forma parte de la foto").first()).toBeVisible();
+    for (const nombre of [/conciliar/i, /repartir/i, /quitar enlace/i, /desconciliar/i]) {
+      await expect(page.getByRole("button", { name: nombre })).toHaveCount(0);
+    }
+
+    await test.step("resumen por moneda, conciliados con reparto y REP, sin conciliar y avisos", async () => {
+      const panelMonedas = page.locator("section.panel").filter({ hasText: "Resumen por moneda" });
+      const filasMoneda = panelMonedas.locator("tbody tr");
+      await expect(filasMoneda).toHaveCount(2);
+      await expect(filasMoneda.filter({ hasText: "MXN" })).toContainText("2920.00");
+      await expect(filasMoneda.filter({ hasText: "USD" })).toContainText("25.00");
+      await expect(page.locator(".principal")).not.toContainText("1525.00");
+      await expect(page.getByText("Conciliado (reparto 1:3)").first()).toBeVisible();
+      await expect(page.getByText("No aplica (REP)").first()).toBeVisible();
+      const estadosContabilidad = await page.locator(".chip-en-contabilidad").allTextContents();
+      for (const esperado of ["Está", "No está", "Cancelada", "Importe distinto"]) {
+        expect(estadosContabilidad).toContain(esperado);
+      }
+      await expect(page.locator(".principal")).toContainText("COMISION");
+      await expect(page.getByText("Estados con diferencia de saldo").first()).toBeVisible();
+      await expect(page.getByText("estado_usd_nov.csv").first()).toBeVisible();
+      await expect(page.getByText("Facturas PUE sin respaldo").first()).toBeVisible();
+      await expect(page.getByText("REP sin respaldo").first()).toBeVisible();
+      await expect(page.getByText("dddd0000-0000-4000-8000-000000000007").first()).toBeVisible();
+      await expect(page.getByText("****3456").first()).toBeVisible();
+    });
+
+    await test.step("filtros y CSV sin fórmulas ejecutables", async () => {
+      const tabla = page.locator("table.tabla-detalle-banco");
+      await expect(tabla.locator("tbody tr").first()).toBeVisible();
+      await page.getByLabel("Buscar").fill("HYPERLINK");
+      await expect(tabla.locator("tbody tr")).toHaveCount(1);
+      await expect(tabla).toContainText('=HYPERLINK("http://malo.mx","clic")');
+      await page.getByLabel("Buscar").fill("");
+      await page.getByLabel("Estado").selectOption("sin_conciliar");
+      await expect(tabla).toContainText("CARGO USD SIN CONCILIAR");
+      await expect(tabla).not.toContainText("PAGO REPARTIDO TRES FACTURAS");
+      await page.getByLabel("Moneda").selectOption("USD");
+      await expect(tabla).toContainText("25.00");
+      await expect(tabla).not.toContainText("PAGO FACTURA CON DIFERENCIA");
+      await page.getByLabel("Estado").selectOption("todos");
+      await page.getByLabel("Moneda").selectOption("todas");
+      const [descarga] = await Promise.all([
+        page.waitForEvent("download"),
+        page.getByRole("button", { name: "Descargar CSV", exact: true }).click(),
+      ]);
+      const rutaDescarga = await descarga.path();
+      expect(rutaDescarga).toBeTruthy();
+      const csv = fs.readFileSync(rutaDescarga as string, "utf8");
+      expect(csv).toContain("'=HYPERLINK");
+      expect(csv).not.toMatch(/(^|\n)"?=HYPERLINK/);
+      expect(csv).not.toContain("9876543210123456");
+    });
+
+    await test.step("responsive sin desbordamiento a 1280 y 430 px", async () => {
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await page.waitForTimeout(150);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true);
+      await expect(page.getByRole("button", { name: "Descargar CSV", exact: true })).toBeVisible();
+      await page.setViewportSize({ width: 430, height: 900 });
+      await page.waitForTimeout(200);
+      const doc = await page.evaluate(() => ({ scroll: document.documentElement.scrollWidth, visible: window.innerWidth }));
+      expect(doc.scroll).toBeLessThanOrEqual(doc.visible + 1);
+      const boton = page.getByRole("button", { name: "Descargar CSV", exact: true });
+      await expect(boton).toBeVisible();
+      const caja = await boton.boundingBox();
+      expect(caja).not.toBeNull();
+      expect(caja!.x).toBeGreaterThanOrEqual(0);
+      expect(caja!.x + caja!.width).toBeLessThanOrEqual(430);
+      await expect(page.getByText("Se concilia en Auditoría").first()).toBeVisible();
+      await page.setViewportSize({ width: 1280, height: 900 });
+    });
+
+    await test.step("no disponible con motivo, nunca ceros ni listas vacías; mes sin estados distinto", async () => {
+      escenario = "no_disponible";
+      await page.getByLabel("Mes").selectOption("12");
+      await expect(page.locator(".aviso-error")).toContainText("No disponible", { timeout: 15_000 });
+      await expect(page.locator(".aviso-error")).toContainText("token de enlace");
+      await expect(page.locator(".resumen-factura")).toHaveCount(0);
+      await expect(page.locator("table.tabla-detalle-banco")).toHaveCount(0);
+      await expect(page.getByText("Sin estados cargados")).toHaveCount(0);
+      await expect(page.getByText("Todo conciliado")).toHaveCount(0);
+
+      escenario = "sin_estados";
+      await page.getByLabel("Mes").selectOption("10");
+      await expect(page.locator(".vacio").filter({ hasText: "Sin estados cargados" })).toBeVisible({ timeout: 15_000 });
+      await expect(page.getByText("Todo conciliado")).toHaveCount(0);
+      await expect(page.locator(".aviso-error")).toHaveCount(0);
+      await expect(page.getByText("Sin estados cargados").first()).toBeVisible();
+    });
+
     expect(erroresPagina, "sin errores no capturados en la interfaz").toEqual([]);
   } finally {
     await app.close().catch(() => undefined);
