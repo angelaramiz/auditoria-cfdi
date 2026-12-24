@@ -83,6 +83,19 @@ class ResponderEntrada(BaseModel):
     uso: str | None = Field(default=None, max_length=200)
     responsable: str | None = Field(default=None, max_length=120)
     nota: str | None = Field(default=None, max_length=500)
+    decision: str | None = Field(default=None, max_length=30)
+    motivo: str | None = Field(default=None, max_length=500)
+
+
+class ContextoFacturaEntrada(BaseModel):
+    unidad: str | None = Field(default=None, max_length=120)
+    placas: str | None = Field(default=None, max_length=30)
+    uso: str | None = Field(default=None, max_length=200)
+    kilometraje: Decimal | None = None
+    responsable: str | None = Field(default=None, max_length=120)
+    nota: str | None = Field(default=None, max_length=500)
+    tipo_contexto: str | None = Field(default=None, max_length=30)
+    item_clave: str = Field(default="", max_length=40)
 
 
 class ClasificacionEntrada(BaseModel):
@@ -355,6 +368,43 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             raise _cortar(error) from error
         return resultado
 
+    @router.get("/contextos-gastos")
+    def listar_contextos_gastos(
+        anio: int = Query(..., ge=2000, le=2100),
+        mes: int = Query(..., ge=1, le=12),
+        sesion: dict = Depends(sesion_actual),
+    ) -> dict:
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                return cola_contable.listar_contextos_facturas(con, sesion["tenant_id"], anio, mes)
+        except contabilidad.ErrorContabilidad as error:
+            raise _cortar(error) from error
+
+    @router.put("/contextos-gastos/{factura_uuid}")
+    def guardar_contexto_gasto(
+        factura_uuid: str,
+        entrada: ContextoFacturaEntrada,
+        sesion: dict = Depends(sesion_actual),
+    ) -> dict:
+        _exigir_edicion(sesion, "Solo administrador o fiscalista registran el contexto por factura.")
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                resultado = cola_contable.guardar_contexto_factura(
+                    con, sesion["tenant_id"], sesion["usuario_id"], factura_uuid, entrada.model_dump()
+                )
+                bitacora(
+                    con, sesion["tenant_id"], sesion["usuario_id"], "contabilidad_contexto_factura_guardado",
+                    {
+                        "factura_uuid": resultado["factura_uuid"],
+                        "unidad": resultado["contexto"]["unidad"],
+                        "placas": resultado["contexto"]["placas"],
+                        "tipo_contexto": resultado["contexto"]["tipo_contexto"],
+                    },
+                )
+        except contabilidad.ErrorContabilidad as error:
+            raise _cortar(error) from error
+        return resultado
+
     @router.get("/preguntas")
     def listar_preguntas(
         estado: str = "abierta",
@@ -379,14 +429,19 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                 )
                 pregunta = resultado["pregunta"]
                 regla = resultado.get("regla")
+                detalle_bitacora = {
+                    "pregunta_id": pregunta["id"], "tipo": pregunta["tipo"], "clave": pregunta["clave"],
+                    "cuenta_codigo": (pregunta.get("respuesta") or {}).get("cuenta_codigo"),
+                    "recordar": (pregunta.get("respuesta") or {}).get("recordar"),
+                    "regla_id": regla["id"] if regla else None,
+                }
+                if pregunta["tipo"] == "duplicado":
+                    respuesta_dup = pregunta.get("respuesta") or {}
+                    detalle_bitacora["decision"] = respuesta_dup.get("decision")
+                    detalle_bitacora["motivo"] = respuesta_dup.get("motivo")
                 bitacora(
                     con, sesion["tenant_id"], sesion["usuario_id"], "contabilidad_pregunta_respondida",
-                    {
-                        "pregunta_id": pregunta["id"], "tipo": pregunta["tipo"], "clave": pregunta["clave"],
-                        "cuenta_codigo": (pregunta.get("respuesta") or {}).get("cuenta_codigo"),
-                        "recordar": (pregunta.get("respuesta") or {}).get("recordar"),
-                        "regla_id": regla["id"] if regla else None,
-                    },
+                    detalle_bitacora,
                 )
         except contabilidad.ErrorContabilidad as error:
             raise _cortar(error) from error

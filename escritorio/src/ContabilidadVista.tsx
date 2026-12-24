@@ -233,8 +233,40 @@ type RespuestaAlertas = {
   nota?: string;
 };
 
+type ContextoFacturaGuardado = {
+  id?: string | null;
+  unidad: string;
+  placas: string;
+  uso: string;
+  kilometraje?: string | null;
+  responsable?: string;
+  nota?: string;
+  completo?: boolean;
+};
+
+type FilaContextoFactura = {
+  factura_uuid: string;
+  fecha: string;
+  rfc_contraparte: string;
+  nombre_contraparte: string;
+  cuenta_codigo: string;
+  cuentas?: Array<{ codigo: string; nombre: string }>;
+  importe: string;
+  conceptos: number;
+  descripcion: string;
+  contexto: ContextoFacturaGuardado | null;
+  completo: boolean;
+};
+
+type RespuestaContextosFactura = {
+  periodo?: { anio: number; mes: number };
+  contextos: FilaContextoFactura[];
+};
+
 type RespuestaClasif = { cuentaId: string; justificacion: string; recordar: boolean };
 type RespuestaContexto = { unidad: string; placas: string; uso: string; responsable: string; nota: string };
+type RespuestaContextoFactura = { unidad: string; placas: string; uso: string; kilometraje: string; responsable: string; nota: string };
+type RespuestaDuplicado = { decision: "" | "gasto_distinto" | "duplicado"; motivo: string };
 
 const MESES = [
   "enero", "febrero", "marzo", "abril", "mayo", "junio",
@@ -243,6 +275,29 @@ const MESES = [
 
 const CLASIF_VACIA: RespuestaClasif = { cuentaId: "", justificacion: "", recordar: false };
 const CONTEXTO_VACIO: RespuestaContexto = { unidad: "", placas: "", uso: "", responsable: "", nota: "" };
+const CONTEXTO_FACTURA_VACIO: RespuestaContextoFactura = { unidad: "", placas: "", uso: "", kilometraje: "", responsable: "", nota: "" };
+const DUPLICADO_VACIO: RespuestaDuplicado = { decision: "", motivo: "" };
+
+function contextoFacturaValor(fila: FilaContextoFactura | undefined): RespuestaContextoFactura {
+  const ctx = fila?.contexto;
+  if (!ctx) return CONTEXTO_FACTURA_VACIO;
+  return {
+    unidad: ctx.unidad || "",
+    placas: ctx.placas || "",
+    uso: ctx.uso || "",
+    kilometraje: ctx.kilometraje || "",
+    responsable: ctx.responsable || "",
+    nota: ctx.nota || "",
+  };
+}
+
+function importeConMiles(centavos: number): string {
+  const negativo = centavos < 0;
+  const absoluto = Math.abs(centavos);
+  const entero = Math.floor(absoluto / 100).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  const decimales = String(absoluto % 100).padStart(2, "0");
+  return `${negativo ? "-" : ""}${entero}.${decimales}`;
+}
 
 export default function ContabilidadVista({
   servidor,
@@ -262,6 +317,10 @@ export default function ContabilidadVista({
   const [estado, setEstado] = useState<EstadoResultados | null>(null);
   const [preguntas, setPreguntas] = useState<PreguntaContable[]>([]);
   const [alertas, setAlertas] = useState<RespuestaAlertas | null>(null);
+  const [contextosFacturas, setContextosFacturas] = useState<FilaContextoFactura[]>([]);
+  const [contextoFactura, setContextoFactura] = useState<Record<string, RespuestaContextoFactura>>({});
+  const [guardandoContexto, setGuardandoContexto] = useState("");
+  const [duplicadosResp, setDuplicadosResp] = useState<Record<string, RespuestaDuplicado>>({});
   const [cuentas, setCuentas] = useState<CuentaContable[]>([]);
   const [cargando, setCargando] = useState(false);
   const [preparando, setPreparando] = useState(false);
@@ -322,6 +381,9 @@ export default function ContabilidadVista({
     setPolizas(null);
     setPreguntas([]);
     setAlertas(null);
+    setContextosFacturas([]);
+    setContextoFactura({});
+    setDuplicadosResp({});
     setConfirmarSinIva(false);
     setPuedeCerrarSinIva(false);
     setMotivoSinIva("");
@@ -339,13 +401,15 @@ export default function ContabilidadVista({
       pedir<{ preguntas: PreguntaContable[] }>(servidor, token, `/api/v1/contabilidad/preguntas?estado=abierta&anio=${anio}&mes=${mes}`),
       pedir<RespuestaAlertas>(servidor, token, `/api/v1/contabilidad/alertas?anio=${anio}&mes=${mes}`),
       pedir<{ cuentas: CuentaContable[] }>(servidor, token, "/api/v1/contabilidad/cuentas"),
+      pedir<RespuestaContextosFactura>(servidor, token, `/api/v1/contabilidad/contextos-gastos?anio=${anio}&mes=${mes}`),
     ])
-      .then(([e, p, a, c]) => {
+      .then(([e, p, a, c, ctx]) => {
         if (!activo || !coincidePeriodo(e, anio, mes)) return;
         setEstado(e);
         setPreguntas(p.preguntas);
         setAlertas(a);
         setCuentas(c.cuentas);
+        setContextosFacturas(ctx.contextos || []);
       })
       .catch((e) => activo && informar(mensajeDe(e), "error"))
       .finally(() => activo && setCargando(false));
@@ -473,7 +537,18 @@ export default function ContabilidadVista({
   async function responder(evento: FormEvent, p: PreguntaContable) {
     evento.preventDefault();
     let cuerpo: Record<string, unknown>;
-    if (p.tipo === "contexto") {
+    if (p.tipo === "duplicado") {
+      const r = duplicadosResp[p.id] || DUPLICADO_VACIO;
+      if (!r.decision) {
+        informar("Elige si es un gasto distinto o un duplicado.", "error");
+        return;
+      }
+      if (r.decision === "gasto_distinto" && !r.motivo.trim()) {
+        informar("Explica por qué es un gasto distinto.", "error");
+        return;
+      }
+      cuerpo = { decision: r.decision, motivo: r.motivo.trim() };
+    } else if (p.tipo === "contexto") {
       const r = contexto[p.id] || CONTEXTO_VACIO;
       if (!r.unidad.trim() || !r.placas.trim() || !r.uso.trim()) {
         informar("Completa unidad, placas y uso para responder el contexto del vehículo.", "error");
@@ -505,12 +580,48 @@ export default function ContabilidadVista({
         method: "POST",
         body: JSON.stringify(cuerpo),
       });
-      informar("Pregunta respondida y clasificación guardada.");
+      informar(
+        p.tipo === "duplicado"
+          ? "Respuesta de posible duplicado guardada."
+          : "Pregunta respondida y clasificación guardada.",
+      );
       setVersion((v) => v + 1);
     } catch (e) {
       informar(mensajeDe(e), "error");
     } finally {
       setGuardandoId("");
+    }
+  }
+
+  async function guardarContextoFactura(evento: FormEvent, fila: FilaContextoFactura) {
+    evento.preventDefault();
+    if (!puedeEditar || estado?.cerrado) return;
+    const r = contextoFactura[fila.factura_uuid] || contextoFacturaValor(fila);
+    if (!r.unidad.trim() || !r.placas.trim() || !r.uso.trim()) {
+      informar("Completa unidad, placas y uso para el contexto de la factura.", "error");
+      return;
+    }
+    setGuardandoContexto(fila.factura_uuid);
+    setMensaje("");
+    try {
+      const cuerpo: Record<string, unknown> = {
+        unidad: r.unidad.trim(),
+        placas: r.placas.trim().toUpperCase(),
+        uso: r.uso.trim(),
+        responsable: r.responsable.trim(),
+        nota: r.nota.trim(),
+      };
+      if (r.kilometraje.trim()) cuerpo.kilometraje = r.kilometraje.trim();
+      await pedir(servidor, token, `/api/v1/contabilidad/contextos-gastos/${fila.factura_uuid}`, {
+        method: "PUT",
+        body: JSON.stringify(cuerpo),
+      });
+      informar("Contexto por factura guardado.");
+      setVersion((v) => v + 1);
+    } catch (e) {
+      informar(mensajeDe(e), "error");
+    } finally {
+      setGuardandoContexto("");
     }
   }
 
@@ -727,6 +838,20 @@ export default function ContabilidadVista({
   const diferenciasCierre = estado?.diferencias || [];
   const diferenciasIva = estado?.diferencias_iva || [];
   const avisosIva = estado?.avisos_iva || [];
+  const preguntasClasificacion = preguntas.filter((p) => p.tipo !== "duplicado");
+  const preguntasDuplicado = preguntas.filter((p) => p.tipo === "duplicado");
+  const contextosSinContexto = contextosFacturas.filter((f) => !f.completo).length;
+  const contextosCompletos = contextosFacturas.length - contextosSinContexto;
+  const resumenUnidades: Record<string, number> = {};
+  for (const fila of contextosFacturas) {
+    if (fila.contexto?.unidad) {
+      const actual = resumenUnidades[fila.contexto.unidad] || 0;
+      resumenUnidades[fila.contexto.unidad] = actual + Math.round(Number(fila.importe || 0) * 100);
+    }
+  }
+  const resumenUnidadesTexto = Object.entries(resumenUnidades)
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([unidad, centavos]) => `${importeConMiles(centavos)} en ${unidad}`);
 
   return (
     <>
@@ -1066,23 +1191,184 @@ export default function ContabilidadVista({
         </section>
       )}
 
+      {contextosFacturas.length > 0 && (
+        <section className="panel separado">
+          <div className="filtros">
+            <h3 className="subtitulo">Contexto de vehículo por factura ({contextosFacturas.length})</h3>
+            {contextosSinContexto > 0 ? (
+              <span className="chip chip-warn">{contextosSinContexto} sin contexto</span>
+            ) : (
+              <span className="chip chip-ok">{contextosCompletos} de {contextosFacturas.length} con contexto</span>
+            )}
+            {contextosSinContexto > 0 && contextosCompletos > 0 && (
+              <span className="chip chip-muted">{contextosCompletos} de {contextosFacturas.length} con contexto</span>
+            )}
+          </div>
+          <p className="nota">
+            Unidad, placas y uso por factura de combustible o vehículo. La pregunta mensual de contexto queda como resumen;
+            la alerta se apaga cuando todas las facturas tienen su contexto completo.
+          </p>
+          {resumenUnidadesTexto.length > 0 && (
+            <p className="nota"><strong>Por unidad:</strong> {resumenUnidadesTexto.join(" · ")}</p>
+          )}
+          <div className="lista-tarjetas">
+            {contextosFacturas.map((fila) => {
+              const rt = contextoFactura[fila.factura_uuid] || contextoFacturaValor(fila);
+              const bloqueado = !puedeEditar || !!estado?.cerrado || guardandoContexto === fila.factura_uuid;
+              const actualizar = (campo: keyof RespuestaContextoFactura, valor: string) => {
+                setContextoFactura((prev) => ({
+                  ...prev,
+                  [fila.factura_uuid]: {
+                    ...(prev[fila.factura_uuid] || contextoFacturaValor(fila)),
+                    [campo]: campo === "placas" ? valor.toUpperCase() : valor,
+                  },
+                }));
+              };
+              return (
+                <form
+                  key={fila.factura_uuid}
+                  className="trabajo-card contexto-factura"
+                  data-factura-uuid={fila.factura_uuid}
+                  onSubmit={(e) => void guardarContextoFactura(e, fila)}
+                >
+                  <div className="trabajo-fila">
+                    <div>
+                      <span className={fila.completo ? "chip chip-ok" : "chip chip-warn"}>
+                        {fila.completo ? "contexto completo" : "sin contexto"}
+                      </span>{" "}
+                      <strong>{fila.descripcion || "Gasto de vehículo"}</strong>
+                      <div className="subtexto">
+                        {fila.fecha} · {fila.nombre_contraparte || fila.rfc_contraparte || "sin contraparte"} · {fila.factura_uuid}
+                      </div>
+                      {fila.contexto && (
+                        <div className="subtexto">
+                          {fila.contexto.unidad} · {fila.contexto.placas} · {fila.contexto.uso}
+                          {fila.contexto.responsable ? ` · ${fila.contexto.responsable}` : ""}
+                        </div>
+                      )}
+                    </div>
+                    <strong className="importe">{fila.importe}</strong>
+                  </div>
+                  <div className="fila-tres">
+                    <label>Unidad<input value={rt.unidad} onChange={(e) => actualizar("unidad", e.target.value)} disabled={bloqueado} /></label>
+                    <label>Placas<input value={rt.placas} onChange={(e) => actualizar("placas", e.target.value)} disabled={bloqueado} /></label>
+                    <label>Uso<input value={rt.uso} onChange={(e) => actualizar("uso", e.target.value)} disabled={bloqueado} /></label>
+                    <label>Kilometraje (opcional)<input type="number" min="0" step="0.1" value={rt.kilometraje} onChange={(e) => actualizar("kilometraje", e.target.value)} disabled={bloqueado} /></label>
+                    <label>Responsable<input value={rt.responsable} onChange={(e) => actualizar("responsable", e.target.value)} disabled={bloqueado} /></label>
+                  </div>
+                  {puedeEditar && !estado?.cerrado ? (
+                    <div className="acciones-fila">
+                      <button className="boton boton-primario" type="submit" disabled={guardandoContexto === fila.factura_uuid}>
+                        {guardandoContexto === fila.factura_uuid ? "Guardando." : "Guardar contexto"}
+                      </button>
+                    </div>
+                  ) : (
+                    <p className="nota">
+                      {estado?.cerrado
+                        ? "Mes cerrado: el contexto por factura es de solo lectura."
+                        : "Tu rol es de solo lectura: no puedes registrar contexto."}
+                    </p>
+                  )}
+                </form>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {preguntasDuplicado.length > 0 && (
+        <section className="panel separado">
+          <div className="filtros">
+            <h3 className="subtitulo">Posible duplicado de facturas ({preguntasDuplicado.length})</h3>
+            <span className="chip chip-warn">alerta no bloqueante</span>
+          </div>
+          <p className="nota">
+            Facturas del mismo RFC, fecha, moneda, total e IVA con UUID distinto. Responde si es un gasto distinto
+            (con motivo) o un duplicado; el sistema no excluye ninguna factura automáticamente.
+          </p>
+          <div className="lista-tarjetas">
+            {preguntasDuplicado.map((p) => {
+              const rd = duplicadosResp[p.id] || DUPLICADO_VACIO;
+              return (
+                <form key={p.id} className="trabajo-card pregunta-duplicado" onSubmit={(e) => void responder(e, p)}>
+                  <div className="trabajo-fila">
+                    <div>
+                      <span className="chip chip-warn">duplicado</span>{" "}
+                      <strong>{p.descripcion || p.clave}</strong>
+                      <div className="subtexto">
+                        {p.rfc_contraparte || "sin RFC"}
+                        {p.factura_uuid ? ` · ${p.factura_uuid.slice(0, 8)}.` : ""}
+                      </div>
+                    </div>
+                    {p.importe && <strong className="importe">{p.importe}</strong>}
+                  </div>
+                  <p className="nota">{p.pregunta}</p>
+                  <div className="fila-tres">
+                    <label>
+                      Decisión
+                      <select
+                        value={rd.decision}
+                        onChange={(e) => setDuplicadosResp((prev) => ({
+                          ...prev,
+                          [p.id]: { ...(prev[p.id] || DUPLICADO_VACIO), decision: e.target.value as RespuestaDuplicado["decision"] },
+                        }))}
+                        disabled={!puedeEditar || guardandoId === p.id}
+                      >
+                        <option value="">Elige una opción</option>
+                        <option value="gasto_distinto">Es un gasto distinto</option>
+                        <option value="duplicado">Es duplicado, excluir (revisión manual)</option>
+                      </select>
+                    </label>
+                    <label>
+                      Motivo
+                      <input
+                        value={rd.motivo}
+                        onChange={(e) => setDuplicadosResp((prev) => ({
+                          ...prev,
+                          [p.id]: { ...(prev[p.id] || DUPLICADO_VACIO), motivo: e.target.value },
+                        }))}
+                        placeholder={rd.decision === "gasto_distinto" ? "Explica por qué es un gasto distinto" : "Documenta la revisión"}
+                        disabled={!puedeEditar || guardandoId === p.id}
+                      />
+                    </label>
+                  </div>
+                  <p className="nota">
+                    La respuesta queda como evidencia; si indicas que es un gasto distinto con motivo, la alerta se apaga.
+                    Si confirmas duplicado, la alerta sigue visible y ninguna factura se elimina sola.
+                  </p>
+                  {puedeEditar ? (
+                    <div className="acciones-fila">
+                      <button className="boton boton-primario" type="submit" disabled={guardandoId === p.id}>
+                        {guardandoId === p.id ? "Respondiendo." : "Responder"}
+                      </button>
+                    </div>
+                  ) : (
+                    <p className="nota">Tu rol es de solo lectura: no puedes responder preguntas.</p>
+                  )}
+                </form>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       <section className="panel separado">
         <div className="filtros">
-          <h3 className="subtitulo">Cola de dudas para el fiscalista ({preguntas.length})</h3>
+          <h3 className="subtitulo">Cola de dudas para el fiscalista ({preguntasClasificacion.length})</h3>
           {estado && (
             <span className={estado.estado_clasificacion.cola_en_cero ? "chip chip-ok" : "chip chip-warn"}>
               {estado.estado_clasificacion.cola_en_cero ? "cola en cero" : `${estado.estado_clasificacion.preguntas_abiertas} pregunta(s) abierta(s)`}
             </span>
           )}
         </div>
-        {preguntas.length === 0 && (
+        {preguntasClasificacion.length === 0 && (
           <div className="vacio">
             <strong>No hay preguntas abiertas en este periodo.</strong>
             <span>Si hay facturas nuevas o reglas borradas, usa «Preparar periodo» para sincronizar la cola.</span>
           </div>
         )}
         <div className="lista-tarjetas">
-          {preguntas.map((p) => {
+          {preguntasClasificacion.map((p) => {
             const rc = clasif[p.id] || CLASIF_VACIA;
             const rt = contexto[p.id] || CONTEXTO_VACIO;
             const opciones = textoOpciones(p.opciones);

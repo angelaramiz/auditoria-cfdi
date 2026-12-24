@@ -7,7 +7,11 @@ marca como delito ni se inventan listas externas:
 - **No deducible sin justificar**: renglón clasificado en una cuenta marcada
   ``deducible = false`` cuya clasificación manual no trae justificación escrita.
 - **Combustible sin contexto**: hay gastos en cuentas con contexto ``vehiculo``
-  y el mes no tiene respuesta de contexto (unidad, placas y uso).
+  y alguna factura no tiene contexto completo por factura (unidad, placas y
+  uso). La pregunta mensual se conserva como resumen.
+- **Posible duplicado**: dos o más facturas recibidas del mismo RFC, fecha,
+  moneda, total e IVA con UUID distinto; es una alerta no bloqueante que se
+  apaga cuando el fiscalista responde «es un gasto distinto» con motivo.
 - **Presupuesto excedido**: el gasto neto del mes en una cuenta supera su
   ``presupuesto_mensual`` (solo cuentas con presupuesto mayor que cero).
 - **Fuera de horario**: factura recibida (tipo I o E) cuya hora de emisión cae
@@ -31,6 +35,7 @@ from decimal import Decimal, ROUND_HALF_UP
 
 import cola_contable
 import contabilidad
+import contexto_gastos
 from resultados import a_centavos, fmt_centavos
 
 RFC_GENERICOS = {
@@ -81,46 +86,26 @@ def alertas_no_deducible(estado: dict) -> list[dict]:
     return alertas
 
 
-def alertas_combustible_sin_contexto(estado: dict, contexto_vehiculo: dict | None) -> list[dict]:
-    filas: list[dict] = []
-    cuentas: list[dict] = []
-    total_c = 0
-    for seccion in ("costos", "gastos"):
-        for cuenta in estado[seccion]["cuentas"]:
-            if cuenta.get("contexto") != "vehiculo":
-                continue
-            if cuenta["filas"]:
-                cuentas.append({"cuenta_codigo": cuenta["codigo"], "cuenta_nombre": cuenta["nombre"]})
-            for fila in cuenta["filas"]:
-                filas.append({
-                    "factura_uuid": fila["factura_uuid"],
-                    "fecha": fila["fecha"],
-                    "descripcion": fila.get("descripcion"),
-                    "importe": fila["importe"],
-                    "contraparte_rfc": fila.get("rfc_contraparte"),
-                })
-                total_c += a_centavos(fila["importe"])
-    if not filas:
-        return []
-    respuesta = (contexto_vehiculo or {}).get("respuesta") or {}
-    if (contexto_vehiculo or {}).get("estado") == "respondida" and respuesta.get("unidad") and respuesta.get("placas") and respuesta.get("uso"):
-        return []
-    return [{
-        "id": "combustible_sin_contexto:vehiculo",
-        "tipo": "combustible_sin_contexto",
-        "gravedad": "REVISAR",
-        "titulo": "Gastos de combustible sin contexto del vehículo",
-        "mensaje": (
-            f"Hay {len(filas)} concepto(s) de combustible o vehículos por ${fmt_centavos(total_c)} "
-            "sin unidad, placas y uso registrados."
-        ),
-        "importe": fmt_centavos(total_c),
-        "factura_uuid": None,
-        "concepto_id": None,
-        "item_clave": None,
-        "evidencia": {"conceptos": len(filas), "cuentas": cuentas, "filas": filas},
-        "sugerencia": "Responde la pregunta de contexto con la unidad, las placas y el uso del vehículo.",
-    }]
+def alertas_combustible_sin_contexto(
+    estado: dict, contexto_vehiculo: dict | None, contextos_por_factura: dict | None = None,
+) -> list[dict]:
+    """Combustible sin contexto: exige unidad, placas y uso por factura.
+
+    Si ``contextos_por_factura`` es None se conserva la regla anterior basada
+    en la respuesta mensual para llamadas puras antiguas; las alertas reales
+    pasan siempre el mapa por factura.
+    """
+    return contexto_gastos.alerta_combustible_sin_contexto(
+        estado, contexto_vehiculo, contextos_por_factura,
+    )
+
+
+def grupos_duplicados(facturas: list[dict]) -> list[dict]:
+    return contexto_gastos.grupos_duplicados(facturas)
+
+
+def alertas_posible_duplicado(facturas: list[dict], respuestas=None) -> list[dict]:
+    return contexto_gastos.alertas_posible_duplicado(facturas, respuestas)
 
 
 def alertas_presupuesto(estado: dict) -> list[dict]:
@@ -363,7 +348,7 @@ def generar_alertas(con, tenant_id, anio: int, mes: int) -> dict:
 
     facturas = con.execute(
         """
-        SELECT id, uuid_cfdi, tipo, fecha, fecha_hora, rfc_emisor, nombre_emisor, moneda, total
+        SELECT id, uuid_cfdi, tipo, fecha, fecha_hora, rfc_emisor, nombre_emisor, moneda, total, iva_trasladado
           FROM facturas
          WHERE rfc_receptor = %s AND tipo IN ('I', 'E') AND estatus_sat <> 'cancelada'
            AND fecha BETWEEN %s AND %s
@@ -371,6 +356,39 @@ def generar_alertas(con, tenant_id, anio: int, mes: int) -> dict:
         """,
         (rfc_empresa, inicio, fin),
     ).fetchall()
+    factura_uuids = [str(fila["uuid_cfdi"]) for fila in facturas]
+    contextos_por_factura: dict[str, dict] = {}
+    respuestas_duplicado: dict[str, dict] = {}
+    if factura_uuids:
+        for fila_ctx in con.execute(
+            """
+            SELECT factura_uuid, unidad, placas, uso
+              FROM contextos_gastos
+             WHERE factura_uuid = ANY(%s)
+             ORDER BY (item_clave = '') DESC, actualizado_en DESC, id
+            """,
+            (factura_uuids,),
+        ).fetchall():
+            clave_factura = str(fila_ctx["factura_uuid"])
+            contextos_por_factura.setdefault(clave_factura, {
+                "unidad": fila_ctx.get("unidad") or "",
+                "placas": fila_ctx.get("placas") or "",
+                "uso": fila_ctx.get("uso") or "",
+            })
+    for fila_dup in con.execute(
+        """
+        SELECT id, clave, estado, respuesta
+          FROM preguntas_contables
+         WHERE tipo = 'duplicado' AND periodo_anio = %s AND periodo_mes = %s
+        """,
+        (anio, mes),
+    ).fetchall():
+        respuestas_duplicado[str(fila_dup["clave"])] = {
+            "id": str(fila_dup["id"]),
+            "clave": fila_dup["clave"],
+            "estado": fila_dup["estado"],
+            "respuesta": fila_dup.get("respuesta"),
+        }
 
     meses = int(parametros["meses_historial"])
     inicio_historial = _restar_meses(inicio, meses)
@@ -394,13 +412,16 @@ def generar_alertas(con, tenant_id, anio: int, mes: int) -> dict:
 
     alertas: list[dict] = []
     alertas.extend(alertas_no_deducible(estado))
-    alertas.extend(alertas_combustible_sin_contexto(estado, estado.get("contexto_vehiculo")))
+    alertas.extend(alertas_combustible_sin_contexto(
+        estado, estado.get("contexto_vehiculo"), contextos_por_factura,
+    ))
     alertas.extend(alertas_presupuesto(estado))
     alertas_horario, sin_hora = alertas_fuera_de_horario(facturas, parametros)
     alertas.extend(alertas_horario)
     alertas.extend(alertas_consumo_atipico(facturas, historial, parametros))
     alertas.extend(alertas_vigilancia(facturas, vigilancia))
     alertas.extend(alertas_rfc_generico(facturas))
+    alertas.extend(contexto_gastos.alertas_posible_duplicado(facturas, respuestas_duplicado))
     alertas.sort(key=lambda alerta: (GRAVEDAD_ORDEN.get(alerta["gravedad"], 9), alerta["tipo"], alerta.get("factura_uuid") or "", alerta["id"]))
 
     por_tipo: dict[str, int] = {}

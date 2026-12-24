@@ -3555,3 +3555,28 @@ select:focus {
     flex: 1 1 100%;
   }
 }
+
+/* Contexto por factura y posible duplicado: textos y botones dentro del ancho. */
+.contexto-factura .subtexto,
+.pregunta-duplicado .subtexto,
+.pregunta-duplicado .nota {
+  overflow-wrap: anywhere;
+}
+
+.contexto-factura .trabajo-fila,
+.pregunta-duplicado .trabajo-fila {
+  min-width: 0;
+}
+
+.contexto-factura .acciones-fila,
+.pregunta-duplicado .acciones-fila {
+  min-width: 0;
+  max-width: 100%;
+}
+
+@media (max-width: 760px) {
+  .contexto-factura .acciones-fila,
+  .pregunta-duplicado .acciones-fila {
+    width: 100%;
+  }
+}

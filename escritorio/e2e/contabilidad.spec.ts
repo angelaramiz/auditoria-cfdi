@@ -464,6 +464,277 @@ test("capturista: consulta Contabilidad en solo lectura", async () => {
   }
 });
 
+test("contexto de vehículo por factura y posible duplicado: captura, motivo, alerta que se apaga y responsive", async () => {
+  const erroresPagina: string[] = [];
+  const { app, page } = await abrirApp("admin-contexto-duplicado");
+  appAdmin = app;
+  paginaActual = page;
+  page.on("pageerror", (error) => erroresPagina.push(String(error)));
+
+  const uuidGas1 = "a1000000-0000-4000-8000-000000000021";
+  const uuidGas2 = "a1000000-0000-4000-8000-000000000022";
+  const uuidGas3 = "a1000000-0000-4000-8000-000000000023";
+  const uuidDup1 = "d1000000-0000-4000-8000-000000000021";
+  const uuidDup2 = "d1000000-0000-4000-8000-000000000022";
+
+  type ContextoFila = {
+    factura_uuid: string;
+    fecha: string;
+    rfc_contraparte: string;
+    nombre_contraparte: string;
+    cuenta_codigo: string;
+    cuentas: Array<{ codigo: string; nombre: string }>;
+    importe: string;
+    conceptos: number;
+    descripcion: string;
+    contexto: null | {
+      unidad: string;
+      placas: string;
+      uso: string;
+      responsable: string;
+      kilometraje: string | null;
+      nota: string;
+      completo: boolean;
+    };
+    completo: boolean;
+  };
+
+  const contextos: ContextoFila[] = [
+    {
+      factura_uuid: uuidGas1, fecha: "2026-11-05", rfc_contraparte: "GAS990101AB1",
+      nombre_contraparte: "Gasolinera del Norte", cuenta_codigo: "608-001",
+      cuentas: [{ codigo: "608-001", nombre: "Gasolina y combustible" }],
+      importe: "1500.00", conceptos: 1, descripcion: "Gasolina Magna 45 litros", contexto: null, completo: false,
+    },
+    {
+      factura_uuid: uuidGas2, fecha: "2026-11-06", rfc_contraparte: "GAS990101AB1",
+      nombre_contraparte: "Gasolinera del Norte", cuenta_codigo: "608-001",
+      cuentas: [{ codigo: "608-001", nombre: "Gasolina y combustible" }],
+      importe: "900.00", conceptos: 1, descripcion: "Gasolina Premium 30 litros", contexto: null, completo: false,
+    },
+    {
+      factura_uuid: uuidGas3, fecha: "2026-11-07", rfc_contraparte: "GAS990101AB1",
+      nombre_contraparte: "Gasolinera del Norte", cuenta_codigo: "608-001",
+      cuentas: [{ codigo: "608-001", nombre: "Gasolina y combustible" }],
+      importe: "600.00", conceptos: 1, descripcion: "Gasolina Magna 20 litros", contexto: null, completo: false,
+    },
+  ];
+  const solicitudesContexto: Array<Record<string, unknown>> = [];
+  const solicitudesDuplicado: Array<Record<string, unknown>> = [];
+  let duplicadoRespondido = false;
+
+  function periodoMock(anio: number, mes: number) {
+    const mm = String(mes).padStart(2, "0");
+    const ultimo = new Date(anio, mes, 0).getDate();
+    return { anio, mes, desde: `${anio}-${mm}-01`, hasta: `${anio}-${mm}-${String(ultimo).padStart(2, "0")}` };
+  }
+
+  function preguntaDuplicado(anio: number, mes: number) {
+    return {
+      id: "q-dup-e2e",
+      clave: "duplicado:e2e",
+      tipo: "duplicado",
+      estado: "abierta",
+      periodo_anio: anio,
+      periodo_mes: mes,
+      factura_uuid: uuidDup1,
+      item_clave: null,
+      ambito: "recibida",
+      rfc_contraparte: "DUP990101AB1",
+      nombre_contraparte: "Papelería Duplicada SA",
+      descripcion: "Posible duplicado: Papelería Duplicada SA · 2026-11-20 · $1160.00",
+      importe: "1160.00",
+      signo: 1,
+      motivo: "posible_duplicado",
+      opciones: [
+        { valor: "gasto_distinto", etiqueta: "Es un gasto distinto", requiere_motivo: true },
+        { valor: "duplicado", etiqueta: "Es duplicado, excluir", requiere_motivo: false },
+      ],
+      pregunta: `Hay 2 facturas de Papelería Duplicada SA del 2026-11-20 por $1160.00 con mismo RFC, fecha, total e IVA y UUID distinto (${uuidDup1}, ${uuidDup2}). ¿Son gastos distintos o una es duplicado?`,
+      creada_en: "2026-12-01T10:00:00+00:00",
+    };
+  }
+
+  function alertasMock() {
+    const alertas: Array<Record<string, unknown>> = [];
+    const sinContexto = contextos.filter((c) => !c.completo);
+    if (sinContexto.length > 0) {
+      alertas.push({
+        id: "combustible_sin_contexto:vehiculo",
+        tipo: "combustible_sin_contexto",
+        gravedad: "REVISAR",
+        titulo: "Gastos de combustible sin contexto del vehículo",
+        mensaje: `Hay ${sinContexto.length} factura(s) de combustible sin unidad, placas y uso registrados por factura.`,
+        importe: sinContexto.reduce((suma, c) => suma + Math.round(Number(c.importe) * 100), 0) / 100 + "",
+        factura_uuid: null,
+        evidencia: { facturas: sinContexto.length, pendientes: sinContexto.map((c) => ({ factura_uuid: c.factura_uuid })) },
+        sugerencia: "Registra unidad, placas y uso por factura.",
+      });
+    }
+    if (!duplicadoRespondido) {
+      alertas.push({
+        id: "posible_duplicado:e2e",
+        tipo: "posible_duplicado",
+        gravedad: "REVISAR",
+        titulo: "Posible duplicado de factura",
+        mensaje: "La factura de Papelería Duplicada SA por $1160.00 tiene posible duplicado con otro UUID.",
+        importe: "1160.00",
+        factura_uuid: null,
+        evidencia: {
+          facturas: [
+            { factura_uuid: uuidDup1, total: "1160.00", iva_trasladado: "160.00" },
+            { factura_uuid: uuidDup2, total: "1160.00", iva_trasladado: "160.00" },
+          ],
+        },
+        sugerencia: "Confirma si es un gasto distinto o un duplicado; el sistema no excluye facturas automáticamente.",
+      });
+    }
+    return { alertas, resumen: { total: alertas.length }, nota: "Las alertas son señales para revisar con evidencia." };
+  }
+
+  await page.route("**/api/v1/contabilidad/contextos-gastos*", async (route) => {
+    const url = new URL(route.request().url());
+    const anio = Number(url.searchParams.get("anio") || datos.fixture.anio);
+    const mes = Number(url.searchParams.get("mes") || datos.fixture.mes);
+    if (route.request().method() === "PUT") {
+      const facturaUuid = url.pathname.split("/").pop() || "";
+      const cuerpo = route.request().postDataJSON() as Record<string, unknown>;
+      solicitudesContexto.push({ factura_uuid: facturaUuid, ...cuerpo });
+      const fila = contextos.find((c) => c.factura_uuid === facturaUuid);
+      const contexto = {
+        unidad: String(cuerpo.unidad || "").trim(),
+        placas: String(cuerpo.placas || "").trim().toUpperCase(),
+        uso: String(cuerpo.uso || "").trim(),
+        responsable: String(cuerpo.responsable || "").trim(),
+        kilometraje: cuerpo.kilometraje ? String(cuerpo.kilometraje) : null,
+        nota: String(cuerpo.nota || "").trim(),
+        completo: true,
+      };
+      if (fila) {
+        fila.contexto = contexto;
+        fila.completo = true;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ factura_uuid: facturaUuid, contexto, periodo: periodoMock(anio, mes) }),
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ periodo: periodoMock(anio, mes), contextos }),
+    });
+  });
+
+  await page.route("**/api/v1/contabilidad/preguntas*", async (route) => {
+    const url = new URL(route.request().url());
+    const anio = Number(url.searchParams.get("anio") || datos.fixture.anio);
+    const mes = Number(url.searchParams.get("mes") || datos.fixture.mes);
+    if (route.request().method() === "POST") {
+      const cuerpo = route.request().postDataJSON() as Record<string, unknown>;
+      solicitudesDuplicado.push(cuerpo);
+      duplicadoRespondido = true;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          pregunta: { ...preguntaDuplicado(anio, mes), estado: "respondida", respuesta: cuerpo },
+          regla: null,
+        }),
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ preguntas: duplicadoRespondido ? [] : [preguntaDuplicado(anio, mes)] }),
+    });
+  });
+
+  await page.route("**/api/v1/contabilidad/alertas*", async (route) => {
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(alertasMock()) });
+  });
+
+  try {
+    await entrar(page, datos.usuarios.administrador, datos.password);
+    await fijarPeriodo(page, datos.fixture.anio, datos.fixture.mes);
+
+    await test.step("contexto por factura: tres facturas, 2,100.00 Unidad 04 y 900.00 Unidad 07", async () => {
+      const panel = page.locator("section.panel").filter({ hasText: "Contexto de vehículo por factura" });
+      await expect(panel).toBeVisible({ timeout: 20_000 });
+      await expect(panel).toContainText("3 sin contexto");
+      await expect(panel.locator("form.contexto-factura")).toHaveCount(3);
+      await expect(panel).toContainText("1500.00");
+      await expect(panel).toContainText("900.00");
+      await expect(panel).toContainText("600.00");
+      await expect(page.locator("section.panel").filter({ hasText: "Alertas fiscales del mes" })).toContainText("Gastos de combustible sin contexto del vehículo");
+
+      const guardar = async (uuid: string, unidad: string, placas: string, uso: string) => {
+        const forma = panel.locator("form.contexto-factura").filter({ hasText: uuid });
+        await forma.getByLabel("Unidad", { exact: true }).fill(unidad);
+        await forma.getByLabel("Placas", { exact: true }).fill(placas);
+        await forma.getByLabel("Uso", { exact: true }).fill(uso);
+        await forma.getByRole("button", { name: "Guardar contexto", exact: true }).click();
+        await expect(page.locator(".aviso-info").filter({ hasText: "Contexto por factura guardado" })).toBeVisible({ timeout: 15_000 });
+      };
+      await guardar(uuidGas1, "Unidad 04", "abc-123-d", "Reparto");
+      await guardar(uuidGas2, "Unidad 07", "xyz-789-a", "Ventas");
+      await guardar(uuidGas3, "Unidad 04", "abc-123-d", "Reparto");
+
+      await expect(panel).toContainText("3 de 3 con contexto");
+      await expect(panel).toContainText("2,100.00 en Unidad 04");
+      await expect(panel).toContainText("900.00 en Unidad 07");
+      await expect(panel).toContainText("Unidad 07");
+      await expect(page.locator("section.panel").filter({ hasText: "Alertas fiscales del mes" })).not.toContainText("Gastos de combustible sin contexto del vehículo");
+      expect(solicitudesContexto).toHaveLength(3);
+      expect(solicitudesContexto.map((s) => s.placas)).toEqual(["ABC-123-D", "XYZ-789-A", "ABC-123-D"]);
+    });
+
+    await test.step("posible duplicado: sin elegir decisión o motivo no avanza; gasto distinto con motivo apaga la alerta sin excluir", async () => {
+      const panel = page.locator("section.panel").filter({ hasText: "Posible duplicado de facturas" });
+      await expect(panel).toBeVisible({ timeout: 20_000 });
+      await expect(panel).toContainText(uuidDup1);
+      await expect(panel).toContainText(uuidDup2);
+      const forma = panel.locator("form.pregunta-duplicado");
+      await expect(forma).toHaveCount(1);
+      await forma.getByRole("button", { name: "Responder", exact: true }).click();
+      await expect(page.locator(".aviso-error")).toContainText("Elige si es un gasto distinto o un duplicado");
+      await forma.getByLabel("Decisión", { exact: true }).selectOption("gasto_distinto");
+      await forma.getByRole("button", { name: "Responder", exact: true }).click();
+      await expect(page.locator(".aviso-error")).toContainText("Explica por qué es un gasto distinto");
+      await forma.getByLabel("Motivo", { exact: true }).fill("Compras de dos sucursales distintas");
+      await forma.getByRole("button", { name: "Responder", exact: true }).click();
+      await expect(page.locator(".aviso-info").filter({ hasText: "Respuesta de posible duplicado guardada" })).toBeVisible({ timeout: 15_000 });
+      await expect(panel).toHaveCount(0);
+      await expect(page.locator("section.panel").filter({ hasText: "Alertas fiscales del mes" })).not.toContainText("Posible duplicado de factura");
+      expect(solicitudesDuplicado).toEqual([{ decision: "gasto_distinto", motivo: "Compras de dos sucursales distintas" }]);
+      for (const nombre of [/excluir factura/i, /eliminar factura/i, /bloquear/i]) {
+        await expect(page.getByRole("button", { name: nombre })).toHaveCount(0);
+      }
+    });
+
+    await test.step("responsive sin desbordamiento a 1280 y 430 px", async () => {
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await page.waitForTimeout(150);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true);
+      await page.setViewportSize({ width: 430, height: 900 });
+      await page.waitForTimeout(200);
+      const doc = await page.evaluate(() => ({ scroll: document.documentElement.scrollWidth, visible: window.innerWidth }));
+      expect(doc.scroll).toBeLessThanOrEqual(doc.visible + 1);
+      await expect(page.locator("section.panel").filter({ hasText: "Contexto de vehículo por factura" })).toBeVisible();
+      await page.setViewportSize({ width: 1280, height: 900 });
+    });
+
+    expect(erroresPagina, "sin errores no capturados en la interfaz").toEqual([]);
+  } finally {
+    await app.close().catch(() => undefined);
+    appAdmin = null;
+    paginaActual = null;
+  }
+});
+
 test("cierre de mes: cerrar sin IVA confirmado, consultar desde la foto, reabrir con motivo y cerrar versión 2", async () => {
   const erroresPagina: string[] = [];
   const { app, page } = await abrirApp("admin-cierre");
@@ -1029,277 +1300,6 @@ test("banco en Contabilidad: consulta de solo lectura, estados, CSV seguro, no d
       await expect(page.getByText("Todo conciliado")).toHaveCount(0);
       await expect(page.locator(".aviso-error")).toHaveCount(0);
       await expect(page.getByText("Sin estados cargados").first()).toBeVisible();
-    });
-
-    expect(erroresPagina, "sin errores no capturados en la interfaz").toEqual([]);
-  } finally {
-    await app.close().catch(() => undefined);
-    appAdmin = null;
-    paginaActual = null;
-  }
-});
-
-test("contexto de vehículo por factura y posible duplicado: captura, motivo, alerta que se apaga y responsive", async () => {
-  const erroresPagina: string[] = [];
-  const { app, page } = await abrirApp("admin-contexto-duplicado");
-  appAdmin = app;
-  paginaActual = page;
-  page.on("pageerror", (error) => erroresPagina.push(String(error)));
-
-  const uuidGas1 = "a1000000-0000-4000-8000-000000000021";
-  const uuidGas2 = "a1000000-0000-4000-8000-000000000022";
-  const uuidGas3 = "a1000000-0000-4000-8000-000000000023";
-  const uuidDup1 = "d1000000-0000-4000-8000-000000000021";
-  const uuidDup2 = "d1000000-0000-4000-8000-000000000022";
-
-  type ContextoFila = {
-    factura_uuid: string;
-    fecha: string;
-    rfc_contraparte: string;
-    nombre_contraparte: string;
-    cuenta_codigo: string;
-    cuentas: Array<{ codigo: string; nombre: string }>;
-    importe: string;
-    conceptos: number;
-    descripcion: string;
-    contexto: null | {
-      unidad: string;
-      placas: string;
-      uso: string;
-      responsable: string;
-      kilometraje: string | null;
-      nota: string;
-      completo: boolean;
-    };
-    completo: boolean;
-  };
-
-  const contextos: ContextoFila[] = [
-    {
-      factura_uuid: uuidGas1, fecha: "2026-11-05", rfc_contraparte: "GAS990101AB1",
-      nombre_contraparte: "Gasolinera del Norte", cuenta_codigo: "608-001",
-      cuentas: [{ codigo: "608-001", nombre: "Gasolina y combustible" }],
-      importe: "1500.00", conceptos: 1, descripcion: "Gasolina Magna 45 litros", contexto: null, completo: false,
-    },
-    {
-      factura_uuid: uuidGas2, fecha: "2026-11-06", rfc_contraparte: "GAS990101AB1",
-      nombre_contraparte: "Gasolinera del Norte", cuenta_codigo: "608-001",
-      cuentas: [{ codigo: "608-001", nombre: "Gasolina y combustible" }],
-      importe: "900.00", conceptos: 1, descripcion: "Gasolina Premium 30 litros", contexto: null, completo: false,
-    },
-    {
-      factura_uuid: uuidGas3, fecha: "2026-11-07", rfc_contraparte: "GAS990101AB1",
-      nombre_contraparte: "Gasolinera del Norte", cuenta_codigo: "608-001",
-      cuentas: [{ codigo: "608-001", nombre: "Gasolina y combustible" }],
-      importe: "600.00", conceptos: 1, descripcion: "Gasolina Magna 20 litros", contexto: null, completo: false,
-    },
-  ];
-  const solicitudesContexto: Array<Record<string, unknown>> = [];
-  const solicitudesDuplicado: Array<Record<string, unknown>> = [];
-  let duplicadoRespondido = false;
-
-  function periodoMock(anio: number, mes: number) {
-    const mm = String(mes).padStart(2, "0");
-    const ultimo = new Date(anio, mes, 0).getDate();
-    return { anio, mes, desde: `${anio}-${mm}-01`, hasta: `${anio}-${mm}-${String(ultimo).padStart(2, "0")}` };
-  }
-
-  function preguntaDuplicado(anio: number, mes: number) {
-    return {
-      id: "q-dup-e2e",
-      clave: "duplicado:e2e",
-      tipo: "duplicado",
-      estado: "abierta",
-      periodo_anio: anio,
-      periodo_mes: mes,
-      factura_uuid: uuidDup1,
-      item_clave: null,
-      ambito: "recibida",
-      rfc_contraparte: "DUP990101AB1",
-      nombre_contraparte: "Papelería Duplicada SA",
-      descripcion: "Posible duplicado: Papelería Duplicada SA · 2026-11-20 · $1160.00",
-      importe: "1160.00",
-      signo: 1,
-      motivo: "posible_duplicado",
-      opciones: [
-        { valor: "gasto_distinto", etiqueta: "Es un gasto distinto", requiere_motivo: true },
-        { valor: "duplicado", etiqueta: "Es duplicado, excluir", requiere_motivo: false },
-      ],
-      pregunta: `Hay 2 facturas de Papelería Duplicada SA del 2026-11-20 por $1160.00 con mismo RFC, fecha, total e IVA y UUID distinto (${uuidDup1}, ${uuidDup2}). ¿Son gastos distintos o una es duplicado?`,
-      creada_en: "2026-12-01T10:00:00+00:00",
-    };
-  }
-
-  function alertasMock() {
-    const alertas: Array<Record<string, unknown>> = [];
-    const sinContexto = contextos.filter((c) => !c.completo);
-    if (sinContexto.length > 0) {
-      alertas.push({
-        id: "combustible_sin_contexto:vehiculo",
-        tipo: "combustible_sin_contexto",
-        gravedad: "REVISAR",
-        titulo: "Gastos de combustible sin contexto del vehículo",
-        mensaje: `Hay ${sinContexto.length} factura(s) de combustible sin unidad, placas y uso registrados por factura.`,
-        importe: sinContexto.reduce((suma, c) => suma + Math.round(Number(c.importe) * 100), 0) / 100 + "",
-        factura_uuid: null,
-        evidencia: { facturas: sinContexto.length, pendientes: sinContexto.map((c) => ({ factura_uuid: c.factura_uuid })) },
-        sugerencia: "Registra unidad, placas y uso por factura.",
-      });
-    }
-    if (!duplicadoRespondido) {
-      alertas.push({
-        id: "posible_duplicado:e2e",
-        tipo: "posible_duplicado",
-        gravedad: "REVISAR",
-        titulo: "Posible duplicado de factura",
-        mensaje: "La factura de Papelería Duplicada SA por $1160.00 tiene posible duplicado con otro UUID.",
-        importe: "1160.00",
-        factura_uuid: null,
-        evidencia: {
-          facturas: [
-            { factura_uuid: uuidDup1, total: "1160.00", iva_trasladado: "160.00" },
-            { factura_uuid: uuidDup2, total: "1160.00", iva_trasladado: "160.00" },
-          ],
-        },
-        sugerencia: "Confirma si es un gasto distinto o un duplicado; el sistema no excluye facturas automáticamente.",
-      });
-    }
-    return { alertas, resumen: { total: alertas.length }, nota: "Las alertas son señales para revisar con evidencia." };
-  }
-
-  await page.route("**/api/v1/contabilidad/contextos-gastos*", async (route) => {
-    const url = new URL(route.request().url());
-    const anio = Number(url.searchParams.get("anio") || datos.fixture.anio);
-    const mes = Number(url.searchParams.get("mes") || datos.fixture.mes);
-    if (route.request().method() === "PUT") {
-      const facturaUuid = url.pathname.split("/").pop() || "";
-      const cuerpo = route.request().postDataJSON() as Record<string, unknown>;
-      solicitudesContexto.push({ factura_uuid: facturaUuid, ...cuerpo });
-      const fila = contextos.find((c) => c.factura_uuid === facturaUuid);
-      const contexto = {
-        unidad: String(cuerpo.unidad || "").trim(),
-        placas: String(cuerpo.placas || "").trim().toUpperCase(),
-        uso: String(cuerpo.uso || "").trim(),
-        responsable: String(cuerpo.responsable || "").trim(),
-        kilometraje: cuerpo.kilometraje ? String(cuerpo.kilometraje) : null,
-        nota: String(cuerpo.nota || "").trim(),
-        completo: true,
-      };
-      if (fila) {
-        fila.contexto = contexto;
-        fila.completo = true;
-      }
-      await route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({ factura_uuid: facturaUuid, contexto, periodo: periodoMock(anio, mes) }),
-      });
-      return;
-    }
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({ periodo: periodoMock(anio, mes), contextos }),
-    });
-  });
-
-  await page.route("**/api/v1/contabilidad/preguntas*", async (route) => {
-    const url = new URL(route.request().url());
-    const anio = Number(url.searchParams.get("anio") || datos.fixture.anio);
-    const mes = Number(url.searchParams.get("mes") || datos.fixture.mes);
-    if (route.request().method() === "POST") {
-      const cuerpo = route.request().postDataJSON() as Record<string, unknown>;
-      solicitudesDuplicado.push(cuerpo);
-      duplicadoRespondido = true;
-      await route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({
-          pregunta: { ...preguntaDuplicado(anio, mes), estado: "respondida", respuesta: cuerpo },
-          regla: null,
-        }),
-      });
-      return;
-    }
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({ preguntas: duplicadoRespondido ? [] : [preguntaDuplicado(anio, mes)] }),
-    });
-  });
-
-  await page.route("**/api/v1/contabilidad/alertas*", async (route) => {
-    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(alertasMock()) });
-  });
-
-  try {
-    await entrar(page, datos.usuarios.administrador, datos.password);
-    await fijarPeriodo(page, datos.fixture.anio, datos.fixture.mes);
-
-    await test.step("contexto por factura: tres facturas, 2,100.00 Unidad 04 y 900.00 Unidad 07", async () => {
-      const panel = page.locator("section.panel").filter({ hasText: "Contexto de vehículo por factura" });
-      await expect(panel).toBeVisible({ timeout: 20_000 });
-      await expect(panel).toContainText("3 sin contexto");
-      await expect(panel.locator("form.contexto-factura")).toHaveCount(3);
-      await expect(panel).toContainText("1500.00");
-      await expect(panel).toContainText("900.00");
-      await expect(panel).toContainText("600.00");
-      await expect(page.locator("section.panel").filter({ hasText: "Alertas fiscales del mes" })).toContainText("Gastos de combustible sin contexto del vehículo");
-
-      const guardar = async (uuid: string, unidad: string, placas: string, uso: string) => {
-        const forma = panel.locator("form.contexto-factura").filter({ hasText: uuid });
-        await forma.getByLabel("Unidad", { exact: true }).fill(unidad);
-        await forma.getByLabel("Placas", { exact: true }).fill(placas);
-        await forma.getByLabel("Uso", { exact: true }).fill(uso);
-        await forma.getByRole("button", { name: "Guardar contexto", exact: true }).click();
-        await expect(page.locator(".aviso-info").filter({ hasText: "Contexto por factura guardado" })).toBeVisible({ timeout: 15_000 });
-      };
-      await guardar(uuidGas1, "Unidad 04", "abc-123-d", "Reparto");
-      await guardar(uuidGas2, "Unidad 07", "xyz-789-a", "Ventas");
-      await guardar(uuidGas3, "Unidad 04", "abc-123-d", "Reparto");
-
-      await expect(panel).toContainText("3 de 3 con contexto");
-      await expect(panel).toContainText("2,100.00 en Unidad 04");
-      await expect(panel).toContainText("900.00 en Unidad 07");
-      await expect(panel).toContainText("Unidad 07");
-      await expect(page.locator("section.panel").filter({ hasText: "Alertas fiscales del mes" })).not.toContainText("Gastos de combustible sin contexto del vehículo");
-      expect(solicitudesContexto).toHaveLength(3);
-      expect(solicitudesContexto.map((s) => s.placas)).toEqual(["ABC-123-D", "XYZ-789-A", "ABC-123-D"]);
-    });
-
-    await test.step("posible duplicado: sin elegir decisión o motivo no avanza; gasto distinto con motivo apaga la alerta sin excluir", async () => {
-      const panel = page.locator("section.panel").filter({ hasText: "Posible duplicado de facturas" });
-      await expect(panel).toBeVisible({ timeout: 20_000 });
-      await expect(panel).toContainText(uuidDup1);
-      await expect(panel).toContainText(uuidDup2);
-      const forma = panel.locator("form.pregunta-duplicado");
-      await expect(forma).toHaveCount(1);
-      await forma.getByRole("button", { name: "Responder", exact: true }).click();
-      await expect(page.locator(".aviso-error")).toContainText("Elige si es un gasto distinto o un duplicado");
-      await forma.getByLabel("Decisión", { exact: true }).selectOption("gasto_distinto");
-      await forma.getByRole("button", { name: "Responder", exact: true }).click();
-      await expect(page.locator(".aviso-error")).toContainText("Explica por qué es un gasto distinto");
-      await forma.getByLabel("Motivo", { exact: true }).fill("Compras de dos sucursales distintas");
-      await forma.getByRole("button", { name: "Responder", exact: true }).click();
-      await expect(page.locator(".aviso-info").filter({ hasText: "Respuesta de posible duplicado guardada" })).toBeVisible({ timeout: 15_000 });
-      await expect(panel).toHaveCount(0);
-      await expect(page.locator("section.panel").filter({ hasText: "Alertas fiscales del mes" })).not.toContainText("Posible duplicado de factura");
-      expect(solicitudesDuplicado).toEqual([{ decision: "gasto_distinto", motivo: "Compras de dos sucursales distintas" }]);
-      for (const nombre of [/excluir factura/i, /eliminar factura/i, /bloquear/i]) {
-        await expect(page.getByRole("button", { name: nombre })).toHaveCount(0);
-      }
-    });
-
-    await test.step("responsive sin desbordamiento a 1280 y 430 px", async () => {
-      await page.setViewportSize({ width: 1280, height: 900 });
-      await page.waitForTimeout(150);
-      expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true);
-      await page.setViewportSize({ width: 430, height: 900 });
-      await page.waitForTimeout(200);
-      const doc = await page.evaluate(() => ({ scroll: document.documentElement.scrollWidth, visible: window.innerWidth }));
-      expect(doc.scroll).toBeLessThanOrEqual(doc.visible + 1);
-      await expect(page.locator("section.panel").filter({ hasText: "Contexto de vehículo por factura" })).toBeVisible();
-      await page.setViewportSize({ width: 1280, height: 900 });
     });
 
     expect(erroresPagina, "sin errores no capturados en la interfaz").toEqual([]);

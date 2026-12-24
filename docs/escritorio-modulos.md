@@ -341,7 +341,7 @@ parámetros**.
 ### Estado de resultados, cola y alertas
 
 - Selector de mes y año; consulta estado de resultados, preguntas abiertas,
-  alertas y catálogo de cuentas.
+  alertas, catálogo de cuentas y contexto de vehículo por factura.
 - Tarjetas con ingresos, costos, gastos, utilidad bruta, utilidad operativa,
   resultado, pendiente de clasificar, base clasificada y pendientes de la cola;
   chips de estado completo/borrador y cuadre; nota con base total, base de
@@ -366,6 +366,19 @@ parámetros**.
   de fila, encabezado fijo, búsqueda en la hoja, selección de celda con flechas
   y barra de estado con la referencia, **Copiar hoja** en TSV y **Ctrl+C** para
   copiar la celda seleccionada).
+- **Contexto de vehículo por factura:** lista las facturas con gasto de
+  vehículo y permite capturar unidad, placas, uso, kilometraje opcional y
+  responsable por factura con `PUT /api/v1/contabilidad/contextos-gastos/{factura_uuid}`.
+  Muestra resumen por unidad (por ejemplo 2,100.00 en Unidad 04 y 900.00 en
+  Unidad 07), cuántas facturas tienen contexto y son de solo lectura para
+  roles sin edición o meses cerrados. La pregunta mensual de contexto se
+  conserva como resumen.
+- **Posible duplicado de facturas:** tarjetas con los dos UUID, RFC, fecha,
+  total e IVA; el fiscalista elige **Es un gasto distinto** (con motivo) o
+  **Es duplicado, excluir (revisión manual)** y responde por
+  `POST /api/v1/contabilidad/preguntas/{id}/responder`. Es una alerta no
+  bloqueante y la interfaz no tiene botones para excluir facturas
+  automáticamente; el resultado y motivo quedan como evidencia.
 - **Cola de dudas:** una tarjeta por pregunta abierta. En preguntas de
   clasificación se elige una cuenta compatible con el ámbito, se escribe la
   justificación y se marca si se recuerda la regla; en la pregunta de contexto
