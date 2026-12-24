@@ -445,6 +445,7 @@ export default function BancoContabilidadVista({
   }, [servidor, token, anio, mes, recarga]);
 
   function cambiarPeriodo(nuevoAnio: number, nuevoMes: number) {
+    if (nuevoAnio === anio && nuevoMes === mes) return;
     setDatos(null);
     setNoDisponible("");
     setBuscar("");

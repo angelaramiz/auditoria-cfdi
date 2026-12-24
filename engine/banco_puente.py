@@ -28,7 +28,7 @@ AVISO_MES_CERRADO = (
     "de Auditoría y no forma parte de la foto ni del hash del cierre."
 )
 CLAVES_CUENTA = ("cuenta", "cuenta_numero", "numero_cuenta")
-_RE_CLABE = re.compile(r"(?<![0-9A-Za-z-])\d{10,}(?![0-9A-Za-z-])")
+_RE_CLABE = re.compile(r"(?<![0-9A-Za-z-])\d{18,}(?![0-9A-Za-z-])")
 
 
 class ErrorBancoContabilidad(ValueError):
@@ -299,7 +299,7 @@ def validar_respuesta_remota(respuesta: Any, anio: int, mes: int, empresa_rfc: s
         raise ErrorBancoContabilidad("Auditoría contestó con un producto distinto a la conciliación bancaria esperada.")
     empresa = respuesta.get("empresa")
     if not isinstance(empresa, dict) or not isinstance(empresa.get("rfc"), str) or not empresa["rfc"].strip():
-        raise ErrorBancoContabilidad("Auditoría no devolvió la empresa de la conciliación bancaria.")
+        raise ErrorBancoContabilidad("Auditoría devolvió una conciliación bancaria inválida: falta la empresa.")
     if empresa["rfc"].strip().upper() != str(empresa_rfc).strip().upper():
         raise ErrorBancoContabilidad("Auditoría devolvió la conciliación bancaria de otra empresa.")
     esperado_desde, esperado_hasta = _fechas_periodo(anio, mes)
@@ -513,7 +513,7 @@ def obtener_conciliacion(
             "No hay una conexión activa con Auditoría para consultar la conciliación bancaria."
         )
     if descifrar is None:
-        from boveda import descifrar as _descifrar
+        from boveda import descifrar_secreto as _descifrar
 
         descifrar = _descifrar
     try:

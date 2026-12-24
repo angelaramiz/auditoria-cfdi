@@ -986,6 +986,18 @@ def traer_libro_iva(url: str, token: str, anio: int, mes: int, timeout: float = 
     return datos
 
 
+def _tiempo_agotado(error: BaseException) -> bool:
+    """Detecta timeouts envueltos por red_segura sin confundirlos con una caída."""
+    vistos: set[int] = set()
+    actual: BaseException | None = error
+    while actual is not None and id(actual) not in vistos:
+        vistos.add(id(actual))
+        if isinstance(actual, TimeoutError) or "timed out" in str(actual).lower() or "tardó demasiado" in str(actual).lower():
+            return True
+        actual = actual.__cause__ or actual.__context__
+    return False
+
+
 def traer_conciliacion_banco(url: str, token: str, anio: int, mes: int, timeout: float = 8.0) -> dict:
     """Pide a Auditoría el reporte de conciliación bancaria del mes (solo lectura).
 
@@ -1006,6 +1018,10 @@ def traer_conciliacion_banco(url: str, token: str, anio: int, mes: int, timeout:
             exigir_https=True,
         )
     except red_segura.ErrorRed as error:
+        if _tiempo_agotado(error):
+            raise ErrorPuente(
+                "El servicio de Auditoría tardó demasiado en responder; la consulta no se completó a tiempo."
+            ) from error
         mensaje = str(error)
         if "No se pudo conectar" in mensaje:
             raise ErrorPuente("No se pudo conectar con el servicio de Auditoría. Revisa la URL y que esté encendido.") from error
