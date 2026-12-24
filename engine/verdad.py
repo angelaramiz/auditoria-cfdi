@@ -1062,6 +1062,44 @@ def _hecho_iva_libro(con, tenant_id, factura, factura_xml, empresa_rfc: str | No
         suma_base_c = sum(_centavos(f["base"]) for f in filas)
         suma_iva_c = sum(_centavos(f["iva"]) for f in filas)
         if not filas:
+            reclas = next(
+                (
+                    r for r in (libro.get("reclasificados") or {}).get("causado", []) or []
+                    if isinstance(r, dict) and r.get("factura_uuid") == uuid
+                    and r.get("direccion") == "sale" and r.get("periodo_causado")
+                ),
+                None,
+            )
+            if reclas:
+                try:
+                    anio_d, mes_d = (int(p) for p in str(reclas["periodo_causado"]).split("-", 1))
+                except (TypeError, ValueError):
+                    anio_d, mes_d = 0, 0
+                if 2000 <= anio_d <= 2100 and 1 <= mes_d <= 12:
+                    try:
+                        lib_dest = _del_cache(
+                            cache, ("iva", anio_d, mes_d),
+                            lambda a=anio_d, m=mes_d: modulo_iva.libro_iva(con, tenant_id, a, m),
+                        )
+                    except Exception as error:  # noqa: BLE001
+                        return _sin_cruce(
+                            "iva_libro", etiqueta,
+                            f"No se pudo calcular el libro de IVA de {mes_d:02d}/{anio_d} para la PUE cobrada en otro mes: "
+                            f"{type(error).__name__}: {error}"[:500],
+                            [evidencia_xml],
+                        )
+                    filas_dest = [
+                        f for f in lib_dest["causado"]["filas"] if f.get("factura_uuid") == uuid
+                    ]
+                    if filas_dest:
+                        suma_base_d = sum(_centavos(f["base"]) for f in filas_dest)
+                        suma_iva_d = sum(_centavos(f["iva"]) for f in filas_dest)
+                        return _comparar_mes_iva(
+                            etiqueta, "causado", suma_base_d, suma_iva_d, base_decl_c, iva_decl_c,
+                            filas_dest, evidencia_xml,
+                            f"Libro de IVA causado {mes_d:02d}/{anio_d} (PUE cobrada en banco en otro mes)",
+                            moneda,
+                        )
             return _hecho(
                 "iva_libro", etiqueta, "Sin movimientos en el libro de IVA causado",
                 f"XML declara base {_fmt_dinero(Decimal(base_decl_c) / 100)} e IVA {_fmt_dinero(Decimal(iva_decl_c) / 100)} ({moneda})",

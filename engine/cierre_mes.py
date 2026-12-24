@@ -330,7 +330,7 @@ def _factura_cancelada(fila: dict) -> bool:
     return str(fila.get("estatus_sat") or "").strip().lower().startswith("cancelad")
 
 
-def _importes_facturas_libro(libro: dict | None) -> dict[str, dict[str, dict]]:
+def _importes_facturas_libro(libro: dict | None, periodo: str | None = None) -> dict[str, dict[str, dict]]:
     """Suma base e IVA por lado y factura de las filas del Libro con momento factura.
 
     Las emitidas salen de ``causado`` y las recibidas de ``acreditable`` más
@@ -338,8 +338,10 @@ def _importes_facturas_libro(libro: dict | None) -> dict[str, dict[str, dict]]:
     una autofactura, presente en causado y en acreditable, se compara por lado
     contra la misma factura de Contabilidad y no se suma dos veces. Los pagos
     PPD (momento ``pago``) pueden corresponder a facturas de otro mes y no se
-    comparan contra las facturas del periodo de Contabilidad. Un importe
-    ilegible deja la factura marcada como no válida para que no pase el cierre.
+    comparan contra las facturas del periodo de Contabilidad. Si se indica
+    ``periodo``, una factura causada en otro mes (PUE cobrada en otro mes) no se
+    compara contra las facturas del periodo actual. Un importe ilegible deja la
+    factura marcada como no válida para que no pase el cierre.
     """
     importes: dict[str, dict[str, dict]] = {lado: {} for lado in _LADOS_FACTURA}
     if not isinstance(libro, dict):
@@ -354,6 +356,10 @@ def _importes_facturas_libro(libro: dict | None) -> dict[str, dict[str, dict]]:
                     continue
                 if str(fila.get("momento") or "factura") == "pago":
                     continue
+                if periodo and fila.get("fecha_factura"):
+                    fecha = str(fila.get("fecha_factura"))
+                    if len(fecha) >= 7 and fecha[:7] != periodo:
+                        continue
                 uuid = str(fila.get("factura_uuid") or "").strip()
                 if not uuid:
                     continue
@@ -488,7 +494,7 @@ def _comparar_facturas_libro(con, tenant_id, anio: int, mes: int, libro: dict) -
         """,
         (rfc, rfc, inicio, fin),
     ).fetchall()
-    importes_libro = _importes_facturas_libro(libro)
+    importes_libro = _importes_facturas_libro(libro, periodo_txt)
     importes_cont = _importes_facturas_contables(rfc, filas)
     excluidas_legitimas: set[str] = set()
     for item in libro.get("excluidas") or []:
@@ -505,6 +511,10 @@ def _comparar_facturas_libro(con, tenant_id, anio: int, mes: int, libro: dict) -
         de_cont = importes_cont[lado]
         faltan_en_contabilidad |= set(de_libro) - set(de_cont)
         faltan_en_libro |= set(de_cont) - set(de_libro) - excluidas_legitimas
+        if lado == "emitida":
+            for item in (libro.get("reclasificados") or {}).get("causado", []) or []:
+                if isinstance(item, dict) and item.get("direccion") == "sale":
+                    faltan_en_libro.discard(str(item.get("factura_uuid") or ""))
         for uuid in set(de_libro) & set(de_cont):
             if uuid in excluidas_legitimas:
                 continue

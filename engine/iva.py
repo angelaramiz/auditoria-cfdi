@@ -494,7 +494,7 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
             )
 
     # --- causado (facturas emitidas) --------------------------------------
-    emitidas = con.execute(
+    emitidas_mes = con.execute(
         _SQL_FACTURA
         + """
          WHERE rfc_emisor = %s AND tipo IN ('I', 'E')
@@ -503,19 +503,97 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
         """,
         (rfc, inicio, fin),
     ).fetchall()
-    conceptos_emitidas = _conceptos_por_factura(con, [f["id"] for f in emitidas])
+
+    # Cobros PUE conciliados en banco por el total (diferencia 0). Solo esos
+    # mueven el causado de una venta PUE al mes del cobro (caso 13).
+    cobros_pue_emitidas: dict[str, date] = {}
+    for mov in con.execute(
+        """
+        SELECT f.id AS factura_id, f.total, c.diferencia,
+               m.fecha AS fecha_mov, m.importe AS importe_mov
+          FROM conciliaciones_bancarias c
+          JOIN movimientos_bancarios m ON m.id = c.movimiento_id
+          JOIN facturas f ON f.id = c.objetivo_id
+         WHERE c.tipo_objetivo = 'factura'
+           AND f.tenant_id = %s AND f.rfc_emisor = %s
+           AND f.tipo = 'I' AND f.metodo_pago = 'PUE' AND f.moneda = 'MXN'
+         ORDER BY m.fecha, f.uuid_cfdi
+        """,
+        (tenant_txt, rfc),
+    ).fetchall():
+        if (
+            q(Decimal(mov["diferencia"])) == CERO
+            and q(Decimal(mov["importe_mov"])) == q(Decimal(mov["total"]))
+        ):
+            cobros_pue_emitidas[str(mov["factura_id"])] = mov["fecha_mov"]
+
+    reclasificados_causado: list[dict] = []
+    emitidas_a_procesar: list[dict] = []
+    ids_movidas_entrada: set[str] = set()
+    for factura in emitidas_mes:
+        cobro = cobros_pue_emitidas.get(str(factura["id"]))
+        if (
+            factura["tipo"] == "I"
+            and factura["metodo_pago"] == "PUE"
+            and factura["moneda"] == "MXN"
+            and not _estatus_cancelado(factura["estatus_sat"])
+            and cobro is not None
+            and (cobro.year, cobro.month) != (anio, mes)
+        ):
+            reclasificados_causado.append({
+                "factura_uuid": factura["uuid_cfdi"],
+                "fecha_factura": factura["fecha"].isoformat(),
+                "fecha_cobro": cobro.isoformat(),
+                "periodo_causado": f"{cobro.year:04d}-{cobro.month:02d}",
+                "direccion": "sale",
+                "motivo": "PUE emitida cobrada en banco por el total en otro mes; se causa en el mes del cobro.",
+            })
+            continue
+        emitidas_a_procesar.append(factura)
+
+    # PUE de meses anteriores (o de otro mes) cuyo cobro conciliado cae en el
+    # mes consultado: entran al causado de este mes y no del de su factura.
+    for factura in con.execute(
+        _SQL_FACTURA
+        + """
+         WHERE rfc_emisor = %s AND tipo = 'I' AND metodo_pago = 'PUE' AND moneda = 'MXN'
+           AND lower(estatus_sat) NOT LIKE 'cancelad%%'
+           AND NOT (fecha BETWEEN %s AND %s)
+         ORDER BY fecha, uuid_cfdi
+        """,
+        (rfc, inicio, fin),
+    ).fetchall():
+        cobro = cobros_pue_emitidas.get(str(factura["id"]))
+        if cobro is None or (cobro.year, cobro.month) != (anio, mes):
+            continue
+        ids_movidas_entrada.add(str(factura["id"]))
+        reclasificados_causado.append({
+            "factura_uuid": factura["uuid_cfdi"],
+            "fecha_factura": factura["fecha"].isoformat(),
+            "fecha_cobro": cobro.isoformat(),
+            "periodo_origen": f"{factura['fecha'].year:04d}-{factura['fecha'].month:02d}",
+            "direccion": "entra",
+            "motivo": "PUE emitida cobrada en banco por el total en este mes; se causa aquí.",
+        })
+        emitidas_a_procesar.append(factura)
+
+    conceptos_emitidas = _conceptos_por_factura(con, [f["id"] for f in emitidas_a_procesar])
     causado_rows: list[dict] = []
     causado_esperado_iva = 0
     facturas_causado = 0
     pue_candidatas: list[dict] = []
-    for factura in emitidas:
+    for factura in emitidas_a_procesar:
         if _estatus_cancelado(factura["estatus_sat"]):
             excluir(factura, "factura cancelada ante el SAT")
             continue
         if factura["moneda"] != "MXN":
             excluir(factura, f"moneda extranjera ({factura['moneda']}); el libro solo procesa MXN")
             continue
-        if factura["tipo"] == "I" and factura["metodo_pago"] == "PUE":
+        if (
+            factura["tipo"] == "I"
+            and factura["metodo_pago"] == "PUE"
+            and str(factura["id"]) not in ids_movidas_entrada
+        ):
             pue_candidatas.append({
                 "factura": factura, "direccion": "cobro", "bloque": "causado",
                 "rfc_contraparte": factura["rfc_receptor"], "nombre_contraparte": None,
@@ -844,6 +922,7 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
         "pendiente_ppd": pendiente_ppd,
         "pendiente_ppd_iva": _fmt(pendiente_total),
         "notas_ppd_aplicadas": notas_ppd_aplicadas,
+        "reclasificados": {"causado": reclasificados_causado},
         "pendiente_causar_iva": "0.00",
         "excluidas": list(excluidas.values()),
         "avisos": avisos_pue + avisos_rep,
