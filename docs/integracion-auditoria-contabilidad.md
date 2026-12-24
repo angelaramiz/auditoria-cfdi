@@ -62,7 +62,14 @@ de la rama integrada.** No publicar solo una de las dos.
   FK compuesta `(tenant_id, factura_id)` y RLS forzado. En producción la `045`
   anterior no está aplicada.
 - La `041` también es idempotente sobre una tabla creada por su versión previa:
-  añade la restricción de hash que falte mediante un bloque `DO`.
+  añade la restricción de hash que falte mediante un bloque `DO`. **Aviso:** esa
+  restricción (`contabilidad_iva_libro_hash_hex`, `CHECK (hash_entradas ~
+  '^[0-9a-f]{64}$')`) valida las filas existentes; si una base de desarrollo o
+  QA tiene filas previas de la versión `8947d93` con hashes cortos o no
+  hexadecimales, la `041` falla con `CheckViolation` en
+  `contabilidad_iva_libro_hash_hex`. En ese caso hay que vaciar o recrear
+  `contabilidad_iva_libro` antes de aplicar la `041`. No aplica a producción
+  porque la `041` nunca se ha aplicado allí.
 
 ## Tiempos medidos y candados
 
@@ -150,9 +157,10 @@ Si se decide retirar también el esquema nuevo, hacerlo en este orden:
 1. Exportar o respaldar todo lo que se quiera conservar de las tablas nuevas
    (fotos de cierre, copia local del Libro, contextos, desglose por concepto).
 2. Restaurar el respaldo previo de las bases de Auditoría, Contabilidad e
-   `identidad` (opción más segura), o ejecutar a mano los `DROP`/`ALTER`
-   documentados en los comentarios de reversión de cada migración
-   (`041`, `043`, `044`, `045`, `005`, `006`) y borrar sus nombres de
+   `identidad` (opción más segura), o ejecutar a mano el SQL de reversa
+   explícito de la subsección siguiente, en orden **estrictamente inverso**
+   (`045 → 044 → 043 → 041 → 040 → 039` en negocio y `006 → 005` en
+   identidad), borrando también sus nombres de
    `migraciones_aplicadas`/`identidad_migraciones`. Es destructivo: se pierden
    las fotos de cierre y los datos nuevos de esas tablas.
 3. No renumerar ni editar migraciones para “cuadrar” una base revertida; si se
@@ -160,6 +168,80 @@ Si se decide retirar también el esquema nuevo, hacerlo en este orden:
    según el esquema de la rama.
 4. Cualquier `DROP`, `DELETE` de control de migraciones o restauración sobre
    producción requiere OK explícito de Angel.
+
+#### SQL de reversa del Plan B (orden inverso obligatorio)
+
+Las migraciones `039`, `040`, `045`, `005` y `006` no traen comentarios de
+reversión en su `.sql` y la lista anterior no cubría todas; no se editaron las
+migraciones. El orden es obligatorio: la `045` debe revertirse antes que la
+`043` porque `contextos_gastos_tenant_id_factura_id_fkey` depende del índice
+único `facturas_tenant_id_id_uidx` de la `043`; al revés PostgreSQL falla con
+`DependentObjectsStillExist`.
+
+En cada base de servicio (Auditoría y Contabilidad), en una transacción:
+
+```sql
+-- 045_contexto_gastos_duplicados.sql
+DROP TABLE IF EXISTS contextos_gastos;
+DELETE FROM preguntas_contables WHERE tipo = 'duplicado';
+ALTER TABLE preguntas_contables DROP CONSTRAINT IF EXISTS preguntas_contables_tipo_check;
+ALTER TABLE preguntas_contables
+    ADD CONSTRAINT preguntas_contables_tipo_check
+    CHECK (tipo IN ('clasificacion', 'contexto'));
+DELETE FROM migraciones_aplicadas
+ WHERE nombre = '045_contexto_gastos_duplicados.sql';
+
+-- 044_cierre_mes_contable.sql
+DROP TRIGGER IF EXISTS cierres_contables_estado_coherente_trg ON cierres_contables_estado;
+DROP FUNCTION IF EXISTS cierres_contables_estado_coherente_fn();
+DROP TRIGGER IF EXISTS cierres_contables_version_consecutiva_trg ON cierres_contables;
+DROP FUNCTION IF EXISTS cierres_contables_version_consecutiva_fn();
+DROP TABLE IF EXISTS cierres_contables_eventos;
+DROP TABLE IF EXISTS cierres_contables_estado;
+DROP TABLE IF EXISTS cierres_contables;
+DELETE FROM migraciones_aplicadas WHERE nombre = '044_cierre_mes_contable.sql';
+
+-- 043_desglose_impuestos_concepto.sql
+DROP TABLE IF EXISTS concepto_impuestos;
+ALTER TABLE facturas DROP COLUMN IF EXISTS desglose_impuestos;
+DROP INDEX IF EXISTS conceptos_tenant_factura_id_id_uidx;
+DROP INDEX IF EXISTS facturas_tenant_id_id_uidx;
+DELETE FROM migraciones_aplicadas WHERE nombre = '043_desglose_impuestos_concepto.sql';
+
+-- 041_iva_contabilidad_libro.sql
+DROP TABLE IF EXISTS contabilidad_iva_libro;
+DELETE FROM migraciones_aplicadas WHERE nombre = '041_iva_contabilidad_libro.sql';
+
+-- 040_puente_contabilidad_marca.sql
+DROP TABLE IF EXISTS puente_contabilidad_periodos;
+ALTER TABLE puente_contabilidad
+    DROP COLUMN IF EXISTS paquete_completo,
+    DROP COLUMN IF EXISTS paquete_pendientes;
+DELETE FROM migraciones_aplicadas WHERE nombre = '040_puente_contabilidad_marca.sql';
+
+-- 039_auditoria_factura_indice.sql
+DROP INDEX IF EXISTS auditorias_factura_ejecutada_idx;
+DELETE FROM migraciones_aplicadas WHERE nombre = '039_auditoria_factura_indice.sql';
+```
+
+En la base `identidad`, en una transacción (orden `006 → 005`):
+
+```sql
+-- 006_aprobacion_escritorio_vinculo.sql
+ALTER TABLE cuentas_recordar_solicitudes
+    DROP COLUMN IF EXISTS aprobado_credencial_id,
+    DROP COLUMN IF EXISTS aprobado_dispositivo_id;
+DELETE FROM identidad_migraciones
+ WHERE nombre = '006_aprobacion_escritorio_vinculo.sql';
+
+-- 005_sesion_dispositivo.sql
+DROP INDEX IF EXISTS cuentas_sesiones_dispositivo_idx;
+DROP INDEX IF EXISTS cuentas_sesiones_credencial_idx;
+ALTER TABLE cuentas_sesiones
+    DROP COLUMN IF EXISTS dispositivo_id,
+    DROP COLUMN IF EXISTS credencial_id;
+DELETE FROM identidad_migraciones WHERE nombre = '005_sesion_dispositivo.sql';
+```
 
 ### Riesgos de mezclar versiones
 
