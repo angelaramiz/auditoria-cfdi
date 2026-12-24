@@ -52,6 +52,7 @@ def _dsn() -> str | None:
 
 FIX = pathlib.Path(__file__).resolve().parent / "fixtures_cfdi"
 FIX_NO_OBJETO = pathlib.Path(__file__).resolve().parent / "fixtures_no_objeto"
+FIX_OBJETO_IMP = pathlib.Path(__file__).resolve().parent / "fixtures_objeto_imp"
 UUID_01 = "11111111-1111-1111-1111-111111111111"
 UUID_06 = "66666666-6666-6666-6666-666666666666"
 UUID_09 = "99999999-9999-9999-9999-999999999999"
@@ -68,7 +69,7 @@ def probar_unidad() -> None:
     print("Aritmética de centavos y reparto")
     revisar(iva._cargos(Decimal("1379.310344827")) == 137931, "convierte 1379.3103 a 137931 centavos")
     revisar(
-        iva_huella.BASE_FISCAL == "9bd48a6"
+        iva_huella.BASE_FISCAL == "c4a7e21"
         and iva_huella.serializar({"b": Decimal("1.20"), "a": date(2026, 11, 20)})
         == '{"a":"2026-11-20","b":"1.20"}',
         "la serialización canónica de la huella ordena claves y conserva decimales y fechas",
@@ -230,6 +231,8 @@ def probar_con_base() -> None:
         ruta = FIX / nombre
         if not ruta.exists():
             ruta = FIX_NO_OBJETO / nombre
+        if not ruta.exists():
+            ruta = FIX_OBJETO_IMP / nombre
         datos = ruta.read_bytes()
         respuesta = cliente.post(
             "/api/v1/archivos",
@@ -503,20 +506,31 @@ def probar_con_base() -> None:
             and aviso_mov["fecha_pago"] == "2026-12-15"
             and aviso_mov["importe_movimiento"] == "1160.00"
             and aviso_mov["diferencia"] == "0.00" and aviso_mov["coincide_monto"] is True
-            and libro_mov["acreditable"]["total_iva"] == "4138.97",
-            "PUE recibida pagada en diciembre avisa con fecha, importe y diferencia, sin mover el IVA de noviembre",
+            and any(
+                f["factura_uuid"] == UUID_01 and f["iva"] == "160.00"
+                for f in libro_mov["acreditable"]["filas"]
+            )
+            and all(p["factura_uuid"] != UUID_01 for p in libro_mov.get("pendiente_pue", [])),
+            "PUE recibida pagada en diciembre avisa con fecha, importe y diferencia, y sigue en el acreditable de noviembre (caso 3)",
         )
         libro_emi_mov = libro(tok_emi)
         aviso_emi = next(
             (a for a in libro_emi_mov["avisos"] if a["factura_uuid"].startswith("11111111")), None
         )
         revisar(
-            aviso_emi is not None and aviso_emi["tipo"] == "pue_pago_otro_mes"
-            and aviso_emi["fecha_pago"] == "2026-12-16"
-            and aviso_emi["importe_movimiento"] == "1160.00"
-            and aviso_emi["diferencia"] == "0.00" and aviso_emi["coincide_monto"] is True
-            and libro_emi_mov["causado"]["total_iva"] == "4630.00",
-            "PUE emitida cobrada en diciembre avisa con fecha, importe y diferencia, sin mover el causado de noviembre",
+            aviso_emi is None
+            and libro_emi_mov["causado"]["total_iva"] == "4470.00"
+            and all(f["factura_uuid"] != UUID_01 for f in libro_emi_mov["causado"]["filas"]),
+            "PUE emitida cobrada en diciembre sale del causado de noviembre (4,470.00) sin aviso de otro mes (caso 13)",
+        )
+        libro_emi_dic = libro(tok_emi, mes=12)
+        revisar(
+            libro_emi_dic["causado"]["total_iva"] == "160.00"
+            and any(
+                f["factura_uuid"] == UUID_01 and f["base"] == "1000.00" and f["iva"] == "160.00"
+                for f in libro_emi_dic["causado"]["filas"]
+            ),
+            "PUE emitida cobrada en diciembre se causa en diciembre por base 1,000.00 e IVA 160.00",
         )
 
         # Pago parcial: factura de 2 320.00 (IVA 320.00) con movimiento de
@@ -781,6 +795,33 @@ def probar_con_base() -> None:
         with psycopg.connect(dsn, autocommit=True) as con:
             con.execute("DELETE FROM cuentas_bancarias WHERE tenant_id = %s", (rec_id,))
             con.execute("DELETE FROM facturas WHERE tenant_id = %s AND uuid_cfdi = %s", (rec_id, uuid_huella_pue))
+
+        print("ObjetoImp 03 y 04 por la ingesta y la API")
+        subir(tok_admin, "18_objeto_imp_03_04.xml")
+        procesados_obj = worker.procesar_todos(tenant_id=rec_id, limite=10)
+        revisar(
+            len(procesados_obj) == 1 and procesados_obj[0]["estado"] == "terminado",
+            "el XML con ObjetoImp 03 y 04 se procesa por la API",
+        )
+        with psycopg.connect(dsn, autocommit=True) as con:
+            objetos = [
+                fila[0]
+                for fila in con.execute(
+                    "SELECT c.objeto_imp FROM conceptos c JOIN facturas f ON f.id = c.factura_id "
+                    "WHERE f.tenant_id = %s AND f.uuid_cfdi = %s ORDER BY c.id",
+                    (rec_id, "18181818-1818-1818-1818-181818181818"),
+                ).fetchall()
+            ]
+        revisar(objetos == ["03", "04"], "la ingesta conserva ObjetoImp 03 y 04 en conceptos sin perder la clave")
+        libro_obj = libro(tok_admin)
+        grupos_obj = libro_obj["acreditable"]["por_tasa"]
+        revisar(
+            grupos_obj.get("objeto_imp_03", {}).get("base") == "1000.00"
+            and grupos_obj.get("objeto_imp_03", {}).get("iva") == "0.00"
+            and grupos_obj.get("objeto_imp_04", {}).get("base") == "1000.00"
+            and grupos_obj.get("objeto_imp_04", {}).get("iva") == "0.00",
+            "el libro por API separa ObjetoImp 03 y 04 con base 1,000.00 e IVA 0.00 cada uno",
+        )
     finally:
         limpiar()
         shutil.rmtree(tmp, ignore_errors=True)

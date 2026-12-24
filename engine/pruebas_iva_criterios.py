@@ -1,0 +1,849 @@
+"""Pruebas de los 7 criterios de IVA contestados por el fiscalista.
+
+Cubre los casos 4, 9, 10, 11, 13, 14 y 15 de `c-my23rcqu-1b73` con datos
+sintéticos en PostgreSQL local. También prueba los límites pedidos: 0.01 y
+0.02, nota sin relación, en otro mes, después del pago y mayor que el saldo,
+cobro parcial, sin banco, forma de pago no bancaria y aislamiento entre dos
+empresas. No cambia datos de producción.
+
+    python engine/pruebas_iva_criterios.py
+"""
+
+from __future__ import annotations
+
+import os
+import pathlib
+import sys
+import uuid
+from datetime import date
+from decimal import Decimal
+
+sys.stdout.reconfigure(encoding="utf-8")
+RAIZ = pathlib.Path(__file__).resolve().parent.parent
+FALLOS: list[str] = []
+
+
+def revisar(condicion: bool, mensaje: str) -> None:
+    print(("  ok    " if condicion else "  FALLA ") + mensaje)
+    if not condicion:
+        FALLOS.append(mensaje)
+
+
+def _dsn() -> str | None:
+    if os.environ.get("DATABASE_URL"):
+        return os.environ["DATABASE_URL"]
+    env = RAIZ / ".env"
+    if env.exists():
+        for linea in env.read_text(encoding="utf-8").splitlines():
+            if linea.startswith("POSTGRES_PASSWORD="):
+                clave = linea.split("=", 1)[1].strip().strip('"').strip("'")
+                if clave:
+                    return f"postgresql://auditoria:{clave}@127.0.0.1:5433/auditoria"
+    return None
+
+
+def probar_unidad() -> None:
+    import iva
+
+    print("Unidad: grupos de IVA y tolerancia")
+    revisar(
+        iva._grupo({"iva_exento": False, "tasa_iva": Decimal("0.0000"), "objeto_imp": "02"}) == ("0%", False),
+        "tasa 0 % no exenta va al grupo 0%",
+    )
+    revisar(
+        iva._grupo({"iva_exento": True, "tasa_iva": Decimal("0.0000"), "objeto_imp": "02"}) == ("exento", False),
+        "exenta con ObjetoImp 02 va al grupo exento",
+    )
+    revisar(
+        iva._grupo({"iva_exento": True, "tasa_iva": Decimal("0.0000"), "objeto_imp": "01"}) == ("no_objeto", False),
+        "ObjetoImp 01 va al grupo no_objeto",
+    )
+    revisar(
+        iva._grupo({"iva_exento": True, "tasa_iva": Decimal("0.0000"), "objeto_imp": "03"}) == ("objeto_imp_03", False),
+        "ObjetoImp 03 tiene su propio grupo objeto_imp_03",
+    )
+    revisar(
+        iva._grupo({"iva_exento": True, "tasa_iva": Decimal("0.0000"), "objeto_imp": "04"}) == ("objeto_imp_04", False),
+        "ObjetoImp 04 tiene su propio grupo objeto_imp_04",
+    )
+    for grupo in ("objeto_imp_03", "objeto_imp_04"):
+        revisar(grupo in iva.GRUPOS_BASE, f"{grupo} está en GRUPOS_BASE")
+    revisar(
+        iva_huella_base_actualizada(),
+        "BASE_FISCAL cambió respecto a 9bd48a6 por el cambio de reglas",
+    )
+
+
+def iva_huella_base_actualizada() -> bool:
+    import iva_huella
+
+    return iva_huella.BASE_FISCAL != "9bd48a6"
+
+
+# --- Helpers de datos sintéticos -------------------------------------------
+
+
+def _nuevo_id() -> str:
+    return str(uuid.uuid4())
+
+
+def _crear_empresa(con, rfc: str, nombre: str = "Empresa sintética") -> str:
+    tenant_id = _nuevo_id()
+    con.execute("INSERT INTO tenants (id, nombre, rfc) VALUES (%s, %s, %s)", (tenant_id, nombre, rfc))
+    return tenant_id
+
+
+def _insertar_conceptos(con, tenant_id: str, factura_id: str, conceptos: list[dict]) -> None:
+    for c in conceptos:
+        con.execute(
+            """
+            INSERT INTO conceptos (
+                tenant_id, factura_id, clave_prod_serv, clave_unidad, objeto_imp,
+                descripcion, cantidad, valor_unitario, descuento, tasa_iva,
+                iva_exento, tasa_ieps, importe
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                tenant_id, factura_id,
+                c.get("clave_prod_serv", "81111500"),
+                c.get("clave_unidad", "E48"),
+                c.get("objeto_imp", "02"),
+                c.get("descripcion", "Concepto sintético"),
+                str(c.get("cantidad", "1")),
+                str(c.get("valor_unitario", c["importe"])),
+                str(c.get("descuento", "0.00")),
+                str(c.get("tasa_iva", "0.1600")),
+                bool(c.get("iva_exento", False)),
+                str(c.get("tasa_ieps", "0.0000")),
+                str(c["importe"]),
+            ),
+        )
+
+
+def _insertar_factura(
+    con,
+    tenant_id: str,
+    *,
+    rol: str,
+    rfc_empresa: str,
+    rfc_contraparte: str,
+    fecha: date,
+    subtotal: str,
+    iva: str,
+    total: str,
+    tipo: str = "I",
+    metodo: str = "PUE",
+    forma: str = "03",
+    descuento: str = "0.00",
+    uuid_relacionado: str | None = None,
+    conceptos: list[dict] | None = None,
+    moneda: str = "MXN",
+    descripcion: str = "Factura sintética",
+) -> tuple[str, str]:
+    factura_id = _nuevo_id()
+    uuid_cfdi = _nuevo_id()
+    if rol == "emitida":
+        emisor, receptor = rfc_empresa, rfc_contraparte
+        nombre_emisor, nombre_receptor = "Empresa", "Contraparte"
+    else:
+        emisor, receptor = rfc_contraparte, rfc_empresa
+        nombre_emisor, nombre_receptor = "Contraparte", "Empresa"
+    con.execute(
+        """
+        INSERT INTO facturas (
+            id, tenant_id, uuid_cfdi, tipo, rfc_emisor, nombre_emisor,
+            rfc_receptor, nombre_receptor, fecha, moneda, tipo_cambio,
+            metodo_pago, forma_pago, subtotal, descuento, total,
+            iva_trasladado, estatus_sat, uuid_relacionado
+        ) VALUES (
+            %s, %s, %s, %s, %s, %s,
+            %s, %s, %s, %s, 1,
+            %s, %s, %s, %s, %s,
+            %s, 'vigente', %s
+        )
+        """,
+        (
+            factura_id, tenant_id, uuid_cfdi, tipo, emisor, nombre_emisor,
+            receptor, nombre_receptor, fecha, moneda,
+            metodo, forma, subtotal, descuento, total, iva, uuid_relacionado,
+        ),
+    )
+    if conceptos is not None:
+        _insertar_conceptos(con, tenant_id, factura_id, conceptos)
+    else:
+        _insertar_conceptos(
+            con, tenant_id, factura_id,
+            [{
+                "descripcion": descripcion,
+                "importe": subtotal,
+                "tasa_iva": "0.1600",
+                "iva_exento": tipo == "E" and Decimal(iva) == 0,
+            }],
+        )
+    return factura_id, uuid_cfdi
+
+
+def _insertar_pago(
+    con,
+    tenant_id: str,
+    *,
+    uuid_factura: str,
+    fecha_pago: date,
+    imp_pagado: str,
+    rfc_emisor: str,
+    rfc_receptor: str,
+    monto_total: str,
+    num_parcialidad: int = 1,
+    saldo_anterior: str | None = None,
+    saldo_insoluto: str = "0.00",
+) -> str:
+    complemento_id = _nuevo_id()
+    uuid_rep = _nuevo_id()
+    con.execute(
+        """
+        INSERT INTO complementos_pago (
+            id, tenant_id, uuid_rep, rfc_emisor, rfc_receptor, fecha_pago,
+            forma_pago, moneda, tipo_cambio, monto_total
+        ) VALUES (%s, %s, %s, %s, %s, %s, '03', 'MXN', 1, %s)
+        """,
+        (complemento_id, tenant_id, uuid_rep, rfc_emisor, rfc_receptor, fecha_pago, monto_total),
+    )
+    con.execute(
+        """
+        INSERT INTO doctos_pago (
+            tenant_id, complemento_id, uuid_factura, moneda_dr, equivalencia,
+            num_parcialidad, imp_pagado, saldo_anterior, saldo_insoluto
+        ) VALUES (%s, %s, %s, 'MXN', 1, %s, %s, %s, %s)
+        """,
+        (
+            tenant_id, complemento_id, uuid_factura, num_parcialidad,
+            imp_pagado, saldo_anterior or imp_pagado, saldo_insoluto,
+        ),
+    )
+    return uuid_rep
+
+
+def _insertar_movimiento(
+    con,
+    tenant_id: str,
+    *,
+    fecha: date,
+    importe: str,
+    tipo: str,
+    factura_id: str | None = None,
+    importe_objetivo: str | None = None,
+    diferencia: str = "0.00",
+) -> str:
+    cuenta_id = _nuevo_id()
+    extracto_id = _nuevo_id()
+    movimiento_id = _nuevo_id()
+    con.execute(
+        "INSERT INTO cuentas_bancarias (id, tenant_id, banco, nombre, cuenta) VALUES (%s, %s, 'BBVA', 'Prueba', %s)",
+        (cuenta_id, tenant_id, _nuevo_id().replace("-", "")[:12]),
+    )
+    con.execute(
+        "INSERT INTO extractos_bancarios (id, tenant_id, cuenta_id, archivo, sha256, periodo_desde, periodo_hasta) "
+        "VALUES (%s, %s, %s, 'prueba.csv', %s, %s, %s)",
+        (extracto_id, tenant_id, cuenta_id, uuid.uuid4().hex + uuid.uuid4().hex, fecha, fecha),
+    )
+    con.execute(
+        "INSERT INTO movimientos_bancarios (id, tenant_id, cuenta_id, extracto_id, fecha, tipo, importe, moneda, descripcion, referencia, huella) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, 'MXN', 'MOVIMIENTO PRUEBA', 'REF', %s)",
+        (movimiento_id, tenant_id, cuenta_id, extracto_id, fecha, tipo, importe,
+         uuid.uuid4().hex + uuid.uuid4().hex),
+    )
+    if factura_id is not None:
+        con.execute(
+            "INSERT INTO conciliaciones_bancarias (tenant_id, movimiento_id, tipo_objetivo, objetivo_id, origen, importe_objetivo, diferencia) "
+            "VALUES (%s, %s, 'factura', %s, 'manual', %s, %s)",
+            (tenant_id, movimiento_id, factura_id, importe_objetivo or importe, diferencia),
+        )
+    return movimiento_id
+
+
+def _libro(con, tenant_id: str, anio: int, mes: int) -> dict:
+    import iva
+
+    return iva.libro_iva(con, tenant_id, anio, mes)
+
+
+def _limpiar(con, rfc: str) -> None:
+    con.execute("DELETE FROM tenants WHERE rfc = %s", (rfc,))
+
+
+def probar_con_base() -> None:
+    dsn = _dsn()
+    if not dsn:
+        print("Falta DATABASE_URL (o .env con POSTGRES_PASSWORD) para las pruebas de criterios de IVA.")
+        FALLOS.append("sin base de datos")
+        return
+    import psycopg
+    from psycopg.rows import dict_row
+
+    # Asegura que las migraciones locales estén aplicadas, como el resto de pruebas.
+    import subprocess
+
+    resultado = subprocess.run(
+        [sys.executable, str(RAIZ / "db" / "aplicar.py")],
+        env={**os.environ, "DATABASE_URL": dsn},
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    if resultado.returncode != 0:
+        raise RuntimeError(resultado.stderr or resultado.stdout)
+
+    rfc_prov = "PRO240101AA1"
+    rfc_cli = "CLI240101AA1"
+
+    with psycopg.connect(dsn, row_factory=dict_row) as con:
+        con.autocommit = True
+
+        # ---------------------------------------------------------------- Caso 4
+        print("Caso 4: nota de crédito recibida antes de pagar una PPD en el mismo mes")
+        rfc = "C4A240101AA1"
+        _limpiar(con, rfc)
+        try:
+            t = _crear_empresa(con, rfc)
+            ppd_id, ppd_uuid = _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 10), subtotal="5000.00", iva="800.00", total="5800.00",
+                metodo="PPD", forma="99",
+                conceptos=[{"importe": "5000.00", "tasa_iva": "0.1600"}],
+            )
+            _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 15), tipo="E", subtotal="1000.00", iva="160.00",
+                total="1160.00", metodo="PUE", forma="30", uuid_relacionado=ppd_uuid,
+                conceptos=[{"importe": "1000.00", "tasa_iva": "0.1600"}],
+            )
+            _insertar_pago(
+                con, t, uuid_factura=ppd_uuid, fecha_pago=date(2026, 11, 25),
+                imp_pagado="4640.00", rfc_emisor=rfc_prov, rfc_receptor=rfc,
+                monto_total="4640.00", saldo_anterior="4640.00",
+            )
+            libro = _libro(con, t, 2026, 11)
+            revisar(libro["acreditable"]["total_iva"] == "640.00" and libro["acreditable"]["total_base"] == "4000.00",
+                    "Caso 4: noviembre acredita IVA neto 640.00 y base 4,000.00")
+            revisar(libro["pendiente_ppd_iva"] == "0.00" and libro["pendiente_ppd"] == [],
+                    "Caso 4: el pendiente PPD queda en 0.00")
+            revisar(not any(f["tipo"] == "E" for f in libro["acreditable"]["filas"]),
+                    "Caso 4: la nota aplicada al saldo no se resta otra vez como fila negativa")
+            revisar(libro["cuadre"]["cuadra"] is True, "Caso 4: el cuadre sigue en cero")
+            revisar(len(libro.get("notas_ppd_aplicadas", [])) == 1 and libro["notas_ppd_aplicadas"][0]["uuid_relacionado"] == ppd_uuid,
+                    "Caso 4: la nota aplicada queda visible en notas_ppd_aplicadas")
+        finally:
+            _limpiar(con, rfc)
+
+        # Límite: nota sin relación -> comportamiento actual sin cambios.
+        rfc = "C4B240101AA1"
+        _limpiar(con, rfc)
+        try:
+            t = _crear_empresa(con, rfc)
+            _, ppd_uuid = _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 10), subtotal="5000.00", iva="800.00", total="5800.00",
+                metodo="PPD", forma="99", conceptos=[{"importe": "5000.00", "tasa_iva": "0.1600"}],
+            )
+            _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 15), tipo="E", subtotal="1000.00", iva="160.00",
+                total="1160.00", metodo="PUE", forma="30", uuid_relacionado=None,
+                conceptos=[{"importe": "1000.00", "tasa_iva": "0.1600"}],
+            )
+            _insertar_pago(con, t, uuid_factura=ppd_uuid, fecha_pago=date(2026, 11, 25),
+                           imp_pagado="4640.00", rfc_emisor=rfc_prov, rfc_receptor=rfc,
+                           monto_total="4640.00")
+            libro = _libro(con, t, 2026, 11)
+            revisar(libro["acreditable"]["total_iva"] == "480.00" and libro["pendiente_ppd_iva"] == "160.00",
+                    "límite nota sin relación: se conserva el cálculo actual (480.00 y pendiente 160.00)")
+            revisar(libro.get("notas_ppd_aplicadas", []) == [], "límite nota sin relación: no se aplica al saldo")
+        finally:
+            _limpiar(con, rfc)
+
+        # Límite: nota en otro mes que el pago.
+        rfc = "C4C240101AA1"
+        _limpiar(con, rfc)
+        try:
+            t = _crear_empresa(con, rfc)
+            _, ppd_uuid = _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 10), subtotal="5000.00", iva="800.00", total="5800.00",
+                metodo="PPD", forma="99", conceptos=[{"importe": "5000.00", "tasa_iva": "0.1600"}],
+            )
+            _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 15), tipo="E", subtotal="1000.00", iva="160.00",
+                total="1160.00", metodo="PUE", forma="30", uuid_relacionado=ppd_uuid,
+                conceptos=[{"importe": "1000.00", "tasa_iva": "0.1600"}],
+            )
+            _insertar_pago(con, t, uuid_factura=ppd_uuid, fecha_pago=date(2026, 12, 10),
+                           imp_pagado="4640.00", rfc_emisor=rfc_prov, rfc_receptor=rfc,
+                           monto_total="6400.00")
+            nov = _libro(con, t, 2026, 11)
+            dic = _libro(con, t, 2026, 12)
+            revisar(nov["acreditable"]["total_iva"] == "-160.00" and nov["pendiente_ppd_iva"] == "800.00",
+                    "límite nota en otro mes: noviembre conserva la nota -160.00 y pendiente 800.00")
+            revisar(dic["acreditable"]["total_iva"] == "640.00" and dic["pendiente_ppd_iva"] == "160.00",
+                    "límite nota en otro mes: diciembre acredita 640.00 y conserva pendiente 160.00")
+            revisar(not nov.get("notas_ppd_aplicadas") and not dic.get("notas_ppd_aplicadas"),
+                    "límite nota en otro mes: no se aplica al saldo")
+        finally:
+            _limpiar(con, rfc)
+
+        # Límite: nota después del pago.
+        rfc = "C4D240101AA1"
+        _limpiar(con, rfc)
+        try:
+            t = _crear_empresa(con, rfc)
+            _, ppd_uuid = _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 10), subtotal="5000.00", iva="800.00", total="5800.00",
+                metodo="PPD", forma="99", conceptos=[{"importe": "5000.00", "tasa_iva": "0.1600"}],
+            )
+            _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 26), tipo="E", subtotal="1000.00", iva="160.00",
+                total="1160.00", metodo="PUE", forma="30", uuid_relacionado=ppd_uuid,
+                conceptos=[{"importe": "1000.00", "tasa_iva": "0.1600"}],
+            )
+            _insertar_pago(con, t, uuid_factura=ppd_uuid, fecha_pago=date(2026, 11, 25),
+                           imp_pagado="4640.00", rfc_emisor=rfc_prov, rfc_receptor=rfc,
+                           monto_total="4640.00")
+            libro = _libro(con, t, 2026, 11)
+            revisar(libro["acreditable"]["total_iva"] == "480.00" and libro["pendiente_ppd_iva"] == "160.00",
+                    "límite nota después del pago: se conserva el cálculo actual (480.00 y pendiente 160.00)")
+            revisar(libro.get("notas_ppd_aplicadas", []) == [], "límite nota después del pago: no se aplica al saldo")
+        finally:
+            _limpiar(con, rfc)
+
+        # Límite: nota mayor que el saldo.
+        rfc = "C4E240101AA1"
+        _limpiar(con, rfc)
+        try:
+            t = _crear_empresa(con, rfc)
+            _, ppd_uuid = _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 10), subtotal="5000.00", iva="800.00", total="5800.00",
+                metodo="PPD", forma="99", conceptos=[{"importe": "5000.00", "tasa_iva": "0.1600"}],
+            )
+            _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 15), tipo="E", subtotal="6000.00", iva="960.00",
+                total="6960.00", metodo="PUE", forma="30", uuid_relacionado=ppd_uuid,
+                conceptos=[{"importe": "6000.00", "tasa_iva": "0.1600"}],
+            )
+            _insertar_pago(con, t, uuid_factura=ppd_uuid, fecha_pago=date(2026, 11, 25),
+                           imp_pagado="5800.00", rfc_emisor=rfc_prov, rfc_receptor=rfc,
+                           monto_total="5800.00")
+            libro = _libro(con, t, 2026, 11)
+            revisar(libro["acreditable"]["total_iva"] == "-160.00",
+                    "límite nota mayor que el saldo: se conserva el cálculo actual (-160.00)")
+            revisar(libro.get("notas_ppd_aplicadas", []) == [], "límite nota mayor que el saldo: no se aplica al saldo")
+        finally:
+            _limpiar(con, rfc)
+
+        # ------------------------------------------------------------ Casos 9 y 10
+        print("Casos 9 y 10: tolerancia de IVA de 1 centavo")
+        rfc = "C9A240101AA1"
+        _limpiar(con, rfc)
+        try:
+            t = _crear_empresa(con, rfc)
+            _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 12), subtotal="100.00", iva="16.00", total="116.00",
+                conceptos=[
+                    {"importe": "33.33", "tasa_iva": "0.1600"},
+                    {"importe": "33.33", "tasa_iva": "0.1600"},
+                    {"importe": "33.34", "tasa_iva": "0.1600"},
+                ],
+            )
+            libro = _libro(con, t, 2026, 11)
+            ajustes = [f for f in libro["acreditable"]["filas"] if f["origen"] == "ajuste_cabecera"]
+            revisar(libro["cuadre"]["cuadra"] is True and libro["cuadre"]["conceptos_no_cuadran"] == [],
+                    "Caso 9: 15.99 contra 16.00 se acepta y no queda para revisar")
+            revisar(libro["acreditable"]["total_iva"] == "16.00" and libro["acreditable"]["total_base"] == "100.00",
+                    "Caso 9: el libro cuadra con el IVA declarado 16.00")
+            revisar(len(ajustes) == 1 and ajustes[0]["iva"] == "0.01" and ajustes[0]["revisar"] is False,
+                    "Caso 9: el ajuste de 0.01 queda visible y sin marca de revisar")
+        finally:
+            _limpiar(con, rfc)
+
+        rfc = "C10A240101AA1"
+        _limpiar(con, rfc)
+        try:
+            t = _crear_empresa(con, rfc)
+            _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 12), subtotal="1000.00", iva="160.01", total="1160.01",
+                conceptos=[{"importe": "1000.00", "tasa_iva": "0.1600"}],
+            )
+            libro = _libro(con, t, 2026, 11)
+            ajustes = [f for f in libro["acreditable"]["filas"] if f["origen"] == "ajuste_cabecera"]
+            revisar(libro["cuadre"]["cuadra"] is True and libro["cuadre"]["conceptos_no_cuadran"] == [],
+                    "Caso 10: 160.00 contra 160.01 se acepta y no queda para revisar")
+            revisar(libro["acreditable"]["total_iva"] == "160.01" and len(ajustes) == 1
+                    and ajustes[0]["iva"] == "0.01" and ajustes[0]["revisar"] is False,
+                    "Caso 10: usa el IVA declarado 160.01 con ajuste visible de 0.01 sin revisar")
+        finally:
+            _limpiar(con, rfc)
+
+        for rfc, iva_decl, total, nombre in (
+            ("C9B240101AA1", "160.02", "1160.02", "0.02"),
+            ("C9C240101AA1", "159.99", "1159.99", "-0.01"),
+        ):
+            _limpiar(con, rfc)
+            try:
+                t = _crear_empresa(con, rfc)
+                _insertar_factura(
+                    con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                    fecha=date(2026, 11, 12), subtotal="1000.00", iva=iva_decl, total=total,
+                    conceptos=[{"importe": "1000.00", "tasa_iva": "0.1600"}],
+                )
+                libro = _libro(con, t, 2026, 11)
+                ajustes = [f for f in libro["acreditable"]["filas"] if f["origen"] == "ajuste_cabecera"]
+                if iva_decl == "160.02":
+                    revisar(bool(libro["cuadre"]["conceptos_no_cuadran"]) and len(ajustes) == 1
+                            and ajustes[0]["revisar"] is True,
+                            f"límite {nombre}: 0.02 de diferencia sí se marca para revisar")
+                else:
+                    revisar(libro["cuadre"]["conceptos_no_cuadran"] == [] and len(ajustes) == 1
+                            and ajustes[0]["iva"] == "-0.01" and ajustes[0]["revisar"] is False,
+                            f"límite {nombre}: diferencia negativa de 0.01 se acepta")
+            finally:
+                _limpiar(con, rfc)
+
+        rfc = "C9D240101AA1"
+        _limpiar(con, rfc)
+        try:
+            t = _crear_empresa(con, rfc)
+            _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 12), subtotal="1000.01", iva="160.00", total="1160.01",
+                conceptos=[{"importe": "1000.00", "tasa_iva": "0.1600"}],
+            )
+            libro = _libro(con, t, 2026, 11)
+            revisar(bool(libro["cuadre"]["conceptos_no_cuadran"]),
+                    "límite base 0.01: la tolerancia es solo de IVA y la base sigue marcando")
+        finally:
+            _limpiar(con, rfc)
+
+        # -------------------------------------------------------------- Caso 11
+        print("Caso 11: tasa 0 %, exento y no objeto separados")
+        rfc = "C11A240101AA1"
+        _limpiar(con, rfc)
+        try:
+            t = _crear_empresa(con, rfc)
+            _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 12), subtotal="3000.00", iva="0.00", total="3000.00",
+                conceptos=[
+                    {"importe": "1000.00", "tasa_iva": "0.0000", "iva_exento": False, "objeto_imp": "02"},
+                    {"importe": "1000.00", "tasa_iva": "0.0000", "iva_exento": True, "objeto_imp": "02"},
+                    {"importe": "1000.00", "tasa_iva": "0.0000", "iva_exento": True, "objeto_imp": "01"},
+                ],
+            )
+            libro = _libro(con, t, 2026, 11)
+            grupos = libro["acreditable"]["por_tasa"]
+            revisar(
+                all(g in grupos and grupos[g]["base"] == "1000.00" and grupos[g]["iva"] == "0.00"
+                    for g in ("0%", "exento", "no_objeto")),
+                "Caso 11: 0 %, exento y no objeto quedan en tres grupos separados con base 1,000.00",
+            )
+            revisar(libro["acreditable"]["total_base"] == "3000.00" and libro["acreditable"]["total_iva"] == "0.00",
+                    "Caso 11: el total conserva base 3,000.00 e IVA 0.00")
+        finally:
+            _limpiar(con, rfc)
+
+        # -------------------------------------------------------------- Caso 13
+        print("Caso 13: venta PUE cobrada en otro mes")
+        rfc = "C13A240101AA1"
+        _limpiar(con, rfc)
+        try:
+            t = _crear_empresa(con, rfc)
+            fact_a, uuid_a = _insertar_factura(
+                con, t, rol="emitida", rfc_empresa=rfc, rfc_contraparte=rfc_cli,
+                fecha=date(2026, 11, 13), subtotal="1000.00", iva="160.00", total="1160.00",
+                conceptos=[{"importe": "1000.00", "tasa_iva": "0.1600"}],
+            )
+            fact_b, uuid_b = _insertar_factura(
+                con, t, rol="emitida", rfc_empresa=rfc, rfc_contraparte=rfc_cli,
+                fecha=date(2026, 11, 20), subtotal="1000.00", iva="160.00", total="1160.00",
+                conceptos=[{"importe": "1000.00", "tasa_iva": "0.1600"}],
+            )
+            fact_c, uuid_c = _insertar_factura(
+                con, t, rol="emitida", rfc_empresa=rfc, rfc_contraparte=rfc_cli,
+                fecha=date(2026, 10, 10), subtotal="1000.00", iva="160.00", total="1160.00",
+                conceptos=[{"importe": "1000.00", "tasa_iva": "0.1600"}],
+            )
+            _insertar_movimiento(con, t, fecha=date(2026, 12, 16), importe="1160.00", tipo="abono",
+                                 factura_id=fact_a, importe_objetivo="1160.00", diferencia="0.00")
+            _insertar_movimiento(con, t, fecha=date(2026, 11, 25), importe="1160.00", tipo="abono",
+                                 factura_id=fact_b, importe_objetivo="1160.00", diferencia="0.00")
+            _insertar_movimiento(con, t, fecha=date(2026, 11, 5), importe="1160.00", tipo="abono",
+                                 factura_id=fact_c, importe_objetivo="1160.00", diferencia="0.00")
+
+            nov = _libro(con, t, 2026, 11)
+            dic = _libro(con, t, 2026, 12)
+            octu = _libro(con, t, 2026, 10)
+            uuids_nov = {f["factura_uuid"] for f in nov["causado"]["filas"]}
+            uuids_dic = {f["factura_uuid"] for f in dic["causado"]["filas"]}
+            uuids_oct = {f["factura_uuid"] for f in octu["causado"]["filas"]}
+            revisar(nov["causado"]["total_iva"] == "320.00" and nov["causado"]["total_base"] == "2000.00",
+                    "Caso 13: noviembre causa solo B (mismo mes) y C (octubre cobrada en noviembre): IVA 320.00, base 2,000.00")
+            revisar(uuid_a not in uuids_nov and uuid_b in uuids_nov and uuid_c in uuids_nov,
+                    "Caso 13: la factura A cobrada en diciembre sale de noviembre; B y C entran en noviembre")
+            revisar(nov["cuadre"]["cuadra"] is True and nov["cuadre"]["causado_declarado"] == "320.00"
+                    and nov["cuadre"]["causado_libro"] == "320.00" and nov["cuadre"]["facturas_causado"] == 2,
+                    "Caso 13: el cuadre de noviembre se ajusta a las facturas que entran y salen")
+            reclas = {r["factura_uuid"]: r for r in nov.get("reclasificados", {}).get("causado", [])}
+            revisar(uuid_a in reclas and reclas[uuid_a].get("periodo_causado") == "2026-12",
+                    "Caso 13: la salida de A queda visible con periodo_causado 2026-12")
+            revisar(dic["causado"]["total_iva"] == "160.00" and dic["causado"]["total_base"] == "1000.00"
+                    and uuids_dic == {uuid_a},
+                    "Caso 13: diciembre causa A una sola vez por IVA 160.00 y base 1,000.00")
+            revisar(octu["causado"]["total_iva"] == "0.00" and uuid_c not in uuids_oct,
+                    "Caso 13: octubre no causa C porque se cobró en noviembre")
+            todos = [f["factura_uuid"] for mes in (octu, nov, dic) for f in mes["causado"]["filas"]]
+            revisar(sorted(todos) == sorted([uuid_a, uuid_b, uuid_c]),
+                    "Caso 13: cada factura cuenta exactamente una vez entre octubre, noviembre y diciembre")
+        finally:
+            _limpiar(con, rfc)
+
+        # Límites de caso 13: cobro parcial, excedido y sin cobro conservan el cálculo actual.
+        for rfc, etiqueta, importe, diferencia in (
+            ("C13B240101AA1", "parcial", "1000.00", "160.00"),
+            ("C13C240101AA1", "excedido", "1200.00", "-40.00"),
+        ):
+            _limpiar(con, rfc)
+            try:
+                t = _crear_empresa(con, rfc)
+                factura_id, uuid_f = _insertar_factura(
+                    con, t, rol="emitida", rfc_empresa=rfc, rfc_contraparte=rfc_cli,
+                    fecha=date(2026, 11, 21), subtotal="1000.00", iva="160.00", total="1160.00",
+                    conceptos=[{"importe": "1000.00", "tasa_iva": "0.1600"}],
+                )
+                _insertar_movimiento(con, t, fecha=date(2026, 12, 15), importe=importe, tipo="abono",
+                                     factura_id=factura_id, importe_objetivo="1160.00", diferencia=diferencia)
+                nov = _libro(con, t, 2026, 11)
+                dic = _libro(con, t, 2026, 12)
+                aviso = next((a for a in nov["avisos"] if a.get("factura_uuid") == uuid_f), None)
+                revisar(nov["causado"]["total_iva"] == "160.00" and dic["causado"]["total_iva"] == "0.00",
+                        f"Caso 13 cobro {etiqueta}: noviembre conserva el causado 160.00 y diciembre 0.00")
+                revisar(aviso is not None and aviso["tipo"] == "pue_pago_otro_mes" and aviso["coincide_monto"] is False,
+                        f"Caso 13 cobro {etiqueta}: conserva el aviso pue_pago_otro_mes sin mover el periodo")
+            finally:
+                _limpiar(con, rfc)
+
+        rfc = "C13D240101AA1"
+        _limpiar(con, rfc)
+        try:
+            t = _crear_empresa(con, rfc)
+            _insertar_movimiento(con, t, fecha=date(2026, 11, 2), importe="100.00", tipo="abono")
+            _, uuid_f = _insertar_factura(
+                con, t, rol="emitida", rfc_empresa=rfc, rfc_contraparte=rfc_cli,
+                fecha=date(2026, 11, 22), subtotal="1000.00", iva="160.00", total="1160.00",
+                conceptos=[{"importe": "1000.00", "tasa_iva": "0.1600"}],
+            )
+            nov = _libro(con, t, 2026, 11)
+            aviso = next((a for a in nov["avisos"] if a.get("factura_uuid") == uuid_f), None)
+            revisar(nov["causado"]["total_iva"] == "160.00" and aviso is not None
+                    and aviso["tipo"] == "pue_sin_pago_conciliado",
+                    "Caso 13 sin cobro conciliado: se conserva el causado actual y su aviso")
+        finally:
+            _limpiar(con, rfc)
+
+        # Caso 3 no programado: PUE recibida pagada en otro mes mantiene su comportamiento actual.
+        rfc = "C13E240101AA1"
+        _limpiar(con, rfc)
+        try:
+            t = _crear_empresa(con, rfc)
+            factura_id, uuid_f = _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 10), subtotal="1000.00", iva="160.00", total="1160.00",
+                conceptos=[{"importe": "1000.00", "tasa_iva": "0.1600"}],
+            )
+            _insertar_movimiento(con, t, fecha=date(2026, 12, 15), importe="1160.00", tipo="cargo",
+                                 factura_id=factura_id, importe_objetivo="1160.00", diferencia="0.00")
+            nov = _libro(con, t, 2026, 11)
+            dic = _libro(con, t, 2026, 12)
+            aviso = next((a for a in nov["avisos"] if a.get("factura_uuid") == uuid_f), None)
+            revisar(nov["acreditable"]["total_iva"] == "160.00" and dic["acreditable"]["total_iva"] == "0.00"
+                    and aviso is not None and aviso["tipo"] == "pue_pago_otro_mes",
+                    "Caso 3 no programado: PUE recibida pagada en diciembre sigue acreditando en noviembre con aviso")
+        finally:
+            _limpiar(con, rfc)
+
+        # -------------------------------------------------------------- Caso 14
+        print("Caso 14: compra PUE sin pago comprobado")
+        rfc = "C14A240101AA1"
+        _limpiar(con, rfc)
+        try:
+            t = _crear_empresa(con, rfc)
+            _insertar_movimiento(con, t, fecha=date(2026, 12, 1), importe="100.00", tipo="cargo")
+            _, uuid_f = _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 11), subtotal="1000.00", iva="160.00", total="1160.00",
+                forma="03", conceptos=[{"importe": "1000.00", "tasa_iva": "0.1600"}],
+            )
+            libro = _libro(con, t, 2026, 11)
+            aviso = next((a for a in libro["avisos"] if a.get("factura_uuid") == uuid_f), None)
+            revisar(libro["acreditable"]["total_iva"] == "0.00" and libro["acreditable"]["total_base"] == "0.00",
+                    "Caso 14: noviembre no acredita el IVA 160.00 de la PUE sin pago conciliado")
+            revisar(libro["pendiente_pue_iva"] == "160.00" and len(libro.get("pendiente_pue", [])) == 1
+                    and libro["pendiente_pue"][0]["factura_uuid"] == uuid_f
+                    and libro["pendiente_pue"][0]["iva_pendiente"] == "160.00",
+                    "Caso 14: los 160.00 quedan visibles como pendientes de comprobar pago")
+            revisar(libro["no_acreditable"]["total_iva"] == "0.00",
+                    "Caso 14: no se manda a no_acreditable")
+            revisar(aviso is not None and aviso["tipo"] == "pue_sin_pago_conciliado"
+                    and aviso.get("en_pendiente_pue") is True,
+                    "Caso 14: queda el aviso de PUE sin pago conciliado marcando pendiente")
+            revisar(libro["cuadre"]["cuadra"] is True, "Caso 14: el cuadre sigue en cero")
+        finally:
+            _limpiar(con, rfc)
+
+        # Límite: empresa sin banco cargado -> no decide, conserva cálculo actual y avisa.
+        rfc = "C14B240101AA1"
+        _limpiar(con, rfc)
+        try:
+            t = _crear_empresa(con, rfc)
+            _, uuid_f = _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 11), subtotal="1000.00", iva="160.00", total="1160.00",
+                forma="03", conceptos=[{"importe": "1000.00", "tasa_iva": "0.1600"}],
+            )
+            libro = _libro(con, t, 2026, 11)
+            aviso = next((a for a in libro["avisos"] if a.get("factura_uuid") == uuid_f), None)
+            revisar(libro["acreditable"]["total_iva"] == "160.00" and libro["pendiente_pue_iva"] == "0.00",
+                    "límite sin banco: conserva el cálculo actual (acredita 160.00, pendiente 0.00)")
+            revisar(aviso is not None and aviso["tipo"] == "pue_pago_no_verificable",
+                    "límite sin banco: avisa que no se puede comprobar el pago")
+        finally:
+            _limpiar(con, rfc)
+
+        # Límite: forma de pago no bancaria (efectivo) con banco cargado.
+        rfc = "C14C240101AA1"
+        _limpiar(con, rfc)
+        try:
+            t = _crear_empresa(con, rfc)
+            _insertar_movimiento(con, t, fecha=date(2026, 12, 1), importe="100.00", tipo="cargo")
+            _, uuid_f = _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 11), subtotal="1000.00", iva="160.00", total="1160.00",
+                forma="01", conceptos=[{"importe": "1000.00", "tasa_iva": "0.1600"}],
+            )
+            libro = _libro(con, t, 2026, 11)
+            aviso = next((a for a in libro["avisos"] if a.get("factura_uuid") == uuid_f), None)
+            revisar(libro["acreditable"]["total_iva"] == "160.00" and libro["pendiente_pue_iva"] == "0.00",
+                    "límite efectivo: conserva el cálculo actual (acredita 160.00, pendiente 0.00)")
+            revisar(aviso is not None and aviso["tipo"] == "pue_pago_no_verificable",
+                    "límite efectivo: avisa que no se puede comprobar por banco")
+        finally:
+            _limpiar(con, rfc)
+
+        # Límite: pago conciliado en otro mes -> caso 3, cálculo actual con aviso.
+        rfc = "C14D240101AA1"
+        _limpiar(con, rfc)
+        try:
+            t = _crear_empresa(con, rfc)
+            factura_id, uuid_f = _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 11), subtotal="1000.00", iva="160.00", total="1160.00",
+                forma="03", conceptos=[{"importe": "1000.00", "tasa_iva": "0.1600"}],
+            )
+            _insertar_movimiento(con, t, fecha=date(2026, 12, 15), importe="1160.00", tipo="cargo",
+                                 factura_id=factura_id, importe_objetivo="1160.00", diferencia="0.00")
+            libro = _libro(con, t, 2026, 11)
+            aviso = next((a for a in libro["avisos"] if a.get("factura_uuid") == uuid_f), None)
+            revisar(libro["acreditable"]["total_iva"] == "160.00" and libro["pendiente_pue_iva"] == "0.00"
+                    and aviso is not None and aviso["tipo"] == "pue_pago_otro_mes",
+                    "límite pago conciliado en otro mes: caso 3 conserva el cálculo actual con aviso")
+        finally:
+            _limpiar(con, rfc)
+
+        # Límite: pago conciliado en el mismo mes -> acredita normal, sin pendiente ni aviso.
+        rfc = "C14E240101AA1"
+        _limpiar(con, rfc)
+        try:
+            t = _crear_empresa(con, rfc)
+            factura_id, uuid_f = _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 11), subtotal="1000.00", iva="160.00", total="1160.00",
+                forma="03", conceptos=[{"importe": "1000.00", "tasa_iva": "0.1600"}],
+            )
+            _insertar_movimiento(con, t, fecha=date(2026, 11, 11), importe="1160.00", tipo="cargo",
+                                 factura_id=factura_id, importe_objetivo="1160.00", diferencia="0.00")
+            libro = _libro(con, t, 2026, 11)
+            aviso = next((a for a in libro["avisos"] if a.get("factura_uuid") == uuid_f), None)
+            revisar(libro["acreditable"]["total_iva"] == "160.00" and libro["pendiente_pue_iva"] == "0.00"
+                    and aviso is None,
+                    "límite pago mismo mes: acredita 160.00, sin pendiente ni aviso")
+        finally:
+            _limpiar(con, rfc)
+
+        # -------------------------------------------------------------- Caso 15
+        print("Caso 15: ObjetoImp 03 y 04 en grupos propios")
+        rfc = "C15A240101AA1"
+        _limpiar(con, rfc)
+        try:
+            t = _crear_empresa(con, rfc)
+            _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 12), subtotal="2000.00", iva="0.00", total="2000.00",
+                conceptos=[
+                    {"importe": "1000.00", "tasa_iva": "0.0000", "iva_exento": True, "objeto_imp": "03"},
+                    {"importe": "1000.00", "tasa_iva": "0.0000", "iva_exento": True, "objeto_imp": "04"},
+                ],
+            )
+            libro = _libro(con, t, 2026, 11)
+            grupos = libro["acreditable"]["por_tasa"]
+            revisar(
+                grupos.get("objeto_imp_03", {}).get("base") == "1000.00"
+                and grupos.get("objeto_imp_03", {}).get("iva") == "0.00"
+                and grupos.get("objeto_imp_04", {}).get("base") == "1000.00"
+                and grupos.get("objeto_imp_04", {}).get("iva") == "0.00",
+                "Caso 15: 03 y 04 quedan cada uno en su grupo con base 1,000.00 e IVA 0.00",
+            )
+            revisar("exento" not in grupos and "no_objeto" not in grupos,
+                    "Caso 15: 03 y 04 no se mezclan con exento ni no_objeto")
+            revisar(libro["acreditable"]["total_base"] == "2000.00" and libro["acreditable"]["total_iva"] == "0.00",
+                    "Caso 15: el total suma base 2,000.00 e IVA 0.00")
+            from parser_cfdi import parsear
+
+            r = parsear((RAIZ / "engine" / "fixtures_objeto_imp" / "18_objeto_imp_03_04.xml").read_bytes(), "18.xml")
+            revisar([c.objeto_imp for c in r.factura.conceptos] == ["03", "04"],
+                    "Caso 15: el parser conserva ObjetoImp 03 y 04 en cada concepto")
+        finally:
+            _limpiar(con, rfc)
+
+        # Aislamiento: otra empresa no ve pendientes ni notas de las anteriores.
+        rfc = "C15B240101AA1"
+        _limpiar(con, rfc)
+        try:
+            t = _crear_empresa(con, rfc)
+            libro = _libro(con, t, 2026, 11)
+            revisar(
+                libro["causado"]["total_iva"] == "0.00" and libro["acreditable"]["total_iva"] == "0.00"
+                and libro["pendiente_pue_iva"] == "0.00" and libro["pendiente_ppd_iva"] == "0.00"
+                and libro.get("notas_ppd_aplicadas", []) == [],
+                "aislamiento: otra empresa no ve movimientos, pendientes PUE ni notas PPD ajenas",
+            )
+        finally:
+            _limpiar(con, rfc)
+
+
+def main() -> int:
+    probar_unidad()
+    print()
+    probar_con_base()
+    print()
+    if FALLOS:
+        print(f"{len(FALLOS)} prueba(s) fallaron")
+        for fallo in FALLOS:
+            print(f"  - {fallo}")
+        return 1
+    print("Todas las pruebas de criterios de IVA pasan")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -308,6 +308,10 @@ def probar_unidad() -> None:
     agregar_caso("fila sin importes", lambda c: c["libro"]["causado"]["filas"].append({"factura_uuid": "u", "base": "1.00"}))
     agregar_caso("pendiente_ppd objeto", lambda c: c["libro"].__setitem__("pendiente_ppd", {}))
     agregar_caso("pendiente_ppd_iva con un decimal", lambda c: c["libro"].__setitem__("pendiente_ppd_iva", "1.0"))
+    agregar_caso("pendiente_pue objeto", lambda c: c["libro"].__setitem__("pendiente_pue", {}))
+    agregar_caso("pendiente_pue_iva con un decimal", lambda c: c["libro"].__setitem__("pendiente_pue_iva", "1.0"))
+    agregar_caso("notas_ppd_aplicadas objeto", lambda c: c["libro"].__setitem__("notas_ppd_aplicadas", {}))
+    agregar_caso("reclasificados lista", lambda c: c["libro"].__setitem__("reclasificados", []))
     agregar_caso("excluidas objeto", lambda c: c["libro"].__setitem__("excluidas", {}))
     agregar_caso("avisos objeto", lambda c: c["libro"].__setitem__("avisos", {}))
     agregar_caso("cuadre lista", lambda c: c["libro"].__setitem__("cuadre", []))
@@ -1437,6 +1441,8 @@ def probar_integracion() -> None:
                 {"descripcion": "Grupo 0%", "importe": "1000.00", "tasa_iva": "0"},
                 {"descripcion": "Grupo exento", "importe": "1000.00", "tasa_iva": "0", "iva_exento": True},
                 {"descripcion": "Grupo no objeto", "importe": "1000.00", "tasa_iva": "0.16", "objeto_imp": "01"},
+                {"descripcion": "Grupo objeto 03", "importe": "1000.00", "tasa_iva": "0", "iva_exento": True, "objeto_imp": "03"},
+                {"descripcion": "Grupo objeto 04", "importe": "1000.00", "tasa_iva": "0", "iva_exento": True, "objeto_imp": "04"},
             ],
             fecha="2026-11-25",
         )
@@ -1456,10 +1462,11 @@ def probar_integracion() -> None:
         grupos_acc = libro_cont_grupos.get("acreditable", {}).get("por_tasa", {})
         revisar(
             estado_cont_grupos == 200 and sin_meta(libro_cont_grupos) == sin_meta(libro_aud_grupos)
-            and all(g in grupos_acc for g in ("16%", "8%", "0%", "exento", "no_objeto"))
+            and all(g in grupos_acc for g in ("16%", "8%", "0%", "exento", "no_objeto", "objeto_imp_03", "objeto_imp_04"))
+            and all(grupos_acc[g]["base"] == "1000.00" and grupos_acc[g]["iva"] == "0.00" for g in ("0%", "exento", "no_objeto", "objeto_imp_03", "objeto_imp_04"))
             and libro_cont_grupos.get("no_acreditable", {}).get("total_iva") == "160.00"
             and any(f.get("factura_uuid") == uuid_no_acreditable for f in libro_cont_grupos.get("no_acreditable", {}).get("filas", [])),
-            "Contabilidad muestra igual que Auditoría 16, 8, 0, exento, no objeto y no acreditable separados",
+            "Contabilidad muestra igual que Auditoría 16, 8, 0, exento, no objeto, objeto 03, objeto 04 y no acreditable separados",
         )
 
         insercion_ppd_ok = True

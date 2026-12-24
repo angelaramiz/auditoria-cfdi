@@ -10,7 +10,7 @@ aplicadas en producción. 1A y 1B quedan congeladas en
 - **Un solo cálculo:** `engine/iva.py` sigue calculando el Libro en Auditoría.
   Contabilidad no recalcula: su backend pide el libro por la ruta de servicio
   del puente y lo devuelve íntegro, con procedencia.
-- **Validación y concurrencia:** antes de guardar, `iva_contabilidad` valida tipos y presencia de periodo (incluido que `empresa_rfc` coincida con la empresa del token y que `desde`/`hasta` sean exactamente el primer y último día del mes pedido), empresa, bloques, totales decimales de 2 decimales, `por_tasa`, `filas`, `pendiente_ppd`, `excluidas`, `avisos` y `cuadre`. Una respuesta remota malformada o de otro periodo/empresa se rechaza y se sirve la copia atrasada o 503, nunca 500 ni una copia truncada. El guardado usa `INSERT ... ON CONFLICT ... WHERE generado_en <= EXCLUDED.generado_en RETURNING`; si no devuelve fila por una carrera, relee la copia nueva y la sirve atrasada con `hash_comparado: false`.
+- **Validación y concurrencia:** antes de guardar, `iva_contabilidad` valida tipos y presencia de periodo (incluido que `empresa_rfc` coincida con la empresa del token y que `desde`/`hasta` sean exactamente el primer y último día del mes pedido), empresa, bloques, totales decimales de 2 decimales, `por_tasa`, `filas`, `pendiente_ppd`, `pendiente_pue`, `pendiente_ppd_iva`, `pendiente_pue_iva`, `notas_ppd_aplicadas`, `reclasificados`, `excluidas`, `avisos` y `cuadre`. Una respuesta remota malformada o de otro periodo/empresa se rechaza y se sirve la copia atrasada o 503, nunca 500 ni una copia truncada. El guardado usa `INSERT ... ON CONFLICT ... WHERE generado_en <= EXCLUDED.generado_en RETURNING`; si no devuelve fila por una carrera, relee la copia nueva y la sirve atrasada con `hash_comparado: false`.
 - **Ruta de servicio de Auditoría:** `GET /api/v1/puente/iva/libro?anio=&mes=`
   (`api_iva.crear_router_puente`). Exige `Authorization: Bearer` con un token
   de enlace emitido por Auditoría; resuelve el tenant con
@@ -33,7 +33,8 @@ aplicadas en producción. 1A y 1B quedan congeladas en
   bancarios (existencia de movimientos, extractos con su hash, movimientos y
   conciliaciones con fecha, importe y diferencia). SHA-256 de esa
   serialización. `iva.libro_iva` devuelve `procedencia.hash_entradas`,
-  `procedencia.generado_en` y `procedencia.base_fiscal` (`9bd48a6`).
+  `procedencia.generado_en` y `procedencia.base_fiscal` (`c4a7e21`; cambió
+  desde `9bd48a6` al modificar las reglas de IVA el 24-dic-2026).
 - **REP sin estatus SAT:** la migración 042 y el cambio de cifras por REP
   cancelado **no se incluyen** en la Entrega 2; quedan aparte hasta el criterio
   del fiscalista. `iva.libro_iva` agrega en `avisos` una entrada por cada REP
@@ -42,12 +43,13 @@ aplicadas en producción. 1A y 1B quedan congeladas en
   acreditable ni mueve la PPD. La vista muestra esa advertencia.
 - **Interfaz:** `escritorio/src/IvaContabilidadVista.tsx` muestra el Libro en
   Contabilidad en solo lectura, con estado de frescura, huella, base fiscal,
-  aviso de copia atrasada, pendiente PPD/pagos excluidos y la lista visible de
-  decisiones pendientes del contador/fiscalista. No hay controles de edición
-  de IVA en Contabilidad.
-- **Decisiones no asumidas:** retenciones, mes de notas de crédito, PPD por
-  fecha de pago, moneda extranjera, mes incompleto y antigüedad máxima se
-  exponen como pendientes en `contexto_contable.decisiones_pendientes` y en
+  aviso de copia atrasada, pendiente PPD, pendiente PUE por comprobar pago,
+  notas de crédito aplicadas, pagos excluidos y la lista visible de
+  decisiones pendientes del contador/fiscalista. `IvaVista.tsx` muestra lo
+  mismo en Auditoría. No hay controles de edición de IVA en Contabilidad.
+- **Decisiones no asumidas:** retenciones, mes de las notas fuera del caso 4,
+  PPD por fecha de pago, moneda extranjera, mes incompleto y antigüedad máxima
+  se exponen como pendientes en `contexto_contable.decisiones_pendientes` y en
   pantalla; no cambian las cifras del Libro.
 
 ## Migración nueva (solo rama; avisada en `c-my0j00uc-76ae`)

@@ -54,14 +54,18 @@ def test_escenarios_validos() -> None:
     revisar(validar_documento(doc) == [], "el archivo de escenarios v0.1 debe ser válido")
     activos = {e["id"] for e in doc["escenarios"] if e["activo"]}
     inactivos = {e["id"] for e in doc["escenarios"] if not e["activo"]}
-    revisar({"LIBRO-2A", "LIBRO-2B", "LIBRO-NC-PPD3"} <= activos, "2A, 2B y NC-PPD3 deben estar activos")
+    revisar(
+        {"LIBRO-2A", "LIBRO-2B", "LIBRO-NC-PPD3", "LIBRO-NC-PPD1", "LIBRO-NC-PPD4"} <= activos,
+        "2A, 2B, NC-PPD3 y los casos 4 NC-PPD1/NC-PPD4 deben estar activos",
+    )
     revisar(
         {"LIBRO-3", "LIBRO-PPD-E1", "LIBRO-PPD-E2", "LIBRO-PPD-E3", "LIBRO-PPD-E4", "LIBRO-PPD-E5",
-         "LIBRO-NC-PPD1", "LIBRO-NC-PPD2", "LIBRO-NC-PPD4"} <= inactivos,
+         "LIBRO-NC-PPD2"} <= inactivos,
         "los casos pendientes del fiscalista o de cambio de cálculo deben estar inactivos",
     )
     revisar(len(doc["escenarios"]) == len(activos | inactivos), "cada escenario debe tener id único")
-    revisar(len(activos) == 3, "deben ser tres escenarios activos")
+    revisar(len(activos) == 5, "deben ser cinco escenarios activos")
+    revisar(len(inactivos) == 7, "deben ser siete escenarios inactivos")
 
 
 def test_activos_pasan_con_lector_esperado() -> None:
@@ -69,8 +73,8 @@ def test_activos_pasan_con_lector_esperado() -> None:
     reporte = evaluar_escenarios(doc, lambda esc, a, m: _libro_desde_esperado(esc, a, m))
     r = reporte["resumen"]
     revisar(r["errores"] == 0 and r["cumple"] is True, "los activos con su esperado deben cumplir")
-    revisar(r["escenarios_activos"] == 3 and r["evaluados"] == 3 and r["ok"] == 3, "deben evaluarse 3/3 activos")
-    revisar(r["no_activados"] == 9, "los 9 escenarios pendientes deben listarse como no activados")
+    revisar(r["escenarios_activos"] == 5 and r["evaluados"] == 5 and r["ok"] == 5, "deben evaluarse 5/5 activos")
+    revisar(r["no_activados"] == 7, "los 7 escenarios pendientes deben listarse como no activados")
     revisar(r["invariantes_fallidas"] == 0, "los invariantes deben pasar")
     texto = formatear_reporte(reporte)
     revisar("LIBRO-2A" in texto and "LIBRO-NC-PPD3" in texto, "el texto debe nombrar los activos")
@@ -79,19 +83,19 @@ def test_activos_pasan_con_lector_esperado() -> None:
 
 def test_un_centavo_falla() -> None:
     doc = _doc()
-    esc = next(e for e in doc["escenarios"] if e["id"] == "LIBRO-2A")
-    esc["esperado_por_mes"]["2026-12"]["acreditable_iva"] = "1820.68"
+    esc = next(e for e in doc["escenarios"] if e["id"] == "LIBRO-2B")
+    esc["esperado_por_mes"]["2026-12"]["acreditable_iva"] = "1066.65"
 
     def lector(e, a, m):
         libro = _libro_desde_esperado(e, a, m)
-        if e["id"] == "LIBRO-2A" and (a, m) == (2026, 12):
-            libro["acreditable"]["total_iva"] = "1820.69"
+        if e["id"] == "LIBRO-2B" and (a, m) == (2026, 12):
+            libro["acreditable"]["total_iva"] = "1066.66"
         return libro
 
     reporte = evaluar_escenarios(doc, lector)
     r = reporte["resumen"]
-    revisar(r["cumple"] is False and r["ok"] == 2, "un centavo distinto en un mes debe fallar el escenario")
-    activo = next(x for x in reporte["activos"] if x["id"] == "LIBRO-2A")
+    revisar(r["cumple"] is False and r["ok"] == 4, "un centavo distinto en un mes debe fallar el escenario")
+    activo = next(x for x in reporte["activos"] if x["id"] == "LIBRO-2B")
     revisar(any("2026-12.acreditable_iva" in f for f in activo["fallas"]), "la falla debe señalar mes y campo")
 
 
@@ -142,7 +146,7 @@ def test_inactivo_no_se_evalua() -> None:
         return _libro_desde_esperado(e, a, m)
 
     reporte = evaluar_escenarios(doc, lector)
-    revisar(reporte["resumen"]["evaluados"] == 3, "solo se evalúan los activos")
+    revisar(reporte["resumen"]["evaluados"] == 5, "solo se evalúan los activos")
     revisar(all(x["id"] != "LIBRO-3" for x in reporte["activos"]), "LIBRO-3 no debe evaluarse")
     revisar(any(x["id"] == "LIBRO-3" for x in reporte["no_activados"]), "LIBRO-3 debe aparecer como no activado")
 

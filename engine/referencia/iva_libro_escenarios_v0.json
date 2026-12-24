@@ -977,10 +977,10 @@
     {
       "id": "LIBRO-NC-PPD1",
       "caso_plan": "NC-PPD1 (nota sobre PPD recibida)",
-      "activo": false,
-      "estado_criterio": "pendiente_fiscalista_supuesto_saldo",
+      "activo": true,
+      "estado_criterio": "criterio_recibido_24dic_caso4",
       "descripcion": "PPD 5800.00 del 10-nov-2026; nota 1160.00 del 15-nov-2026; pago 4640.00 el 25-nov-2026.",
-      "nota_criterio": "El resultado propuesto supone que el fiscalista confirma que la nota reduce el saldo insoluto desde su fecha (el mismo supuesto que NC-PPD2). Hoy el libro resta la nota en su mes y reparte el pago sobre el total original; no se activa ni se cambia el calculo. NC-PPD2 fija nota el 05-dic y pago el 10-dic (nota antes del pago).",
+      "nota_criterio": "Caso 4 contestado por el fiscalista (24-dic-2026): nota recibida relacionada con la PPD, en el mismo mes y antes del pago, que no excede el saldo. La nota reduce el saldo pendiente y el pago conserva su proporcion sobre el total original; noviembre acredita 640.00 y pendiente 0.00.",
       "comportamiento_actual": {
         "nota": "ver informe v0.4; hoy NC-PPD1 480.00/160.00, NC-PPD2 dic 480.00/160.00, NC-PPD4 160.00/480.00"
       },
@@ -1096,9 +1096,9 @@
       "id": "LIBRO-NC-PPD2",
       "caso_plan": "NC-PPD2 (nota sobre PPD recibida)",
       "activo": false,
-      "estado_criterio": "pendiente_fiscalista_supuesto_saldo",
+      "estado_criterio": "pendiente_fiscalista_fuera_todo_mismo_mes",
       "descripcion": "PPD 5800.00 del 10-nov-2026; nota 1160.00 del 05-dic-2026 (antes del pago); pago 4640.00 el 10-dic-2026.",
-      "nota_criterio": "El resultado propuesto supone que el fiscalista confirma que la nota reduce el saldo insoluto desde su fecha (el mismo supuesto que NC-PPD2). Hoy el libro resta la nota en su mes y reparte el pago sobre el total original; no se activa ni se cambia el calculo. NC-PPD2 fija nota el 05-dic y pago el 10-dic (nota antes del pago).",
+      "nota_criterio": "Fuera del ejemplo todo en el mismo mes: la nota y el pago caen en diciembre y la factura en noviembre. Con la regla del caso 4, noviembre queda con pendiente 800.00 y diciembre acredita 640.00 con pendiente 0.00; el esperado anterior suponia pendiente 640.00 en noviembre. Se deja inactivo hasta confirmar ese efecto.",
       "comportamiento_actual": {
         "nota": "ver informe v0.4; hoy NC-PPD1 480.00/160.00, NC-PPD2 dic 480.00/160.00, NC-PPD4 160.00/480.00"
       },
@@ -1221,10 +1221,10 @@
     {
       "id": "LIBRO-NC-PPD4",
       "caso_plan": "NC-PPD4 (nota sobre PPD recibida)",
-      "activo": false,
-      "estado_criterio": "pendiente_fiscalista_supuesto_saldo",
+      "activo": true,
+      "estado_criterio": "criterio_recibido_24dic_caso4",
       "descripcion": "PPD 5800.00 del 10-nov-2026; nota 1160.00 del 15-nov-2026; pago parcial 2320.00 el 25-nov-2026.",
-      "nota_criterio": "El resultado propuesto supone que el fiscalista confirma que la nota reduce el saldo insoluto desde su fecha (el mismo supuesto que NC-PPD2). Hoy el libro resta la nota en su mes y reparte el pago sobre el total original; no se activa ni se cambia el calculo. NC-PPD2 fija nota el 05-dic y pago el 10-dic (nota antes del pago).",
+      "nota_criterio": "Caso 4 contestado por el fiscalista (24-dic-2026): misma regla de nota relacionada antes del pago en el mismo mes; con pago parcial de 2320.00 sobre 5800.00 acredita 320.00 y quedan 320.00 pendientes.",
       "comportamiento_actual": {
         "nota": "ver informe v0.4; hoy NC-PPD1 480.00/160.00, NC-PPD2 dic 480.00/160.00, NC-PPD4 160.00/480.00"
       },
