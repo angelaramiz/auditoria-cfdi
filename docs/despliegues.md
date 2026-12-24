@@ -62,6 +62,54 @@ comparten archivos y no hace falta separar servicios (Render no comparte discos
 entre servicios). La misma imagen atiende los dos productos con
 `AUDITORIA_SERVICIO=auditoria|contabilidad`.
 
+### Variables de base en el Blueprint de Render (24 dic 2026)
+
+Producción ya usa Supabase, no `auditoria-db`, pero `render.yaml` seguía
+tomando `DATABASE_URL` de `fromDatabase: auditoria-db` y no declaraba
+`AUDITORIA_IDENTIDAD_URL`. El cambio de configuración deja así las cosas:
+
+- `auditoria-cfdi` (único servicio activo del Blueprint): `DATABASE_URL` y
+  `AUDITORIA_IDENTIDAD_URL` se declaran con `sync: false` y sin valor. Se
+  capturan a mano en el panel de Render con el session pooler IPv4 de
+  Supabase; el repo no guarda cadenas de conexión ni contraseñas.
+- `contabilidad-cfdi` es un servicio web Docker **independiente**, creado a
+  mano y no gestionado por el `render.yaml` activo (el bloque del final está
+  comentado). Sus `DATABASE_URL` y `AUDITORIA_IDENTIDAD_URL` se revisan y
+  fijan a mano en su propio panel. El bloque comentado queda alineado a
+  `sync: false` por si algún día se incorpora al Blueprint.
+- `auditoria-db` se deja declarada en `render.yaml` como respaldo temporal
+  hasta el 17-ene-2027, aunque ya no la use `DATABASE_URL`. No se quita todavía.
+
+Comportamiento de Render que respalda el cambio (documentación oficial):
+
+- `sync: false` solo pide valor al crear el Blueprint por primera vez; al
+  actualizar un Blueprint existente Render **ignora** las variables con
+  `sync: false` y hay que capturarlas a mano en el panel
+  ([Blueprint YAML Reference, "Prompting for secret values"](https://render.com/docs/blueprint-spec.md#prompting-for-secret-values)).
+  Render además **conserva** las variables existentes aunque se omitan del
+  archivo ([Blueprint YAML Reference, "Setting environment variables"](https://render.com/docs/blueprint-spec.md#setting-environment-variables)).
+  Por tanto, pasar `DATABASE_URL` de `fromDatabase` a `sync: false` no borra
+  el valor actual: deja de gestionarlo el Blueprint y hay que comprobar en el
+  panel que cada servicio tenga el de Supabase antes de sincronizar.
+- Quitar una definición de `render.yaml` **no borra** el recurso; los recursos
+  existentes permanecen salvo excepciones como réplicas de lectura
+  ([Blueprints, "Deleting resources"](https://render.com/docs/infrastructure-as-code.md#deleting-resources)).
+- El Blueprint sincroniza solo al hacer push a su rama ligada y redespliega
+  los servicios afectados salvo que se desactive *Auto Sync* en la página de
+  ajustes del Blueprint
+  ([Blueprints, "Disabling automatic sync"](https://render.com/docs/infrastructure-as-code.md#disabling-automatic-sync)).
+- `autoDeploy: true` en el servicio equivale al campo actual
+  `autoDeployTrigger: commit`: fusionar a la rama ligada publica y la app
+  aplica migraciones al arrancar
+  ([Blueprint YAML Reference, `autoDeployTrigger`](https://render.com/docs/blueprint-spec.md#autodeploytrigger)).
+
+**Opción para separar fusionar de publicar (no aplicada, la decide Angel):**
+poner `autoDeployTrigger: off` en el servicio y *Auto Sync: No* en el
+Blueprint; así un merge a `master` queda en Git sin desplegar ni migrar hasta
+que se pulse un despliegue manual. Alternativa sin tocar el Blueprint: usar
+una rama de producción distinta de la de desarrollo. Cualquiera de las dos
+complica el flujo actual de publicación y queda como propuesta.
+
 **Instancias desplegadas (actualizado el 22 dic 2026, plan gratuito):**
 
 | Servicio | URL | `/salud` verificado | Base lógica |

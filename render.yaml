@@ -22,6 +22,12 @@
 # Para producción: planes starter / basic-256mb, disco persistente en
 # /datos/archivos (1 GB o más) o almacenamiento S3.
 
+# La base auditoria-db ya no es la base de producción (producción usa Supabase
+# desde el 21-dic-2026). Se conserva declarada como respaldo temporal hasta el
+# 17-ene-2027: quitar una definición de render.yaml no borra el recurso, pero
+# mientras no se decida retirarla no se toca. DATABASE_URL y
+# AUDITORIA_IDENTIDAD_URL se declaran con sync: false y sin valor: se fijan a
+# mano en el panel de cada servicio (Supabase, session pooler IPv4).
 databases:
   - name: auditoria-db
     databaseName: auditoria
@@ -39,9 +45,9 @@ services:
     autoDeploy: true
     envVars:
       - key: DATABASE_URL
-        fromDatabase:
-          name: auditoria-db
-          property: connectionString
+        sync: false
+      - key: AUDITORIA_IDENTIDAD_URL
+        sync: false
       - key: AUDITORIA_SERVICIO
         value: auditoria
       - key: AUDITORIA_ARCHIVOS
@@ -60,6 +66,10 @@ services:
         sync: false
 
 # --- Contabilidad con instancia de base propia (requiere plan pagado) ------
+# contabilidad-cfdi es un servicio web Docker independiente creado a mano
+# (no lo gestiona este Blueprint). Si algún día se añade aquí, sus variables
+# DATABASE_URL y AUDITORIA_IDENTIDAD_URL también van con sync: false y se
+# capturan a mano en el panel; nunca con valores en el repo.
 # Descomenta y sincroniza cuando el workspace pueda tener dos bases activas.
 #
 #  - name: contabilidad-db
@@ -77,9 +87,9 @@ services:
 #    autoDeploy: true
 #    envVars:
 #      - key: DATABASE_URL
-#        fromDatabase:
-#          name: contabilidad-db
-#          property: connectionString
+#        sync: false
+#      - key: AUDITORIA_IDENTIDAD_URL
+#        sync: false
 #      - key: AUDITORIA_SERVICIO
 #        value: contabilidad
 #      - key: AUDITORIA_ARCHIVOS
