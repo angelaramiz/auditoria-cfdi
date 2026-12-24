@@ -35,6 +35,7 @@ import iva_huella
 from dinero import CERO, q
 
 CENTAVO_ENTERO = Decimal("0.01")
+TOLERANCIA_IVA = Decimal("0.01")
 GRUPOS_BASE = ("16%", "8%", "0%", "exento", "no_objeto", "sin_desglose", "ajuste_cabecera")
 
 
@@ -151,9 +152,17 @@ def _esquema_factura(factura: dict, conceptos: list[dict]) -> dict:
     diferencia_base = q(base_decl - suma_base)
     diferencia_iva = q(iva_decl - suma_iva)
     ajuste = None
-    no_cuadra = diferencia_base != CERO or diferencia_iva != CERO
+    no_cuadra = diferencia_base != CERO or abs(diferencia_iva) > TOLERANCIA_IVA
     motivo_no_cuadre = None
-    if no_cuadra:
+    if diferencia_base == CERO and CERO < abs(diferencia_iva) <= TOLERANCIA_IVA:
+        ajuste = {
+            "grupo": "ajuste_cabecera", "tasa": None, "concepto_id": None,
+            "clave_prod_serv": None, "descripcion": "Ajuste de IVA por tolerancia de 0.01",
+            "base": diferencia_base, "iva": diferencia_iva, "revisar": False,
+            "motivo": "Diferencia de IVA de hasta 0.01 entre conceptos y cabecera; se usa el IVA declarado.",
+            "origen": "ajuste_cabecera",
+        }
+    elif no_cuadra:
         ajuste = {
             "grupo": "ajuste_cabecera", "tasa": None, "concepto_id": None,
             "clave_prod_serv": None, "descripcion": "Ajuste entre conceptos y cabecera",
