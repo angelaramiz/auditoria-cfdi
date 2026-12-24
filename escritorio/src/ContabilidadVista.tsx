@@ -1289,6 +1289,7 @@ export default function ContabilidadVista({
           <div className="lista-tarjetas">
             {preguntasDuplicado.map((p) => {
               const rd = duplicadosResp[p.id] || DUPLICADO_VACIO;
+              const bloqueado = !puedeEditar || !!estado?.cerrado || guardandoId === p.id;
               return (
                 <form key={p.id} className="trabajo-card pregunta-duplicado" onSubmit={(e) => void responder(e, p)}>
                   <div className="trabajo-fila">
@@ -1312,7 +1313,7 @@ export default function ContabilidadVista({
                           ...prev,
                           [p.id]: { ...(prev[p.id] || DUPLICADO_VACIO), decision: e.target.value as RespuestaDuplicado["decision"] },
                         }))}
-                        disabled={!puedeEditar || guardandoId === p.id}
+                        disabled={bloqueado}
                       >
                         <option value="">Elige una opción</option>
                         <option value="gasto_distinto">Es un gasto distinto</option>
@@ -1328,7 +1329,7 @@ export default function ContabilidadVista({
                           [p.id]: { ...(prev[p.id] || DUPLICADO_VACIO), motivo: e.target.value },
                         }))}
                         placeholder={rd.decision === "gasto_distinto" ? "Explica por qué es un gasto distinto" : "Documenta la revisión"}
-                        disabled={!puedeEditar || guardandoId === p.id}
+                        disabled={bloqueado}
                       />
                     </label>
                   </div>
@@ -1336,14 +1337,18 @@ export default function ContabilidadVista({
                     La respuesta queda como evidencia; si indicas que es un gasto distinto con motivo, la alerta se apaga.
                     Si confirmas duplicado, la alerta sigue visible y ninguna factura se elimina sola.
                   </p>
-                  {puedeEditar ? (
+                  {puedeEditar && !estado?.cerrado ? (
                     <div className="acciones-fila">
                       <button className="boton boton-primario" type="submit" disabled={guardandoId === p.id}>
                         {guardandoId === p.id ? "Respondiendo." : "Responder"}
                       </button>
                     </div>
                   ) : (
-                    <p className="nota">Tu rol es de solo lectura: no puedes responder preguntas.</p>
+                    <p className="nota">
+                      {estado?.cerrado
+                        ? "Mes cerrado: la revisión de posibles duplicados es de solo lectura."
+                        : "Tu rol es de solo lectura: no puedes responder preguntas."}
+                    </p>
                   )}
                 </form>
               );

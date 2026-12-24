@@ -16,7 +16,7 @@
 CREATE TABLE IF NOT EXISTS contextos_gastos (
     id                uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     tenant_id         uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    factura_id        uuid NOT NULL REFERENCES facturas(id) ON DELETE CASCADE,
+    factura_id        uuid NOT NULL,
     factura_uuid      text NOT NULL,
     item_clave        text NOT NULL DEFAULT '',
     tipo_contexto     text NOT NULL DEFAULT 'vehiculo'
@@ -30,7 +30,11 @@ CREATE TABLE IF NOT EXISTS contextos_gastos (
     respondido_por    uuid REFERENCES usuarios(id) ON DELETE SET NULL,
     respondido_en     timestamptz NOT NULL DEFAULT now(),
     actualizado_en    timestamptz NOT NULL DEFAULT now(),
-    UNIQUE (tenant_id, factura_id, item_clave)
+    UNIQUE (tenant_id, factura_id, item_clave),
+    -- Usa el índice único facturas_tenant_id_id_uidx de la 043 para impedir
+    -- que un contexto de una empresa apunte a una factura de otra.
+    FOREIGN KEY (tenant_id, factura_id)
+        REFERENCES facturas (tenant_id, id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS contextos_gastos_factura_idx
     ON contextos_gastos (tenant_id, factura_uuid);
