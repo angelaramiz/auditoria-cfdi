@@ -441,6 +441,217 @@ def probar_con_base() -> None:
         finally:
             _limpiar(con, rfc)
 
+        # ------------------------------------------------ Regresiones H1-H3 (dictamen)
+        print("Regresiones H1-H3 del dictamen: notas PPD, emisor y tasas mezcladas")
+
+        # H1a: nota 1160 + pago 5800 sobre PPD 5800; el acumulado no pasa de 640.
+        rfc = "H1A240101AA1"
+        _limpiar(con, rfc)
+        try:
+            t = _crear_empresa(con, rfc)
+            _, ppd_uuid = _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 10), subtotal="5000.00", iva="800.00", total="5800.00",
+                metodo="PPD", forma="99", conceptos=[{"importe": "5000.00", "tasa_iva": "0.1600"}],
+            )
+            _, nota_uuid = _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 15), tipo="E", subtotal="1000.00", iva="160.00",
+                total="1160.00", metodo="PUE", forma="30", uuid_relacionado=ppd_uuid,
+                conceptos=[{"importe": "1000.00", "tasa_iva": "0.1600"}],
+            )
+            _insertar_pago(con, t, uuid_factura=ppd_uuid, fecha_pago=date(2026, 11, 25),
+                           imp_pagado="5800.00", rfc_emisor=rfc_prov, rfc_receptor=rfc,
+                           monto_total="5800.00")
+            nov = _libro(con, t, 2026, 11)
+            dic = _libro(con, t, 2026, 12)
+            revisar(nov["acreditable"]["total_iva"] == "640.00"
+                    and nov["acreditable"]["total_base"] == "4000.00"
+                    and nov["pendiente_ppd_iva"] == "0.00",
+                    "H1a: nota 1160 + pago 5800 limita noviembre a IVA 640.00, base 4,000.00 y pendiente 0.00")
+            revisar(dic["acreditable"]["total_iva"] == "0.00",
+                    "H1a: diciembre no vuelve a acreditar el exceso del pago")
+            revisar(any(a.get("tipo") == "ppd_pago_excede_total"
+                        and a.get("factura_uuid") == ppd_uuid for a in nov["avisos"]),
+                    "H1a: queda un aviso visible de que pagos más notas exceden el total")
+            revisar(not any(a.get("tipo") == "nota_ppd_no_aplicada" and a.get("factura_uuid") == nota_uuid
+                            for a in nov["avisos"]),
+                    "H1a: la nota válida sí se aplica al saldo")
+        finally:
+            _limpiar(con, rfc)
+
+        # H1b: pagos 4640 en noviembre + 1160 en diciembre, nota 1160; acumulado 640.
+        rfc = "H1B240101AA1"
+        _limpiar(con, rfc)
+        try:
+            t = _crear_empresa(con, rfc)
+            _, ppd_uuid = _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 10), subtotal="5000.00", iva="800.00", total="5800.00",
+                metodo="PPD", forma="99", conceptos=[{"importe": "5000.00", "tasa_iva": "0.1600"}],
+            )
+            _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 15), tipo="E", subtotal="1000.00", iva="160.00",
+                total="1160.00", metodo="PUE", forma="30", uuid_relacionado=ppd_uuid,
+                conceptos=[{"importe": "1000.00", "tasa_iva": "0.1600"}],
+            )
+            _insertar_pago(con, t, uuid_factura=ppd_uuid, fecha_pago=date(2026, 11, 25),
+                           imp_pagado="4640.00", rfc_emisor=rfc_prov, rfc_receptor=rfc,
+                           monto_total="4640.00", num_parcialidad=1)
+            _insertar_pago(con, t, uuid_factura=ppd_uuid, fecha_pago=date(2026, 12, 10),
+                           imp_pagado="1160.00", rfc_emisor=rfc_prov, rfc_receptor=rfc,
+                           monto_total="1160.00", num_parcialidad=2, saldo_insoluto="0.00")
+            nov = _libro(con, t, 2026, 11)
+            dic = _libro(con, t, 2026, 12)
+            revisar(nov["acreditable"]["total_iva"] == "640.00" and nov["pendiente_ppd_iva"] == "0.00",
+                    "H1b: noviembre acredita 640.00 y no deja pendiente")
+            revisar(dic["acreditable"]["total_iva"] == "0.00"
+                    and any(a.get("tipo") == "ppd_pago_excede_total"
+                            and a.get("factura_uuid") == ppd_uuid for a in dic["avisos"]),
+                    "H1b: el pago de diciembre no acredita otra vez y avisa el exceso acumulado")
+        finally:
+            _limpiar(con, rfc)
+
+        # H2: nota de otro RFC emisor no se aplica (480/160) y avisa.
+        rfc = "H2A240101AA1"
+        rfc_otro = "OTR240101AA1"
+        _limpiar(con, rfc)
+        try:
+            t = _crear_empresa(con, rfc)
+            _, ppd_uuid = _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 10), subtotal="5000.00", iva="800.00", total="5800.00",
+                metodo="PPD", forma="99", conceptos=[{"importe": "5000.00", "tasa_iva": "0.1600"}],
+            )
+            _, nota_uuid = _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_otro,
+                fecha=date(2026, 11, 15), tipo="E", subtotal="1000.00", iva="160.00",
+                total="1160.00", metodo="PUE", forma="30", uuid_relacionado=ppd_uuid,
+                conceptos=[{"importe": "1000.00", "tasa_iva": "0.1600"}],
+            )
+            _insertar_pago(con, t, uuid_factura=ppd_uuid, fecha_pago=date(2026, 11, 25),
+                           imp_pagado="4640.00", rfc_emisor=rfc_prov, rfc_receptor=rfc,
+                           monto_total="4640.00")
+            libro = _libro(con, t, 2026, 11)
+            revisar(libro["acreditable"]["total_iva"] == "480.00"
+                    and libro["acreditable"]["total_base"] == "3000.00"
+                    and libro["pendiente_ppd_iva"] == "160.00",
+                    "H2: nota de otro emisor no se aplica; queda IVA 480.00 y pendiente 160.00")
+            revisar(libro.get("notas_ppd_aplicadas", []) == [],
+                    "H2: la nota de otro emisor no entra a notas_ppd_aplicadas")
+            revisar(any(a.get("tipo") == "nota_ppd_no_aplicada"
+                        and a.get("factura_uuid") == nota_uuid
+                        and a.get("uuid_relacionado") == ppd_uuid
+                        and a.get("motivo_no_aplicacion") == "emisor_distinto"
+                        for a in libro["avisos"]),
+                    "H2: aviso visible de que la nota no se aplica por ser de otro emisor")
+        finally:
+            _limpiar(con, rfc)
+
+        # O1: UUID relacionado en mayúsculas enlaza con la PPD en minúsculas.
+        rfc = "H2B240101AA1"
+        _limpiar(con, rfc)
+        try:
+            t = _crear_empresa(con, rfc)
+            _, ppd_uuid = _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 10), subtotal="5000.00", iva="800.00", total="5800.00",
+                metodo="PPD", forma="99", conceptos=[{"importe": "5000.00", "tasa_iva": "0.1600"}],
+            )
+            _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 15), tipo="E", subtotal="1000.00", iva="160.00",
+                total="1160.00", metodo="PUE", forma="30", uuid_relacionado=ppd_uuid.upper(),
+                conceptos=[{"importe": "1000.00", "tasa_iva": "0.1600"}],
+            )
+            _insertar_pago(con, t, uuid_factura=ppd_uuid, fecha_pago=date(2026, 11, 25),
+                           imp_pagado="4640.00", rfc_emisor=rfc_prov, rfc_receptor=rfc,
+                           monto_total="4640.00")
+            libro = _libro(con, t, 2026, 11)
+            revisar(libro["acreditable"]["total_iva"] == "640.00"
+                    and libro["pendiente_ppd_iva"] == "0.00"
+                    and len(libro.get("notas_ppd_aplicadas", [])) == 1,
+                    "O1: el UUID relacionado en mayúsculas enlaza con la PPD y acredita 640.00")
+        finally:
+            _limpiar(con, rfc)
+
+        # H3a: tasas 16% + 0%, nota anula 16%, pago 1000 restantes.
+        rfc = "H3A240101AA1"
+        _limpiar(con, rfc)
+        try:
+            t = _crear_empresa(con, rfc)
+            _, ppd_uuid = _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 10), subtotal="2000.00", iva="160.00", total="2160.00",
+                metodo="PPD", forma="99",
+                conceptos=[
+                    {"importe": "1000.00", "tasa_iva": "0.1600"},
+                    {"importe": "1000.00", "tasa_iva": "0.0000", "iva_exento": False},
+                ],
+            )
+            _, nota_uuid = _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 15), tipo="E", subtotal="1000.00", iva="160.00",
+                total="1160.00", metodo="PUE", forma="30", uuid_relacionado=ppd_uuid,
+                conceptos=[{"importe": "1000.00", "tasa_iva": "0.1600"}],
+            )
+            _insertar_pago(con, t, uuid_factura=ppd_uuid, fecha_pago=date(2026, 11, 25),
+                           imp_pagado="1000.00", rfc_emisor=rfc_prov, rfc_receptor=rfc,
+                           monto_total="1000.00")
+            libro = _libro(con, t, 2026, 11)
+            revisar(libro.get("notas_ppd_aplicadas", []) == [],
+                    "H3a: la nota con proporción de IVA distinta no se aplica al saldo")
+            revisar(libro["acreditable"]["total_iva"] == "-85.93"
+                    and libro["acreditable"]["total_base"] == "-74.07"
+                    and libro["pendiente_ppd_iva"] == "85.93",
+                    "H3a: el libro muestra IVA neto -85.93 y pendiente 85.93 sin ocultar el negativo")
+            revisar(any(a.get("tipo") == "nota_ppd_no_aplicada"
+                        and a.get("factura_uuid") == nota_uuid
+                        and a.get("motivo_no_aplicacion") == "proporcion_iva_distinta"
+                        for a in libro["avisos"]),
+                    "H3a: aviso visible por proporción de IVA distinta entre nota y PPD")
+        finally:
+            _limpiar(con, rfc)
+
+        # H3b: tasas 16% + 0%, nota anula 0%, pago 1160.
+        rfc = "H3B240101AA1"
+        _limpiar(con, rfc)
+        try:
+            t = _crear_empresa(con, rfc)
+            _, ppd_uuid = _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 10), subtotal="2000.00", iva="160.00", total="2160.00",
+                metodo="PPD", forma="99",
+                conceptos=[
+                    {"importe": "1000.00", "tasa_iva": "0.1600"},
+                    {"importe": "1000.00", "tasa_iva": "0.0000", "iva_exento": False},
+                ],
+            )
+            _, nota_uuid = _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 15), tipo="E", subtotal="1000.00", iva="0.00",
+                total="1000.00", metodo="PUE", forma="30", uuid_relacionado=ppd_uuid,
+                conceptos=[{"importe": "1000.00", "tasa_iva": "0.0000", "iva_exento": False}],
+            )
+            _insertar_pago(con, t, uuid_factura=ppd_uuid, fecha_pago=date(2026, 11, 25),
+                           imp_pagado="1160.00", rfc_emisor=rfc_prov, rfc_receptor=rfc,
+                           monto_total="1160.00")
+            libro = _libro(con, t, 2026, 11)
+            revisar(libro.get("notas_ppd_aplicadas", []) == [],
+                    "H3b: la nota con proporción de IVA distinta no se aplica al saldo")
+            revisar(libro["acreditable"]["total_iva"] == "85.93"
+                    and libro["acreditable"]["total_base"] == "74.07"
+                    and libro["pendiente_ppd_iva"] == "74.07",
+                    "H3b: la nota queda visible como fila negativa y el pendiente 74.07 sigue visible")
+            revisar(any(a.get("tipo") == "nota_ppd_no_aplicada"
+                        and a.get("factura_uuid") == nota_uuid
+                        and a.get("motivo_no_aplicacion") == "proporcion_iva_distinta"
+                        for a in libro["avisos"]),
+                    "H3b: aviso visible por proporción de IVA distinta entre nota y PPD")
+        finally:
+            _limpiar(con, rfc)
+
         # ------------------------------------------------------------ Casos 9 y 10
         print("Casos 9 y 10: tolerancia de IVA de 1 centavo")
         rfc = "C9A240101AA1"
@@ -605,6 +816,62 @@ def probar_con_base() -> None:
             todos = [f["factura_uuid"] for mes in (octu, nov, dic) for f in mes["causado"]["filas"]]
             revisar(sorted(todos) == sorted([uuid_a, uuid_b, uuid_c]),
                     "Caso 13: cada factura cuenta exactamente una vez entre octubre, noviembre y diciembre")
+        finally:
+            _limpiar(con, rfc)
+
+        # H4 (dictamen): un abono repartido entre varias ventas PUE mueve cada una.
+        print("Regresión H4 del dictamen: un abono paga varias ventas PUE")
+        rfc = "H4A240101AA1"
+        _limpiar(con, rfc)
+        try:
+            import banco
+
+            t = _crear_empresa(con, rfc)
+            _, uuid_a = _insertar_factura(
+                con, t, rol="emitida", rfc_empresa=rfc, rfc_contraparte=rfc_cli,
+                fecha=date(2026, 11, 13), subtotal="1000.00", iva="160.00", total="1160.00",
+                conceptos=[{"importe": "1000.00", "tasa_iva": "0.1600"}],
+            )
+            _, uuid_b = _insertar_factura(
+                con, t, rol="emitida", rfc_empresa=rfc, rfc_contraparte=rfc_cli,
+                fecha=date(2026, 11, 20), subtotal="2000.00", iva="320.00", total="2320.00",
+                conceptos=[{"importe": "2000.00", "tasa_iva": "0.1600"}],
+            )
+            mov_id = _insertar_movimiento(
+                con, t, fecha=date(2026, 12, 16), importe="3480.00", tipo="abono",
+            )
+            reparto = banco.repartir_manual(
+                con, t, None, mov_id,
+                [
+                    {"tipo_objetivo": "factura", "objetivo_uuid": uuid_a},
+                    {"tipo_objetivo": "factura", "objetivo_uuid": uuid_b},
+                ],
+            )
+            revisar(len(reparto.get("enlaces", [])) == 2,
+                    "H4: el abono de 3,480.00 se repartió entre las dos facturas")
+            nov = _libro(con, t, 2026, 11)
+            dic = _libro(con, t, 2026, 12)
+            uuids_nov = {f["factura_uuid"] for f in nov["causado"]["filas"]}
+            uuids_dic = {f["factura_uuid"] for f in dic["causado"]["filas"]}
+            revisar(nov["causado"]["total_iva"] == "0.00" and nov["causado"]["total_base"] == "0.00"
+                    and uuid_a not in uuids_nov and uuid_b not in uuids_nov,
+                    "H4: noviembre no causa las dos ventas cobradas en diciembre")
+            revisar(dic["causado"]["total_iva"] == "480.00"
+                    and dic["causado"]["total_base"] == "3000.00"
+                    and uuids_dic == {uuid_a, uuid_b},
+                    "H4: diciembre causa las dos ventas una sola vez: IVA 480.00 y base 3,000.00")
+            revisar(not any(a.get("tipo") == "pue_pago_otro_mes"
+                            and a.get("factura_uuid") in {uuid_a, uuid_b}
+                            for a in nov["avisos"]),
+                    "H4: el reparto no se reporta como movimiento que excede el total")
+
+            banco.desconciliar(con, mov_id)
+            nov_sin = _libro(con, t, 2026, 11)
+            dic_sin = _libro(con, t, 2026, 12)
+            revisar(nov_sin["causado"]["total_iva"] == "480.00"
+                    and nov_sin["causado"]["total_base"] == "3000.00"
+                    and dic_sin["causado"]["total_iva"] == "0.00",
+                    "H4: al desconciliar el reparto, noviembre vuelve a 480.00 y diciembre a 0.00")
         finally:
             _limpiar(con, rfc)
 

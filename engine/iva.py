@@ -432,20 +432,39 @@ def _avisos_pue(
         if not otro_mes:
             continue
         fechas = sorted({m["fecha"].isoformat() for m in otro_mes})
-        importe_movimiento = sum((Decimal(str(m.get("importe") or "0")) for m in otro_mes), Decimal("0"))
+        en_reparto = any(int(m.get("enlaces_movimiento") or 1) > 1 for m in otro_mes)
+        reparto_cuadra = all(
+            int(m.get("enlaces_movimiento") or 1) <= 1
+            or q(Decimal(str(m.get("importe_asignado_movimiento", m.get("importe") or "0"))))
+            == q(Decimal(str(m.get("importe") or "0")))
+            for m in otro_mes
+        )
+
+        def _importe_para_factura(movimiento: dict) -> Decimal:
+            if int(movimiento.get("enlaces_movimiento") or 1) > 1 and movimiento.get("importe_objetivo") is not None:
+                return Decimal(str(movimiento["importe_objetivo"]))
+            return Decimal(str(movimiento.get("importe") or "0"))
+
+        importe_movimiento = sum((_importe_para_factura(m) for m in otro_mes), Decimal("0"))
         diferencia = sum((Decimal(str(m.get("diferencia") or "0")) for m in otro_mes), Decimal("0"))
         total_factura = Decimal(factura["total"])
         importe_txt = _fmt(_cargos(importe_movimiento))
         diferencia_txt = _fmt(_cargos(diferencia))
-        coincide_monto = abs(importe_movimiento) == abs(total_factura) and diferencia == 0
-        if coincide_monto:
-            nota_monto = ""
-        elif abs(importe_movimiento) > abs(total_factura) or diferencia < 0:
-            nota_monto = " (el movimiento excede el total de la factura)"
-        elif abs(importe_movimiento) < abs(total_factura) or diferencia > 0:
-            nota_monto = " (el movimiento no cubre el total de la factura)"
-        else:
-            nota_monto = " (el movimiento tiene una diferencia distinta de cero)"
+        coincide_monto = (
+            reparto_cuadra
+            and abs(importe_movimiento) == abs(total_factura)
+            and diferencia == 0
+        )
+        nota_monto = ""
+        if not coincide_monto:
+            if en_reparto and not reparto_cuadra:
+                nota_monto = " (el reparto del movimiento no coincide con su importe)"
+            elif abs(importe_movimiento) > abs(total_factura) or diferencia < 0:
+                nota_monto = " (el movimiento excede el total de la factura)"
+            elif abs(importe_movimiento) < abs(total_factura) or diferencia > 0:
+                nota_monto = " (el movimiento no cubre el total de la factura)"
+            else:
+                nota_monto = " (el movimiento tiene una diferencia distinta de cero)"
         avisos.append({
             **comun,
             "tipo": "pue_pago_otro_mes",
@@ -495,21 +514,30 @@ def _aviso_pue_no_verificable(candidata: dict, fin: date, motivo: str) -> dict:
     }
 
 
-def _notas_ppd_aplicables(factura: dict, pagos: list[dict], notas: list[dict]) -> dict[str, dict]:
+def _notas_ppd_aplicables(
+    factura: dict, pagos: list[dict], notas: list[dict],
+) -> tuple[dict[str, dict], list[dict]]:
     """Notas de crédito recibidas que reducen el saldo de una PPD antes del pago.
 
     Solo aplica si la nota está relacionada (la consulta ya filtra
     ``uuid_relacionado``), no está cancelada, está en MXN, tiene un pago
-    posterior en el mismo mes y su total no excede el saldo insoluto a su fecha.
+    posterior en el mismo mes, su total no excede el saldo insoluto a su fecha,
+    es del mismo RFC emisor que la PPD y su proporción de IVA coincide con la
+    de la PPD. Las notas que cumplen lo anterior salvo emisor o proporción se
+    rechazan con un aviso visible; el resto conserva la regla general.
     """
     if _estatus_cancelado(factura.get("estatus_sat")) or (factura.get("moneda") or "") != "MXN":
-        return {}
+        return {}, []
     total = q(Decimal(factura["total"]))
+    base_ppd = q(Decimal(factura["subtotal"]) - Decimal(factura["descuento"]))
+    iva_ppd = q(Decimal(factura["iva_trasladado"]))
+    rfc_ppd = str(factura.get("rfc_emisor") or "").strip().upper()
     pagos_ordenados = sorted(
         pagos,
         key=lambda p: (p["fecha_pago"], str(p.get("uuid_rep") or ""), str(p.get("docto_id") or "")),
     )
     elegibles: dict[str, dict] = {}
+    rechazos: list[dict] = []
     consumido = CERO
     for nota in sorted(notas, key=lambda n: (n["fecha"], str(n["uuid_cfdi"]))):
         if _estatus_cancelado(nota.get("estatus_sat")) or (nota.get("moneda") or "") != "MXN":
@@ -529,14 +557,55 @@ def _notas_ppd_aplicables(factura: dict, pagos: list[dict], notas: list[dict]) -
         total_nota = q(Decimal(nota["total"]))
         if total_nota <= CERO or total_nota > saldo:
             continue
+        base_nota = q(Decimal(nota["subtotal"]) - Decimal(nota["descuento"]))
+        iva_nota = q(Decimal(nota["iva_trasladado"]))
+        rfc_nota = str(nota.get("rfc_emisor") or "").strip().upper()
+        motivo = None
+        if rfc_nota != rfc_ppd:
+            motivo = "emisor_distinto"
+            mensaje = (
+                f"Nota de crédito {nota['uuid_cfdi']} del {nota['fecha'].isoformat()} no se aplica al saldo de la PPD "
+                f"{factura['uuid_cfdi']}: el emisor {rfc_nota or '(sin RFC)'} no coincide con el de la PPD "
+                f"{rfc_ppd or '(sin RFC)'}. Se conserva el cálculo general de la nota y del pago."
+            )
+        else:
+            base_ppd_c = _cargos(base_ppd)
+            iva_ppd_c = _cargos(iva_ppd)
+            base_nota_c = _cargos(base_nota)
+            iva_nota_c = _cargos(iva_nota)
+            if base_ppd_c > 0 and base_nota_c > 0:
+                proporcion_igual = iva_nota_c * base_ppd_c == iva_ppd_c * base_nota_c
+            else:
+                proporcion_igual = iva_ppd_c == 0 and iva_nota_c == 0
+            if not proporcion_igual:
+                motivo = "proporcion_iva_distinta"
+                mensaje = (
+                    f"Nota de crédito {nota['uuid_cfdi']} del {nota['fecha'].isoformat()} no se aplica al saldo de la PPD "
+                    f"{factura['uuid_cfdi']}: la proporción de IVA de la nota ({format(iva_nota, 'f')} sobre "
+                    f"{format(base_nota, 'f')}) difiere de la de la PPD ({format(iva_ppd, 'f')} sobre "
+                    f"{format(base_ppd, 'f')}). Se conserva el cálculo general y el reparto queda para el fiscalista."
+                )
+        if motivo:
+            rechazos.append({
+                "tipo": "nota_ppd_no_aplicada",
+                "factura_uuid": str(nota["uuid_cfdi"]),
+                "uuid_relacionado": str(factura["uuid_cfdi"]),
+                "fecha": nota["fecha"].isoformat(),
+                "base": format(base_nota, "f"),
+                "iva": format(iva_nota, "f"),
+                "total": format(total_nota, "f"),
+                "motivo_no_aplicacion": motivo,
+                "mensaje": mensaje,
+            })
+            continue
         elegibles[str(nota["uuid_cfdi"])] = {
             "factura": nota,
             "total": total_nota,
-            "base": q(Decimal(nota["subtotal"]) - Decimal(nota["descuento"])),
-            "iva": q(Decimal(nota["iva_trasladado"])),
+            "base": base_nota,
+            "iva": iva_nota,
         }
         consumido += total_nota
-    return elegibles
+    return elegibles, rechazos
 
 
 def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
@@ -599,26 +668,36 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
         (rfc, inicio, fin),
     ).fetchall()
 
-    # Cobros PUE conciliados en banco por el total (diferencia 0). Solo esos
+    # Cobros PUE conciliados en banco por el total asignado a cada factura
+    # (diferencia 0) y con el reparto completo del movimiento. Solo esos
     # mueven el causado de una venta PUE al mes del cobro (caso 13).
     cobros_pue_emitidas: dict[str, date] = {}
     for mov in con.execute(
         """
         SELECT f.id AS factura_id, f.total, c.diferencia,
-               m.fecha AS fecha_mov, m.importe AS importe_mov
+               c.importe_objetivo AS importe_objetivo,
+               m.fecha AS fecha_mov, m.importe AS importe_mov,
+               COALESCE(asignado.total_asignado, 0) AS importe_asignado_movimiento
           FROM conciliaciones_bancarias c
           JOIN movimientos_bancarios m ON m.id = c.movimiento_id
           JOIN facturas f ON f.id = c.objetivo_id
-         WHERE c.tipo_objetivo = 'factura'
+          LEFT JOIN (
+              SELECT movimiento_id, SUM(importe_objetivo) AS total_asignado
+                FROM conciliaciones_bancarias
+               WHERE tenant_id = %s
+               GROUP BY movimiento_id
+          ) asignado ON asignado.movimiento_id = c.movimiento_id
+         WHERE c.tenant_id = %s AND c.tipo_objetivo = 'factura'
            AND f.tenant_id = %s AND f.rfc_emisor = %s
            AND f.tipo = 'I' AND f.metodo_pago = 'PUE' AND f.moneda = 'MXN'
          ORDER BY m.fecha, f.uuid_cfdi
         """,
-        (tenant_txt, rfc),
+        (tenant_txt, tenant_txt, tenant_txt, rfc),
     ).fetchall():
         if (
             q(Decimal(mov["diferencia"])) == CERO
-            and q(Decimal(mov["importe_mov"])) == q(Decimal(mov["total"]))
+            and q(Decimal(mov["importe_objetivo"])) == q(Decimal(mov["total"]))
+            and q(Decimal(mov["importe_asignado_movimiento"])) == q(Decimal(mov["importe_mov"]))
         ):
             cobros_pue_emitidas[str(mov["factura_id"])] = mov["fecha_mov"]
 
@@ -722,6 +801,7 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
     notas_ppd_por_factura: dict[str, list[dict]] = {}
     if ppd_facturas:
         uuid_ppd = [f["uuid_cfdi"] for f in ppd_facturas]
+        uuid_ppd_lower = [str(uuid).strip().lower() for uuid in uuid_ppd]
         for docto in con.execute(
             """
             SELECT d.id AS docto_id, d.uuid_factura, d.moneda_dr, d.equivalencia, d.num_parcialidad,
@@ -739,22 +819,27 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
             _SQL_FACTURA
             + """
              WHERE rfc_receptor = %s AND tipo = 'E'
-               AND uuid_relacionado = ANY(%s) AND fecha <= %s
+               AND lower(uuid_relacionado) = ANY(%s) AND fecha <= %s
              ORDER BY fecha, uuid_cfdi
             """,
-            (rfc, uuid_ppd, fin),
+            (rfc, uuid_ppd_lower, fin),
         ).fetchall():
-            notas_ppd_por_factura.setdefault(str(nota["uuid_relacionado"]), []).append(nota)
+            notas_ppd_por_factura.setdefault(str(nota["uuid_relacionado"]).strip().lower(), []).append(nota)
 
     notas_ppd_elegibles: dict[str, dict] = {}
     notas_aplicadas_por_factura: dict[str, list[dict]] = {}
     notas_ppd_aplicadas: list[dict] = []
+    avisos_ppd: list[dict] = []
     for factura_ppd in ppd_facturas:
-        elegibles = _notas_ppd_aplicables(
+        elegibles, rechazos = _notas_ppd_aplicables(
             factura_ppd,
             pagos_por_factura.get(factura_ppd["uuid_cfdi"], []),
-            notas_ppd_por_factura.get(str(factura_ppd["uuid_cfdi"]), []),
+            notas_ppd_por_factura.get(str(factura_ppd["uuid_cfdi"]).strip().lower(), []),
         )
+        for aviso in rechazos:
+            fecha_aviso = date.fromisoformat(aviso["fecha"])
+            if (fecha_aviso.year, fecha_aviso.month) == (anio, mes):
+                avisos_ppd.append(aviso)
         for nota_uuid, datos in elegibles.items():
             notas_ppd_elegibles[nota_uuid] = datos
             notas_aplicadas_por_factura.setdefault(str(factura_ppd["uuid_cfdi"]), []).append(datos)
@@ -938,14 +1023,29 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
             base_pesos["ajuste_cabecera"] = _cargos(base_decl)
             grupo_info["ajuste_cabecera"] = {"tasa": None, "revisar": True, "motivo": "Ajuste de cabecera."}
 
+        notas_aplicadas = notas_aplicadas_por_factura.get(uuid, [])
+        notas_total = sum((q(Decimal(d["total"])) for d in notas_aplicadas), CERO)
+        notas_iva = sum((_cargos(Decimal(d["iva"])) for d in notas_aplicadas), 0)
+        capacidad_pagos = total - notas_total
+        if capacidad_pagos < CERO:
+            capacidad_pagos = CERO
+
         pagado_antes = sum((Decimal(p["imp_pagado"]) for p in pagos if p["fecha_pago"] < inicio), CERO)
-        base_prev, iva_prev = _asignacion_acumulada(pagado_antes, total, base_decl, iva_decl, base_pesos, iva_pesos)
+        pagado_antes_efectivo = min(pagado_antes, capacidad_pagos)
+        base_prev, iva_prev = _asignacion_acumulada(
+            pagado_antes_efectivo, total, base_decl, iva_decl, base_pesos, iva_pesos
+        )
         acumulado_pagado = pagado_antes
+        hay_pago_mes = False
         for pago in pagos:
             if pago["fecha_pago"] < inicio:
                 continue
+            hay_pago_mes = True
             acumulado_pagado += Decimal(pago["imp_pagado"])
-            base_actual, iva_actual = _asignacion_acumulada(acumulado_pagado, total, base_decl, iva_decl, base_pesos, iva_pesos)
+            pagado_efectivo = min(acumulado_pagado, capacidad_pagos)
+            base_actual, iva_actual = _asignacion_acumulada(
+                pagado_efectivo, total, base_decl, iva_decl, base_pesos, iva_pesos
+            )
             evidencia = _pago_publico(pago, respaldo_bancario.get(pago["uuid_rep"]))
             for grupo in base_pesos:
                 delta_base = base_actual.get(grupo, 0) - base_prev.get(grupo, 0)
@@ -976,17 +1076,30 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
             if respaldo_bancario.get(pago["uuid_rep"]) is not None:
                 pagos_ppd_con_respaldo += 1
 
+        if hay_pago_mes and acumulado_pagado + notas_total > total:
+            exceso = q(acumulado_pagado + notas_total - total)
+            avisos_ppd.append({
+                "tipo": "ppd_pago_excede_total",
+                "factura_uuid": uuid,
+                "fecha_factura": factura["fecha"].isoformat(),
+                "rfc_contraparte": factura["rfc_emisor"],
+                "nombre_contraparte": factura["nombre_emisor"],
+                "total": format(total, "f"),
+                "pagado_acumulado": format(acumulado_pagado, "f"),
+                "notas_aplicadas": format(notas_total, "f"),
+                "exceso": format(exceso, "f"),
+                "mensaje": (
+                    f"Factura PPD del {factura['fecha'].isoformat()} por {format(total, 'f')}: pagos acumulados "
+                    f"{format(acumulado_pagado, 'f')} más notas aplicadas {format(notas_total, 'f')} superan el total "
+                    f"por {format(exceso, 'f')}; el exceso no se acredita y el IVA se limita al saldo después de notas."
+                ),
+            })
+
         if tratamiento != "no_acreditable":
             acum_iva = sum(iva_prev.values())
             acum_base = sum(base_prev.values())
-            notas_iva = sum(
-                (_cargos(Decimal(d["iva"])) for d in notas_aplicadas_por_factura.get(uuid, [])),
-                0,
-            )
             iva_pendiente = _cargos(iva_decl) - acum_iva - notas_iva
-            if iva_pendiente < 0:
-                iva_pendiente = 0
-            if iva_pendiente > 0:
+            if iva_pendiente != 0:
                 pendiente = {
                     "factura_uuid": uuid,
                     "rfc_emisor": factura["rfc_emisor"],
@@ -1011,14 +1124,26 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
         for movimiento in con.execute(
             """
             SELECT c.objetivo_id, c.conciliado_en, c.origen, c.diferencia,
+                   c.importe_objetivo,
                    m.id AS movimiento_id, m.fecha, m.tipo, m.importe, m.moneda,
-                   m.referencia, m.descripcion
+                   m.referencia, m.descripcion,
+                   COALESCE(total.enlaces_movimiento, 1) AS enlaces_movimiento,
+                   COALESCE(total.importe_asignado_movimiento, c.importe_objetivo)
+                       AS importe_asignado_movimiento
               FROM conciliaciones_bancarias c
               JOIN movimientos_bancarios m ON m.id = c.movimiento_id
-             WHERE c.tipo_objetivo = 'factura' AND c.objetivo_id = ANY(%s)
+              LEFT JOIN (
+                  SELECT movimiento_id, COUNT(*) AS enlaces_movimiento,
+                         SUM(importe_objetivo) AS importe_asignado_movimiento
+                    FROM conciliaciones_bancarias
+                   WHERE tenant_id = %s
+                   GROUP BY movimiento_id
+              ) total ON total.movimiento_id = c.movimiento_id
+             WHERE c.tenant_id = %s AND c.tipo_objetivo = 'factura'
+               AND c.objetivo_id = ANY(%s)
              ORDER BY c.objetivo_id, m.fecha, m.id
             """,
-            (ids_pue,),
+            (tenant_txt, tenant_txt, ids_pue),
         ).fetchall():
             movimientos_pue.setdefault(str(movimiento["objetivo_id"]), []).append(dict(movimiento))
     avisos_pue = _avisos_pue(
@@ -1074,7 +1199,7 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
         "reclasificados": {"causado": reclasificados_causado},
         "pendiente_causar_iva": "0.00",
         "excluidas": list(excluidas.values()),
-        "avisos": avisos_pue_extra + avisos_pue + avisos_rep,
+        "avisos": avisos_pue_extra + avisos_pue + avisos_ppd + avisos_rep,
         "cuadre": cuadre,
         "procedencia": {
             "servicio": "auditoria",
