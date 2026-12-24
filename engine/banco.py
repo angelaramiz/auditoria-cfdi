@@ -1181,31 +1181,123 @@ def desconciliar(con, movimiento_id) -> dict:
 # Reporte de conciliación del periodo
 # ---------------------------------------------------------------------------
 
-def _pista_por_referencia(mov: dict, objetivo: dict) -> bool:
-    texto = normalizar(f"{mov.get('descripcion', '')} {mov.get('referencia', '')}").upper()
-    if not texto:
-        return False
+def _texto_pista(mov: dict) -> str:
+    return normalizar(f"{mov.get('descripcion', '')} {mov.get('referencia', '')}").upper()
+
+
+def _needles_referencia(objetivo: dict) -> tuple[str, ...]:
+    needles: list[str] = []
     for ref in objetivo.get("referencias", []):
         limpio = str(ref or "").strip().upper()
         if not limpio:
             continue
-        if limpio in texto:
-            return True
+        needles.append(limpio)
         con_espacios = limpio.replace("-", " ")
-        if con_espacios != limpio and con_espacios in texto:
-            return True
+        if con_espacios != limpio:
+            needles.append(con_espacios)
         prefijo = limpio[:8]
-        if len(prefijo) == 8 and prefijo in texto:
-            return True
-    return False
+        if len(prefijo) == 8:
+            needles.append(prefijo)
+    return tuple(dict.fromkeys(needles))
 
 
-def _sugerencias_para(mov: dict, candidatos: list[dict], vinculados: set[tuple[str, str]]) -> list[dict]:
+def _pista_por_referencia(
+    mov: dict,
+    objetivo: dict,
+    *,
+    texto: str | None = None,
+    needles: tuple[str, ...] | None = None,
+) -> bool:
+    if texto is None:
+        texto = _texto_pista(mov)
+    if not texto:
+        return False
+    if needles is None:
+        needles = _needles_referencia(objetivo)
+    return any(needle in texto for needle in needles)
+
+
+class _IndiceCandidatos:
+    """Índices de candidatos para no recorrer todos por cada movimiento.
+
+    Conserva el orden original de ``candidatos`` para que las sugerencias y los
+    repartos salgan exactamente iguales que recorriendo la lista completa.
+    """
+
+    def __init__(self, candidatos: list[dict]):
+        self.candidatos = candidatos
+        self.needles = [_needles_referencia(o) for o in candidatos]
+        self.por_dir_moneda_importe: dict[tuple[str, str, int], list[tuple[int, dict]]] = {}
+        self.ref_prefijo: dict[str, list[tuple[str, int]]] = {}
+        self.ref_cortas: list[tuple[str, int]] = []
+        grupos_por_rfc: dict[tuple[str, str], dict[str, list[tuple[int, dict]]]] = {}
+        for orden, objetivo in enumerate(candidatos):
+            clave_mov = (objetivo["direccion"], objetivo["moneda"], objetivo["importe_c"])
+            self.por_dir_moneda_importe.setdefault(clave_mov, []).append((orden, objetivo))
+            for needle in self.needles[orden]:
+                if len(needle) >= 4:
+                    self.ref_prefijo.setdefault(needle[:4], []).append((needle, orden))
+                else:
+                    self.ref_cortas.append((needle, orden))
+            clave_dir = (objetivo["direccion"], objetivo["moneda"])
+            grupos_por_rfc.setdefault(clave_dir, {}).setdefault(
+                objetivo["contraparte_rfc"] or "", []
+            ).append((orden, objetivo))
+        # Un tercero con un solo candidato nunca puede formar un reparto de 2 o más.
+        self.grupos_reparto: dict[tuple[str, str], list[tuple[str, list[tuple[int, dict]]]]] = {
+            clave: sorted(
+                ((rfc, grupo) for rfc, grupo in por_rfc.items() if len(grupo) >= 2),
+                key=lambda par: par[0],
+            )
+            for clave, por_rfc in grupos_por_rfc.items()
+        }
+
+    def ordenes_por_referencia(self, texto: str) -> set[int]:
+        if not texto:
+            return set()
+        ordenes: set[int] = set()
+        for needle, orden in self.ref_cortas:
+            if needle in texto:
+                ordenes.add(orden)
+        if not self.ref_prefijo or len(texto) < 4:
+            return ordenes
+        vistos: set[str] = set()
+        for i in range(len(texto) - 3):
+            gramo = texto[i:i + 4]
+            if gramo in vistos:
+                continue
+            vistos.add(gramo)
+            for needle, orden in self.ref_prefijo.get(gramo, ()):
+                if needle in texto:
+                    ordenes.add(orden)
+        return ordenes
+
+
+def _sugerencias_para(
+    mov: dict,
+    candidatos: list[dict],
+    vinculados: set[tuple[str, str]],
+    *,
+    indice: _IndiceCandidatos | None = None,
+    texto: str | None = None,
+) -> list[dict]:
+    if indice is None:
+        indice = _IndiceCandidatos(candidatos)
     direccion = "cobro" if mov["tipo"] == "abono" else "pago"
     importe = _centavos(mov["importe"])
     moneda = (mov["moneda"] or "").strip()
+    if texto is None:
+        texto = _texto_pista(mov)
+    ordenes: set[int] = set()
+    for orden, objetivo in indice.por_dir_moneda_importe.get((direccion, moneda, importe), ()):
+        if (objetivo["tipo"], objetivo["id"]) in vinculados:
+            continue
+        if _en_ventana(objetivo, mov["fecha"]):
+            ordenes.add(orden)
+    ordenes.update(indice.ordenes_por_referencia(texto))
     salida: list[dict] = []
-    for objetivo in candidatos:
+    for orden in sorted(ordenes):
+        objetivo = indice.candidatos[orden]
         if (objetivo["tipo"], objetivo["id"]) in vinculados:
             continue
         if objetivo["direccion"] != direccion or objetivo["moneda"] != moneda:
@@ -1213,7 +1305,7 @@ def _sugerencias_para(mov: dict, candidatos: list[dict], vinculados: set[tuple[s
         motivos: list[str] = []
         if objetivo["importe_c"] == importe and _en_ventana(objetivo, mov["fecha"]):
             motivos.append("importe_y_fecha")
-        if _pista_por_referencia(mov, objetivo):
+        if _pista_por_referencia(mov, objetivo, texto=texto, needles=indice.needles[orden]):
             motivos.append("referencia")
         if not motivos:
             continue
@@ -1237,29 +1329,35 @@ MAX_CANDIDATOS_REPARTO = 12
 MAX_REPARTOS_SUGERIDOS = 3
 
 
-def _repartos_sugeridos_para(mov: dict, candidatos: list[dict], vinculados: set[tuple[str, str]]) -> list[dict]:
+def _repartos_sugeridos_para(
+    mov: dict,
+    candidatos: list[dict],
+    vinculados: set[tuple[str, str]],
+    *,
+    indice: _IndiceCandidatos | None = None,
+) -> list[dict]:
     """Busca conjuntos de 2 o más documentos del mismo tercero que sumen exacto al movimiento.
 
     Es una sugerencia para que una persona confirme el reparto; no se guarda sola.
     """
+    if indice is None:
+        indice = _IndiceCandidatos(candidatos)
     direccion = "cobro" if mov["tipo"] == "abono" else "pago"
     importe = _centavos(mov["importe"])
     moneda = (mov["moneda"] or "").strip()
     if importe <= 0:
         return []
-    grupos: dict[str, list[dict]] = {}
-    for o in candidatos:
-        if (o["tipo"], o["id"]) in vinculados:
-            continue
-        if o["direccion"] != direccion or o["moneda"] != moneda:
-            continue
-        if not _en_ventana(o, mov["fecha"]):
-            continue
-        if o["importe_c"] <= 0 or o["importe_c"] >= importe:
-            continue
-        grupos.setdefault(o["contraparte_rfc"] or "", []).append(o)
     salida: list[dict] = []
-    for rfc, grupo in sorted(grupos.items()):
+    for rfc, grupo_base in indice.grupos_reparto.get((direccion, moneda), ()):
+        grupo: list[dict] = []
+        for _orden, o in grupo_base:
+            if (o["tipo"], o["id"]) in vinculados:
+                continue
+            if not _en_ventana(o, mov["fecha"]):
+                continue
+            if o["importe_c"] <= 0 or o["importe_c"] >= importe:
+                continue
+            grupo.append(o)
         if len(grupo) < 2:
             continue
         # Se acota el número de candidatos por tercero para que la búsqueda sea corta y determinista.
@@ -1330,6 +1428,8 @@ def reporte_conciliacion(con, tenant_id, anio: int, mes: int, cuenta_id=None) ->
     enlaces_por_mov = _enlaces_por_movimiento(con, rfc, [str(f["id"]) for f in filas])
     candidatos = _objetivos_candidatos(con, rfc)
     vinculados = _vinculados(con)
+    indice_candidatos = _IndiceCandidatos(candidatos)
+    cache_repartos: dict[tuple[str, str, int, date], list[dict]] = {}
 
     conciliados: list[dict] = []
     sin_conciliar: list[dict] = []
@@ -1359,10 +1459,23 @@ def reporte_conciliacion(con, tenant_id, anio: int, mes: int, cuenta_id=None) ->
         else:
             t["sin_conciliar"] += 1
             t["sin_conciliar_importe"] += importe
+            clave_reparto = (
+                "cobro" if f["tipo"] == "abono" else "pago",
+                moneda, importe, f["fecha"],
+            )
+            repartos = cache_repartos.get(clave_reparto)
+            if repartos is None:
+                repartos = _repartos_sugeridos_para(
+                    f, candidatos, vinculados, indice=indice_candidatos
+                )
+                cache_repartos[clave_reparto] = repartos
             sin_conciliar.append({
                 "movimiento": mov,
-                "sugerencias": _sugerencias_para(f, candidatos, vinculados),
-                "repartos_sugeridos": _repartos_sugeridos_para(f, candidatos, vinculados),
+                "sugerencias": _sugerencias_para(
+                    f, candidatos, vinculados,
+                    indice=indice_candidatos, texto=_texto_pista(f),
+                ),
+                "repartos_sugeridos": repartos,
             })
 
     # Movimientos sin conciliar de una ventana más amplia, para señalar posibles pagos de un REP o factura sin respaldo.
@@ -1379,19 +1492,25 @@ def reporte_conciliacion(con, tenant_id, anio: int, mes: int, cuenta_id=None) ->
         [inicio - margen, fin + margen] + ([str(cuenta_id)] if cuenta_id else []),
     ).fetchall()
 
+    parecidos_por_clave: dict[tuple[str, str, int], list[dict]] = {}
+    for m in sin_conciliar_cercanos:
+        clave_parecido = (
+            "cobro" if m["tipo"] == "abono" else "pago",
+            (m["moneda"] or "").strip(),
+            _centavos(m["importe"]),
+        )
+        bucket = parecidos_por_clave.setdefault(clave_parecido, [])
+        if len(bucket) >= 5:
+            continue
+        bucket.append({
+            "movimiento_id": str(m["id"]), "fecha": m["fecha"].isoformat(), "tipo": m["tipo"],
+            "importe": _fmt(_centavos(m["importe"])), "moneda": (m["moneda"] or "").strip(),
+            "banco": m["banco"], "cuenta": m["cuenta_numero"], "cuenta_nombre": m["cuenta_nombre"],
+            "descripcion": m["descripcion"],
+        })
+
     def parecidos(direccion: str, moneda: str, importe_c: int) -> list[dict]:
-        return [
-            {
-                "movimiento_id": str(m["id"]), "fecha": m["fecha"].isoformat(), "tipo": m["tipo"],
-                "importe": _fmt(_centavos(m["importe"])), "moneda": (m["moneda"] or "").strip(),
-                "banco": m["banco"], "cuenta": m["cuenta_numero"], "cuenta_nombre": m["cuenta_nombre"],
-                "descripcion": m["descripcion"],
-            }
-            for m in sin_conciliar_cercanos
-            if ("cobro" if m["tipo"] == "abono" else "pago") == direccion
-            and (m["moneda"] or "").strip() == moneda
-            and _centavos(m["importe"]) == importe_c
-        ][:5]
+        return list(parecidos_por_clave.get((direccion, moneda, importe_c), ()))
 
     rep_sin_respaldo: list[dict] = []
     for cp in con.execute(
