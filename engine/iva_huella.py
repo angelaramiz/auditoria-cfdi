@@ -19,7 +19,7 @@ from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
-BASE_FISCAL = "54310c1"
+BASE_FISCAL = "ec4edb8"
 ESQUEMA_HASH = 1
 
 

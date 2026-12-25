@@ -91,7 +91,7 @@ DECISIONES_PENDIENTES: tuple[dict[str, str], ...] = (
     {
         "clave": "notas_credito",
         "titulo": "Mes de las notas de crédito",
-        "detalle": "La nota recibida antes del pago de una PPD en el mismo mes ya reduce su saldo y deja de restarse dos veces; si es de otro emisor o su proporción de IVA difiere más de la tolerancia (medio centavo por concepto, mínimo un centavo, solo cuando PPD y nota comparten una sola tasa; en los demás casos un centavo fijo), no se aplica la regla y se avisa. Falta confirmar el mes de las demás notas y el reparto con tasas mezcladas.",
+        "detalle": "La nota recibida antes del pago de una PPD en el mismo mes ya reduce su saldo y deja de restarse dos veces; si es de otro emisor o su proporción de IVA difiere más de la tolerancia de redondeo por concepto (medio centavo por cada concepto de la PPD prorrateado por la base de la nota, más medio centavo por cada concepto de la nota, mínimo un centavo), no se aplica la regla y se avisa. Falta confirmar el mes de las demás notas y el reparto con tasas mezcladas.",
     },
     {
         "clave": "ppd_fecha_pago",

@@ -126,11 +126,6 @@ def _sin_iva_desglosado(objeto_imp: object) -> bool:
     return str(objeto_imp or "").strip() in ("01", "03", "04")
 
 
-def _grupos_iva_factura(conceptos: list[dict]) -> frozenset[str]:
-    """Etiquetas de grupo de IVA presentes en los conceptos de una factura."""
-    return frozenset(_grupo(concepto)[0] for concepto in conceptos)
-
-
 def _esquema_factura(factura: dict, conceptos: list[dict]) -> dict:
     """Desglose positivo por concepto (más ajuste de cabecera si hace falta)."""
     base_decl = q(Decimal(factura["subtotal"]) - Decimal(factura["descuento"]))
@@ -523,8 +518,6 @@ def _notas_ppd_aplicables(
     factura: dict, pagos: list[dict], notas: list[dict],
     num_conceptos_ppd: int = 0,
     num_conceptos_notas: dict[str, int] | None = None,
-    grupos_ppd: frozenset[str] | None = None,
-    grupos_notas: dict[str, frozenset[str]] | None = None,
 ) -> tuple[dict[str, dict], list[dict]]:
     """Notas de crédito recibidas que reducen el saldo de una PPD antes del pago.
 
@@ -532,15 +525,17 @@ def _notas_ppd_aplicables(
     ``uuid_relacionado``), no está cancelada, está en MXN, tiene un pago
     posterior en el mismo mes, su total no excede el saldo insoluto a su fecha,
     es del mismo RFC emisor que la PPD y su proporción de IVA coincide con la
-    de la PPD. La proporción se compara con tolerancia de medio centavo de IVA
-    por cada concepto de la PPD y de la nota (mínimo un centavo), solo para
-    absorber el redondeo cuando la PPD y la nota tienen una sola tasa de IVA y
-    es la misma; en los demás casos (tasas distintas, mezcladas o sin
-    conceptos) se usa la tolerancia fija de un centavo, para no rechazar notas
-    proporcionales de facturas con bonificaciones o devoluciones. Las notas que
-    cumplen lo anterior salvo emisor o proporción se rechazan con un aviso
-    visible; el resto conserva la regla general. El reparto de tasas mezcladas
-    queda para el fiscalista.
+    de la PPD. La proporción se compara con una sola tolerancia de redondeo
+    por concepto, válida para tasa única, tasas mezcladas o sin conceptos:
+    medio centavo de IVA por cada concepto de la PPD prorrateado por la base
+    de la nota, más medio centavo por cada concepto de la nota, con mínimo un
+    centavo de IVA (en enteros,
+    ``2*abs(iva_nota*base_ppd - iva_ppd*base_nota) <=
+    max(2*base_ppd, n_nota*base_ppd + n_ppd*base_nota)``). Así entran las notas
+    proporcionales de facturas con bonificaciones o devoluciones y redondeo
+    por renglón. Las notas que cumplen lo anterior salvo emisor o proporción
+    se rechazan con un aviso visible; el resto conserva la regla general. El
+    reparto de tasas mezcladas queda para el fiscalista.
     """
     if _estatus_cancelado(factura.get("estatus_sat")) or (factura.get("moneda") or "") != "MXN":
         return {}, []
@@ -591,28 +586,19 @@ def _notas_ppd_aplicables(
             base_nota_c = _cargos(base_nota)
             iva_nota_c = _cargos(iva_nota)
             if base_ppd_c > 0 and base_nota_c > 0:
-                grupos_de_ppd = grupos_ppd or frozenset()
-                grupos_de_nota = (grupos_notas or {}).get(str(nota["uuid_cfdi"])) or frozenset()
-                if (
-                    grupos_de_ppd and grupos_de_nota
-                    and len(grupos_de_ppd) == 1 and grupos_de_nota == grupos_de_ppd
-                ):
-                    # La tolerancia de medio centavo por concepto solo absorbe
-                    # redondeo dentro de una misma tasa única.
-                    conceptos_ppd = max(1, int(num_conceptos_ppd or 0))
-                    conceptos_nota = max(1, int(conteo_notas.get(str(nota["uuid_cfdi"]), 0) or 0))
-                    tolerancia_doble = max(2, conceptos_ppd + conceptos_nota)
-                    proporcion_igual = (
-                        2 * abs(iva_nota_c * base_ppd_c - iva_ppd_c * base_nota_c)
-                        <= base_ppd_c * tolerancia_doble
-                    )
-                else:
-                    # Tasas distintas, mezcladas o sin conceptos: tolerancia
-                    # fija de un centavo, como antes de O6.
-                    proporcion_igual = (
-                        abs(iva_nota_c * base_ppd_c - iva_ppd_c * base_nota_c)
-                        <= base_ppd_c
-                    )
+                # Una sola regla de redondeo por concepto para todos los casos:
+                # el error de la PPD se prorratea por la base de la nota y se
+                # suma el error propio de la nota, con mínimo un centavo.
+                conceptos_ppd = max(1, int(num_conceptos_ppd or 0))
+                conceptos_nota = max(1, int(conteo_notas.get(str(nota["uuid_cfdi"]), 0) or 0))
+                tolerancia_doble = max(
+                    2 * base_ppd_c,
+                    conceptos_nota * base_ppd_c + conceptos_ppd * base_nota_c,
+                )
+                proporcion_igual = (
+                    2 * abs(iva_nota_c * base_ppd_c - iva_ppd_c * base_nota_c)
+                    <= tolerancia_doble
+                )
             else:
                 proporcion_igual = iva_ppd_c == 0 and iva_nota_c == 0
             if not proporcion_igual:
@@ -865,7 +851,6 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
             notas_ppd_por_factura.setdefault(str(nota["uuid_relacionado"]).strip().lower(), []).append(nota)
 
     conceptos_nota_conteo: dict[str, int] = {}
-    grupos_nota_iva: dict[str, frozenset[str]] = {}
     if notas_ppd_por_factura:
         notas_relacionadas = [
             nota for lista in notas_ppd_por_factura.values() for nota in lista
@@ -877,14 +862,6 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
             str(nota["uuid_cfdi"]): len(conceptos_notas_ppd.get(nota["id"], []))
             for nota in notas_relacionadas
         }
-        grupos_nota_iva = {
-            str(nota["uuid_cfdi"]): _grupos_iva_factura(conceptos_notas_ppd.get(nota["id"], []))
-            for nota in notas_relacionadas
-        }
-    grupos_ppd_iva = {
-        str(factura["id"]): _grupos_iva_factura(conceptos_ppd.get(factura["id"], []))
-        for factura in ppd_facturas
-    }
 
     notas_ppd_elegibles: dict[str, dict] = {}
     notas_aplicadas_por_factura: dict[str, list[dict]] = {}
@@ -897,8 +874,6 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
             notas_ppd_por_factura.get(str(factura_ppd["uuid_cfdi"]).strip().lower(), []),
             len(conceptos_ppd.get(factura_ppd["id"], [])),
             conceptos_nota_conteo,
-            grupos_ppd_iva.get(str(factura_ppd["id"]), frozenset()),
-            grupos_nota_iva,
         )
         for aviso in rechazos:
             fecha_aviso = date.fromisoformat(aviso["fecha"])

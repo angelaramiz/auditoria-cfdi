@@ -80,6 +80,108 @@ def iva_huella_base_actualizada() -> bool:
     return iva_huella.BASE_FISCAL != "9bd48a6"
 
 
+def probar_unidad_notas_ppd() -> None:
+    import iva
+    from dinero import CERO, q
+
+    print("Unidad: tolerancia de notas PPD (N5)")
+    aplicadas = 0
+    for variante in range(40):
+        bases = [
+            Decimal("100.00") + Decimal("0.01") * i + Decimal("0.03") * variante
+            for i in range(41)
+        ]
+        tasas = [Decimal("0.16") if i < 21 else CERO for i in range(41)]
+        base_ppd = q(sum(bases, CERO))
+        iva_ppd = q(sum((q(b * t) for b, t in zip(bases, tasas)), CERO))
+        total_ppd = q(base_ppd + iva_ppd)
+        bases_nota = [q(b * Decimal("0.10")) for b in bases]
+        base_nota = q(sum(bases_nota, CERO))
+        iva_nota = q(sum((q(b * t) for b, t in zip(bases_nota, tasas)), CERO))
+        total_nota = q(base_nota + iva_nota)
+        factura = {
+            "uuid_cfdi": f"n5-ppd-{variante}",
+            "estatus_sat": "vigente",
+            "moneda": "MXN",
+            "total": total_ppd,
+            "subtotal": base_ppd,
+            "descuento": CERO,
+            "iva_trasladado": iva_ppd,
+            "rfc_emisor": "N5A240101AA1",
+            "fecha": date(2026, 11, 10),
+        }
+        nota = {
+            "uuid_cfdi": f"n5-nota-{variante}",
+            "estatus_sat": "vigente",
+            "moneda": "MXN",
+            "total": total_nota,
+            "subtotal": base_nota,
+            "descuento": CERO,
+            "iva_trasladado": iva_nota,
+            "rfc_emisor": "N5A240101AA1",
+            "fecha": date(2026, 11, 15),
+        }
+        pagos = [{
+            "fecha_pago": date(2026, 11, 25),
+            "uuid_rep": f"n5-rep-{variante}",
+            "docto_id": f"n5-docto-{variante}",
+            "imp_pagado": q(total_ppd - total_nota),
+        }]
+        elegibles, rechazos = iva._notas_ppd_aplicables(
+            factura, pagos, [nota], 41, {nota["uuid_cfdi"]: 41},
+        )
+        if len(elegibles) == 1 and not rechazos:
+            aplicadas += 1
+    revisar(
+        aplicadas == 40,
+        "N5: PPD de 41 conceptos 16/0 con bonificación 10% por renglón aplica 40 de 40 sin aviso",
+    )
+
+    def nota_limite(monto: str):
+        factura = {
+            "uuid_cfdi": f"n5-limite-ppd-{monto}",
+            "estatus_sat": "vigente",
+            "moneda": "MXN",
+            "total": Decimal("116.00"),
+            "subtotal": Decimal("100.00"),
+            "descuento": CERO,
+            "iva_trasladado": Decimal("16.00"),
+            "rfc_emisor": "N5A240101AA1",
+            "fecha": date(2026, 11, 10),
+        }
+        nota = {
+            "uuid_cfdi": f"n5-limite-nota-{monto}",
+            "estatus_sat": "vigente",
+            "moneda": "MXN",
+            "total": Decimal(monto),
+            "subtotal": Decimal(monto),
+            "descuento": CERO,
+            "iva_trasladado": CERO,
+            "rfc_emisor": "N5A240101AA1",
+            "fecha": date(2026, 11, 15),
+        }
+        pagos = [{
+            "fecha_pago": date(2026, 11, 25),
+            "uuid_rep": f"n5-limite-rep-{monto}",
+            "docto_id": f"n5-limite-docto-{monto}",
+            "imp_pagado": q(Decimal("116.00") - Decimal(monto)),
+        }]
+        return iva._notas_ppd_aplicables(
+            factura, pagos, [nota], 1, {nota["uuid_cfdi"]: 1},
+        )
+
+    elegibles_006, rechazos_006 = nota_limite("0.06")
+    elegibles_007, rechazos_007 = nota_limite("0.07")
+    revisar(
+        len(elegibles_006) == 1 and not rechazos_006,
+        "N5 límite: nota de 0.06 al 0% contra PPD de 16% con un concepto entra sin aviso",
+    )
+    revisar(
+        not elegibles_007 and bool(rechazos_007),
+        "N5 límite: nota de 0.07 al 0% contra PPD de 16% con un concepto se rechaza con aviso",
+    )
+
+
 # --- Helpers de datos sintéticos -------------------------------------------
 
 
@@ -1119,6 +1221,55 @@ def probar_con_base() -> None:
         finally:
             _limpiar(con, rfc)
 
+        # N5 (dictamen c-my28nhr0-3d77): una sola tolerancia de redondeo para
+        # notas proporcionales de PPD con tasas mezcladas.
+        rfc = "N5A240101AA1"
+        _limpiar(con, rfc)
+        try:
+            from dinero import q
+
+            t = _crear_empresa(con, rfc)
+            bases_ppd = [Decimal("100.00") + Decimal("0.01") * i for i in range(41)]
+            tasas_ppd = [Decimal("0.16") if i < 21 else Decimal("0") for i in range(41)]
+            conceptos_ppd = [
+                {"importe": format(b, "f"), "tasa_iva": format(tasa, "f"),
+                 "iva_exento": False}
+                for b, tasa in zip(bases_ppd, tasas_ppd)
+            ]
+            bases_nota = [q(b * Decimal("0.10")) for b in bases_ppd]
+            conceptos_nota = [
+                {"importe": format(b, "f"), "tasa_iva": format(tasa, "f"),
+                 "iva_exento": False}
+                for b, tasa in zip(bases_nota, tasas_ppd)
+            ]
+            _, ppd_uuid = _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 10), subtotal="4108.20", iva="336.33", total="4444.53",
+                metodo="PPD", forma="99", conceptos=conceptos_ppd,
+            )
+            _, nota_uuid = _insertar_factura(
+                con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
+                fecha=date(2026, 11, 15), tipo="E", subtotal="410.84", iva="33.60",
+                total="444.44", metodo="PUE", forma="30", uuid_relacionado=ppd_uuid,
+                conceptos=conceptos_nota,
+            )
+            _insertar_pago(con, t, uuid_factura=ppd_uuid, fecha_pago=date(2026, 11, 25),
+                           imp_pagado="4000.09", rfc_emisor=rfc_prov, rfc_receptor=rfc,
+                           monto_total="4000.09")
+            libro = _libro(con, t, 2026, 11)
+            revisar(len(libro.get("notas_ppd_aplicadas", [])) == 1
+                    and libro["notas_ppd_aplicadas"][0]["base"] == "410.84"
+                    and libro["notas_ppd_aplicadas"][0]["iva"] == "33.60",
+                    "N5a: PPD de 41 conceptos 16/0 con bonificación 10% por renglón aplica la nota")
+            revisar(not any(a.get("tipo") in ("nota_ppd_no_aplicada", "ppd_pago_excede_total")
+                            for a in libro["avisos"]),
+                    "N5a: sin aviso falso por redondeo de tasas mezcladas")
+            revisar(libro["acreditable"]["total_iva"] == "302.70"
+                    and libro["pendiente_ppd_iva"] == "0.03",
+                    "N5a: IVA 302.70 y pendiente 0.03 (residuo de redondeo)")
+        finally:
+            _limpiar(con, rfc)
+
         # ------------------------------------------------------------ Casos 9 y 10
         print("Casos 9 y 10: tolerancia de IVA de 1 centavo")
         rfc = "C9A240101AA1"
@@ -1567,6 +1718,8 @@ def probar_con_base() -> None:
 
 def main() -> int:
     probar_unidad()
+    print()
+    probar_unidad_notas_ppd()
     print()
     probar_con_base()
     print()
