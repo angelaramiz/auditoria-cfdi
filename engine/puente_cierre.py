@@ -164,20 +164,52 @@ def _sincronizar_aviso_abierto(con, tenant_id: str, anio: int, mes: int, version
         pass
 
 
-def _pendientes_cierre_activos(con, tenant_id: str, anio: int, mes: int) -> int:
+def _pendientes_cierre_detalle(con, tenant_id: str, anio: int, mes: int) -> list[dict] | None:
+    """Lista de pendientes del periodo con factura y motivo visible.
+
+    Devuelve ``None`` si falta la tabla 050b: el cierre debe negarse en vez de
+    suponer que no hay pendientes.
+    """
     if not _tabla_existe(con, "flujo_pendientes_cierre"):
-        return 0
-    fila = con.execute(
-        "SELECT count(*) AS n FROM flujo_pendientes_cierre "
-        " WHERE tenant_id = %s AND periodo_anio = %s AND periodo_mes = %s AND estado = 'pendiente'",
+        return None
+    filas = con.execute(
+        "SELECT factura_uuid, motivo, intentos, ultimo_error FROM flujo_pendientes_cierre "
+        " WHERE tenant_id = %s AND periodo_anio = %s AND periodo_mes = %s AND estado = 'pendiente' "
+        " ORDER BY creado_en, id",
         (str(tenant_id), int(anio), int(mes)),
-    ).fetchone()
-    if not fila:
-        return 0
-    return int(fila["n"] if isinstance(fila, dict) else fila[0])
+    ).fetchall()
+    pausado = False
+    if _tabla_existe(con, "control_automatico_empresa"):
+        fila_pausa = con.execute(
+            "SELECT pausado FROM control_automatico_empresa WHERE tenant_id = %s",
+            (str(tenant_id),),
+        ).fetchone()
+        if fila_pausa:
+            pausado = bool(fila_pausa["pausado"] if isinstance(fila_pausa, dict) else fila_pausa[0])
+    faltantes: list[dict] = []
+    for fila in filas:
+        datos = dict(fila)
+        motivo_codigo = str(datos.get("motivo") or "complemento_pendiente")
+        if motivo_codigo == "periodo_cerrado":
+            motivo = "complemento pendiente de reauditoría (mes cerrado o aviso atrasado)"
+        elif motivo_codigo == "cierre_en_curso":
+            motivo = "complemento pendiente de reauditoría (cierre en curso)"
+        else:
+            motivo = "complemento pendiente de reauditoría"
+        if datos.get("ultimo_error"):
+            motivo += f": {str(datos['ultimo_error'])[:160]}"
+        if pausado:
+            motivo = "empresa en pausa; " + motivo
+        faltantes.append({"uuid_cfdi": str(datos.get("factura_uuid") or ""), "motivo": motivo})
+    return faltantes
 
 
-def estado_periodo(con, tenant_id: str, fecha: date | None) -> dict[str, Any]:
+def _pendientes_cierre_activos(con, tenant_id: str, anio: int, mes: int) -> int | None:
+    faltantes = _pendientes_cierre_detalle(con, tenant_id, anio, mes)
+    return None if faltantes is None else len(faltantes)
+
+
+def estado_periodo(con, tenant_id: str, fecha: date | None, *, timeout: float | None = None) -> dict[str, Any]:
     if fecha is None:
         return {
             "estado": "no_verificable",
@@ -217,7 +249,9 @@ def estado_periodo(con, tenant_id: str, fecha: date | None) -> dict[str, Any]:
     if remoto:
         url, token = remoto
         try:
-            respuesta = puente.traer_estado_cierre_contabilidad(url, token, anio, mes)
+            respuesta = puente.traer_estado_cierre_contabilidad(
+                url, token, anio, mes, timeout=8.0 if timeout is None else max(0.2, float(timeout))
+            )
             periodo = respuesta.get("periodo")
             if not isinstance(periodo, dict) or int(periodo.get("anio", -1)) != anio or int(periodo.get("mes", -1)) != mes:
                 raise puente.ErrorPuente("Contabilidad respondió por otro periodo.")
@@ -386,17 +420,33 @@ def crear_constancia(con, tenant_id: str, anio: int, mes: int) -> dict[str, Any]
     # El candado exclusivo se toma antes de revisar y sostiene hasta el commit:
     # los cambios y cargas toman el compartido y comprueban la constancia después.
     bloquear_constancia(con, tenant_id, anio, mes)
-    pendientes = _pendientes_cierre_activos(con, tenant_id, anio, mes)
-    if pendientes:
+    faltantes_pendientes = _pendientes_cierre_detalle(con, tenant_id, anio, mes)
+    if faltantes_pendientes is None:
+        return {
+            "servicio": "auditoria",
+            "otorgada": False,
+            "codigo": "migracion_pendientes_cierre_faltante",
+            "mensaje": (
+                "Falta aplicar la migración 050b de pendientes de cierre en Auditoría; "
+                "no se puede cerrar el mes sin verificar los complementos pendientes."
+            ),
+            "resumen": {"faltantes": []},
+        }
+    if faltantes_pendientes:
+        listado = ", ".join(
+            f"{f['uuid_cfdi']} ({f['motivo']})" for f in faltantes_pendientes[:20]
+        )
+        if len(faltantes_pendientes) > 20:
+            listado += f", ... y {len(faltantes_pendientes) - 20} más"
         return {
             "servicio": "auditoria",
             "otorgada": False,
             "codigo": "pendientes_cierre",
             "mensaje": (
-                "Hay complementos pendientes de reauditoría en este periodo; "
-                "resuélvelos antes de cerrar el mes."
+                f"Hay {len(faltantes_pendientes)} complemento(s) pendiente(s) de reauditoría en este periodo "
+                f"({listado}); resuélvelos antes de cerrar el mes."
             ),
-            "resumen": {"pendientes": pendientes},
+            "resumen": {"pendientes": len(faltantes_pendientes), "faltantes": faltantes_pendientes},
         }
     activa = constancia_activa(con, tenant_id, anio, mes)
     if activa:
@@ -469,11 +519,23 @@ def resolver_constancia(con, tenant_id: str, constancia_id: str, accion: str) ->
                 409,
                 "constancia_no_vigente",
             )
-        pendientes = _pendientes_cierre_activos(con, tenant_id, fila["anio"], fila["mes"])
-        if pendientes:
+        faltantes = _pendientes_cierre_detalle(con, tenant_id, fila["anio"], fila["mes"])
+        if faltantes is None:
             raise ErrorPanel(
-                "Hay complementos pendientes de reauditoría en este periodo; "
-                "no se puede confirmar el cierre hasta resolverlos.",
+                "Falta aplicar la migración 050b de pendientes de cierre en Auditoría; "
+                "no se puede confirmar el cierre.",
+                409,
+                "migracion_pendientes_cierre_faltante",
+            )
+        if accion == "verificar" and faltantes:
+            listado = ", ".join(
+                f"{f['uuid_cfdi']} ({f['motivo']})" for f in faltantes[:20]
+            )
+            if len(faltantes) > 20:
+                listado += f", ... y {len(faltantes) - 20} más"
+            raise ErrorPanel(
+                f"Hay {len(faltantes)} complemento(s) pendiente(s) de reauditoría en este periodo "
+                f"({listado}); no se puede confirmar el cierre hasta resolverlos.",
                 409,
                 "pendientes_cierre",
             )

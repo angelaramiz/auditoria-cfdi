@@ -472,7 +472,7 @@ def limites_periodo(anio: int, mes: int) -> tuple[date, date]:
     return inicio, fin_exclusivo
 
 
-def estado_periodo(con, tenant_id: str, fecha: date | None) -> dict:
+def estado_periodo(con, tenant_id: str, fecha: date | None, *, timeout: float | None = None) -> dict:
     """Estado verificable del cierre para la fecha de una factura.
 
     En bases separadas consulta a Contabilidad por el puente. Si hay conexión
@@ -481,7 +481,9 @@ def estado_periodo(con, tenant_id: str, fecha: date | None) -> dict:
     """
     import puente_cierre
 
-    return puente_cierre.estado_periodo(con, tenant_id, fecha)
+    if timeout is None:
+        return puente_cierre.estado_periodo(con, tenant_id, fecha)
+    return puente_cierre.estado_periodo(con, tenant_id, fecha, timeout=timeout)
 
 
 def periodo_cerrado(con, tenant_id: str, fecha: date | None) -> dict | None:
@@ -496,14 +498,14 @@ def periodo_cerrado(con, tenant_id: str, fecha: date | None) -> dict | None:
     }
 
 
-def exigir_periodo_abierto(con, tenant_id: str, fecha: date | None) -> None:
+def exigir_periodo_abierto(con, tenant_id: str, fecha: date | None, *, timeout: float | None = None) -> None:
     if fecha is not None:
         import puente_cierre
 
         # Primero el candado compartido: si hay una constancia en curso espera a
         # que termine; después vuelve a comprobar estado y constancia bajo el lock.
         puente_cierre.bloquear_cambio_periodo(con, tenant_id, fecha.year, fecha.month)
-    estado = estado_periodo(con, tenant_id, fecha)
+    estado = estado_periodo(con, tenant_id, fecha, timeout=timeout)
     if estado.get("estado") == "cerrado":
         cierre = {
             "anio": estado["anio"],

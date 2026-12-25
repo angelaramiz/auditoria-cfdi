@@ -342,7 +342,7 @@ def prueba_n1() -> None:
     revisar(subir_complemento.status_code == 202, "se sube el complemento que introduce un bloqueo posterior")
 
     original_estado = puente_cierre.estado_periodo
-    def contabilidad_caida(con, tenant_id, fecha):
+    def contabilidad_caida(con, tenant_id, fecha, **kwargs):
         if fecha and int(fecha.year) == 2026 and int(fecha.month) == 11:
             return {
                 "estado": "no_verificable", "verificable": False, "bloquea": True,

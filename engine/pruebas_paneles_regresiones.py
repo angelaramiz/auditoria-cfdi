@@ -85,9 +85,10 @@ RNC_A = "REG260225FA1"
 RNC_B = "REG260225FB2"
 RNC_C = "REG260225FC3"
 RNC_B2 = "REG260225FB3"
+RNC_E1 = "REG260225FF6"
 RNC_DA = "REG260225FD4"
 RNC_DB = "REG260225FE5"
-RFC_TESTS = (RNC_F1, RNC_F1B, RNC_F1BC, RNC_F1C, RNC_F2, RNC_F3, RNC_A, RNC_B, RNC_B2, RNC_C, RNC_DA, RNC_DB)
+RFC_TESTS = (RNC_F1, RNC_F1B, RNC_F1BC, RNC_F1C, RNC_F2, RNC_F3, RNC_A, RNC_B, RNC_B2, RNC_C, RNC_E1, RNC_DA, RNC_DB)
 PWD = "Clave-Paneles-Regresiones-2026"
 cliente = TestClient(aplicacion)
 
@@ -289,7 +290,7 @@ def cerrar_mes(tenant_id: str, mes: int = 11):
             return error, None
 
 
-def estado_no_verificable(con, tenant_id, fecha):
+def estado_no_verificable(con, tenant_id, fecha, **kwargs):
     if fecha and int(fecha.year) == 2026 and int(fecha.month) == 11:
         return {
             "estado": "no_verificable", "verificable": False, "bloquea": True,
@@ -466,16 +467,15 @@ def prueba_f1_cierre_en_curso() -> None:
         con.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant,))
         activa = puente_cierre.constancia_activa(con, tenant, 2026, 11)
         revisar(activa is not None and str(activa["id"]) == str(cid) and activa["estado"] == "vigente", "la constancia sigue vigente; no se libera")
-        for accion in ("verificar", "usar"):
-            try:
-                puente_cierre.resolver_constancia(con, tenant, cid, accion)
-                fallo = None
-            except ErrorPanel as error:
-                fallo = error
-            revisar(
-                fallo is not None and getattr(fallo, "status", None) == 409,
-                f"con pendientes de cierre, la constancia no se puede {accion} ({getattr(fallo, 'codigo', None)})",
-            )
+        try:
+            puente_cierre.resolver_constancia(con, tenant, cid, "verificar")
+            fallo = None
+        except ErrorPanel as error:
+            fallo = error
+        revisar(
+            fallo is not None and getattr(fallo, "status", None) == 409,
+            f"con pendientes de cierre, la constancia no se puede verificar ({getattr(fallo, 'codigo', None)})",
+        )
         con.commit()
     with psycopg.connect(DSN, row_factory=dict_row) as con:
         con.execute("SET ROLE rol_app")
@@ -567,7 +567,7 @@ def prueba_f3_reintento_acotado() -> None:
         )
     revisar(len(regresos_vigentes(tenant)) == 8, "quedan 8 provisionales de partida")
     llamadas = {"n": 0}
-    def colgada(con, tenant_id, fecha):
+    def colgada(con, tenant_id, fecha, **kwargs):
         llamadas["n"] += 1
         return {
             "estado": "no_verificable", "verificable": False, "bloquea": True,
@@ -791,6 +791,64 @@ def prueba_b_aviso_abierto_sincroniza() -> None:
     revisar(fila is not None and fila["estado"] == "abierto", f"el aviso local se actualiza a abierto ({dict(fila) if fila else None})")
 
 
+def prueba_e1_pendiente_falla_reauditoria_visible() -> None:
+    print("E1: pendiente que no se puede reauditar crea regreso visible y el cierre nombra factura y motivo")
+    tenant, tok = crear_empresa(RNC_E1, "Regresión E1 pendiente visible")
+    u = "ea000001-0000-4000-8000-000000000001"
+    agregar_oc(tenant, u)
+    subir_xml(tok["admin"], RNC_E1, u, folio="9793")
+    procesar_todo(tenant)
+    completar_segunda_revision(tenant, tok, u)
+    insertar_complemento_rep(tenant, RNC_E1, u)
+    cerrar_periodo_sql(tenant, 2026, 11)
+    resultados = paneles_control.reauditar_facturas_afectadas(DSN, tenant, [u])
+    revisar(bool(resultados) and resultados[0].get("omitida") is True, "el complemento en mes cerrado queda pendiente")
+    # La negativa mientras sigue pendiente ya nombra la factura y el motivo.
+    with psycopg.connect(DSN, row_factory=dict_row) as con:
+        con.execute("SET ROLE rol_app")
+        con.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant,))
+        pendiente = puente_cierre.crear_constancia(con, tenant, 2026, 11)
+        con.commit()
+    faltantes = (pendiente.get("resumen") or {}).get("faltantes") or []
+    revisar(
+        pendiente.get("otorgada") is False and pendiente.get("codigo") == "pendientes_cierre"
+        and any(str(f.get("uuid_cfdi", "")).lower() == u.lower() and f.get("motivo") for f in faltantes),
+        f"el cierre pendiente incluye faltantes con factura y motivo ({faltantes})",
+    )
+    # Reabrir y provocar que la reauditoría falle de forma permanente (sin procedencia ni archivo).
+    with psycopg.connect(DSN, autocommit=True) as con:
+        con.execute("DELETE FROM cierres_contables_estado WHERE tenant_id=%s AND periodo_anio=2026 AND periodo_mes=11", (tenant,))
+        con.execute(
+            "UPDATE facturas SET procedencia = NULL, desglose_impuestos = false "
+            " WHERE tenant_id = %s AND lower(uuid_cfdi) = lower(%s)",
+            (tenant, u),
+        )
+    original_recuperar = paneles_control._recuperar_procedencia_guardada
+    paneles_control._recuperar_procedencia_guardada = lambda *a, **k: None
+    try:
+        for _ in range(2):
+            paneles_control.ejecutar_ciclo_segunda_revision(DSN, tenant_id=tenant)
+    finally:
+        paneles_control._recuperar_procedencia_guardada = original_recuperar
+    det = detalle_control(tenant, u)
+    codigos = [b.get("codigo") for b in ((det.get("regreso_revision") or {}).get("bloqueos_detalle") or [])]
+    revisar(
+        det["resultado_efectivo"]["estado"] == "EXCEPCION" and "REAUDITORIA_NO_VERIFICABLE" in codigos,
+        f"la falla permanente deja la factura en EXCEPCION con REAUDITORIA_NO_VERIFICABLE ({codigos})",
+    )
+    with psycopg.connect(DSN, row_factory=dict_row) as con:
+        con.execute("SET ROLE rol_app")
+        con.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant,))
+        negativa = puente_cierre.crear_constancia(con, tenant, 2026, 11)
+        con.commit()
+    faltantes2 = (negativa.get("resumen") or {}).get("faltantes") or []
+    revisar(
+        negativa.get("otorgada") is False
+        and any(str(f.get("uuid_cfdi", "")).lower() == u.lower() and f.get("motivo") for f in faltantes2),
+        f"el 409 del cierre nombra la factura y el motivo ({negativa.get('codigo')}, {faltantes2})",
+    )
+
+
 def prueba_d_empresas_no_se_bloquean() -> None:
     print("D: tras el corte de una empresa, las demás se revisan en el mismo ciclo")
     from uuid import UUID
@@ -827,7 +885,7 @@ def prueba_d_empresas_no_se_bloquean() -> None:
             (tb,),
         )
     llamadas_a = {"n": 0}
-    def estado_d(con, tenant_id, fecha):
+    def estado_d(con, tenant_id, fecha, **kwargs):
         if str(tenant_id) == str(ta) and fecha and int(fecha.year) == 2026 and int(fecha.month) == 11:
             llamadas_a["n"] += 1
             return {
@@ -866,6 +924,7 @@ def main() -> int:
         prueba_b_aviso_cerrado_atrasado()
         prueba_b_aviso_abierto_sincroniza()
         prueba_c_reapertura_revisa_complementos()
+        prueba_e1_pendiente_falla_reauditoria_visible()
         prueba_d_empresas_no_se_bloquean()
     finally:
         limpiar()

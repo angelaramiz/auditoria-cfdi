@@ -650,7 +650,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                     except Exception as error:  # noqa: BLE001 - se revalida justo antes de confirmar
                         raise cierre_mes.ConflictoCierre(
                             "La constancia de segunda revisión ya no está vigente o hay complementos "
-                            "pendientes de reauditoría; no se cerró el periodo.",
+                            f"pendientes de reauditoría; no se cerró el periodo. ({str(error)[:300]})",
                             codigo="constancia_no_vigente",
                         ) from error
         except cierre_mes.ErrorCierre as error:

@@ -688,6 +688,7 @@ def _reauditar_factura_aislada(
     *,
     contexto: Contexto | None = None,
     permitir_pendiente: bool = False,
+    timeout_estado: float | None = None,
 ) -> dict | None:
     from bitacora import registrar_evento
 
@@ -702,7 +703,7 @@ def _reauditar_factura_aislada(
             ).fetchone()
             if not fila:
                 return None
-            exigir_periodo_abierto(con, tenant_id, fila.get("fecha"))
+            exigir_periodo_abierto(con, tenant_id, fila.get("fecha"), timeout=timeout_estado)
             regreso = regreso_vigente(con, tenant_id, fila["id"])
             regreso_pendiente = None
             if regreso:
@@ -880,6 +881,9 @@ def _encolar_pendiente_cierre(
         con.execute("SET ROLE rol_app")
         con.execute("SELECT set_config('app.tenant_id', %s, false)", (str(tenant_id),))
         con.commit()
+        tabla = con.execute("SELECT to_regclass('public.flujo_pendientes_cierre') AS tabla").fetchone()
+        if not tabla or not (tabla["tabla"] if isinstance(tabla, dict) else tabla[0]):
+            return None
         with con.transaction():
             fila = con.execute(
                 "SELECT id, uuid_cfdi, fecha FROM facturas "
@@ -1078,6 +1082,14 @@ def _resolver_fallo_reauditoria(
     if codigo == "cierre_en_curso":
         try:
             pendiente_id = _encolar_pendiente_cierre(dsn, tenant_id, uuid_cfdi, codigo, usuario_id)
+            if pendiente_id is None:
+                return {
+                    "uuid_cfdi": uuid_cfdi,
+                    "omitida": False,
+                    "en_cola": False,
+                    "motivo_cierre": codigo,
+                    "error": "No se pudo guardar el pendiente de cierre (falta la migración 050b o la factura no existe).",
+                }
             return {
                 "uuid_cfdi": uuid_cfdi,
                 "omitida": False,
@@ -1089,7 +1101,7 @@ def _resolver_fallo_reauditoria(
             return {
                 "uuid_cfdi": uuid_cfdi,
                 "omitida": False,
-                "en_cola": True,
+                "en_cola": False,
                 "motivo_cierre": codigo,
                 "pendiente_reintento": True,
                 "error": f"{type(error_fallback).__name__}: {error_fallback}"[:300],
@@ -1125,6 +1137,14 @@ def _resolver_fallo_reauditoria(
             pendiente_id = _encolar_pendiente_cierre(dsn, tenant_id, uuid_cfdi, codigo, usuario_id)
         except Exception:  # noqa: BLE001 - la omisión no debe fallar por no poder encolar
             pendiente_id = None
+        if pendiente_id is None:
+            return {
+                "uuid_cfdi": uuid_cfdi,
+                "omitida": False,
+                "motivo_cierre": codigo,
+                "provisional_retirado": bool(retirado),
+                "error": "No se pudo guardar el pendiente de cierre (falta la migración 050b o la factura no existe).",
+            }
         return {
             "uuid_cfdi": uuid_cfdi,
             "omitida": True,
@@ -1150,6 +1170,14 @@ def _resolver_fallo_reauditoria(
                 pendiente_id = _encolar_pendiente_cierre(dsn, tenant_id, uuid_cfdi, codigo_fb, usuario_id)
             except Exception:  # noqa: BLE001
                 pendiente_id = None
+            if pendiente_id is None:
+                return {
+                    "uuid_cfdi": uuid_cfdi,
+                    "omitida": False,
+                    "en_cola": False,
+                    "motivo_cierre": codigo_fb,
+                    "error": "No se pudo guardar el pendiente de cierre (falta la migración 050b o la factura no existe).",
+                }
             return {
                 "uuid_cfdi": uuid_cfdi,
                 "omitida": False,
@@ -1185,6 +1213,14 @@ def _resolver_fallo_reauditoria(
                 pendiente_id = _encolar_pendiente_cierre(dsn, tenant_id, uuid_cfdi, codigo_fb, usuario_id)
             except Exception:  # noqa: BLE001
                 pendiente_id = None
+            if pendiente_id is None:
+                return {
+                    "uuid_cfdi": uuid_cfdi,
+                    "omitida": False,
+                    "motivo_cierre": codigo_fb,
+                    "provisional_retirado": bool(retirado),
+                    "error": "No se pudo guardar el pendiente de cierre (falta la migración 050b o la factura no existe).",
+                }
             return {
                 "uuid_cfdi": uuid_cfdi,
                 "omitida": True,
@@ -1304,9 +1340,15 @@ def reintentar_reaudiciones_pendientes(
                 break
             uuid_cfdi = str(fila["uuid_cfdi"])
             _llamar_latido(latido)
+            timeout_estado = None
+            if presupuesto_segundos is not None:
+                timeout_estado = max(
+                    0.2, min(8.0, float(presupuesto_segundos) - (time.monotonic() - inicio))
+                )
             try:
                 resultado = _reauditar_factura_aislada(
-                    dsn, tenant, uuid_cfdi, usuario_id, contexto=ctx, permitir_pendiente=True
+                    dsn, tenant, uuid_cfdi, usuario_id, contexto=ctx, permitir_pendiente=True,
+                    timeout_estado=timeout_estado,
                 )
                 if resultado:
                     resueltas += 1
@@ -1324,7 +1366,16 @@ def reintentar_reaudiciones_pendientes(
                         pendiente_id = _encolar_pendiente_cierre(dsn, tenant, uuid_cfdi, codigo, usuario_id)
                     except Exception:  # noqa: BLE001
                         pendiente_id = None
-                    if retirado:
+                    if pendiente_id is None:
+                        pendientes += 1
+                        detalle.append({
+                            "uuid_cfdi": uuid_cfdi,
+                            "pendiente_reintento": True,
+                            "motivo_cierre": codigo,
+                            "provisional_retirado": bool(retirado),
+                            "error": "No se pudo guardar el pendiente de cierre (falta la migración 050b o la factura no existe).",
+                        })
+                    elif retirado:
                         resueltas += 1
                         retirados += 1
                         detalle.append({
@@ -1398,16 +1449,28 @@ def reintentar_pendientes_cierre(
     resueltas = pendientes = 0
     interrumpido = corte_por_cierre = False
     detalle: list[dict] = []
+    with psycopg.connect(dsn) as con_tabla:
+        tabla = con_tabla.execute("SELECT to_regclass('public.flujo_pendientes_cierre')").fetchone()
+        if not tabla or not tabla[0]:
+            return {
+                "resueltas": 0,
+                "pendientes": 0,
+                "interrumpido": False,
+                "corte_por_cierre": False,
+                "migracion_faltante": True,
+                "detalle": [],
+            }
     for tenant in tenants:
         with psycopg.connect(dsn, row_factory=dict_row) as con:
             con.execute("SET ROLE rol_app")
             con.execute("SELECT set_config('app.tenant_id', %s, false)", (tenant,))
             con.commit()
             filas = con.execute(
-                "SELECT id, factura_uuid, periodo_anio, periodo_mes "
+                "SELECT id, factura_uuid, periodo_anio, periodo_mes, motivo "
                 "  FROM flujo_pendientes_cierre "
                 " WHERE tenant_id = %s AND estado = 'pendiente' "
-                " ORDER BY creado_en, id",
+                " ORDER BY CASE WHEN motivo = 'cierre_en_curso' THEN 0 ELSE 1 END, "
+                "          periodo_anio DESC, periodo_mes DESC, creado_en, id",
                 (tenant,),
             ).fetchall()
             con.commit()
@@ -1421,13 +1484,19 @@ def reintentar_pendientes_cierre(
                 pendientes += len(filas) - indice
                 break
             clave_periodo = (int(fila["periodo_anio"]), int(fila["periodo_mes"]))
+            timeout_estado = None
+            if presupuesto_segundos is not None:
+                timeout_estado = max(
+                    0.2, min(8.0, float(presupuesto_segundos) - (time.monotonic() - inicio))
+                )
             if clave_periodo not in estados:
                 try:
                     with psycopg.connect(dsn, row_factory=dict_row) as con:
                         con.execute("SET ROLE rol_app")
                         con.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant,))
                         estados[clave_periodo] = estado_periodo(
-                            con, tenant, _date(clave_periodo[0], clave_periodo[1], 1)
+                            con, tenant, _date(clave_periodo[0], clave_periodo[1], 1),
+                            timeout=timeout_estado,
                         )
                         con.commit()
                 except Exception as error:  # noqa: BLE001
@@ -1456,25 +1525,52 @@ def reintentar_pendientes_cierre(
                 if contexto is None:
                     contexto = _contexto_tenant(dsn, tenant)
                 resultado = _reauditar_factura_aislada(
-                    dsn, tenant, uuid_cfdi, usuario_id, contexto=contexto, permitir_pendiente=False
+                    dsn, tenant, uuid_cfdi, usuario_id, contexto=contexto, permitir_pendiente=False,
+                    timeout_estado=timeout_estado,
                 )
-            except Exception as error:  # noqa: BLE001 - se conserva el pendiente
+            except Exception as error:  # noqa: BLE001
                 codigo = str(getattr(error, "codigo", None) or "")
+                if codigo in ("cierre_en_curso", "cierre_no_verificable", "periodo_cerrado"):
+                    try:
+                        _actualizar_pendiente_error(dsn, tenant, str(fila["id"]), error)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    pendientes += 1
+                    detalle.append({
+                        "uuid_cfdi": uuid_cfdi,
+                        "pendiente_reintento": True,
+                        "motivo_cierre": codigo or None,
+                        "error": f"{type(error).__name__}: {getattr(error, 'mensaje', error)}"[:300],
+                    })
+                    if codigo in ("cierre_en_curso", "cierre_no_verificable"):
+                        corte_por_cierre = True
+                        pendientes += len(filas) - indice - 1
+                        break
+                    continue
+                # Falla permanente de reauditoría con el periodo abierto: se
+                # crea el mismo regreso visible que el camino directo y el
+                # pendiente queda atendido para que la factura deje de estar
+                # LISTO sin explicación.
                 try:
-                    _actualizar_pendiente_error(dsn, tenant, str(fila["id"]), error)
-                except Exception:  # noqa: BLE001
-                    pass
-                pendientes += 1
-                detalle.append({
-                    "uuid_cfdi": uuid_cfdi,
-                    "pendiente_reintento": True,
-                    "motivo_cierre": codigo or None,
-                    "error": f"{type(error).__name__}: {getattr(error, 'mensaje', error)}"[:300],
-                })
-                if codigo in ("cierre_en_curso", "cierre_no_verificable"):
-                    corte_por_cierre = True
-                    pendientes += len(filas) - indice - 1
-                    break
+                    respuesta = _resolver_fallo_reauditoria(dsn, tenant, uuid_cfdi, error, usuario_id)
+                except Exception as error_resp:  # noqa: BLE001
+                    respuesta = {"error": f"{type(error_resp).__name__}: {error_resp}"[:300]}
+                if respuesta.get("regreso_revision_id"):
+                    _marcar_pendiente_resuelto(dsn, tenant, str(fila["id"]))
+                    resueltas += 1
+                    detalle.append({"uuid_cfdi": uuid_cfdi, "resuelto": True, **respuesta})
+                else:
+                    try:
+                        _actualizar_pendiente_error(dsn, tenant, str(fila["id"]), error)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    pendientes += 1
+                    detalle.append({
+                        "uuid_cfdi": uuid_cfdi,
+                        "pendiente_reintento": True,
+                        "motivo_cierre": codigo or None,
+                        "error": f"{type(error).__name__}: {getattr(error, 'mensaje', error)}"[:300],
+                    })
                 continue
             _marcar_pendiente_resuelto(dsn, tenant, str(fila["id"]))
             resueltas += 1
