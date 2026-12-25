@@ -1354,7 +1354,7 @@ def solicitar_constancia_cierre(url: str, token: str, anio: int, mes: int, timeo
 
 
 def resolver_constancia_cierre(url: str, token: str, constancia_id: str, accion: str, timeout: float = 10.0) -> dict:
-    if accion not in ("usar", "liberar"):
+    if accion not in ("usar", "liberar", "verificar"):
         raise ErrorPuente("Acción de constancia no válida.")
     return _pedir_json_servicio(
         url,

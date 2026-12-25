@@ -144,6 +144,39 @@ def _aviso_cerrado(base: dict[str, Any], aviso: dict[str, Any] | None) -> dict[s
     }
 
 
+def _sincronizar_aviso_abierto(con, tenant_id: str, anio: int, mes: int, version: Any = None) -> None:
+    """Corrige un aviso local 'cerrado' atrasado cuando el periodo ya está abierto.
+
+    Es el reintento de la reapertura del lado de Auditoría: si Contabilidad
+    confirma que el periodo está abierto (o el estado local lo dice), el aviso
+    local deja de mentir y los complementos siguientes ya no se omiten.
+    """
+    if not _tabla_existe(con, "flujo_cierre_contabilidad_aviso"):
+        return
+    try:
+        con.execute(
+            "UPDATE flujo_cierre_contabilidad_aviso "
+            "   SET estado = 'abierto', version = COALESCE(%s, version), actualizado_en = now() "
+            " WHERE tenant_id = %s AND anio = %s AND mes = %s AND estado <> 'abierto'",
+            (version, str(tenant_id), int(anio), int(mes)),
+        )
+    except Exception:  # noqa: BLE001 - la lectura no debe fallar por no poder corregir el aviso
+        pass
+
+
+def _pendientes_cierre_activos(con, tenant_id: str, anio: int, mes: int) -> int:
+    if not _tabla_existe(con, "flujo_pendientes_cierre"):
+        return 0
+    fila = con.execute(
+        "SELECT count(*) AS n FROM flujo_pendientes_cierre "
+        " WHERE tenant_id = %s AND periodo_anio = %s AND periodo_mes = %s AND estado = 'pendiente'",
+        (str(tenant_id), int(anio), int(mes)),
+    ).fetchone()
+    if not fila:
+        return 0
+    return int(fila["n"] if isinstance(fila, dict) else fila[0])
+
+
 def estado_periodo(con, tenant_id: str, fecha: date | None) -> dict[str, Any]:
     if fecha is None:
         return {
@@ -160,6 +193,8 @@ def estado_periodo(con, tenant_id: str, fecha: date | None) -> dict[str, Any]:
 
     local = _estado_local(con, tenant_id, anio, mes)
     if local:
+        if local.get("estado") == "abierto":
+            _sincronizar_aviso_abierto(con, tenant_id, anio, mes, local.get("version"))
         return local
 
     aviso = _aviso_local(con, tenant_id, anio, mes)
@@ -210,6 +245,7 @@ def estado_periodo(con, tenant_id: str, fecha: date | None) -> dict[str, Any]:
                         "reábrelo antes de ajustar o reprocesar."
                     ),
                 }
+            _sincronizar_aviso_abierto(con, tenant_id, anio, mes, version)
             return {
                 **base,
                 "estado": "abierto",
@@ -350,6 +386,18 @@ def crear_constancia(con, tenant_id: str, anio: int, mes: int) -> dict[str, Any]
     # El candado exclusivo se toma antes de revisar y sostiene hasta el commit:
     # los cambios y cargas toman el compartido y comprueban la constancia después.
     bloquear_constancia(con, tenant_id, anio, mes)
+    pendientes = _pendientes_cierre_activos(con, tenant_id, anio, mes)
+    if pendientes:
+        return {
+            "servicio": "auditoria",
+            "otorgada": False,
+            "codigo": "pendientes_cierre",
+            "mensaje": (
+                "Hay complementos pendientes de reauditoría en este periodo; "
+                "resuélvelos antes de cerrar el mes."
+            ),
+            "resumen": {"pendientes": pendientes},
+        }
     activa = constancia_activa(con, tenant_id, anio, mes)
     if activa:
         return _constancia_activa_publica(activa)
@@ -402,24 +450,56 @@ def _constancia_publica(fila: dict[str, Any]) -> dict[str, Any]:
 
 
 def resolver_constancia(con, tenant_id: str, constancia_id: str, accion: str) -> dict[str, Any]:
-    if accion not in ("usar", "liberar"):
+    if accion not in ("usar", "liberar", "verificar"):
         raise ErrorPanel("Acción de constancia no válida.", 400, "accion_invalida")
-    nuevo = "usada" if accion == "usar" else "liberada"
-    campo = "usada_en" if accion == "usar" else "liberada_en"
     fila = con.execute(
-        f"UPDATE flujo_cierre_constancias SET estado = %s, {campo} = now() "
-        "WHERE tenant_id = %s AND id = %s AND estado = 'vigente' RETURNING *",
-        (nuevo, str(tenant_id), str(constancia_id)),
+        "SELECT *, (expira_en > now()) AS vigente_tiempo FROM flujo_cierre_constancias "
+        " WHERE tenant_id = %s AND id = %s FOR UPDATE",
+        (str(tenant_id), str(constancia_id)),
     ).fetchone()
     if not fila:
-        existe = con.execute(
-            "SELECT * FROM flujo_cierre_constancias WHERE tenant_id = %s AND id = %s",
+        raise ErrorPanel("Constancia de cierre no encontrada.", 404, "constancia_no_encontrada")
+    fila = dict(fila)
+    if accion in ("verificar", "usar"):
+        if fila.get("estado") == "usada" and accion == "usar":
+            return {"servicio": "auditoria", "ok": True, "constancia": _constancia_publica(fila)}
+        if fila.get("estado") != "vigente" or not fila.get("vigente_tiempo"):
+            raise ErrorPanel(
+                "La constancia de cierre ya no está vigente; no se puede confirmar el cierre.",
+                409,
+                "constancia_no_vigente",
+            )
+        pendientes = _pendientes_cierre_activos(con, tenant_id, fila["anio"], fila["mes"])
+        if pendientes:
+            raise ErrorPanel(
+                "Hay complementos pendientes de reauditoría en este periodo; "
+                "no se puede confirmar el cierre hasta resolverlos.",
+                409,
+                "pendientes_cierre",
+            )
+    if accion == "verificar":
+        return {"servicio": "auditoria", "ok": True, "constancia": _constancia_publica(fila)}
+    if accion == "usar":
+        actualizada = con.execute(
+            "UPDATE flujo_cierre_constancias SET estado = 'usada', usada_en = now() "
+            " WHERE tenant_id = %s AND id = %s AND estado = 'vigente' RETURNING *",
             (str(tenant_id), str(constancia_id)),
         ).fetchone()
-        if not existe:
-            raise ErrorPanel("Constancia de cierre no encontrada.", 404, "constancia_no_encontrada")
-        return {"servicio": "auditoria", "ok": True, "constancia": _constancia_publica(dict(existe))}
-    return {"servicio": "auditoria", "ok": True, "constancia": _constancia_publica(dict(fila))}
+        if not actualizada:
+            raise ErrorPanel(
+                "La constancia de cierre ya no está vigente; no se puede marcar como usada.",
+                409,
+                "constancia_no_vigente",
+            )
+        return {"servicio": "auditoria", "ok": True, "constancia": _constancia_publica(dict(actualizada))}
+    # liberar: idempotente si ya no está vigente
+    if fila.get("estado") == "vigente":
+        fila = dict(con.execute(
+            "UPDATE flujo_cierre_constancias SET estado = 'liberada', liberada_en = now() "
+            " WHERE tenant_id = %s AND id = %s AND estado = 'vigente' RETURNING *",
+            (str(tenant_id), str(constancia_id)),
+        ).fetchone() or fila)
+    return {"servicio": "auditoria", "ok": True, "constancia": _constancia_publica(fila)}
 
 
 def registrar_aviso(con, tenant_id: str, anio: int, mes: int, estado: str, version: int | None) -> dict[str, Any]:

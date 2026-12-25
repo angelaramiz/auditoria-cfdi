@@ -644,6 +644,15 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                         "segunda_revision_constancia_id": constancia_id,
                     },
                 )
+                if constancia_id and url_aud and token_aud:
+                    try:
+                        puente.resolver_constancia_cierre(url_aud, token_aud, constancia_id, "verificar")
+                    except Exception as error:  # noqa: BLE001 - se revalida justo antes de confirmar
+                        raise cierre_mes.ConflictoCierre(
+                            "La constancia de segunda revisión ya no está vigente o hay complementos "
+                            "pendientes de reauditoría; no se cerró el periodo.",
+                            codigo="constancia_no_vigente",
+                        ) from error
         except cierre_mes.ErrorCierre as error:
             _liberar_constancia_silencioso(url_aud, token_aud, constancia_id)
             return _error_cierre(error)
