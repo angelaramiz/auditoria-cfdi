@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 
 import almacen
 import verdad
+from paneles import evaluar_cambio_despues_ajuste
 
 NOMBRES_GATE = {
     "G1": "Integridad",
@@ -230,7 +231,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
             LIMIT 1
         ) a ON TRUE
         LEFT JOIN LATERAL (
-            SELECT id, valor_anterior, valor_nuevo, motivo, creado_en, creado_por
+            SELECT id, valor_anterior, valor_nuevo, motivo, creado_en, creado_por, resultado_automatico
             FROM flujo_ajustes_manuales am
             WHERE am.tenant_id = f.tenant_id AND am.factura_id = f.id
               AND am.tipo = 'resultado' AND am.estado = 'vigente'
@@ -262,12 +263,34 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
                u.email AS ajuste_resultado_email,
                u.nombre AS ajuste_resultado_nombre,
                ac.valor_nuevo AS ajuste_clasificacion_valor,
+               aj.resultado_automatico AS ajuste_resultado_automatico,
                (SELECT count(*) FROM hallazgos h WHERE h.auditoria_id = a.id) AS total_hallazgos,
                (SELECT count(*) FROM hallazgos h WHERE h.auditoria_id = a.id AND h.gravedad = 'BLOQUEO') AS bloqueos,
                (SELECT count(*) FROM hallazgos h WHERE h.auditoria_id = a.id AND h.gravedad = 'ALERTA') AS alertas,
                (SELECT count(*) FROM hallazgos h WHERE h.auditoria_id = a.id
-                  AND h.gravedad = 'BLOQUEO' AND h.estado IN ('abierto', 'en_revision')) AS bloqueos_abiertos_automaticos
+                  AND h.gravedad = 'BLOQUEO' AND h.estado IN ('abierto', 'en_revision')) AS bloqueos_abiertos_automaticos,
+               (SELECT COALESCE(json_agg(json_build_object(
+                           'gate', h.gate, 'codigo', h.codigo, 'gravedad', h.gravedad,
+                           'mensaje', h.mensaje, 'esperado', h.esperado, 'encontrado', h.encontrado
+                        ) ORDER BY h.id), '[]'::json)
+                  FROM hallazgos h
+                 WHERE h.auditoria_id = a.id AND h.gravedad = 'BLOQUEO') AS bloqueos_detalle
         """ + _FROM_FACTURA
+
+    def _cambio_ajuste_fila(f: dict) -> dict:
+        automatico = {
+            "auditoria_id": str(f["auditoria_id"]) if f.get("auditoria_id") else None,
+            "hallazgos": f.get("bloqueos_detalle") or [],
+        }
+        ajustes = []
+        if f.get("ajuste_resultado_id"):
+            ajustes = [{
+                "tipo": "resultado",
+                "estado": "vigente",
+                "valor_nuevo": f.get("ajuste_resultado_valor"),
+                "resultado_automatico": f.get("ajuste_resultado_automatico"),
+            }]
+        return evaluar_cambio_despues_ajuste(automatico, ajustes)
 
     def _factura_lista(f: dict) -> dict:
         ajuste_manual = None
@@ -287,7 +310,12 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
         estado_manual = f.get("ajuste_resultado_valor")
         estado_auto = f.get("estado_automatico") or "SIN_AUDITORIA"
         fuente_estado = "manual" if estado_manual else ("automatico" if f.get("estado_automatico") else "sin_auditoria")
-        bloqueos_abiertos = 0 if estado_manual == "LISTO" else int(f["bloqueos_abiertos_automaticos"] or 0)
+        cambio = _cambio_ajuste_fila(f)
+        bloqueos_abiertos = (
+            int(cambio["bloqueos_nuevos_despues_ajuste"])
+            if estado_manual == "LISTO"
+            else int(f["bloqueos_abiertos_automaticos"] or 0)
+        )
         return {
             "id": str(f["id"]),
             "uuid_cfdi": f["uuid_cfdi"],
@@ -320,6 +348,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
             "alertas": f["alertas"],
             "bloqueos_abiertos": bloqueos_abiertos,
             "bloqueos_abiertos_automaticos": int(f["bloqueos_abiertos_automaticos"] or 0),
+            **cambio,
             "ajuste_clasificacion": f.get("ajuste_clasificacion_valor"),
             "desglose_impuestos": bool(f.get("desglose_impuestos")),
         }
@@ -537,6 +566,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
                 "fuente_estado": "manual" if f.get("ajuste_resultado_valor") else ("automatico" if f.get("estado_automatico") else "sin_auditoria"),
                 "fuente_cuenta": "manual" if f.get("ajuste_clasificacion_valor") else ("automatico" if f.get("cuenta_automatica") else "sin_auditoria"),
                 "ajuste_manual": _factura_lista(f).get("ajuste_manual"),
+                **_cambio_ajuste_fila(f),
             },
             "auditoria": auditoria,
             "trazabilidad": [
@@ -556,11 +586,21 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
     _SQL_HALLAZGO = """
         SELECT h.id, h.gate, h.codigo, h.gravedad, h.mensaje, h.esperado, h.encontrado,
                h.causante, h.accion, h.estado, h.nota, h.actualizado_en,
-               a.id AS auditoria_id, f.id AS factura_id, f.uuid_cfdi, f.rfc_emisor,
+               a.id AS auditoria_id, a.estado AS estado_automatico,
+               aj.valor_nuevo AS resultado_manual,
+               f.id AS factura_id, f.uuid_cfdi, f.rfc_emisor,
                f.nombre_emisor, f.fecha, f.total, f.moneda
         FROM hallazgos h
         JOIN auditorias a ON a.id = h.auditoria_id
         JOIN facturas f ON f.id = a.factura_id
+        LEFT JOIN LATERAL (
+            SELECT am.valor_nuevo
+              FROM flujo_ajustes_manuales am
+             WHERE am.tenant_id = f.tenant_id AND am.factura_id = f.id
+               AND am.tipo = 'resultado' AND am.estado = 'vigente'
+             ORDER BY am.creado_en DESC, am.id DESC
+             LIMIT 1
+        ) aj ON TRUE
         WHERE a.id = (
             SELECT au.id FROM auditorias au
             WHERE au.factura_id = f.id
@@ -584,6 +624,10 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
             "nota": h["nota"],
             "actualizado_en": _iso(h["actualizado_en"]),
             "auditoria_id": str(h["auditoria_id"]),
+            "factura_estado_efectivo": h.get("resultado_manual") or h.get("estado_automatico") or "SIN_AUDITORIA",
+            "factura_estado_automatico": h.get("estado_automatico") or "SIN_AUDITORIA",
+            "factura_fuente_estado": "manual" if h.get("resultado_manual") else ("automatico" if h.get("estado_automatico") else "sin_auditoria"),
+            "factura_listo_manual": h.get("resultado_manual") == "LISTO",
             "factura": {
                 "uuid_cfdi": h["uuid_cfdi"],
                 "rfc_emisor": h["rfc_emisor"],

@@ -42,6 +42,16 @@ export type Factura = {
   alertas: number;
   bloqueos_abiertos: number;
   bloqueos_abiertos_automaticos?: number;
+  cambio_despues_ajuste?: boolean;
+  bloqueos_nuevos_despues_ajuste?: number;
+  bloqueos_nuevos_detalle?: Array<{
+    gate: string | null;
+    codigo: string | null;
+    mensaje: string | null;
+    esperado: string | null;
+    encontrado: string | null;
+  }>;
+  aviso_cambio_ajuste?: string | null;
   estatus_sat: string;
   desglose_impuestos?: boolean;
 };
@@ -103,6 +113,10 @@ export type DetalleFactura = {
     fuente_estado: string;
     fuente_cuenta: string;
     ajuste_manual: Factura["ajuste_manual"];
+    cambio_despues_ajuste?: boolean;
+    bloqueos_nuevos_despues_ajuste?: number;
+    bloqueos_nuevos_detalle?: Factura["bloqueos_nuevos_detalle"];
+    aviso_cambio_ajuste?: string | null;
   };
   auditoria: null | {
     id: string;

@@ -6,7 +6,10 @@ umbrales de monitoreo y la pausa administrativa del proceso automático.
 
 from __future__ import annotations
 
+import json
+import re
 from datetime import date, datetime, timezone
+from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
@@ -66,6 +69,94 @@ def rechazar_nulo(valor: Any, que: str) -> Any:
     if isinstance(valor, str) and "\x00" in valor:
         raise ErrorPanel(f"{que} no puede contener caracteres nulos.", 422, "texto_invalido")
     return valor
+
+
+_RE_NUMERO = re.compile(r"(?<![0-9.])(-?[0-9]+(?:\.[0-9]+)?)(?![0-9.])")
+
+
+def normalizar_texto_hallazgo(valor: Any) -> str:
+    if valor is None:
+        return ""
+    limpio = " ".join(str(valor).split())
+    def _numero(coincidencia):
+        try:
+            return format(Decimal(coincidencia.group(1)).normalize(), "f")
+        except Exception:  # noqa: BLE001 - si no es decimal, se deja tal cual
+            return coincidencia.group(1)
+    return _RE_NUMERO.sub(_numero, limpio)
+
+
+def clave_hallazgo(h: dict) -> tuple[str, str, str, str, str]:
+    return (
+        str(h.get("gate") or "").strip(),
+        str(h.get("codigo") or "").strip(),
+        normalizar_texto_hallazgo(h.get("mensaje")),
+        normalizar_texto_hallazgo(h.get("esperado")),
+        normalizar_texto_hallazgo(h.get("encontrado")),
+    )
+
+
+def evaluar_cambio_despues_ajuste(automatico: dict | None, ajustes: list[dict]) -> dict:
+    """Compara los bloqueos automáticos actuales con los que había al ajustar a LISTO.
+
+    Un LISTO manual no debe tapar bloqueos nuevos o distintos aparecidos después.
+    Los bloqueos ya existentes al ajustar no se cuentan como nuevos.
+    """
+    vacio = {
+        "cambio_despues_ajuste": False,
+        "bloqueos_nuevos_despues_ajuste": 0,
+        "bloqueos_nuevos_detalle": [],
+        "aviso_cambio_ajuste": None,
+    }
+    vigente = next(
+        (
+            a for a in ajustes
+            if a.get("tipo") == "resultado" and a.get("estado", "vigente") == "vigente"
+        ),
+        None,
+    )
+    if not automatico or not vigente or vigente.get("valor_nuevo") != "LISTO":
+        return vacio
+    snapshot = vigente.get("resultado_automatico") or {}
+    if isinstance(snapshot, str):
+        try:
+            snapshot = json.loads(snapshot)
+        except json.JSONDecodeError:
+            snapshot = {}
+    if not isinstance(snapshot, dict):
+        snapshot = {}
+    actuales = [h for h in (automatico.get("hallazgos") or []) if h.get("gravedad") == "BLOQUEO"]
+    if "bloqueos_detalle" in snapshot:
+        referencias = {clave_hallazgo(h) for h in (snapshot.get("bloqueos_detalle") or [])}
+        nuevos = [h for h in actuales if clave_hallazgo(h) not in referencias]
+    else:
+        # Ajustes anteriores sin detalle: solo podemos comparar auditoría y conteo.
+        misma_auditoria = str(snapshot.get("auditoria_id") or "") == str(automatico.get("auditoria_id") or "")
+        anteriores = int(snapshot.get("bloqueos") or 0)
+        nuevos = [] if misma_auditoria else (actuales if len(actuales) > anteriores else [])
+    if not nuevos:
+        return vacio
+    detalle = [
+        {
+            "gate": h.get("gate"),
+            "codigo": h.get("codigo"),
+            "mensaje": h.get("mensaje"),
+            "esperado": h.get("esperado"),
+            "encontrado": h.get("encontrado"),
+        }
+        for h in nuevos
+    ]
+    codigos = ", ".join(sorted({str(h.get("codigo") or "") for h in nuevos if h.get("codigo")}))
+    return {
+        "cambio_despues_ajuste": True,
+        "bloqueos_nuevos_despues_ajuste": len(nuevos),
+        "bloqueos_nuevos_detalle": detalle,
+        "aviso_cambio_ajuste": (
+            f"Cambio después del ajuste: aparecieron {len(nuevos)} bloqueo(s) nuevo(s) o distinto(s)"
+            + (f" ({codigos})" if codigos else "")
+            + " desde que se puso LISTO manual. Revísalos; el ajuste manual no los borra."
+        ),
+    }
 
 
 def iso(valor: Any) -> str | None:
@@ -363,6 +454,7 @@ def resultado_efectivo(automatico: dict | None, ajustes: list[dict]) -> dict:
     if ajuste_cuenta:
         cuenta = ajuste_cuenta["valor_nuevo"]
         fuente_cuenta = "manual"
+    cambio = evaluar_cambio_despues_ajuste(automatico, ajustes)
     return {
         "estado": estado if estado is not None else "SIN_AUDITORIA",
         "cuenta": cuenta,
@@ -371,6 +463,7 @@ def resultado_efectivo(automatico: dict | None, ajustes: list[dict]) -> dict:
         "vigente": "manual" if (ajuste_estado or ajuste_cuenta) else ("automatico" if automatico else "sin_auditoria"),
         "ajuste_resultado_id": str(ajuste_estado["id"]) if ajuste_estado else None,
         "ajuste_clasificacion_id": str(ajuste_cuenta["id"]) if ajuste_cuenta else None,
+        **cambio,
     }
 
 

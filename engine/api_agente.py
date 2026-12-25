@@ -209,9 +209,22 @@ def crear_router_agente(conexion, bitacora, sesion_actual, verificar_totp_usuari
                 """
                 SELECT f.uuid_cfdi, f.tipo, f.rfc_emisor, f.nombre_emisor, f.rfc_receptor, f.fecha,
                        f.moneda, f.subtotal, f.total, f.iva_trasladado, f.estatus_sat,
-                       COALESCE((SELECT au.estado FROM auditorias au WHERE au.factura_id = f.id
-                                 ORDER BY au.ejecutada_en DESC, au.id DESC LIMIT 1), 'SIN_AUDITORIA') AS estado_auditoria
+                       COALESCE(aj.valor_nuevo, a.estado, 'SIN_AUDITORIA') AS estado_auditoria,
+                       COALESCE(a.estado, 'SIN_AUDITORIA') AS estado_automatico,
+                       CASE WHEN aj.id IS NOT NULL THEN 'manual'
+                            WHEN a.id IS NOT NULL THEN 'automatico'
+                            ELSE 'sin_auditoria' END AS fuente_estado
                 FROM facturas f
+                LEFT JOIN LATERAL (
+                    SELECT au.id, au.estado FROM auditorias au WHERE au.factura_id = f.id
+                    ORDER BY au.ejecutada_en DESC, au.id DESC LIMIT 1
+                ) a ON TRUE
+                LEFT JOIN LATERAL (
+                    SELECT am.id, am.valor_nuevo FROM flujo_ajustes_manuales am
+                    WHERE am.tenant_id = f.tenant_id AND am.factura_id = f.id
+                      AND am.tipo = 'resultado' AND am.estado = 'vigente'
+                    ORDER BY am.creado_en DESC, am.id DESC LIMIT 1
+                ) aj ON TRUE
                 """
                 + donde
                 + " ORDER BY f.fecha DESC, f.creado_en DESC LIMIT %s OFFSET %s",
@@ -233,6 +246,8 @@ def crear_router_agente(conexion, bitacora, sesion_actual, verificar_totp_usuari
                     "iva_trasladado": _texto(f["iva_trasladado"]),
                     "estatus_sat": f["estatus_sat"],
                     "estado_auditoria": f["estado_auditoria"],
+                    "estado_automatico": f["estado_automatico"],
+                    "fuente_estado": f["fuente_estado"],
                 }
                 for f in filas
             ],
@@ -251,9 +266,23 @@ def crear_router_agente(conexion, bitacora, sesion_actual, verificar_totp_usuari
                 SELECT f.id, f.uuid_cfdi, f.tipo, f.rfc_emisor, f.nombre_emisor, f.rfc_receptor, f.fecha,
                        f.moneda, f.tipo_cambio, f.metodo_pago, f.forma_pago, f.subtotal, f.descuento,
                        f.total, f.iva_trasladado, f.iva_retenido, f.isr_retenido, f.ieps, f.estatus_sat,
-                       COALESCE((SELECT au.estado FROM auditorias au WHERE au.factura_id = f.id
-                                 ORDER BY au.ejecutada_en DESC, au.id DESC LIMIT 1), 'SIN_AUDITORIA') AS estado_auditoria
-                FROM facturas f WHERE f.uuid_cfdi = %s LIMIT 1
+                       COALESCE(aj.valor_nuevo, a.estado, 'SIN_AUDITORIA') AS estado_auditoria,
+                       COALESCE(a.estado, 'SIN_AUDITORIA') AS estado_automatico,
+                       CASE WHEN aj.id IS NOT NULL THEN 'manual'
+                            WHEN a.id IS NOT NULL THEN 'automatico'
+                            ELSE 'sin_auditoria' END AS fuente_estado
+                FROM facturas f
+                LEFT JOIN LATERAL (
+                    SELECT au.id, au.estado FROM auditorias au WHERE au.factura_id = f.id
+                    ORDER BY au.ejecutada_en DESC, au.id DESC LIMIT 1
+                ) a ON TRUE
+                LEFT JOIN LATERAL (
+                    SELECT am.id, am.valor_nuevo FROM flujo_ajustes_manuales am
+                    WHERE am.tenant_id = f.tenant_id AND am.factura_id = f.id
+                      AND am.tipo = 'resultado' AND am.estado = 'vigente'
+                    ORDER BY am.creado_en DESC, am.id DESC LIMIT 1
+                ) aj ON TRUE
+                WHERE f.uuid_cfdi = %s LIMIT 1
                 """,
                 (uuid_norm,),
             ).fetchone()
@@ -288,6 +317,8 @@ def crear_router_agente(conexion, bitacora, sesion_actual, verificar_totp_usuari
                 "ieps": _texto(f["ieps"]),
                 "estatus_sat": f["estatus_sat"],
                 "estado_auditoria": f["estado_auditoria"],
+                "estado_automatico": f["estado_automatico"],
+                "fuente_estado": f["fuente_estado"],
             },
             "conceptos": [
                 {

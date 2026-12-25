@@ -1517,8 +1517,22 @@ function DetalleDrawer({
             <div><span>Fecha</span><strong>{fechaCorta(f.fecha)}</strong></div>
             <div><span>Emisor</span><strong>{f.rfc_emisor}</strong></div>
             <div><span>Receptor</span><strong>{f.rfc_receptor}</strong></div>
-            <div><span>Cuenta</span><strong>{f.cuenta || "Sin asignar"}</strong></div>
+            <div><span>Cuenta</span><strong>{f.cuenta || "Sin asignar"}{f.ajuste_clasificacion ? " · manual" : ""}</strong></div>
           </div>
+
+          {f.cambio_despues_ajuste && (
+            <div className="aviso aviso-error" role="alert">
+              <strong>Cambio después del ajuste.</strong>{" "}
+              {f.aviso_cambio_ajuste || `Hay ${f.bloqueos_nuevos_despues_ajuste || 0} bloqueo(s) nuevo(s) después del LISTO manual.`}
+              {(f.bloqueos_nuevos_detalle || []).length > 0 && (
+                <ul>
+                  {(f.bloqueos_nuevos_detalle || []).map((h, i) => (
+                    <li key={`${h.codigo}-${i}`}>{h.gate} · {h.codigo}: {h.mensaje}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
 
           {f.ajuste_manual && (
             <div className="aviso" role="status">
@@ -2220,6 +2234,9 @@ export default function App() {
                         <span className={claseEstado(f.estado_auditoria)}>{f.estado_auditoria.replace("_", " ")}</span>
                         {f.fuente_estado === "manual" && (
                           <> <span className="chip chip-warn" title={f.ajuste_manual ? `Manual: ${f.ajuste_manual.motivo} · ${f.ajuste_manual.creado_por?.email || "usuario"} · ${fechaHora(f.ajuste_manual.creado_en)}` : "Resultado manual"}>manual</span></>
+                        )}
+                        {f.cambio_despues_ajuste && (
+                          <> <span className="chip chip-bad" title={f.aviso_cambio_ajuste || "Cambio después del ajuste manual"}>cambio tras ajuste</span></>
                         )}
                       </td>
                       <td className="der">{f.bloqueos_abiertos > 0 ? <span className="chip chip-bad">{f.bloqueos_abiertos}</span> : <span className="chip chip-ok">0</span>}</td>

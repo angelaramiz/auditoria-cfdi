@@ -295,7 +295,7 @@ def encolar_reproceso(
 
 def _snapshot_automatico(automatico: dict | None) -> dict:
     if not automatico:
-        return {"estado": "SIN_AUDITORIA", "cuenta": None, "auditoria_id": None}
+        return {"estado": "SIN_AUDITORIA", "cuenta": None, "auditoria_id": None, "bloqueos_detalle": []}
     return {
         "auditoria_id": automatico["auditoria_id"],
         "estado": automatico["estado"],
@@ -303,6 +303,17 @@ def _snapshot_automatico(automatico: dict | None) -> dict:
         "ejecutada_en": automatico["ejecutada_en"],
         "bloqueos": automatico["bloqueos"],
         "alertas": automatico["alertas"],
+        "bloqueos_detalle": [
+            {
+                "gate": h.get("gate"),
+                "codigo": h.get("codigo"),
+                "mensaje": h.get("mensaje"),
+                "esperado": h.get("esperado"),
+                "encontrado": h.get("encontrado"),
+            }
+            for h in (automatico.get("hallazgos") or [])
+            if h.get("gravedad") == "BLOQUEO"
+        ],
     }
 
 

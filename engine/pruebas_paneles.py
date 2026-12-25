@@ -902,6 +902,49 @@ def main() -> int:
         )
         revisar(r_aj_urn.status_code == 200 and all(a["factura_uuid"] == UUID_13 for a in r_aj_urn.json()["ajustes"]), "el filtro de ajustes también normaliza urn:uuid")
 
+        print("M5: el LISTO manual no tapa bloqueos nuevos aparecidos después del ajuste")
+        r_m5 = cliente.post(
+            f"/api/v1/paneles/control/facturas/{UUID_13}/ajustes",
+            headers=cabecera(token_c),
+            json={"tipo": "resultado", "valor": "LISTO", "motivo": "LISTO manual para probar cambio posterior"},
+        )
+        revisar(r_m5.status_code == 201, "se crea el LISTO manual para la prueba de M5")
+        def fila_m5():
+            r = cliente.get("/api/v1/facturas?estado=LISTO", headers=cabecera(token_c))
+            if r.status_code != 200:
+                return {}
+            return next((f for f in r.json()["facturas"] if f["uuid_cfdi"] == UUID_13), {})
+        f_m5_0 = fila_m5()
+        revisar(f_m5_0.get("estado_auditoria") == "LISTO" and f_m5_0.get("cambio_despues_ajuste") is False and f_m5_0.get("bloqueos_abiertos") == 0 and not f_m5_0.get("aviso_cambio_ajuste"), "sin cambios tras el ajuste, el LISTO manual no muestra aviso ni bloqueos (M5)")
+        cliente.post(
+            f"/api/v1/paneles/control/facturas/{UUID_13}/reprocesar",
+            headers=cabecera(token_c),
+            json={"desde_etapa": "recepcion", "motivo": "reproceso sin cambios tras LISTO manual"},
+        )
+        salida_m5_sin = worker.procesar_siguiente(tenant_id=empresa_c)
+        revisar(salida_m5_sin is not None and salida_m5_sin["estado"] == "terminado", "se reprocesa sin cambios la factura con LISTO manual")
+        f_m5_1 = fila_m5()
+        revisar(f_m5_1.get("estado_auditoria") == "LISTO" and f_m5_1.get("cambio_despues_ajuste") is False and f_m5_1.get("bloqueos_abiertos") == 0 and not f_m5_1.get("aviso_cambio_ajuste"), "reprocesar con los mismos bloqueos mantiene LISTO sin aviso (M5)")
+        with psycopg.connect(DSN, autocommit=True) as con:
+            con.execute("UPDATE facturas SET estatus_sat = 'cancelada' WHERE tenant_id = %s AND uuid_cfdi = %s", (empresa_c, UUID_13))
+        cliente.post(
+            f"/api/v1/paneles/control/facturas/{UUID_13}/reprocesar",
+            headers=cabecera(token_c),
+            json={"desde_etapa": "recepcion", "motivo": "reproceso tras cancelación sobrevenida"},
+        )
+        salida_m5 = worker.procesar_siguiente(tenant_id=empresa_c)
+        revisar(salida_m5 is not None and salida_m5["estado"] == "terminado", "se reprocesa la factura con un bloqueo nuevo posterior al ajuste")
+        f_m5_2 = fila_m5()
+        revisar(f_m5_2.get("estado_auditoria") == "LISTO" and f_m5_2.get("fuente_estado") == "manual", "de momento el LISTO manual se conserva como vigente (decisión de Angel pendiente)")
+        revisar(f_m5_2.get("cambio_despues_ajuste") is True and f_m5_2.get("bloqueos_nuevos_despues_ajuste", 0) >= 1 and f_m5_2.get("bloqueos_abiertos", 0) >= 1, "con bloqueo nuevo se marca el cambio y se cuentan los bloqueos en la bandeja (M5)")
+        revisar("Cambio después del ajuste" in (f_m5_2.get("aviso_cambio_ajuste") or ""), "la bandeja muestra el aviso de cambio después del ajuste (M5)")
+        det_m5 = cliente.get(f"/api/v1/paneles/control/facturas/{UUID_13}", headers=cabecera(token_c)).json()
+        re_m5 = det_m5.get("resultado_efectivo") or {}
+        revisar(re_m5.get("cambio_despues_ajuste") is True and re_m5.get("bloqueos_nuevos_despues_ajuste", 0) >= 1 and "Cambio después del ajuste" in (re_m5.get("aviso_cambio_ajuste") or ""), "el panel de control también avisa y cuenta el bloqueo nuevo (M5)")
+        r_exc_m5 = cliente.get("/api/v1/excepciones?estado=abierto", headers=cabecera(token_c))
+        exc_m5 = [e for e in r_exc_m5.json().get("excepciones", []) if e["factura"]["uuid_cfdi"] == UUID_13 and e["codigo"] == "VIG_ESTATUS"]
+        revisar(r_exc_m5.status_code == 200 and bool(exc_m5) and exc_m5[0].get("factura_listo_manual") is True and exc_m5[0].get("factura_estado_efectivo") == "LISTO", "las excepciones marcan los hallazgos abiertos de una factura con LISTO manual (B14)")
+
         print("Latido del worker no escribible por rol_app (B13)")
         try:
             with psycopg.connect(DSN) as con:

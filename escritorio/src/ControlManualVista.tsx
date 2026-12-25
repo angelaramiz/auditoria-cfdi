@@ -63,6 +63,16 @@ type DetalleFactura = {
     fuente_estado: string;
     fuente_cuenta: string;
     vigente: string;
+    cambio_despues_ajuste?: boolean;
+    bloqueos_nuevos_despues_ajuste?: number;
+    bloqueos_nuevos_detalle?: Array<{
+      gate: string | null;
+      codigo: string | null;
+      mensaje: string | null;
+      esperado: string | null;
+      encontrado: string | null;
+    }>;
+    aviso_cambio_ajuste?: string | null;
   };
   periodo_cerrado: null | { anio: number; mes: number; version: number };
   periodo_cierre?: { estado: string; verificable: boolean; anio: number | null; mes: number | null; mensaje: string | null };
@@ -316,6 +326,19 @@ export default function ControlManualVista({ servidor, token, recarga }: Props) 
                 <strong>LISTO manual:</strong> cuenta como listo en la bandeja y en los paneles, con quién, cuándo y motivo. El resultado automático se conserva como EXCEPCIÓN, el XML no se modifica y, al deshacer el ajuste, el CFDI vuelve a su estado anterior y los conteos se corrigen.
               </div>
             )}
+            {detalle.resultado_efectivo.cambio_despues_ajuste && (
+              <div className="aviso aviso-error" role="alert">
+                <strong>Cambio después del ajuste.</strong>{" "}
+                {detalle.resultado_efectivo.aviso_cambio_ajuste || `Hay ${detalle.resultado_efectivo.bloqueos_nuevos_despues_ajuste || 0} bloqueo(s) nuevo(s) después del LISTO manual.`}
+                {(detalle.resultado_efectivo.bloqueos_nuevos_detalle || []).length > 0 && (
+                  <ul>
+                    {(detalle.resultado_efectivo.bloqueos_nuevos_detalle || []).map((h, i) => (
+                      <li key={`${h.codigo}-${i}`}>{h.gate} · {h.codigo}: {h.mensaje}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
             <div className="panel-rejilla-dos">
               <div className="panel-resultado">
                 <h4>Resultado automático <span className="panel-chip">Se conserva</span></h4>
@@ -325,7 +348,7 @@ export default function ControlManualVista({ servidor, token, recarga }: Props) 
               <div className="panel-resultado panel-resultado-vigente">
                 <h4>Resultado vigente <span className="panel-chip panel-chip-ok">{detalle.resultado_efectivo.vigente === "manual" ? "Manual" : "Automático"}</span></h4>
                 <p><strong>{ETIQUETAS_ESTADO[detalle.resultado_efectivo.estado] || detalle.resultado_efectivo.estado}</strong> <small>(fuente: {detalle.resultado_efectivo.fuente_estado})</small></p>
-                <p>Cuenta: <strong>{detalle.resultado_efectivo.cuenta || "Sin asignar"}</strong> <small>(fuente: {detalle.resultado_efectivo.fuente_cuenta})</small></p>
+                <p>Cuenta: <strong>{detalle.resultado_efectivo.cuenta || "Sin asignar"}</strong> <small>(fuente: {detalle.resultado_efectivo.fuente_cuenta})</small>{detalle.resultado_efectivo.fuente_cuenta === "manual" && <> <span className="panel-chip panel-chip-alerta">manual</span></>}</p>
               </div>
             </div>
             {detalle.resultado_automatico && detalle.resultado_automatico.hallazgos.length > 0 && (

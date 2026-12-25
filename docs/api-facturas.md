@@ -22,6 +22,28 @@ resto. El cliente no calcula importes ni reglas.
 El auditor es solo lectura: puede consultar todo, pero no cargar ni modificar
 excepciones. El capturista carga archivos y consulta; no modifica excepciones.
 
+## Bandeja y ajuste manual vigente
+
+`GET /api/v1/facturas` y `GET /api/v1/facturas/{uuid}` devuelven el resultado vigente: si hay un ajuste
+manual vigente en `flujo_ajustes_manuales`, `estado_auditoria` (y `cuenta` cuando es clasificación) es el
+valor manual y `fuente_estado`/`fuente_cuenta` indican `manual`; el resultado automático se conserva en
+`estado_automatico`, `cuenta_automatica` y en `auditoria`. Cada factura trae `ajuste_manual` con motivo,
+autor (`creado_por.email`) y fecha (`creado_en`).
+
+Campos de M5 (bloqueos nuevos después de un LISTO manual):
+
+| Campo | Significado |
+|---|---|
+| `cambio_despues_ajuste` | `true` si la auditoría automática actual tiene bloqueos que no estaban al crear el ajuste LISTO vigente |
+| `bloqueos_nuevos_despues_ajuste` | Cuántos bloqueos nuevos o distintos aparecieron; se suman a `bloqueos_abiertos` aunque el estado vigente siga siendo LISTO manual |
+| `bloqueos_nuevos_detalle` | Lista de esos bloqueos (gate, código, mensaje, esperado, encontrado) |
+| `aviso_cambio_ajuste` | Texto para mostrar el aviso «Cambio después del ajuste»; `null` si no hay cambios |
+
+`GET /api/v1/excepciones` y `/api/v1/hallazgos` marcan cada hallazgo con `factura_listo_manual`,
+`factura_estado_efectivo`, `factura_estado_automatico` y `factura_fuente_estado`. Los endpoints de agente
+(`/api/v1/agente/facturas` y `/api/v1/agente/facturas/{uuid}`) devuelven `estado_auditoria` efectivo,
+`estado_automatico` y `fuente_estado`.
+
 ## Flujo de carga y cola
 
 ```text

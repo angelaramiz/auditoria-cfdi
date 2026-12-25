@@ -126,3 +126,23 @@ Migraciones aditivas `046_paneles_control.sql` y `047_paneles_procedencia_latido
 - **B6 restante:** los UUID se normalizan con `str(UUID(...))` (acepta `urn:uuid:...`) y se rechazan con 422
   los caracteres nulos en valor, motivo, rutas de monitoreo y filtro de ajustes; el filtro de ajustes también
   normaliza el UUID.
+
+## M5: el LISTO manual no tapa bloqueos nuevos (revisión de `74fbea2`, tarea c-my2jkp06-95bc)
+
+- Al crear un ajuste manual de resultado se guarda en `resultado_automatico` la auditoría vigente y el
+  detalle de sus bloqueos (gate, código, mensaje, esperado, encontrado), no solo los conteos.
+- Al consultar la bandeja o el panel de control se compara la auditoría automática actual con la guardada
+  en el ajuste LISTO vigente. Si aparecen bloqueos nuevos o distintos (por ejemplo tras reimportar o
+  reprocesar con una cancelación sobrevenida), se devuelve `cambio_despues_ajuste=true`,
+  `bloqueos_nuevos_despues_ajuste`, `bloqueos_nuevos_detalle` y `aviso_cambio_ajuste`, y esos bloqueos se
+  cuentan en `bloqueos_abiertos` aunque el resultado vigente siga siendo LISTO manual. La bandeja y el
+  panel de control muestran el aviso «Cambio después del ajuste».
+- Sin cambios en los bloqueos respecto al momento del ajuste, el LISTO manual sigue sin aviso y con
+  `bloqueos_abiertos=0`. La decisión de Angel sobre si un bloqueo nuevo debe mantener LISTO con aviso o
+  volver a EXCEPCION queda pendiente; el aviso y el conteo funcionan en ambos casos.
+- `GET /api/v1/excepciones` y `/api/v1/hallazgos` marcan cada hallazgo con `factura_listo_manual`,
+  `factura_estado_efectivo`, `factura_estado_automatico` y `factura_fuente_estado`.
+- `GET /api/v1/agente/facturas` y `/api/v1/agente/facturas/{uuid}` exponen el estado efectivo en
+  `estado_auditoria` y además `estado_automatico` y `fuente_estado`, igual que la bandeja.
+- El detalle de la bandeja marca la cuenta manual (`cuenta · manual`) y el panel de control muestra el
+  chip manual en la cuenta.
