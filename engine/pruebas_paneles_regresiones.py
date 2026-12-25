@@ -81,7 +81,13 @@ RNC_F1BC = "REG260225BC2"
 RNC_F1C = "REG260225CC3"
 RNC_F2 = "REG260225DD4"
 RNC_F3 = "REG260225EE5"
-RFC_TESTS = (RNC_F1, RNC_F1B, RNC_F1BC, RNC_F1C, RNC_F2, RNC_F3)
+RNC_A = "REG260225FA1"
+RNC_B = "REG260225FB2"
+RNC_C = "REG260225FC3"
+RNC_B2 = "REG260225FB3"
+RNC_DA = "REG260225FD4"
+RNC_DB = "REG260225FE5"
+RFC_TESTS = (RNC_F1, RNC_F1B, RNC_F1BC, RNC_F1C, RNC_F2, RNC_F3, RNC_A, RNC_B, RNC_B2, RNC_C, RNC_DA, RNC_DB)
 PWD = "Clave-Paneles-Regresiones-2026"
 cliente = TestClient(aplicacion)
 
@@ -431,7 +437,7 @@ def prueba_f1_provisional_retirable() -> None:
 
 
 def prueba_f1_cierre_en_curso() -> None:
-    print("F1c: cierre en curso no deja 200 con una factura en EXCEPCION")
+    print("F1c/A: cierre en curso no libera la constancia; el complemento queda en cola")
     tenant, tok = crear_empresa(RNC_F1C, "Regresión F1 cierre en curso")
     u = "e3000001-0000-4000-8000-000000000001"
     agregar_oc(tenant, u)
@@ -445,26 +451,66 @@ def prueba_f1_cierre_en_curso() -> None:
         c1 = puente_cierre.crear_constancia(con, tenant, 2026, 11)
         con.commit()
     revisar(bool(c1.get("otorgada")), "la constancia se crea antes del complemento")
+    cid = (c1.get("constancia") or {}).get("id")
     resultados = paneles_control.reauditar_facturas_afectadas(DSN, tenant, [u])
     revisar(
-        bool(resultados) and resultados[0].get("motivo_cierre") == "cierre_en_curso",
-        f"el complemento durante la constancia se clasifica como cierre_en_curso ({resultados})",
+        bool(resultados) and resultados[0].get("motivo_cierre") == "cierre_en_curso"
+        and resultados[0].get("en_cola") is True,
+        f"el complemento durante la constancia queda en cola ({resultados})",
     )
-    revisar(detalle_control(tenant, u)["resultado_efectivo"]["estado"] == "EXCEPCION", "la factura queda en EXCEPCION con aviso")
-    revisar(segundas_vigentes(tenant) == 1, "la segunda revisión no se anula de forma irreversible")
+    revisar(detalle_control(tenant, u)["resultado_efectivo"]["estado"] == "LISTO", "la factura sigue LISTO mientras dura el cierre")
+    revisar(not regresos_vigentes(tenant), "no se crea regreso provisional que altere la factura")
+    revisar(segundas_vigentes(tenant) == 1, "la segunda revisión sigue vigente")
+    with psycopg.connect(DSN, row_factory=dict_row) as con:
+        con.execute("SET ROLE rol_app")
+        con.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant,))
+        activa = puente_cierre.constancia_activa(con, tenant, 2026, 11)
+        revisar(activa is not None and str(activa["id"]) == str(cid) and activa["estado"] == "vigente", "la constancia sigue vigente; no se libera")
+        for accion in ("verificar", "usar"):
+            try:
+                puente_cierre.resolver_constancia(con, tenant, cid, accion)
+                fallo = None
+            except ErrorPanel as error:
+                fallo = error
+            revisar(
+                fallo is not None and getattr(fallo, "status", None) == 409,
+                f"con pendientes de cierre, la constancia no se puede {accion} ({getattr(fallo, 'codigo', None)})",
+            )
+        con.commit()
     with psycopg.connect(DSN, row_factory=dict_row) as con:
         con.execute("SET ROLE rol_app")
         con.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant,))
         c2 = puente_cierre.crear_constancia(con, tenant, 2026, 11)
         con.commit()
-    revisar(c2.get("otorgada") is False, f"la constancia anterior se invalida y el cierre ya no puede otorgarse ({c2.get('otorgada')})")
+    revisar(
+        c2.get("otorgada") is False and c2.get("codigo") == "pendientes_cierre",
+        f"no se otorga constancia con un complemento pendiente ({c2.get('otorgada')}, {c2.get('codigo')})",
+    )
+    with psycopg.connect(DSN, row_factory=dict_row) as con:
+        con.execute("SET ROLE rol_app")
+        con.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant,))
+        puente_cierre.resolver_constancia(con, tenant, cid, "liberar")
+        con.commit()
+    with psycopg.connect(DSN, row_factory=dict_row) as con:
+        con.execute("SET ROLE rol_app")
+        con.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant,))
+        try:
+            puente_cierre.resolver_constancia(con, tenant, cid, "usar")
+            fallo_usar = None
+        except ErrorPanel as error:
+            fallo_usar = error
+        revisar(
+            fallo_usar is not None and getattr(fallo_usar, "status", None) == 409,
+            "usar una constancia ya liberada falla con 409",
+        )
+        con.commit()
     paneles_control.ejecutar_ciclo_segunda_revision(DSN, tenant_id=tenant)
     det = detalle_control(tenant, u)
     codigos = [b.get("codigo") for b in ((det.get("regreso_revision") or {}).get("bloqueos_detalle") or [])]
     revisar(
         det["resultado_efectivo"]["estado"] == "EXCEPCION"
         and any(c and c != "REAUDITORIA_PENDIENTE_CIERRE" for c in codigos),
-        f"al terminar el cierre, el reintento recupera el bloqueo real ({codigos})",
+        f"al liberar el cierre, el ciclo procesa el complemento y recupera el bloqueo real ({codigos})",
     )
 
 
@@ -552,6 +598,261 @@ def prueba_f3_reintento_acotado() -> None:
     )
 
 
+
+
+def prueba_a_cierre_en_curso_no_libera_constancia() -> None:
+    print("A: complemento durante cierre en curso queda en cola sin liberar constancia ni alterar otra factura")
+    tenant, tok = crear_empresa(RNC_A, "Regresión A cierre en curso")
+    u1 = "e6000001-0000-4000-8000-000000000001"
+    u2 = "e6000001-0000-4000-8000-000000000002"
+    for i, u in enumerate((u1, u2), start=1):
+        agregar_oc(tenant, u)
+        subir_xml(tok["admin"], RNC_A, u, folio=f"976{i}")
+    procesar_todo(tenant)
+    for u in (u1, u2):
+        completar_segunda_revision(tenant, tok, u)
+    insertar_complemento_rep(tenant, RNC_A, u1)
+    with psycopg.connect(DSN, row_factory=dict_row) as con:
+        con.execute("SET ROLE rol_app")
+        con.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant,))
+        creada = puente_cierre.crear_constancia(con, tenant, 2026, 11)
+        con.commit()
+    revisar(bool(creada.get("otorgada")), "la constancia se crea antes del complemento")
+    cid = (creada.get("constancia") or {}).get("id")
+    resultados = paneles_control.reauditar_facturas_afectadas(DSN, tenant, [u1])
+    revisar(
+        bool(resultados) and resultados[0].get("en_cola") is True
+        and resultados[0].get("motivo_cierre") == "cierre_en_curso",
+        f"el complemento queda en cola durante el cierre ({resultados})",
+    )
+    revisar(detalle_control(tenant, u1)["resultado_efectivo"]["estado"] == "LISTO", "u1 sigue LISTO mientras dura el cierre")
+    revisar(detalle_control(tenant, u2)["resultado_efectivo"]["estado"] == "LISTO", "u2 sigue LISTO mientras dura el cierre")
+    revisar(not regresos_vigentes(tenant), "no se crea regreso provisional durante el cierre")
+    with psycopg.connect(DSN, row_factory=dict_row) as con:
+        con.execute("SET ROLE rol_app")
+        con.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant,))
+        activa = puente_cierre.constancia_activa(con, tenant, 2026, 11)
+        revisar(activa is not None and str(activa["id"]) == str(cid), "la constancia sigue vigente y no se libera")
+        try:
+            puente_cierre.resolver_constancia(con, tenant, cid, "verificar")
+            fallo = None
+        except ErrorPanel as error:
+            fallo = error
+        revisar(fallo is not None and getattr(fallo, "status", None) == 409, "la reverificación de la constancia detecta el pendiente y falla con 409")
+        con.commit()
+    # Cambiar otra factura sigue bloqueado por la constancia vigente.
+    r_cambio = cliente.post(
+        f"/api/v1/paneles/control/facturas/{u2}/ajustes",
+        headers=cabecera(tok["admin"]),
+        json={"tipo": "resultado", "valor": "EXCEPCION", "motivo": "intento durante cierre en curso"},
+    )
+    revisar(r_cambio.status_code == 409, f"cambiar el resultado de otra factura sigue en 409 ({r_cambio.status_code})")
+    revisar(detalle_control(tenant, u2)["resultado_efectivo"]["estado"] == "LISTO", "u2 conserva LISTO")
+    with psycopg.connect(DSN, row_factory=dict_row) as con:
+        con.execute("SET ROLE rol_app")
+        con.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant,))
+        puente_cierre.resolver_constancia(con, tenant, cid, "liberar")
+        con.commit()
+    paneles_control.ejecutar_ciclo_segunda_revision(DSN, tenant_id=tenant)
+    det_u1 = detalle_control(tenant, u1)
+    codigos = [b.get("codigo") for b in ((det_u1.get("regreso_revision") or {}).get("bloqueos_detalle") or [])]
+    revisar(
+        det_u1["resultado_efectivo"]["estado"] == "EXCEPCION" and any(c in ("REP_CADENA_SALDOS", "REP_PADRE_PUE") for c in codigos),
+        f"al terminar el cierre, el ciclo procesa el complemento y aplica el bloqueo real ({codigos})",
+    )
+    with psycopg.connect(DSN) as con:
+        segunda_u2 = int(con.execute(
+            "SELECT count(*) FROM flujo_segunda_revision sr JOIN facturas f ON f.id = sr.factura_id "
+            " WHERE sr.tenant_id = %s AND lower(f.uuid_cfdi) = lower(%s) AND sr.estado = 'vigente'",
+            (tenant, u2),
+        ).fetchone()[0])
+    revisar(detalle_control(tenant, u2)["resultado_efectivo"]["estado"] == "LISTO" and segunda_u2 == 1, "u2 conserva LISTO y su segunda revisión vigente")
+
+
+def prueba_b_aviso_cerrado_atrasado() -> None:
+    print("B: aviso cerrado atrasado deja pendiente que no altera la factura y bloquea el cierre hasta resolverse")
+    tenant, tok = crear_empresa(RNC_B, "Regresión B aviso atrasado")
+    u = "e7000001-0000-4000-8000-000000000001"
+    agregar_oc(tenant, u)
+    subir_xml(tok["admin"], RNC_B, u, folio="9771")
+    procesar_todo(tenant)
+    completar_segunda_revision(tenant, tok, u)
+    insertar_complemento_rep(tenant, RNC_B, u)
+    with psycopg.connect(DSN, autocommit=True) as con:
+        con.execute(
+            "INSERT INTO flujo_cierre_contabilidad_aviso (tenant_id, anio, mes, estado, version, actualizado_en) "
+            "VALUES (%s, 2026, 11, 'cerrado', 1, now()) "
+            "ON CONFLICT (tenant_id, anio, mes) DO UPDATE SET estado = 'cerrado', version = 1, actualizado_en = now()",
+            (tenant,),
+        )
+    resultados = paneles_control.reauditar_facturas_afectadas(DSN, tenant, [u])
+    revisar(
+        bool(resultados) and resultados[0].get("omitida") is True,
+        f"con aviso cerrado atrasado el complemento se omite ({resultados})",
+    )
+    revisar(detalle_control(tenant, u)["resultado_efectivo"]["estado"] == "LISTO", "el pendiente no altera la factura")
+    revisar(not regresos_vigentes(tenant) and segundas_vigentes(tenant) == 1, "el pendiente no altera revisiones ni crea regresos")
+    with psycopg.connect(DSN, row_factory=dict_row) as con:
+        con.execute("SET ROLE rol_app")
+        con.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant,))
+        constancia = puente_cierre.crear_constancia(con, tenant, 2026, 11)
+        con.commit()
+    revisar(
+        constancia.get("otorgada") is False and constancia.get("codigo") == "pendientes_cierre",
+        f"el cierre no se otorga con pendiente sin resolver ({constancia.get('otorgada')}, {constancia.get('codigo')})",
+    )
+    # Contabilidad confirma que el mes está abierto (reapertura): el aviso local se corrige y el pendiente se ejecuta.
+    with psycopg.connect(DSN, autocommit=True) as con:
+        con.execute(
+            "UPDATE flujo_cierre_contabilidad_aviso SET estado='abierto', version=2, actualizado_en=now() "
+            "WHERE tenant_id=%s AND anio=2026 AND mes=11",
+            (tenant,),
+        )
+    paneles_control.ejecutar_ciclo_segunda_revision(DSN, tenant_id=tenant)
+    det = detalle_control(tenant, u)
+    codigos = [b.get("codigo") for b in ((det.get("regreso_revision") or {}).get("bloqueos_detalle") or [])]
+    revisar(
+        det["resultado_efectivo"]["estado"] == "EXCEPCION" and any(c in ("REP_CADENA_SALDOS", "REP_PADRE_PUE") for c in codigos),
+        f"al confirmarse abierto, el pendiente se ejecuta y aparece el bloqueo real ({codigos})",
+    )
+
+
+def prueba_c_reapertura_revisa_complementos() -> None:
+    print("C: reabrir el mes revisa los complementos que llegaron con el mes cerrado")
+    tenant, tok = crear_empresa(RNC_C, "Regresión C reapertura")
+    u = "e8000001-0000-4000-8000-000000000001"
+    agregar_oc(tenant, u)
+    subir_xml(tok["admin"], RNC_C, u, folio="9781")
+    procesar_todo(tenant)
+    completar_segunda_revision(tenant, tok, u)
+    insertar_complemento_rep(tenant, RNC_C, u)
+    cerrar_periodo_sql(tenant, 2026, 11)
+    resultados = paneles_control.reauditar_facturas_afectadas(DSN, tenant, [u])
+    revisar(
+        bool(resultados) and resultados[0].get("omitida") is True,
+        f"con el mes cerrado el complemento se omite ({resultados})",
+    )
+    revisar(detalle_control(tenant, u)["resultado_efectivo"]["estado"] == "LISTO", "sin reabrir, el mes cerrado no cambia")
+    revisar(not regresos_vigentes(tenant), "sin reabrir no se crea regreso")
+    # Reabrir el periodo: desaparece el estado cerrado local.
+    with psycopg.connect(DSN, autocommit=True) as con:
+        con.execute("DELETE FROM cierres_contables_estado WHERE tenant_id=%s AND periodo_anio=2026 AND periodo_mes=11", (tenant,))
+    paneles_control.ejecutar_ciclo_segunda_revision(DSN, tenant_id=tenant)
+    det = detalle_control(tenant, u)
+    codigos = [b.get("codigo") for b in ((det.get("regreso_revision") or {}).get("bloqueos_detalle") or [])]
+    revisar(
+        det["resultado_efectivo"]["estado"] == "EXCEPCION" and any(c in ("REP_CADENA_SALDOS", "REP_PADRE_PUE") for c in codigos),
+        f"tras reabrir y un ciclo, la factura queda en EXCEPCION con el bloqueo real ({codigos})",
+    )
+    with psycopg.connect(DSN, row_factory=dict_row) as con:
+        con.execute("SET ROLE rol_app")
+        con.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant,))
+        constancia = puente_cierre.crear_constancia(con, tenant, 2026, 11)
+        con.commit()
+    revisar(constancia.get("otorgada") is False, "el segundo cierre no procede mientras la factura está en EXCEPCION")
+
+
+def prueba_b_aviso_abierto_sincroniza() -> None:
+    print("B2: si Contabilidad confirma abierto, se corrige el aviso local cerrado")
+    tenant, tok = crear_empresa(RNC_B2, "Regresión B aviso abierto")
+    with psycopg.connect(DSN, autocommit=True) as con:
+        con.execute(
+            "INSERT INTO flujo_cierre_contabilidad_aviso (tenant_id, anio, mes, estado, version, actualizado_en) "
+            "VALUES (%s, 2026, 11, 'cerrado', 1, now()) "
+            "ON CONFLICT (tenant_id, anio, mes) DO UPDATE SET estado = 'cerrado', version = 1, actualizado_en = now()",
+            (tenant,),
+        )
+    original_remota = puente_cierre._config_remota
+    original_traer = puente.traer_estado_cierre_contabilidad
+    puente_cierre._config_remota = lambda *a, **k: ("http://127.0.0.1:9", "token-prueba")
+    from datetime import datetime, timezone
+    puente.traer_estado_cierre_contabilidad = lambda *a, **k: {
+        "servicio": "contabilidad",
+        "periodo": {"anio": 2026, "mes": 11},
+        "cerrado": False,
+        "version": 2,
+        "generado_en": datetime.now(timezone.utc).isoformat(),
+    }
+    try:
+        with psycopg.connect(DSN, row_factory=dict_row) as con:
+            con.execute("SET ROLE rol_app")
+            con.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant,))
+            estado = puente_cierre.estado_periodo(con, tenant, __import__("datetime").date(2026, 11, 20))
+            con.commit()
+    finally:
+        puente_cierre._config_remota = original_remota
+        puente.traer_estado_cierre_contabilidad = original_traer
+    revisar(estado.get("estado") == "abierto", f"estado_periodo devuelve abierto ({estado.get('estado')})")
+    with psycopg.connect(DSN, row_factory=dict_row) as con:
+        fila = con.execute(
+            "SELECT estado, version FROM flujo_cierre_contabilidad_aviso WHERE tenant_id=%s AND anio=2026 AND mes=11",
+            (tenant,),
+        ).fetchone()
+    revisar(fila is not None and fila["estado"] == "abierto", f"el aviso local se actualiza a abierto ({dict(fila) if fila else None})")
+
+
+def prueba_d_empresas_no_se_bloquean() -> None:
+    print("D: tras el corte de una empresa, las demás se revisan en el mismo ciclo")
+    from uuid import UUID
+    # A con UUID menor que B para reproducir el orden que bloqueaba a B.
+    while True:
+        ta, tok_a = crear_empresa(RNC_DA, "Regresión D empresa A")
+        tb, tok_b = crear_empresa(RNC_DB, "Regresión D empresa B")
+        if UUID(ta) < UUID(tb):
+            break
+        with psycopg.connect(DSN, autocommit=True) as con:
+            con.execute("DELETE FROM tenants WHERE rfc = ANY(%s)", ([RNC_DA, RNC_DB],))
+    ua = "e9000001-0000-4000-8000-000000000001"
+    agregar_oc(ta, ua)
+    subir_xml(tok_a["admin"], RNC_DA, ua, folio="9791")
+    procesar_todo(ta)
+    completar_segunda_revision(ta, tok_a, ua)
+    paneles_control._registrar_regreso_por_reauditoria_fallida(
+        DSN, ta, ua, ErrorPanel("Contabilidad A no responde (prueba D).", 409, "cierre_no_verificable"),
+        None, pendiente_cierre=True,
+    )
+    ub = "e9000002-0000-4000-8000-000000000001"
+    agregar_oc(tb, ub)
+    subir_xml(tok_b["admin"], RNC_DB, ub, folio="9792")
+    procesar_todo(tb)
+    with psycopg.connect(DSN, autocommit=True) as con:
+        con.execute(
+            "INSERT INTO flujo_cierre_parametros (tenant_id, dias_habiles_segunda_revision) VALUES (%s, 30) "
+            "ON CONFLICT (tenant_id) DO UPDATE SET dias_habiles_segunda_revision = 30",
+            (tb,),
+        )
+        con.execute(
+            "INSERT INTO flujo_cierre_fechas (tenant_id, anio, mes, fecha_prevista) VALUES (%s, 2026, 11, '2026-12-20') "
+            "ON CONFLICT (tenant_id, anio, mes) DO UPDATE SET fecha_prevista = '2026-12-20'",
+            (tb,),
+        )
+    llamadas_a = {"n": 0}
+    def estado_d(con, tenant_id, fecha):
+        if str(tenant_id) == str(ta) and fecha and int(fecha.year) == 2026 and int(fecha.month) == 11:
+            llamadas_a["n"] += 1
+            return {
+                "estado": "no_verificable", "verificable": False, "bloquea": True,
+                "anio": 2026, "mes": 11, "origen": "prueba",
+                "mensaje": "Contabilidad A caída (prueba D).",
+            }
+        return estado_periodo_original(con, tenant_id, fecha)
+    puente_cierre.estado_periodo = estado_d
+    try:
+        t0 = time.monotonic()
+        ciclo = paneles_control.ejecutar_ciclo_segunda_revision(DSN, presupuesto_segundos=10)
+        duracion = time.monotonic() - t0
+    finally:
+        puente_cierre.estado_periodo = estado_periodo_original
+    with psycopg.connect(DSN, row_factory=dict_row) as con:
+        sis_b = con.execute(
+            "SELECT count(*) AS n FROM flujo_segunda_revision_auditoria WHERE tenant_id=%s", (tb,)
+        ).fetchone()["n"]
+    revisar(llamadas_a["n"] == 1, f"la empresa A solo intenta una vez en el ciclo ({llamadas_a['n']})")
+    revisar(sis_b >= 1, f"la empresa B recibe su revisión en el mismo ciclo ({sis_b})")
+    revisar(duracion < 15.0, f"el ciclo termina dentro de 15 s ({duracion:.2f}s)")
+    revisar(int(ciclo.get("tenants") or 0) >= 2, f"el ciclo recorrió ambas empresas ({ciclo.get('tenants')})")
+
+
 def main() -> int:
     aplicar_migraciones()
     limpiar()
@@ -561,6 +862,11 @@ def main() -> int:
         prueba_f1_cierre_en_curso()
         prueba_f2_estatus_sat()
         prueba_f3_reintento_acotado()
+        prueba_a_cierre_en_curso_no_libera_constancia()
+        prueba_b_aviso_cerrado_atrasado()
+        prueba_b_aviso_abierto_sincroniza()
+        prueba_c_reapertura_revisa_complementos()
+        prueba_d_empresas_no_se_bloquean()
     finally:
         limpiar()
     if FALLOS:

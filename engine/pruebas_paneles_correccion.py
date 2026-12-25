@@ -395,7 +395,10 @@ def prueba_n1() -> None:
         and resultados[0].get("motivo_cierre") == "cierre_en_curso",
         f"cierre_en_curso queda como reintento durable, no como omitida ({resultados})",
     )
-    revisar(detalle_control(tenant, u2)["resultado_efectivo"]["estado"] == "EXCEPCION", "cierre_en_curso también deja la factura en EXCEPCION")
+    revisar(
+        detalle_control(tenant, u2)["resultado_efectivo"]["estado"] == "LISTO",
+        "cierre_en_curso deja la factura en cola, sin alterar su resultado",
+    )
     paneles_control.ejecutar_ciclo_segunda_revision(DSN, tenant_id=tenant)
     det_2 = detalle_control(tenant, u2)
     codigos_2 = [b.get("codigo") for b in ((det_2.get("regreso_revision") or {}).get("bloqueos_detalle") or [])]
