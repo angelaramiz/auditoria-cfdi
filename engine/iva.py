@@ -531,14 +531,16 @@ def _notas_ppd_aplicables(
     Solo aplica si la nota está relacionada (la consulta ya filtra
     ``uuid_relacionado``), no está cancelada, está en MXN, tiene un pago
     posterior en el mismo mes, su total no excede el saldo insoluto a su fecha,
-    es del mismo RFC emisor que la PPD, ambas tienen una sola tasa de IVA y es
-    la misma, y su proporción de IVA coincide con la de la PPD. La proporción
-    se compara con tolerancia de medio centavo de IVA por cada concepto de la
-    PPD y de la nota (mínimo un centavo), solo para absorber el redondeo del
-    IVA por concepto. Las tasas distintas o mezcladas (H3) no se aplican y
-    quedan para el fiscalista. Las notas que cumplen lo anterior salvo emisor,
-    tasa o proporción se rechazan con un aviso visible; el resto conserva la
-    regla general.
+    es del mismo RFC emisor que la PPD y su proporción de IVA coincide con la
+    de la PPD. La proporción se compara con tolerancia de medio centavo de IVA
+    por cada concepto de la PPD y de la nota (mínimo un centavo), solo para
+    absorber el redondeo cuando la PPD y la nota tienen una sola tasa de IVA y
+    es la misma; en los demás casos (tasas distintas, mezcladas o sin
+    conceptos) se usa la tolerancia fija de un centavo, para no rechazar notas
+    proporcionales de facturas con bonificaciones o devoluciones. Las notas que
+    cumplen lo anterior salvo emisor o proporción se rechazan con un aviso
+    visible; el resto conserva la regla general. El reparto de tasas mezcladas
+    queda para el fiscalista.
     """
     if _estatus_cancelado(factura.get("estatus_sat")) or (factura.get("moneda") or "") != "MXN":
         return {}, []
@@ -591,23 +593,22 @@ def _notas_ppd_aplicables(
             if base_ppd_c > 0 and base_nota_c > 0:
                 grupos_de_ppd = grupos_ppd or frozenset()
                 grupos_de_nota = (grupos_notas or {}).get(str(nota["uuid_cfdi"])) or frozenset()
-                if grupos_de_ppd and grupos_de_nota:
-                    # La tolerancia por concepto solo absorbe redondeo dentro de
-                    # una misma tasa única; otra tasa o tasas mezcladas se
-                    # rechazan y quedan para el fiscalista.
-                    if len(grupos_de_ppd) == 1 and grupos_de_nota == grupos_de_ppd:
-                        conceptos_ppd = max(1, int(num_conceptos_ppd or 0))
-                        conceptos_nota = max(1, int(conteo_notas.get(str(nota["uuid_cfdi"]), 0) or 0))
-                        tolerancia_doble = max(2, conceptos_ppd + conceptos_nota)
-                        proporcion_igual = (
-                            2 * abs(iva_nota_c * base_ppd_c - iva_ppd_c * base_nota_c)
-                            <= base_ppd_c * tolerancia_doble
-                        )
-                    else:
-                        proporcion_igual = False
+                if (
+                    grupos_de_ppd and grupos_de_nota
+                    and len(grupos_de_ppd) == 1 and grupos_de_nota == grupos_de_ppd
+                ):
+                    # La tolerancia de medio centavo por concepto solo absorbe
+                    # redondeo dentro de una misma tasa única.
+                    conceptos_ppd = max(1, int(num_conceptos_ppd or 0))
+                    conceptos_nota = max(1, int(conteo_notas.get(str(nota["uuid_cfdi"]), 0) or 0))
+                    tolerancia_doble = max(2, conceptos_ppd + conceptos_nota)
+                    proporcion_igual = (
+                        2 * abs(iva_nota_c * base_ppd_c - iva_ppd_c * base_nota_c)
+                        <= base_ppd_c * tolerancia_doble
+                    )
                 else:
-                    # Sin conceptos no hay grupo de tasa: se conserva la
-                    # tolerancia mínima de un centavo.
+                    # Tasas distintas, mezcladas o sin conceptos: tolerancia
+                    # fija de un centavo, como antes de O6.
                     proporcion_igual = (
                         abs(iva_nota_c * base_ppd_c - iva_ppd_c * base_nota_c)
                         <= base_ppd_c
