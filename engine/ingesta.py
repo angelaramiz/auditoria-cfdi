@@ -10,6 +10,7 @@ Requiere psycopg 3 y la base levantada.
 
 from __future__ import annotations
 
+from decimal import Decimal
 from uuid import UUID
 
 try:
@@ -22,7 +23,7 @@ import webhooks
 from cargador import Lote
 from conceptos import sincronizar_conceptos
 from configuracion import Setup
-from dominio import Factura
+from dominio import Factura, Hallazgo
 from gates import auditar
 from paneles import hallazgos_con_vigencia, registrar_regreso_tras_auditoria
 import segunda_revision
@@ -378,6 +379,16 @@ def _periodos_lote(lote: Lote) -> list[tuple[int, int]]:
     return sorted(periodos)
 
 
+def _bloquear_periodos_cambio(conexion, tenant_id: str, lote: Lote) -> None:
+    """Candados compartidos por periodo, sostenidos hasta el commit del lote."""
+    from datetime import date
+
+    import puente_cierre
+
+    for anio, mes in _periodos_lote(lote):
+        puente_cierre.bloquear_cambio_periodo(conexion, tenant_id, anio, mes)
+
+
 def _preparar_escritura_lote(conexion, tenant_id, lote: Lote) -> None:
     """Concurrencia con el cierre (Contabilidad) y constancia de cierre (Auditoría)."""
     from datetime import date
@@ -394,8 +405,64 @@ def _preparar_escritura_lote(conexion, tenant_id, lote: Lote) -> None:
     else:
         import puente_cierre
 
+        _bloquear_periodos_cambio(conexion, tenant_id, lote)
         for anio, mes in periodos:
+            # Bajo el candado compartido se vuelve a comprobar el cierre y la
+            # constancia; no puede aparecer una constancia hasta nuestro commit.
             puente_cierre.exigir_sin_constancia(conexion, tenant_id, date(anio, mes, 1))
+            puente_cierre.exigir_sin_cierre_local(conexion, tenant_id, date(anio, mes, 1))
+
+
+def _descartar_documentos_sobre_xml_guardado(cursor, tenant_id: str, lote: Lote) -> int:
+    """Un documento sin XML no pisa una factura que ya tiene XML guardado.
+
+    La copia queda como rastro descartado en la importación. Solo un XML puede
+    actualizar los datos fiscales de una factura con XML (o de procedencia
+    desconocida, que se trata conservadoramente como XML).
+    """
+    descartados = 0
+    for resultado in lote.resultados:
+        factura = resultado.factura
+        if not factura or not factura.uuid or resultado.descartado:
+            continue
+        if resultado.meta.origen == "xml" or getattr(factura, "procedencia", None) == "xml":
+            continue
+        fila = cursor.execute(
+            "SELECT id, procedencia, total, xml_hash FROM facturas "
+            "WHERE tenant_id = %s AND lower(uuid_cfdi) = lower(%s) LIMIT 1",
+            (str(tenant_id), factura.uuid),
+        ).fetchone()
+        if not fila:
+            continue
+        procedencia_col = fila["procedencia"] if isinstance(fila, dict) else fila[1]
+        total_col = fila["total"] if isinstance(fila, dict) else fila[2]
+        if str(procedencia_col or "").strip().lower() not in ("", "xml"):
+            continue
+        resultado.descartado = "mismo CFDI que el XML timbrado ya guardado"
+        resultado.hallazgos.append(
+            Hallazgo(
+                "DOC_DUPLICADO_XML", "INFO",
+                "El documento no es XML y ya existe el CFDI con XML timbrado; se conserva el XML sin modificar sus datos.",
+                "XML timbrado", f"{resultado.nombre} ({resultado.meta.origen})",
+                "sistema", "",
+            )
+        )
+        try:
+            diferencia = abs(factura.total - Decimal(str(total_col)))
+        except Exception:  # noqa: BLE001 - solo es un aviso adicional
+            diferencia = Decimal("0")
+        if diferencia > Decimal("0.01"):
+            resultado.hallazgos.append(
+                Hallazgo(
+                    "DOC_TOTAL_DISTINTO_XML", "BLOQUEO",
+                    "El documento y su XML guardado no coinciden en el total.",
+                    f"${total_col}", f"${factura.total}",
+                    "interno",
+                    "corregir la captura o reimportar el XML del SAT",
+                )
+            )
+        descartados += 1
+    return descartados
 
 
 def guardar_lote(
@@ -429,6 +496,8 @@ def guardar_lote(
     with repo.sesion(tenant_id) as conexion:
         _preparar_escritura_lote(conexion, tenant_id, lote)
         with conexion.cursor() as cursor:
+            _descartar_documentos_sobre_xml_guardado(cursor, tenant_id, lote)
+            resumen = lote.resumen
             contexto = _completar_contexto_guardado(cursor, tenant_id, lote.contexto())
             cursor.execute(
                 """
@@ -510,6 +579,20 @@ def guardar_lote(
 
                 try:
                     with conexion.transaction():
+                        import servicio
+
+                        if (
+                            resultado.factura is not None
+                            and resultado.factura.fecha is not None
+                            and not servicio.es_contabilidad()
+                        ):
+                            import puente_cierre
+
+                            # Comprobación al guardar cada archivo: una carga larga
+                            # no puede escribir después de que aparezca una constancia
+                            # o el periodo quede cerrado.
+                            puente_cierre.exigir_sin_constancia(cursor, tenant_id, resultado.factura.fecha)
+                            puente_cierre.exigir_sin_cierre_local(cursor, tenant_id, resultado.factura.fecha)
                         if resultado.factura is not None and resultado.factura.uuid:
                             previa_version = cursor.execute(
                                 "SELECT xml_hash FROM facturas WHERE tenant_id = %s AND uuid_cfdi = %s",

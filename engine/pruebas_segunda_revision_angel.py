@@ -460,6 +460,14 @@ def main() -> int:
         procesar_empresa(tenant_b, 2)
         with psycopg.connect(DSN, autocommit=True) as con:
             con.execute("UPDATE facturas SET estatus_sat = 'cancelada' WHERE tenant_id = %s AND uuid_cfdi = %s", (tenant_b, u_b1))
+            con.execute(
+                "INSERT INTO sat_estatus_cfdi "
+                "(tenant_id, factura_id, uuid_cfdi, rfc_emisor, rfc_receptor, total, estado, estado_anterior, codigo, mensaje) "
+                "SELECT tenant_id, id, uuid_cfdi, rfc_emisor, rfc_receptor, total, 'cancelado', 'vigente', "
+                "'SAT-PRUEBA', 'cancelación confirmada para la prueba' FROM facturas "
+                "WHERE tenant_id = %s AND uuid_cfdi = %s",
+                (tenant_b, u_b1),
+            )
             con.execute("UPDATE facturas SET tipo = 'T' WHERE tenant_id = %s AND uuid_cfdi = %s", (tenant_b, u_b2))
         r_rev_b1 = cliente.post(
             f"/api/v1/paneles/control/facturas/{u_b1}/ajustes", headers=cabecera(tok_b["admin"]),

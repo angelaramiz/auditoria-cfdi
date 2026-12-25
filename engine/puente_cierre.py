@@ -50,17 +50,23 @@ def _config_remota(con, tenant_id: str, servicio_remoto: str) -> tuple[str, str]
         "SELECT url, token_cifrado, activo FROM puente_conexiones WHERE servicio_remoto = %s",
         (servicio_remoto,),
     ).fetchone()
-    if not fila or not fila["activo"]:
+    if not fila:
+        return None
+    if isinstance(fila, dict):
+        url, token_cifrado, activo = fila["url"], fila["token_cifrado"], fila["activo"]
+    else:
+        url, token_cifrado, activo = fila[0], fila[1], fila[2]
+    if not activo:
         return None
     try:
-        token = descifrar_secreto(fila["token_cifrado"])
+        token = descifrar_secreto(token_cifrado)
     except Exception as error:  # noqa: BLE001
         raise ErrorPanel(
             "No se pudo leer el token de enlace guardado; vuelve a configurar la conexión.",
             409,
             "puente_token_invalido",
         ) from error
-    return str(fila["url"]), token
+    return str(url), token
 
 
 def _estado_local(con, tenant_id: str, anio: int, mes: int) -> dict | None:
@@ -73,8 +79,12 @@ def _estado_local(con, tenant_id: str, anio: int, mes: int) -> dict | None:
     ).fetchone()
     if not fila:
         return None
-    version = int(fila["version_actual"] or 0)
-    if fila["estado"] == "cerrado":
+    if isinstance(fila, dict):
+        estado, version = fila["estado"], fila["version_actual"]
+    else:
+        estado, version = fila[0], fila[1]
+    version = int(version or 0)
+    if estado == "cerrado":
         return {
             "estado": "cerrado",
             "verificable": True,
@@ -108,7 +118,11 @@ def _aviso_local(con, tenant_id: str, anio: int, mes: int) -> dict | None:
         "WHERE tenant_id = %s AND anio = %s AND mes = %s",
         (str(tenant_id), int(anio), int(mes)),
     ).fetchone()
-    return dict(fila) if fila else None
+    if not fila:
+        return None
+    if isinstance(fila, dict):
+        return dict(fila)
+    return {"estado": fila[0], "version": fila[1], "actualizado_en": fila[2]}
 
 
 def estado_periodo(con, tenant_id: str, fecha: date | None) -> dict[str, Any]:
@@ -235,6 +249,43 @@ def estado_periodo(con, tenant_id: str, fecha: date | None) -> dict[str, Any]:
     }
 
 
+def clave_bloqueo_cambio(tenant_id: str, anio: int, mes: int) -> int:
+    """Clave asesora por empresa y mes para cambios contra la constancia de cierre."""
+    digest = hashlib.sha256(
+        f"auditoria_cambio_cierre:{tenant_id}:{int(anio):04d}:{int(mes):02d}".encode("utf-8")
+    ).digest()
+    return int.from_bytes(digest[:8], "big", signed=True)
+
+
+def bloquear_cambio_periodo(con, tenant_id: str, anio: int, mes: int) -> None:
+    """Candado compartido de transacción: espera a que termine una constancia en curso.
+
+    Se toma antes de volver a comprobar cierre y constancia; permanece hasta el
+    guardado (commit o rollback). La constancia toma el candado exclusivo con la
+    misma clave, de modo que no puede colarse entre la comprobación y la escritura.
+    """
+    con.execute(
+        "SELECT pg_advisory_xact_lock_shared(%s)",
+        (int(clave_bloqueo_cambio(tenant_id, int(anio), int(mes))),),
+    )
+
+
+def bloquear_constancia(con, tenant_id: str, anio: int, mes: int) -> None:
+    """Candado exclusivo de transacción mientras se verifica y reserva la constancia."""
+    con.execute(
+        "SELECT pg_advisory_xact_lock(%s)",
+        (int(clave_bloqueo_cambio(tenant_id, int(anio), int(mes))),),
+    )
+
+
+def _constancia_activa_publica(fila: dict) -> dict:
+    return {
+        "servicio": "auditoria",
+        "otorgada": True,
+        "constancia": _constancia_publica(fila),
+    }
+
+
 def exigir_sin_constancia(con, tenant_id: str, fecha: date | None) -> None:
     if fecha is None or not _tabla_existe(con, "flujo_cierre_constancias"):
         return
@@ -253,6 +304,21 @@ def exigir_sin_constancia(con, tenant_id: str, fecha: date | None) -> None:
         )
 
 
+def exigir_sin_cierre_local(con, tenant_id: str, fecha: date | None) -> None:
+    """Bloquea cambios si esta base o el aviso local ya dan el periodo por cerrado."""
+    if fecha is None:
+        return
+    anio, mes = int(fecha.year), int(fecha.month)
+    local = _estado_local(con, tenant_id, anio, mes)
+    aviso = _aviso_local(con, tenant_id, anio, mes)
+    if (local and local.get("estado") == "cerrado") or (aviso and aviso.get("estado") == "cerrado"):
+        raise ErrorPanel(
+            f"El periodo {mes:02d}/{anio} está cerrado. Reábrelo antes de ajustar, reprocesar o cargar.",
+            409,
+            "periodo_cerrado",
+        )
+
+
 def constancia_activa(con, tenant_id: str, anio: int, mes: int) -> dict[str, Any] | None:
     fila = con.execute(
         "SELECT * FROM flujo_cierre_constancias "
@@ -267,13 +333,12 @@ def crear_constancia(con, tenant_id: str, anio: int, mes: int) -> dict[str, Any]
     """Verifica la segunda revisión y reserva el periodo para que no cambie mientras cierra."""
     import cierre_mes
 
+    # El candado exclusivo se toma antes de revisar y sostiene hasta el commit:
+    # los cambios y cargas toman el compartido y comprueban la constancia después.
+    bloquear_constancia(con, tenant_id, anio, mes)
     activa = constancia_activa(con, tenant_id, anio, mes)
     if activa:
-        return {
-            "servicio": "auditoria",
-            "otorgada": True,
-            "constancia": _constancia_publica(activa),
-        }
+        return _constancia_activa_publica(activa)
     try:
         resumen = cierre_mes.revisar_segunda_revision(con, tenant_id, anio, mes)
     except cierre_mes.ConflictoCierre as error:

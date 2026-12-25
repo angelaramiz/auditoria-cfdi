@@ -1007,56 +1007,27 @@ def revisar_segunda_revision(
         "ORDER BY uuid_cfdi",
         (str(tenant_id), inicio, fin),
     ).fetchall()
+    evaluados = segunda_revision.evaluar_facturas_lote(
+        con, tenant_id, [dict(f) for f in filas]
+    )
     faltantes: list[dict] = []
     excluidas: list[dict] = []
     con_revision = 0
     requeridas = 0
-    for fila in filas:
-        factura = dict(fila)
-        automatico = paneles.auditoria_automatica(con, tenant_id, factura["id"])
-        ajustes = paneles.ajustes_vigentes(con, tenant_id, factura["id"])
-        regreso = paneles.regreso_vigente(con, tenant_id, factura["id"])
-        efectivo = paneles.resultado_efectivo(
-            automatico,
-            ajustes,
-            estatus_sat=factura.get("estatus_sat"),
-            regreso=regreso,
-            version_factura=factura.get("xml_hash"),
-        )
-        exclusion = segunda_revision.motivo_exclusion(factura, efectivo)
+    for item in evaluados:
+        factura = item["factura"]
+        exclusion = item["exclusion"]
         if exclusion:
             excluidas.append({"uuid_cfdi": factura["uuid_cfdi"], "motivo": exclusion})
             continue
         requeridas += 1
-        motivo = None
-        if regreso or efectivo.get("regreso_revision") or efectivo.get("fuente_estado") == "revision":
-            motivo = "en_revision"
-        elif efectivo.get("estado") != "LISTO":
-            estado = efectivo.get("estado") or "SIN_AUDITORIA"
-            if estado == "EXCEPCION":
-                motivo = "excepcion"
-            elif estado == "SIN_AUDITORIA":
-                motivo = "sin_auditoria"
-            else:
-                motivo = str(estado).lower()
-        else:
-            sistema = segunda_revision.auditoria_sistema_valida(
-                con, tenant_id, factura, automatico=automatico, ajustes=ajustes, regreso=regreso
-            )
-            if not sistema:
-                motivo = "sin_auditoria_sistema"
-            else:
-                confirmacion = segunda_revision.vigente_valida(
-                    con, tenant_id, factura, automatico=automatico, ajustes=ajustes, regreso=regreso
-                )
-                if not confirmacion:
-                    motivo = "sin_confirmacion"
-        if motivo:
-            faltantes.append({"uuid_cfdi": factura["uuid_cfdi"], "motivo": motivo})
-        else:
+        if item.get("revision"):
             con_revision += 1
+        else:
+            motivo = item.get("motivo") or "sin_segunda_revision"
+            faltantes.append({"uuid_cfdi": factura["uuid_cfdi"], "motivo": motivo})
     resumen = {
-        "total_facturas": len(filas),
+        "total_facturas": len(evaluados),
         "requeridas": requeridas,
         "excluidas": excluidas,
         "numero_excluidas": len(excluidas),

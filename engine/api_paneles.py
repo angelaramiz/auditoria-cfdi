@@ -211,12 +211,20 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
         anio: int | None = None,
         mes: int | None = None,
         solo_faltan: bool = False,
+        pagina: int = 1,
+        limite: int = 100,
     ) -> dict:
         _exigir_lectura(sesion)
         try:
             with conexion(sesion["tenant_id"]) as con:
                 resultado = paneles_control.listar_segunda_revision(
-                    con, sesion["tenant_id"], anio, mes, solo_faltan=solo_faltan
+                    con,
+                    sesion["tenant_id"],
+                    anio,
+                    mes,
+                    solo_faltan=solo_faltan,
+                    pagina=pagina,
+                    limite=limite,
                 )
                 resultado["puede_controlar"] = sesion["rol"] in ROLES_CONTROL
                 for factura in resultado.get("facturas", []):

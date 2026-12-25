@@ -752,17 +752,25 @@ def ejecutar_pasadas_panel_si_pendientes(dsn: str | None = None) -> None:
         print(f"Worker: no se pudo ejecutar la pasada de paneles: {error}", file=sys.stderr, flush=True)
 
 
-def ejecutar_ciclo_segunda_revision_si_aplica(dsn: str | None = None) -> None:
+def ejecutar_ciclo_segunda_revision_si_aplica(dsn: str | None = None, limite: int | None = None) -> None:
     """Inicia o pone al corriente la auditoría del sistema de la segunda revisión."""
     if es_contabilidad():
         return
     try:
         import paneles_control
 
-        resumen = paneles_control.ejecutar_ciclo_segunda_revision(dsn or _dsn(None))
+        if limite is None:
+            try:
+                limite = int(os.environ.get("AUDITORIA_CICLO_SEGUNDA_REVISION_LIMITE", "100"))
+            except ValueError:
+                limite = 100
+        resumen = paneles_control.ejecutar_ciclo_segunda_revision(
+            dsn or _dsn(None), limite=limite
+        )
         if resumen.get("auditadas"):
             print(
-                f"paneles: segunda revisión auditó {resumen['auditadas']} factura(s) con el sistema",
+                f"paneles: segunda revisión auditó {resumen['auditadas']} factura(s) con el sistema"
+                + (f"; quedan {resumen['restantes']} para la siguiente vuelta" if resumen.get("restantes") else ""),
                 flush=True,
             )
     except Exception as error:  # noqa: BLE001
@@ -775,7 +783,12 @@ def bucle(intervalo: float = 2.0, dsn: str | None = None) -> None:
         barrido = max(2.0, float(os.environ.get("AUDITORIA_CORREO_BARRIDO", "30")))
     except ValueError:
         barrido = 30.0
+    try:
+        ciclo_intervalo = max(2.0, float(os.environ.get("AUDITORIA_CICLO_SEGUNDA_REVISION_SEGUNDOS", "15")))
+    except ValueError:
+        ciclo_intervalo = 15.0
     ultimo_barrido = 0.0
+    ultimo_ciclo = 0.0
     while True:
         _latir()
         _registrar_latido(dsn or _dsn(None))
@@ -812,8 +825,13 @@ def bucle(intervalo: float = 2.0, dsn: str | None = None) -> None:
                 except Exception as error:  # noqa: BLE001
                     print(f"Worker: no se pudieron encolar solicitudes SAT: {error}", file=sys.stderr, flush=True)
                 ejecutar_pasadas_panel_si_pendientes(dsn)
-                ejecutar_ciclo_segunda_revision_si_aplica(dsn)
             resultado = procesar_siguiente(dsn=dsn)
+            # El ciclo de segunda revisión alterna con la cola: después de un
+            # trabajo (o cuando la cola está vacía) avanza un lote limitado,
+            # sin acaparar el hilo del worker.
+            if time.monotonic() - ultimo_ciclo >= ciclo_intervalo:
+                ultimo_ciclo = time.monotonic()
+                ejecutar_ciclo_segunda_revision_si_aplica(dsn)
             if resultado is None:
                 _actualizar_estado(ultimo_error=None)
                 time.sleep(intervalo)

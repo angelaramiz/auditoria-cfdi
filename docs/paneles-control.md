@@ -318,11 +318,12 @@ anterior de la regla del segundo LISTO.
 
 ### Qué facturas necesitan segunda revisión (respuestas de Angel, 2:37 AM)
 - **Canceladas y traslados (tipo T)**: no detienen el cierre; salen en la lista
-  aparte `excluidas` con motivo `cancelada` o `traslado`. La exclusión se basa
-  en datos comprobados (`estatus_sat` cancelada o tipo T), no en una marca
-  manual. Si una factura se cancela después del segundo LISTO, primero regresa
-  a revisión por la regla vigente; deja de bloquear y pasa a excluidas cuando
-  alguien la revisa con motivo.
+  aparte `excluidas` con motivo `cancelada` o `traslado`. La cancelación solo
+  excluye si la última consulta al SAT guardada en `sat_estatus_cfdi` dice
+  `cancelado`; una cancelación puesta solo por una hoja de cálculo no excluye y
+  necesita revisión. Si una factura se cancela después del segundo LISTO,
+  primero regresa a revisión por la regla vigente; deja de bloquear y pasa a
+  excluidas cuando alguien la revisa con motivo.
 - **Facturas en dólares u otra moneda**: sí necesitan la segunda revisión. Las
   cifras del cierre no cambian: las monedas distintas de MXN siguen como hoy y
   no se suman como pesos.
@@ -361,7 +362,40 @@ anterior de la regla del segundo LISTO.
 - La carga de facturas en Contabilidad toma un candado compartido por periodo
   (`bloquear_lectura_cierre`) que se contrapone al candado exclusivo de cierre y
   reapertura; así una importación o sincronización no cruza la foto a medias,
-  también en cierres sin IVA. Las cargas en Auditoría se rechazan mientras hay
-  constancia vigente de ese periodo.
+  también en cierres sin IVA. Las cargas en Auditoría toman el candado
+  compartido de su periodo (`bloquear_cambio_periodo`) y se rechazan si hay
+  constancia vigente o cierre local; la constancia toma el exclusivo con la
+  misma clave, de modo que no se cuela un cambio entre la comprobación y el
+  guardado.
 - El puente sigue copiando la confirmación vigente al espejo de Contabilidad
   para consulta, pero la comprobación de cierre usa la constancia viva.
+
+### Correcciones del dictamen c-my2sm0l6-4680 (25-dic-2026)
+- **A1, concurrencia con el cierre**: ajustes, deshacer, auditoría del sistema,
+  confirmación, reproceso y cargas en Auditoría toman el candado compartido
+  asesor por empresa y mes; la constancia toma el exclusivo, vuelve a revisar
+  bajo el candado y lo sostiene hasta el commit. En lotes largos la carga
+  vuelve a comprobar la constancia y el cierre local al guardar cada archivo.
+- **A2, hojas contra XML y cancelación con evidencia**: un PDF, Excel, CSV o
+  lectura OCR no modifica una factura que ya tiene XML (o procedencia
+  desconocida); queda como archivo descartado en la importación. La exclusión
+  por cancelada exige la consulta SAT guardada en `sat_estatus_cfdi`.
+- **M1, pasada histórica reintentable**: `flujo_pasadas_panel` guarda el avance
+  por factura, las fallidas y el conteo de errores; si hubo fallas no se marca
+  completada y la siguiente vuelta reintenta solo esas facturas.
+- **M2, volumen y paginación**: la lista y la constancia evalúan las facturas
+  del mes con una consulta por tabla (`evaluar_facturas_lote`). La lista
+  `GET /api/v1/paneles/control/segunda-revision` acepta `pagina` (desde 1) y
+  `limite` (1..500, omisión 100) y devuelve `paginas`, `paginacion` y el
+  resumen completo del periodo; la pantalla de control tiene Anterior/Siguiente.
+  Si el puente agota su tiempo, el mensaje pide reintentar y, si la constancia
+  ya quedó reservada, se reutiliza.
+- **M3, ciclo automático**: el ciclo reaudita las segundas revisiones legadas
+  sin auditoría del sistema y las facturas que cambiaron después de la
+  auditoría (comprueba huellas reales), sin depender solo de que exista una
+  fila vigente.
+- **M4, ciclo eficiente**: filtra en la consulta las facturas que no están en
+  LISTO o que ya tienen auditoría válida, limita las auditorías reales por
+  vuelta (omisión 100, `AUDITORIA_CICLO_SEGUNDA_REVISION_LIMITE`) y el worker
+  alterna el ciclo con la cola cada `AUDITORIA_CICLO_SEGUNDA_REVISION_SEGUNDOS`
+  (omisión 15 s).

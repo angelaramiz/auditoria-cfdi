@@ -1284,6 +1284,11 @@ def _pedir_json_servicio(
         )
     except red_segura.ErrorRed as error:
         mensaje = str(error)
+        if "no respondió a tiempo" in mensaje:
+            raise ErrorPuente(
+                f"{nombre_remoto} tardó demasiado en responder. Vuelve a intentar el cierre en unos segundos; "
+                "si Auditoría ya reservó la constancia, se reutiliza sin volver a calcularla."
+            ) from error
         if "No se pudo conectar" in mensaje:
             raise ErrorPuente(f"No se pudo conectar con {nombre_remoto}. Revisa la URL y que esté encendido.") from error
         raise ErrorPuente(mensaje) from error

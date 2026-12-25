@@ -128,6 +128,18 @@ export type ProgresoSegundaRevision = {
   segunda_revision_iniciada?: boolean;
   solo_faltan: boolean;
   puede_controlar: boolean;
+  pagina?: number;
+  limite?: number;
+  paginas?: number;
+  total_filtrado?: number;
+  paginacion?: {
+    pagina: number;
+    limite: number;
+    total: number;
+    paginas: number;
+    desde: number;
+    hasta: number;
+  };
   facturas: FacturaProgresoSegunda[];
 };
 

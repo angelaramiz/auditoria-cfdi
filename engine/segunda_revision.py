@@ -22,6 +22,8 @@ import hashlib
 import json
 from typing import Any
 
+from psycopg.rows import dict_row
+
 import paneles
 
 VERSION_REGLAS = "2026-12-25.2"
@@ -205,19 +207,48 @@ def primer_listo(
     return None
 
 
-def motivo_exclusion(factura: dict[str, Any], efectivo: dict[str, Any]) -> str | None:
+def cancelacion_confirmada_sat(con, tenant_id: str, factura_id: Any) -> bool:
+    """True solo si la última consulta SAT guardada para la factura la canceló."""
+    if con is None or not tenant_id or not factura_id:
+        return False
+    fila = con.execute(
+        "SELECT estado FROM sat_estatus_cfdi "
+        "WHERE tenant_id = %s AND factura_id = %s "
+        "ORDER BY consultado_en DESC, id DESC LIMIT 1",
+        (str(tenant_id), str(factura_id)),
+    ).fetchone()
+    if not fila:
+        return False
+    estado = fila["estado"] if isinstance(fila, dict) else fila[0]
+    return str(estado or "").strip().lower() in ("cancelado", "cancelada")
+
+
+def motivo_exclusion(
+    factura: dict[str, Any],
+    efectivo: dict[str, Any],
+    *,
+    con=None,
+    tenant_id: str | None = None,
+    cancelada_sat: bool | None = None,
+) -> str | None:
     """Motivo por el que una factura no necesita segunda revisión, o None.
 
-    Solo datos comprobados: estatus de cancelación distinto de vigente o tipo
-    de comprobante T (traslado). Total cero o no encontrada en el SAT no
-    excluyen. Si hay una revisión pendiente tras una cancelación posterior al
-    LISTO, primero alguien debe revisarla; no se excluye todavía.
+    Solo datos comprobados: tipo de comprobante T (traslado) o cancelación con
+    respuesta del SAT guardada como evidencia. Una cancelación puesta solo por
+    una hoja de cálculo no excluye: primero alguien debe revisarla. Total cero
+    o no encontrada en el SAT tampoco excluyen.
     """
     if efectivo.get("fuente_estado") == "revision" or efectivo.get("regreso_revision"):
         return None
     estatus = str(factura.get("estatus_sat") or "vigente").strip().lower()
     if estatus in ("cancelada", "cancelado"):
-        return "cancelada"
+        if cancelada_sat is None:
+            cancelada_sat = (
+                cancelacion_confirmada_sat(con, tenant_id, factura.get("id"))
+                if con is not None and tenant_id
+                else False
+            )
+        return "cancelada" if cancelada_sat else None
     if str(factura.get("tipo") or "").strip().upper() == "T":
         return "traslado"
     return None
@@ -304,7 +335,7 @@ def auditoria_sistema_valida(
         efectivo.get("estado") != "LISTO"
         or efectivo.get("regreso_revision")
         or efectivo.get("fuente_estado") == "revision"
-        or motivo_exclusion(factura, efectivo)
+        or motivo_exclusion(factura, efectivo, con=con, tenant_id=tenant_id)
     ):
         return None
     if fila.get("huella_factura") != huella_factura(factura):
@@ -318,6 +349,218 @@ def auditoria_sistema_valida(
     if fila.get("huella_resultado") != huella:
         return None
     return fila
+
+
+def _consultar_lote(con, sql: str, parametros: tuple) -> list[dict[str, Any]]:
+    with con.cursor(row_factory=dict_row) as cursor:
+        cursor.execute(sql, parametros)
+        return [dict(f) for f in cursor.fetchall()]
+
+
+def evaluar_facturas_lote(con, tenant_id: str, filas: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Evalúa segunda revisión de muchas facturas con una consulta por tabla.
+
+    Devuelve un registro por factura de entrada en el mismo orden, con el mismo
+    criterio que vigente_valida/auditoria_sistema_valida y motivo_exclusion.
+    Evita las decenas de consultas por factura que hacían lenta la lista y la
+    constancia de cierre con miles de CFDI.
+    """
+    if not filas:
+        return []
+    tenant = str(tenant_id)
+    ids = [str(f["id"]) for f in filas]
+    auditorias = _consultar_lote(
+        con,
+        "SELECT DISTINCT ON (factura_id) factura_id, id, estado, cuenta, ejecutada_en "
+        "FROM auditorias WHERE tenant_id = %s AND factura_id = ANY(%s::uuid[]) "
+        "ORDER BY factura_id, ejecutada_en DESC, id DESC",
+        (tenant, ids),
+    )
+    aud_ids = [str(a["id"]) for a in auditorias]
+    hallazgos_por_aud: dict[str, list[dict[str, Any]]] = {}
+    if aud_ids:
+        for h in _consultar_lote(
+            con,
+            "SELECT auditoria_id, id, gate, codigo, gravedad, mensaje, esperado, encontrado, "
+            "causante, accion, estado, nota, actualizado_en FROM hallazgos "
+            "WHERE tenant_id = %s AND auditoria_id = ANY(%s::uuid[]) ORDER BY auditoria_id, id",
+            (tenant, aud_ids),
+        ):
+            h["auditoria_id"] = str(h["auditoria_id"])
+            h["actualizado_en"] = paneles.iso(h.get("actualizado_en"))
+            hallazgos_por_aud.setdefault(h["auditoria_id"], []).append(h)
+    automaticos: dict[str, dict[str, Any]] = {}
+    for a in auditorias:
+        fid = str(a["factura_id"])
+        lista_h = hallazgos_por_aud.get(str(a["id"]), [])
+        automaticos[fid] = {
+            "auditoria_id": str(a["id"]),
+            "estado": a["estado"],
+            "cuenta": a["cuenta"],
+            "ejecutada_en": paneles.iso(a.get("ejecutada_en")),
+            "bloqueos": sum(1 for h in lista_h if h.get("gravedad") == "BLOQUEO"),
+            "alertas": sum(1 for h in lista_h if h.get("gravedad") == "ALERTA"),
+            "total_hallazgos": len(lista_h),
+            "hallazgos": lista_h,
+        }
+    ajustes_por: dict[str, list[dict[str, Any]]] = {}
+    for a in _consultar_lote(
+        con,
+        "SELECT * FROM flujo_ajustes_manuales WHERE tenant_id = %s AND factura_id = ANY(%s::uuid[]) "
+        "AND estado = 'vigente' ORDER BY factura_id, creado_en DESC, id DESC",
+        (tenant, ids),
+    ):
+        ajustes_por.setdefault(str(a["factura_id"]), []).append(a)
+    regresos_por: dict[str, dict[str, Any]] = {}
+    for r in _consultar_lote(
+        con,
+        "SELECT * FROM flujo_regresos_revision WHERE tenant_id = %s AND factura_id = ANY(%s::uuid[]) "
+        "AND estado = 'vigente' ORDER BY factura_id, desde DESC, id DESC",
+        (tenant, ids),
+    ):
+        regresos_por.setdefault(str(r["factura_id"]), r)
+    sistemas_por: dict[str, dict[str, Any]] = {}
+    for s in _consultar_lote(
+        con,
+        "SELECT * FROM flujo_segunda_revision_auditoria WHERE tenant_id = %s "
+        "AND factura_id = ANY(%s::uuid[]) AND estado = 'vigente' "
+        "ORDER BY factura_id, ejecutada_en DESC, id DESC",
+        (tenant, ids),
+    ):
+        sistemas_por.setdefault(str(s["factura_id"]), s)
+    confirmaciones_por: dict[str, dict[str, Any]] = {}
+    for c in _consultar_lote(
+        con,
+        "SELECT * FROM flujo_segunda_revision WHERE tenant_id = %s AND factura_id = ANY(%s::uuid[]) "
+        "AND estado = 'vigente' ORDER BY factura_id, otorgado_en DESC, id DESC",
+        (tenant, ids),
+    ):
+        confirmaciones_por.setdefault(str(c["factura_id"]), c)
+    sat_cancelada: dict[str, bool] = {}
+    for s in _consultar_lote(
+        con,
+        "SELECT DISTINCT ON (factura_id) factura_id, estado FROM sat_estatus_cfdi "
+        "WHERE tenant_id = %s AND factura_id = ANY(%s::uuid[]) "
+        "ORDER BY factura_id, consultado_en DESC, id DESC",
+        (tenant, ids),
+    ):
+        sat_cancelada[str(s["factura_id"])] = str(s.get("estado") or "").strip().lower() in ("cancelado", "cancelada")
+    usuarios = {
+        str(u["id"]): u
+        for u in _consultar_lote(
+            con, "SELECT id, email, nombre FROM usuarios WHERE tenant_id = %s", (tenant,)
+        )
+    }
+    salida: list[dict[str, Any]] = []
+    for factura in filas:
+        fid = str(factura["id"])
+        automatico = automaticos.get(fid)
+        ajustes = ajustes_por.get(fid, [])
+        regreso = regresos_por.get(fid)
+        efectivo = paneles.resultado_efectivo(
+            automatico,
+            ajustes,
+            estatus_sat=factura.get("estatus_sat"),
+            regreso=regreso,
+            version_factura=factura.get("xml_hash"),
+        )
+        exclusion = motivo_exclusion(
+            factura, efectivo, cancelada_sat=sat_cancelada.get(fid, False)
+        )
+        h_vigentes = paneles.hallazgos_con_vigencia(automatico, factura.get("estatus_sat"))
+        bloqueos = [h for h in h_vigentes if h.get("gravedad") == "BLOQUEO"]
+        bloqueos_claves = [paneles.clave_hallazgo(h) for h in bloqueos]
+        primer = None
+        for a in ajustes:
+            if a.get("tipo") == "resultado" and a.get("estado", "vigente") == "vigente" and a.get("valor_nuevo") == "LISTO":
+                usuario = usuarios.get(str(a.get("creado_por"))) if a.get("creado_por") else None
+                primer = {
+                    "origen": "usuario",
+                    "usuario_id": str(a["creado_por"]) if a.get("creado_por") else None,
+                    "email": (usuario or {}).get("email"),
+                    "nombre": (usuario or {}).get("nombre"),
+                    "motivo": a.get("motivo"),
+                    "ajuste_id": str(a.get("id")) if a.get("id") else None,
+                }
+                break
+        if not primer and automatico and automatico.get("estado") == "LISTO":
+            primer = {
+                "origen": "sistema",
+                "usuario_id": None,
+                "email": None,
+                "nombre": "Sistema",
+                "motivo": None,
+                "ajuste_id": None,
+            }
+        sistema_valido = None
+        if exclusion is None:
+            sistema = sistemas_por.get(fid)
+            if sistema:
+                huella_actual = huella_factura(factura)
+                huella_esperada = _hash_payload(_payload_resultado(
+                    efectivo.get("estado"), efectivo.get("cuenta"), bloqueos_claves, en_revision=False
+                ))
+                if not (
+                    efectivo.get("estado") != "LISTO"
+                    or efectivo.get("regreso_revision")
+                    or efectivo.get("fuente_estado") == "revision"
+                    or sistema.get("huella_factura") != huella_actual
+                    or sistema.get("huella_resultado") != huella_esperada
+                ):
+                    sistema_valido = sistema
+        revision_valida = None
+        if exclusion is None and sistema_valido is not None:
+            conf = confirmaciones_por.get(fid)
+            if conf and (conf.get("origen") or "usuario") == "usuario" and conf.get("auditoria_sistema_id") and conf.get("otorgado_por"):
+                if (
+                    str(conf["auditoria_sistema_id"]) == str(sistema_valido["id"])
+                    and efectivo.get("estado") == "LISTO"
+                    and not efectivo.get("regreso_revision")
+                    and efectivo.get("fuente_estado") != "revision"
+                    and (not conf.get("huella_factura") or conf.get("huella_factura") == huella_factura(factura))
+                    and not (
+                        primer
+                        and primer.get("origen") == "usuario"
+                        and str(primer.get("usuario_id")) == str(conf.get("otorgado_por"))
+                    )
+                    and conf.get("huella_resultado") == _hash_payload(_payload_resultado(
+                        efectivo.get("estado"), efectivo.get("cuenta"), bloqueos_claves, en_revision=False
+                    ))
+                ):
+                    revision_valida = conf
+        motivo = None
+        en_revision = bool(
+            regreso
+            or efectivo.get("regreso_revision")
+            or efectivo.get("fuente_estado") == "revision"
+        )
+        if exclusion is None:
+            if efectivo.get("estado") != "LISTO" or en_revision:
+                if en_revision:
+                    motivo = "en_revision"
+                else:
+                    estado = efectivo.get("estado") or "SIN_AUDITORIA"
+                    motivo = "excepcion" if estado == "EXCEPCION" else (
+                        "sin_auditoria" if estado == "SIN_AUDITORIA" else str(estado).lower()
+                    )
+            elif not sistema_valido:
+                motivo = "sin_auditoria_sistema"
+            elif not revision_valida:
+                motivo = "sin_confirmacion"
+        salida.append({
+            "factura": factura,
+            "automatico": automatico,
+            "ajustes": ajustes,
+            "regreso": regreso,
+            "efectivo": efectivo,
+            "exclusion": exclusion,
+            "sistema": sistema_valido,
+            "revision": revision_valida,
+            "primer": primer,
+            "bloqueos": bloqueos,
+            "motivo": motivo,
+        })
+    return salida
 
 
 def invalidar_auditoria_sistema(

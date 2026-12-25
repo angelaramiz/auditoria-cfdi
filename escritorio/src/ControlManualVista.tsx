@@ -149,6 +149,7 @@ export default function ControlManualVista({ servidor, token, recarga }: Props) 
   const [diasHabiles, setDiasHabiles] = useState("5");
   const [motivoCalendario, setMotivoCalendario] = useState("");
   const [versionRevision, setVersionRevision] = useState(0);
+  const [paginaRevision, setPaginaRevision] = useState(1);
 
   const cargarControl = useCallback(async () => {
     try {
@@ -168,10 +169,19 @@ export default function ControlManualVista({ servidor, token, recarga }: Props) 
   }, [cargarControl, recarga]);
 
   useEffect(() => {
+    setPaginaRevision(1);
+  }, [anioRevision, mesRevision, soloFaltan]);
+
+  useEffect(() => {
     let activo = true;
     async function cargarRevision() {
       try {
-        const consulta = new URLSearchParams({ anio: anioRevision, mes: mesRevision });
+        const consulta = new URLSearchParams({
+          anio: anioRevision,
+          mes: mesRevision,
+          pagina: String(paginaRevision),
+          limite: "100",
+        });
         if (soloFaltan) consulta.set("solo_faltan", "true");
         const respuesta = await pedir<ProgresoSegundaRevision>(
           servidor, token, `/api/v1/paneles/control/segunda-revision?${consulta.toString()}`,
@@ -190,7 +200,7 @@ export default function ControlManualVista({ servidor, token, recarga }: Props) 
     }
     void cargarRevision();
     return () => { activo = false; };
-  }, [servidor, token, anioRevision, mesRevision, soloFaltan, recarga, versionRevision]);
+  }, [servidor, token, anioRevision, mesRevision, soloFaltan, paginaRevision, recarga, versionRevision]);
 
   async function buscarFactura(uuidObjetivo = uuid) {
     const limpio = uuidObjetivo.trim();
@@ -523,13 +533,35 @@ export default function ControlManualVista({ servidor, token, recarga }: Props) 
                 ))}
               </tbody>
             </table>
+            {progresoRevision && (progresoRevision.paginas || 0) > 1 && (
+              <div className="panel-fila-form">
+                <span className="panel-nota">
+                  Página {progresoRevision.pagina || 1} de {progresoRevision.paginas}
+                  {progresoRevision.paginacion
+                    ? ` · mostrando ${progresoRevision.paginacion.desde}–${progresoRevision.paginacion.hasta} de ${progresoRevision.paginacion.total}`
+                    : ""}
+                </span>
+                <button
+                  type="button"
+                  className="boton boton-secundario"
+                  disabled={ocupado || (progresoRevision.pagina || 1) <= 1}
+                  onClick={() => setPaginaRevision(Math.max(1, (progresoRevision.pagina || 1) - 1))}
+                >Anterior</button>
+                <button
+                  type="button"
+                  className="boton boton-secundario"
+                  disabled={ocupado || (progresoRevision.pagina || 1) >= (progresoRevision.paginas || 1)}
+                  onClick={() => setPaginaRevision((progresoRevision.pagina || 1) + 1)}
+                >Siguiente</button>
+              </div>
+            )}
           </div>
         )}
-        {progresoRevision && (progresoRevision.excluidas?.length || 0) > 0 && (
+        {progresoRevision && (progresoRevision.numero_excluidas || progresoRevision.excluidas?.length || 0) > 0 && (
           <div className="panel-tarjeta">
             <div className="panel-titulo-fila">
               <h3>Excluidas de la segunda revisión</h3>
-              <span className="panel-chip">{progresoRevision.excluidas?.length}</span>
+              <span className="panel-chip">{progresoRevision.numero_excluidas ?? progresoRevision.excluidas?.length}</span>
             </div>
             <p className="panel-nota">Canceladas y traslados no detienen el cierre; salen en esta lista aparte con su motivo.</p>
             <div className="tabla-scroll">

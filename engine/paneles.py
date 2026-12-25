@@ -496,6 +496,12 @@ def periodo_cerrado(con, tenant_id: str, fecha: date | None) -> dict | None:
 
 
 def exigir_periodo_abierto(con, tenant_id: str, fecha: date | None) -> None:
+    if fecha is not None:
+        import puente_cierre
+
+        # Primero el candado compartido: si hay una constancia en curso espera a
+        # que termine; después vuelve a comprobar estado y constancia bajo el lock.
+        puente_cierre.bloquear_cambio_periodo(con, tenant_id, fecha.year, fecha.month)
     estado = estado_periodo(con, tenant_id, fecha)
     if estado.get("estado") == "cerrado":
         cierre = {
