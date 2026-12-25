@@ -510,6 +510,63 @@ def main() -> int:
         an_c = cliente.get("/api/v1/paneles/analisis?anio=2026&mes=11", headers=cabecera(token_c)).json()
         revisar(an_c["resolucion"]["a_mano"] == 0 and an_c["resolucion"]["pendientes"] == 1, "ajustar solo la clasificación no cuenta como resuelto a mano un CFDI bloqueado (B12)")
 
+        print("Decisión de Angel: LISTO manual cuenta como listo en la bandeja (y se deshace)")
+        r_b_exc = cliente.get("/api/v1/facturas?estado=EXCEPCION", headers=cabecera(token_c))
+        revisar(r_b_exc.status_code == 200 and r_b_exc.json()["total"] == 1 and [f["uuid_cfdi"] for f in r_b_exc.json()["facturas"]] == [UUID_13], "antes del ajuste el CFDI bloqueado está en la bandeja como EXCEPCION una sola vez")
+        revisar(cliente.get("/api/v1/facturas?estado=LISTO", headers=cabecera(token_c)).json()["total"] == 0, "antes del ajuste no hay listos en la empresa C")
+        xml_13_antes = snapshot_factura(empresa_c, UUID_13)
+        r_aj_listo = cliente.post(f"/api/v1/paneles/control/facturas/{UUID_13}/ajustes", headers=cabecera(token_c), json={"tipo": "resultado", "valor": "LISTO", "motivo": "fiscalista revisó y da por listo"})
+        revisar(r_aj_listo.status_code == 201, "se registra el ajuste manual LISTO del CFDI bloqueado")
+        r_b_listo = cliente.get("/api/v1/facturas?estado=LISTO", headers=cabecera(token_c))
+        b_listo = r_b_listo.json()
+        revisar(r_b_listo.status_code == 200 and b_listo["total"] == 1 and len(b_listo["facturas"]) == 1 and b_listo["facturas"][0]["uuid_cfdi"] == UUID_13, "el LISTO manual entra al conteo y filtro de listos de la bandeja una sola vez")
+        f_listo = b_listo["facturas"][0]
+        revisar(f_listo["estado_auditoria"] == "LISTO" and f_listo["estado_automatico"] == "EXCEPCION" and f_listo["fuente_estado"] == "manual", "la bandeja distingue el LISTO manual y conserva el resultado automático EXCEPCION")
+        revisar(f_listo.get("ajuste_manual", {}).get("motivo") == "fiscalista revisó y da por listo" and f_listo["ajuste_manual"].get("creado_por", {}).get("email") == "admin.gamma@prueba.mx" and f_listo["ajuste_manual"].get("creado_en"), "la bandeja muestra quién, cuándo y motivo del LISTO manual")
+        revisar(f_listo["bloqueos_abiertos"] == 0 and f_listo["bloqueos_abiertos_automaticos"] > 0, "para la bandeja el LISTO manual ya no tiene bloqueos abiertos, pero conserva el conteo automático")
+        revisar(cliente.get("/api/v1/facturas?estado=EXCEPCION", headers=cabecera(token_c)).json()["total"] == 0, "el filtro EXCEPCION ya no cuenta el CFDI marcado LISTO a mano")
+        det_b = cliente.get(f"/api/v1/facturas/{UUID_13}", headers=cabecera(token_c)).json()
+        revisar(det_b["factura"]["estado_auditoria"] == "LISTO" and det_b["auditoria"]["estado"] == "EXCEPCION", "el detalle de bandeja muestra el LISTO efectivo y conserva la auditoría automática EXCEPCION")
+        revisar(det_b["resultado_efectivo"]["fuente_estado"] == "manual" and det_b["resultado_efectivo"]["ajuste_manual"]["motivo"] == "fiscalista revisó y da por listo", "el detalle de bandeja expone el ajuste manual vigente con su motivo")
+        an_c2 = cliente.get("/api/v1/paneles/analisis?anio=2026&mes=11", headers=cabecera(token_c)).json()
+        revisar(an_c2["figuras"][1]["total"] == 1 and an_c2["figuras"][3]["total"] == 0 and an_c2["resolucion"]["a_mano"] == 1, "el panel de análisis coincide: aprobados 1, bloqueos 0, resuelto a mano 1")
+        det_ctrl_c = cliente.get(f"/api/v1/paneles/control/facturas/{UUID_13}", headers=cabecera(token_c)).json()
+        revisar(det_ctrl_c["resultado_efectivo"]["estado"] == "LISTO" and det_ctrl_c["resultado_efectivo"]["fuente_estado"] == "manual", "el panel de control coincide con la bandeja en el LISTO manual")
+        revisar(snapshot_factura(empresa_c, UUID_13) == xml_13_antes, "el LISTO manual no modifica el XML ni los importes")
+        b_listo_a = cliente.get("/api/v1/facturas?estado=LISTO", headers=cabecera(token_admin)).json()
+        revisar(all(f["uuid_cfdi"] != UUID_13 for f in b_listo_a["facturas"]), "el ajuste de la empresa C no afecta la bandeja de la empresa A")
+        ajuste_listo_id = f_listo["ajuste_manual"]["id"]
+        r_deshacer_listo = cliente.post(f"/api/v1/paneles/control/ajustes/{ajuste_listo_id}/deshacer", headers=cabecera(token_c), json={"motivo": "se revisó de nuevo y sigue bloqueado"})
+        revisar(r_deshacer_listo.status_code == 200, "se deshace el ajuste LISTO manual")
+        r_b_exc2 = cliente.get("/api/v1/facturas?estado=EXCEPCION", headers=cabecera(token_c)).json()
+        revisar(r_b_exc2["total"] == 1 and r_b_exc2["facturas"][0]["uuid_cfdi"] == UUID_13 and r_b_exc2["facturas"][0]["estado_automatico"] == "EXCEPCION", "al deshacer, el CFDI vuelve a EXCEPCION en la bandeja")
+        revisar(cliente.get("/api/v1/facturas?estado=LISTO", headers=cabecera(token_c)).json()["total"] == 0, "al deshacer, el listo manual sale del conteo de listos")
+        an_c3 = cliente.get("/api/v1/paneles/analisis?anio=2026&mes=11", headers=cabecera(token_c)).json()
+        revisar(an_c3["figuras"][3]["total"] == 1 and an_c3["figuras"][1]["total"] == 0 and an_c3["resolucion"]["a_mano"] == 0, "al deshacer, el análisis corrige los conteos: bloqueos 1, aprobados 0, a mano 0")
+
+        print("Decisión de Angel: la pausa detiene cargas manuales y el motivo se ve; al reanudar se procesa sin perder ni duplicar")
+        r_pausa_c = cliente.put("/api/v1/paneles/control/automatico", headers=cabecera(token_c), json={"pausado": True, "motivo": "revisión de cargas manuales"})
+        revisar(r_pausa_c.status_code == 200 and r_pausa_c.json()["pausado"] is True, "se pausa la empresa C con motivo")
+        with psycopg.connect(DSN, autocommit=True) as con:
+            facturas_c_antes = con.execute("SELECT count(*) FROM facturas WHERE tenant_id = %s", (empresa_c,)).fetchone()[0]
+            trabajos_c_antes = con.execute("SELECT count(*) FROM trabajos WHERE tenant_id = %s AND tipo = 'importacion'", (empresa_c,)).fetchone()[0]
+        r_subida = cliente.post("/api/v1/archivos", headers=cabecera(token_c), files={"archivo": ("02_iva_tasa_invalida.xml", (FIX / "02_iva_tasa_invalida.xml").read_bytes(), "application/xml")})
+        revisar(r_subida.status_code == 202 and r_subida.json().get("empresa_pausada") is True and "revisión de cargas manuales" in (r_subida.json().get("aviso_pausa") or ""), "con la empresa pausada la carga manual se acepta en cola y el usuario ve el motivo")
+        revisar(worker.procesar_siguiente(tenant_id=empresa_c) is None, "con la empresa pausada el worker no procesa la carga manual")
+        with psycopg.connect(DSN, autocommit=True) as con:
+            pendientes_c = con.execute("SELECT count(*) FROM trabajos WHERE tenant_id = %s AND tipo = 'importacion' AND estado = 'pendiente'", (empresa_c,)).fetchone()[0]
+            facturas_c_pausa = con.execute("SELECT count(*) FROM facturas WHERE tenant_id = %s", (empresa_c,)).fetchone()[0]
+        revisar(pendientes_c == 1 and facturas_c_pausa == facturas_c_antes, "la carga manual queda pendiente y no se pierde ni se duplica mientras la empresa está pausada")
+        revisar(cliente.get("/api/v1/paneles/control", headers=cabecera(token_admin)).json()["pausado"] is False, "la pausa de la empresa C no afecta a la empresa A")
+        r_reanuda_c = cliente.put("/api/v1/paneles/control/automatico", headers=cabecera(token_c), json={"pausado": False, "motivo": "terminó la revisión de cargas"})
+        revisar(r_reanuda_c.status_code == 200 and r_reanuda_c.json()["pausado"] is False, "se reanuda la empresa C")
+        salida_carga = worker.procesar_siguiente(tenant_id=empresa_c)
+        revisar(salida_carga is not None and salida_carga["estado"] == "terminado", f"al reanudar, el worker procesa la carga manual ({salida_carga and salida_carga.get('error')})")
+        with psycopg.connect(DSN, autocommit=True) as con:
+            trabajos_c = con.execute("SELECT count(*) FROM trabajos WHERE tenant_id = %s AND tipo = 'importacion'", (empresa_c,)).fetchone()[0]
+            facturas_c_despues = con.execute("SELECT count(*) FROM facturas WHERE tenant_id = %s", (empresa_c,)).fetchone()[0]
+        revisar(trabajos_c == trabajos_c_antes + 1 and facturas_c_despues == facturas_c_antes + 1, "al reanudar se procesa una sola vez: no se pierde ni se duplica nada")
+
         print("Concurrencia (B5) e identificadores inválidos (B6)")
         cliente_seguro = TestClient(aplicacion, raise_server_exceptions=False)
         r_inv_factura = cliente_seguro.post("/api/v1/paneles/control/facturas/NO-ES-UUID/ajustes", headers=cabecera(token_admin), json={"tipo": "resultado", "valor": "LISTO", "motivo": "uuid inválido"})

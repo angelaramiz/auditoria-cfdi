@@ -313,7 +313,7 @@ export default function ControlManualVista({ servidor, token, recarga }: Props) 
             )}
             {detalle.resultado_efectivo.fuente_estado === "manual" && detalle.resultado_efectivo.estado === "LISTO" && detalle.resultado_automatico?.estado === "EXCEPCION" && (
               <div className="aviso" role="status">
-                <strong>LISTO manual:</strong> este resultado vive en los paneles y no cierra los bloqueos automáticos. La bandeja y los bloqueos abiertos siguen como EXCEPCIÓN hasta resolverse en su flujo; el XML y los hallazgos automáticos se conservan.
+                <strong>LISTO manual:</strong> cuenta como listo en la bandeja y en los paneles, con quién, cuándo y motivo. El resultado automático se conserva como EXCEPCIÓN, el XML no se modifica y, al deshacer el ajuste, el CFDI vuelve a su estado anterior y los conteos se corrigen.
               </div>
             )}
             <div className="panel-rejilla-dos">

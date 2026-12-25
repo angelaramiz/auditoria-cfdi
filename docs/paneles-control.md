@@ -18,16 +18,21 @@ Migraciones aditivas `046_paneles_control.sql` y `047_paneles_procedencia_latido
   monitoreo y análisis dentro de su empresa. Solo **administrador y fiscalista** pausan, cambian parámetros,
   ajustan, deshacen o reprocesan. La RLS y el `tenant_id` de la sesión aíslan cada empresa; otra empresa recibe
   404 o listas vacías.
-- **Recomendación para Angel (decisión pendiente):** mantener esa regla: administrador y fiscalista ajustan;
-  auditor y capturista solo consultan. Si Angel prefiere otro reparto, se cambia solo `ROLES_CONTROL` y la
-  comprobación de `api_paneles.py`, sin tocar los datos guardados.
-- **Pausa:** el worker deja de reclamar trabajos automáticos de la empresa (importaciones, correo, SAT) mientras
-  esté pausada. Los reprocesos manuales encolados desde el panel sí se ejecutan; la pausa no modifica trabajos
-  ya en curso.
-- **Ajuste manual:** vive en `flujo_ajustes_manuales`; no toca el XML ni borra `auditorias`/`hallazgos`. Se
-  guarda el resultado automático en el ajuste y la pantalla muestra ambos con su fuente (`automatico`/`manual`).
-  Un ajuste nuevo del mismo tipo reemplaza al anterior (queda como `reemplazado`); deshacer lo anula y vuelve
-  a quedar vigente el automático. Todo queda en `bitacora` con quién, cuándo, valor anterior, valor nuevo y motivo.
+- **Decisión de Angel (24-dic-2026):** se mantiene esa regla: administrador y fiscalista ajustan, deshacen,
+  pausan y reprocesan; auditor y capturista solo consultan.
+- **Pausa (decisión de Angel, 24-dic-2026):** el worker deja de reclamar trabajos automáticos y también las
+  cargas manuales nuevas (importaciones) mientras la empresa esté pausada; el usuario ve el motivo en el aviso
+  de la carga y en el panel. Los reprocesos manuales encolados desde el panel sí se ejecutan; la pausa no
+  modifica trabajos ya en curso. Al reanudar, lo encolado se procesa una sola vez.
+- **Ajuste manual (decisión de Angel, 24-dic-2026):** vive en `flujo_ajustes_manuales`; no toca el XML ni borra
+  `auditorias`/`hallazgos`. Se guarda el resultado automático en el ajuste y la pantalla muestra ambos con su
+  fuente (`automatico`/`manual`). Un **LISTO puesto a mano cuenta como listo en la bandeja**: el conteo, los
+  filtros (`estado=LISTO`) y los paneles usan el resultado vigente y coinciden; la bandeja distingue que es
+  manual con quién, cuándo y motivo, conserva el resultado automático y, al deshacer, el CFDI vuelve a su
+  estado anterior y los conteos se corrigen. En mes cerrado sigue bloqueado. Un ajuste de clasificación también
+  se refleja en la cuenta de la bandeja. Un ajuste nuevo del mismo tipo reemplaza al anterior (queda como
+  `reemplazado`); deshacer lo anula y vuelve a quedar vigente el automático. Todo queda en `bitacora` con quién,
+  cuándo, valor anterior, valor nuevo y motivo.
 - **Reproceso:** se encola en `trabajos` con tipo `reproceso_factura`; el worker reconstruye la factura y su
   contexto desde la base, corre la cadena de puertas y guarda una auditoría nueva (nunca modifica la anterior
   ni el XML). Registra eventos de flujo solo desde la etapa elegida hasta dictamen y no pisa ajustes manuales.
@@ -78,14 +83,28 @@ Migraciones aditivas `046_paneles_control.sql` y `047_paneles_procedencia_latido
 - **M2:** las causas frecuentes cruzan los hallazgos con `auditoria_id` (no con el id de la factura); la prueba exige causas no vacías y totales exactos.
 - **M3:** la cifra Volumen es el total del periodo y su enlace abre esos mismos CFDI; la prueba valida cifra = total = lista.
 - **B1:** el detalle expone `periodo_cierre` con estado `cerrado`, `abierto` o `no_verificable`. Si la tabla no existe o no hay fila del periodo en esta base, la pantalla avisa «no verificable aquí» y pide confirmar en Contabilidad; ya no aparenta abierto.
-- **B2:** la pantalla avisa que un LISTO manual vive en los paneles y no cierra los bloqueos de la bandeja.
+- **B2 (actualizado por decisión de Angel):** un LISTO manual cuenta como listo en la bandeja y en los paneles; la bandeja lo marca como manual, muestra quién, cuándo y motivo, conserva el resultado automático y al deshacer corrige los conteos. La recomendación inicial de dejarlo solo informativo se descartó por decisión de Angel.
 - **B3:** al reprocesar se arrastran estado y nota de hallazgos aceptados/resueltos de la auditoría anterior que vuelvan a aparecer con el mismo gate y código.
 - **B4:** el evento `panel_factura_reprocesada` usa el usuario del trabajo.
 - **B5:** ajustar y encolar reproceso bloquean la fila de la factura (`FOR UPDATE`); los conflictos simultáneos responden 409 y queda un solo ajuste vigente y un solo trabajo en cola.
 - **B6:** identificadores inválidos o con carácter nulo responden 422/404, no 500.
-- **B7:** la pantalla aclara que la pausa detiene también las cargas manuales nuevas; los reprocesos de facturas siguen disponibles. El comportamiento queda a la espera de la decisión de Angel.
+- **B7 (confirmado por decisión de Angel):** la pausa SÍ detiene también las cargas manuales nuevas; se conserva y la pantalla lo aclara, además de mostrar el motivo en el aviso de la carga. Los reprocesos de facturas siguen disponibles. Al reanudar se procesa sin perder ni duplicar.
 - **B10:** la duración promedio solo une etapas consecutivas del mismo trabajo (un reproceso parcial no mezcla tiempos viejos) y el silencio sin nada pendiente no genera falsa alerta.
 - **B11:** `monto_total` suma solo ingresos vigentes en MXN; se agrega `montos_por_moneda` y el monto por proveedor también es MXN de ingresos vigentes.
 - **B12:** un ajuste solo de clasificación no marca como resuelto a mano un CFDI bloqueado.
 - **B13:** `rol_app` solo puede leer `flujo_worker_latido`; el latido lo escribe el worker con el dueño de la base.
 - **Pendientes bajos no incluidos en esta corrección:** B8 (latido durante un trabajo largo) y B9 (cargar toda la empresa al reprocesar una factura) quedan documentados para una iteración posterior.
+
+## Decisiones de Angel del 24-dic-2026 (tarea c-my2jai2j-93d4)
+
+1. **Pausa por empresa:** sí detiene también las cargas manuales; se conserva el comportamiento actual. Con la
+   empresa pausada, una carga manual queda pendiente sin procesarse y el usuario ve el motivo (respuesta
+   `empresa_pausada`/`aviso_pausa` y panel de control). Al reanudar se procesa una sola vez, sin pérdida ni
+   duplicados. Otra empresa no se afecta.
+2. **LISTO puesto a mano:** sí cuenta como listo en la bandeja. `GET /api/v1/facturas`, sus conteos y filtros
+   usan el resultado vigente (ajuste manual sobre automático); el detalle y la fila distinguen que es manual,
+   con quién, cuándo y motivo. El XML y la auditoría automática se conservan; deshacer devuelve el estado
+   anterior y corrige los conteos; el mes cerrado sigue bloqueado. Los paneles de análisis y control usan el
+   mismo resultado efectivo.
+3. **Roles:** sin cambios: administrador y fiscalista ajustan, deshacen, pausan y reprocesan; auditor y
+   capturista solo consultan.

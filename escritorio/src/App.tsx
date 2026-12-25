@@ -1512,7 +1512,7 @@ function DetalleDrawer({
         </div>
         <div className="drawer-cuerpo">
           <div className="resumen-factura">
-            <div><span>Estado</span><strong className={claseEstado(f.estado_auditoria)}>{f.estado_auditoria}</strong></div>
+            <div><span>Estado</span><strong className={claseEstado(f.estado_auditoria)}>{f.estado_auditoria}{f.fuente_estado === "manual" ? " · manual" : ""}</strong></div>
             <div><span>Total</span><strong><Importe valor={f.total} moneda={f.moneda} /></strong></div>
             <div><span>Fecha</span><strong>{fechaCorta(f.fecha)}</strong></div>
             <div><span>Emisor</span><strong>{f.rfc_emisor}</strong></div>
@@ -1520,9 +1520,18 @@ function DetalleDrawer({
             <div><span>Cuenta</span><strong>{f.cuenta || "Sin asignar"}</strong></div>
           </div>
 
+          {f.ajuste_manual && (
+            <div className="aviso" role="status">
+              <strong>Resultado vigente: {f.ajuste_manual.valor_nuevo} (manual).</strong>{" "}
+              {f.ajuste_manual.valor_anterior || f.estado_automatico || "sin auditoría"} → {f.ajuste_manual.valor_nuevo} · Motivo: {f.ajuste_manual.motivo} ·{" "}
+              {f.ajuste_manual.creado_por?.email || f.ajuste_manual.creado_por?.nombre || "usuario"} · {fechaHora(f.ajuste_manual.creado_en)}.
+              El resultado automático se conserva ({f.estado_automatico}) y el XML no se modifica.
+            </div>
+          )}
+
           {detalle.auditoria ? (
             <section>
-              <h3>Puertas de auditoría</h3>
+              <h3>Puertas de auditoría (resultado automático: {detalle.auditoria.estado})</h3>
               <p className="nota">
                 Última corrida: {fechaHora(detalle.auditoria.ejecutada_en)}. Sin pasar una puerta, la factura no avanza.
               </p>
@@ -1941,14 +1950,16 @@ export default function App() {
     setAviso("");
     let subidos = 0;
     try {
+      let avisoPausa = "";
       for (const archivo of Array.from(archivos)) {
         const cuerpo = new FormData();
         cuerpo.append("archivo", archivo, archivo.name);
-        await pedir(config.servidor, sesion.token, "/api/v1/archivos", { method: "POST", body: cuerpo });
+        const respuesta = await pedir<{ aviso_pausa?: string | null }>(config.servidor, sesion.token, "/api/v1/archivos", { method: "POST", body: cuerpo });
+        if (respuesta?.aviso_pausa) avisoPausa = respuesta.aviso_pausa;
         subidos += 1;
       }
       setRecargaTrabajos((r) => r + 1);
-      setAviso(`${subidos} archivo(s) en cola. El worker los procesa en segundo plano.`);
+      setAviso(avisoPausa || `${subidos} archivo(s) en cola. El worker los procesa en segundo plano.`);
     } catch (e) {
       setAviso(subidos > 0 ? `Se subieron ${subidos} archivo(s), pero falló el siguiente: ${mensajeDe(e)}` : mensajeDe(e));
       setRecargaTrabajos((r) => r + 1);
@@ -2205,7 +2216,12 @@ export default function App() {
                       </td>
                       <td className="mono">{f.uuid_cfdi.slice(0, 8)}…</td>
                       <td className="der"><Importe valor={f.total} moneda={f.moneda} /></td>
-                      <td><span className={claseEstado(f.estado_auditoria)}>{f.estado_auditoria.replace("_", " ")}</span></td>
+                      <td>
+                        <span className={claseEstado(f.estado_auditoria)}>{f.estado_auditoria.replace("_", " ")}</span>
+                        {f.fuente_estado === "manual" && (
+                          <> <span className="chip chip-warn" title={f.ajuste_manual ? `Manual: ${f.ajuste_manual.motivo} · ${f.ajuste_manual.creado_por?.email || "usuario"} · ${fechaHora(f.ajuste_manual.creado_en)}` : "Resultado manual"}>manual</span></>
+                        )}
+                      </td>
                       <td className="der">{f.bloqueos_abiertos > 0 ? <span className="chip chip-bad">{f.bloqueos_abiertos}</span> : <span className="chip chip-ok">0</span>}</td>
                       <td className="der">{f.hallazgos}</td>
                     </tr>

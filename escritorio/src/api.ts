@@ -24,11 +24,24 @@ export type Factura = {
   metodo_pago: string;
   total: string;
   estado_auditoria: "LISTO" | "EXCEPCION" | "SIN_AUDITORIA";
+  estado_automatico?: "LISTO" | "EXCEPCION" | "SIN_AUDITORIA";
+  cuenta_automatica?: string | null;
+  fuente_estado?: "manual" | "automatico" | "sin_auditoria";
+  ajuste_manual?: null | {
+    id: string;
+    valor_anterior: string | null;
+    valor_nuevo: string;
+    motivo: string;
+    creado_en: string | null;
+    creado_por: { id: string | null; email: string | null; nombre: string | null };
+  };
+  ajuste_clasificacion?: string | null;
   cuenta: string | null;
   hallazgos: number;
   bloqueos: number;
   alertas: number;
   bloqueos_abiertos: number;
+  bloqueos_abiertos_automaticos?: number;
   estatus_sat: string;
   desglose_impuestos?: boolean;
 };
@@ -84,6 +97,13 @@ export type DetalleFactura = {
   }>;
   desglose_impuestos: boolean;
   retenciones: RetencionesResumen;
+  resultado_efectivo?: {
+    estado: string;
+    cuenta: string | null;
+    fuente_estado: string;
+    fuente_cuenta: string;
+    ajuste_manual: Factura["ajuste_manual"];
+  };
   auditoria: null | {
     id: string;
     estado: string;

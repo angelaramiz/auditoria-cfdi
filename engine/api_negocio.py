@@ -167,6 +167,10 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
                     meta["sha256"],
                 ),
             ).fetchone()
+            pausa = con.execute(
+                "SELECT pausado, motivo FROM control_automatico_empresa WHERE tenant_id = %s",
+                (str(sesion["tenant_id"]),),
+            ).fetchone()
             bitacora(
                 con,
                 sesion["tenant_id"],
@@ -180,7 +184,17 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
                     **({"mapeo": plantilla} if plantilla else {}),
                 },
             )
-        return {"trabajo": _trabajo_publico(fila)}
+        aviso_pausa = None
+        if pausa and pausa["pausado"]:
+            aviso_pausa = (
+                "La empresa está pausada: el archivo quedó en cola y no se procesará hasta reanudar. "
+                f"Motivo: {pausa['motivo'] or 'sin motivo'}"
+            )
+        return {
+            "trabajo": _trabajo_publico(fila),
+            "empresa_pausada": bool(pausa and pausa["pausado"]),
+            "aviso_pausa": aviso_pausa,
+        }
 
     @router.post("/api/v1/trabajos/{trabajo_id}/reintentar", status_code=202)
     def reintentar_trabajo(trabajo_id: str, sesion: dict = Depends(sesion_actual)) -> dict:
@@ -202,14 +216,11 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
         return {"trabajo": _trabajo_publico(fila)}
 
     # --- facturas --------------------------------------------------------
-    _SQL_FACTURA = """
-        SELECT f.*,
-               a.id AS auditoria_id, a.estado AS estado_auditoria, a.cuenta, a.ejecutada_en,
-               (SELECT count(*) FROM hallazgos h WHERE h.auditoria_id = a.id) AS total_hallazgos,
-               (SELECT count(*) FROM hallazgos h WHERE h.auditoria_id = a.id AND h.gravedad = 'BLOQUEO') AS bloqueos,
-               (SELECT count(*) FROM hallazgos h WHERE h.auditoria_id = a.id AND h.gravedad = 'ALERTA') AS alertas,
-               (SELECT count(*) FROM hallazgos h WHERE h.auditoria_id = a.id
-                  AND h.gravedad = 'BLOQUEO' AND h.estado IN ('abierto', 'en_revision')) AS bloqueos_abiertos
+    # La bandeja muestra el resultado vigente: un ajuste manual de resultado o
+    # de clasificación (flujo_ajustes_manuales, vigente) manda sobre el
+    # automático sin borrarlo. Así el conteo, los filtros y los paneles
+    # coinciden, y deshacer devuelve el estado anterior.
+    _FROM_FACTURA = """
         FROM facturas f
         LEFT JOIN LATERAL (
             SELECT id, estado, cuenta, ejecutada_en
@@ -218,9 +229,65 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
             ORDER BY au.ejecutada_en DESC, au.id DESC
             LIMIT 1
         ) a ON TRUE
+        LEFT JOIN LATERAL (
+            SELECT id, valor_anterior, valor_nuevo, motivo, creado_en, creado_por
+            FROM flujo_ajustes_manuales am
+            WHERE am.tenant_id = f.tenant_id AND am.factura_id = f.id
+              AND am.tipo = 'resultado' AND am.estado = 'vigente'
+            ORDER BY am.creado_en DESC, am.id DESC
+            LIMIT 1
+        ) aj ON TRUE
+        LEFT JOIN LATERAL (
+            SELECT valor_nuevo, motivo, creado_en, creado_por
+            FROM flujo_ajustes_manuales am
+            WHERE am.tenant_id = f.tenant_id AND am.factura_id = f.id
+              AND am.tipo = 'clasificacion' AND am.estado = 'vigente'
+            ORDER BY am.creado_en DESC, am.id DESC
+            LIMIT 1
+        ) ac ON TRUE
+        LEFT JOIN usuarios u ON u.id = aj.creado_por
     """
+    _SQL_FACTURA = """
+        SELECT f.*,
+               a.id AS auditoria_id, a.estado AS estado_automatico, a.cuenta AS cuenta_automatica,
+               a.ejecutada_en,
+               COALESCE(aj.valor_nuevo, a.estado) AS estado_auditoria,
+               COALESCE(ac.valor_nuevo, a.cuenta) AS cuenta,
+               aj.id AS ajuste_resultado_id,
+               aj.valor_anterior AS ajuste_resultado_anterior,
+               aj.valor_nuevo AS ajuste_resultado_valor,
+               aj.motivo AS ajuste_resultado_motivo,
+               aj.creado_en AS ajuste_resultado_creado_en,
+               aj.creado_por AS ajuste_resultado_creado_por,
+               u.email AS ajuste_resultado_email,
+               u.nombre AS ajuste_resultado_nombre,
+               ac.valor_nuevo AS ajuste_clasificacion_valor,
+               (SELECT count(*) FROM hallazgos h WHERE h.auditoria_id = a.id) AS total_hallazgos,
+               (SELECT count(*) FROM hallazgos h WHERE h.auditoria_id = a.id AND h.gravedad = 'BLOQUEO') AS bloqueos,
+               (SELECT count(*) FROM hallazgos h WHERE h.auditoria_id = a.id AND h.gravedad = 'ALERTA') AS alertas,
+               (SELECT count(*) FROM hallazgos h WHERE h.auditoria_id = a.id
+                  AND h.gravedad = 'BLOQUEO' AND h.estado IN ('abierto', 'en_revision')) AS bloqueos_abiertos_automaticos
+        """ + _FROM_FACTURA
 
     def _factura_lista(f: dict) -> dict:
+        ajuste_manual = None
+        if f.get("ajuste_resultado_id"):
+            ajuste_manual = {
+                "id": str(f["ajuste_resultado_id"]),
+                "valor_anterior": f.get("ajuste_resultado_anterior"),
+                "valor_nuevo": f.get("ajuste_resultado_valor"),
+                "motivo": f.get("ajuste_resultado_motivo"),
+                "creado_en": _iso(f.get("ajuste_resultado_creado_en")),
+                "creado_por": {
+                    "id": str(f["ajuste_resultado_creado_por"]) if f.get("ajuste_resultado_creado_por") else None,
+                    "email": f.get("ajuste_resultado_email"),
+                    "nombre": f.get("ajuste_resultado_nombre"),
+                },
+            }
+        estado_manual = f.get("ajuste_resultado_valor")
+        estado_auto = f.get("estado_automatico") or "SIN_AUDITORIA"
+        fuente_estado = "manual" if estado_manual else ("automatico" if f.get("estado_automatico") else "sin_auditoria")
+        bloqueos_abiertos = 0 if estado_manual == "LISTO" else int(f["bloqueos_abiertos_automaticos"] or 0)
         return {
             "id": str(f["id"]),
             "uuid_cfdi": f["uuid_cfdi"],
@@ -242,12 +309,18 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
             "ieps": _texto(f["ieps"]),
             "estatus_sat": f["estatus_sat"],
             "estado_auditoria": f["estado_auditoria"] or "SIN_AUDITORIA",
+            "estado_automatico": estado_auto,
+            "cuenta_automatica": f.get("cuenta_automatica"),
+            "fuente_estado": fuente_estado,
+            "ajuste_manual": ajuste_manual,
             "cuenta": f["cuenta"],
             "ejecutada_en": _iso(f["ejecutada_en"]),
             "hallazgos": f["total_hallazgos"],
             "bloqueos": f["bloqueos"],
             "alertas": f["alertas"],
-            "bloqueos_abiertos": f["bloqueos_abiertos"],
+            "bloqueos_abiertos": bloqueos_abiertos,
+            "bloqueos_abiertos_automaticos": int(f["bloqueos_abiertos_automaticos"] or 0),
+            "ajuste_clasificacion": f.get("ajuste_clasificacion_valor"),
             "desglose_impuestos": bool(f.get("desglose_impuestos")),
         }
 
@@ -264,7 +337,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
         condiciones: list[str] = []
         valores: list[Any] = []
         if estado:
-            condiciones.append("COALESCE(a.estado, 'SIN_AUDITORIA') = %s")
+            condiciones.append("COALESCE(aj.valor_nuevo, a.estado, 'SIN_AUDITORIA') = %s")
             valores.append(estado.strip().upper())
         if texto and texto.strip():
             patron = f"%{texto.strip()}%"
@@ -278,9 +351,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
         with conexion(sesion["tenant_id"]) as con:
             filas = con.execute(sql, (*valores, limite, offset)).fetchall()
             total = con.execute(
-                "SELECT count(*) AS n FROM facturas f LEFT JOIN LATERAL ("
-                " SELECT estado FROM auditorias au WHERE au.factura_id = f.id"
-                " ORDER BY au.ejecutada_en DESC, au.id DESC LIMIT 1) a ON TRUE" + donde,
+                "SELECT count(*) AS n " + _FROM_FACTURA + donde,
                 valores,
             ).fetchone()["n"]
         print(
@@ -421,8 +492,8 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
                     })
                 auditoria = {
                     "id": str(f["auditoria_id"]),
-                    "estado": f["estado_auditoria"],
-                    "cuenta": f["cuenta"],
+                    "estado": f["estado_automatico"],
+                    "cuenta": f["cuenta_automatica"],
                     "ejecutada_en": _iso(f["ejecutada_en"]),
                     "verificado_sat_en": _iso(consulta_sat["consultado_en"]) if consulta_sat else None,
                     "gates": gates,
@@ -460,6 +531,13 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
             ],
             "desglose_impuestos": bool(f["desglose_impuestos"]),
             "retenciones": retenciones_resumen,
+            "resultado_efectivo": {
+                "estado": f["estado_auditoria"] or "SIN_AUDITORIA",
+                "cuenta": f["cuenta"],
+                "fuente_estado": "manual" if f.get("ajuste_resultado_valor") else ("automatico" if f.get("estado_automatico") else "sin_auditoria"),
+                "fuente_cuenta": "manual" if f.get("ajuste_clasificacion_valor") else ("automatico" if f.get("cuenta_automatica") else "sin_auditoria"),
+                "ajuste_manual": _factura_lista(f).get("ajuste_manual"),
+            },
             "auditoria": auditoria,
             "trazabilidad": [
                 {
