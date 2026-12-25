@@ -399,3 +399,31 @@ anterior de la regla del segundo LISTO.
   vuelta (omisión 100, `AUDITORIA_CICLO_SEGUNDA_REVISION_LIMITE`) y el worker
   alterna el ciclo con la cola cada `AUDITORIA_CICLO_SEGUNDA_REVISION_SEGUNDOS`
   (omisión 15 s).
+
+### Correcciones del dictamen c-my2whl16-4dcf (25-dic-2026)
+- **N1, cierres transitorios:** solo `periodo_cerrado` omite una factura para
+  siempre. `cierre_no_verificable` y `cierre_en_curso` crean un regreso
+  provisional `REAUDITORIA_PENDIENTE_CIERRE` que deja la factura en EXCEPCION y
+  bloquea el cierre; el reintento automático del ciclo (o de la pasada histórica)
+  lo sustituye por el resultado real cuando el periodo se puede verificar. La
+  pasada histórica no marca como procesadas las pendientes y las recupera en la
+  siguiente vuelta.
+- **N2, hoja antes del XML:** una hoja T no se excluye como traslado hasta que
+  existe XML (`procedencia = xml`). Al llegar un XML sobre una fila que no viene
+  de XML se reemplazan todos los datos fiscales (tipo, fecha, RFC, nombres,
+  moneda, tipo de cambio, método/forma de pago, importes, hash, régimen y
+  procedencia), bajo candado de los periodos anterior y nuevo y con
+  serialización por empresa para que una hoja y un XML simultáneos dejen
+  siempre el XML. La búsqueda de la fila es por UUID sin distinguir mayúsculas,
+  para no duplicar el mismo CFDI.
+- **M4b, trabajo pesado sin acaparar el worker:** el contexto de dominio se
+  arma una vez por empresa y vuelta; ciclo y pasada cortan por tiempo (~10 s),
+  con `AUDITORIA_CICLO_PRESUPUESTO_SEGUNDOS` y
+  `AUDITORIA_PASADA_PRESUPUESTO_SEGUNDOS`; el worker late entre facturas y la
+  pasada guarda avance por bloques para que un reinicio no repita lo hecho.
+- **N3, ZIP mixto:** si un lote trae meses abiertos y cerrados, se guardan las
+  facturas de meses abiertos y las del mes cerrado quedan en la lista visible
+  `tardias` del trabajo y como archivo `TARDIA` en `importacion_archivos`, con
+  aviso y sin tocar el mes cerrado. Una constancia de cierre vigente sigue
+  rechazando la carga completa (A1).
+- Pruebas nuevas: `engine/pruebas_paneles_correccion.py` (N1, N2, M4b y N3).

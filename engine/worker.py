@@ -600,6 +600,7 @@ def procesar_trabajo(trabajo: dict, dsn: str | None = None) -> dict:
             "avisos_creados": resumen.get("avisos_creados", 0),
             "webhooks_encolados": resumen.get("webhooks_encolados", 0),
             "omitidos": lote.omitidos[:100],
+            "tardias": resumen.get("tardias") or [],
             "sha256": parametros.get("sha256"),
         }
         if parametros.get("mapeo"):
@@ -734,25 +735,32 @@ def _despachar_webhooks_en_hilo(dsn: str | None = None, limite: int = 50) -> boo
     return True
 
 
-def ejecutar_pasadas_panel_si_pendientes(dsn: str | None = None) -> None:
-    """Corre una sola vez la reauditoría de facturas LISTO históricas."""
+def ejecutar_pasadas_panel_si_pendientes(dsn: str | None = None, latido=None) -> None:
+    """Corre la reauditoría de facturas LISTO históricas por bloques."""
     if es_contabilidad():
         return
     try:
         import paneles_control
 
-        resumen = paneles_control.ejecutar_pasada_posterior_migracion(dsn or _dsn(None))
-        if not resumen.get("omitida") and (resumen.get("revisadas") or resumen.get("regresos")):
+        resumen = paneles_control.ejecutar_pasada_posterior_migracion(
+            dsn or _dsn(None), latido=latido
+        )
+        if not resumen.get("omitida") and (
+            resumen.get("revisadas") or resumen.get("regresos") or resumen.get("interrumpida")
+        ):
             print(
                 f"paneles: pasada histórica revisó {resumen.get('revisadas', 0)} factura(s), "
-                f"registró {resumen.get('regresos', 0)} regreso(s)",
+                f"registró {resumen.get('regresos', 0)} regreso(s)"
+                + (f"; quedan {resumen.get('restantes', 0)} para la siguiente vuelta" if resumen.get("interrumpida") else ""),
                 flush=True,
             )
     except Exception as error:  # noqa: BLE001
         print(f"Worker: no se pudo ejecutar la pasada de paneles: {error}", file=sys.stderr, flush=True)
 
 
-def ejecutar_ciclo_segunda_revision_si_aplica(dsn: str | None = None, limite: int | None = None) -> None:
+def ejecutar_ciclo_segunda_revision_si_aplica(
+    dsn: str | None = None, limite: int | None = None, latido=None
+) -> None:
     """Inicia o pone al corriente la auditoría del sistema de la segunda revisión."""
     if es_contabilidad():
         return
@@ -765,7 +773,7 @@ def ejecutar_ciclo_segunda_revision_si_aplica(dsn: str | None = None, limite: in
             except ValueError:
                 limite = 100
         resumen = paneles_control.ejecutar_ciclo_segunda_revision(
-            dsn or _dsn(None), limite=limite
+            dsn or _dsn(None), limite=limite, latido=latido
         )
         if resumen.get("auditadas"):
             print(
@@ -789,9 +797,20 @@ def bucle(intervalo: float = 2.0, dsn: str | None = None) -> None:
         ciclo_intervalo = 15.0
     ultimo_barrido = 0.0
     ultimo_ciclo = 0.0
+    ultimo_latido_db = 0.0
+
+    def latir_en_lote() -> None:
+        nonlocal ultimo_latido_db
+        _latir()
+        ahora = time.monotonic()
+        if ahora - ultimo_latido_db >= 2.0:
+            _registrar_latido(dsn or _dsn(None))
+            ultimo_latido_db = ahora
+
     while True:
         _latir()
         _registrar_latido(dsn or _dsn(None))
+        ultimo_latido_db = time.monotonic()
         try:
             if time.monotonic() - ultimo_barrido >= barrido:
                 ultimo_barrido = time.monotonic()
@@ -824,14 +843,14 @@ def bucle(intervalo: float = 2.0, dsn: str | None = None) -> None:
                         print(f"sat: {encolados_sat} solicitud(es) de descarga encolada(s)", flush=True)
                 except Exception as error:  # noqa: BLE001
                     print(f"Worker: no se pudieron encolar solicitudes SAT: {error}", file=sys.stderr, flush=True)
-                ejecutar_pasadas_panel_si_pendientes(dsn)
+                ejecutar_pasadas_panel_si_pendientes(dsn, latido=latir_en_lote)
             resultado = procesar_siguiente(dsn=dsn)
             # El ciclo de segunda revisión alterna con la cola: después de un
             # trabajo (o cuando la cola está vacía) avanza un lote limitado,
             # sin acaparar el hilo del worker.
             if time.monotonic() - ultimo_ciclo >= ciclo_intervalo:
                 ultimo_ciclo = time.monotonic()
-                ejecutar_ciclo_segunda_revision_si_aplica(dsn)
+                ejecutar_ciclo_segunda_revision_si_aplica(dsn, latido=latir_en_lote)
             if resultado is None:
                 _actualizar_estado(ultimo_error=None)
                 time.sleep(intervalo)

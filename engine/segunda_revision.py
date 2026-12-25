@@ -233,10 +233,12 @@ def motivo_exclusion(
 ) -> str | None:
     """Motivo por el que una factura no necesita segunda revisión, o None.
 
-    Solo datos comprobados: tipo de comprobante T (traslado) o cancelación con
-    respuesta del SAT guardada como evidencia. Una cancelación puesta solo por
-    una hoja de cálculo no excluye: primero alguien debe revisarla. Total cero
-    o no encontrada en el SAT tampoco excluyen.
+    Solo datos comprobados: tipo de comprobante T (traslado) confirmado por un
+    XML, o cancelación con respuesta del SAT guardada como evidencia. Una hoja
+    de cálculo que diga T no excluye: hasta que llegue el XML es una copia que
+    debe revisarse. Una cancelación puesta solo por una hoja tampoco excluye:
+    primero alguien debe revisarla. Total cero o no encontrada en el SAT tampoco
+    excluyen.
     """
     if efectivo.get("fuente_estado") == "revision" or efectivo.get("regreso_revision"):
         return None
@@ -249,7 +251,10 @@ def motivo_exclusion(
                 else False
             )
         return "cancelada" if cancelada_sat else None
-    if str(factura.get("tipo") or "").strip().upper() == "T":
+    if (
+        str(factura.get("tipo") or "").strip().upper() == "T"
+        and str(factura.get("procedencia") or "").strip().lower() == "xml"
+    ):
         return "traslado"
     return None
 

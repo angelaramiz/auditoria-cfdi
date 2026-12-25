@@ -10,6 +10,7 @@ Requiere psycopg 3 y la base levantada.
 
 from __future__ import annotations
 
+import hashlib
 from decimal import Decimal
 from uuid import UUID
 
@@ -25,12 +26,20 @@ from conceptos import sincronizar_conceptos
 from configuracion import Setup
 from dominio import Factura, Hallazgo
 from gates import auditar
-from paneles import hallazgos_con_vigencia, registrar_regreso_tras_auditoria
+from paneles import ErrorPanel, hallazgos_con_vigencia, registrar_regreso_tras_auditoria
 import segunda_revision
 from repositorio import Repositorio
 
 
-def _insertar_factura(cursor, tenant_id, factura: Factura) -> UUID:
+def _insertar_factura(cursor, tenant_id, factura: Factura) -> UUID | None:
+    existente = cursor.execute(
+        "SELECT uuid_cfdi FROM facturas "
+        "WHERE tenant_id = %s AND lower(uuid_cfdi) = lower(%s) FOR UPDATE",
+        (str(tenant_id), factura.uuid),
+    ).fetchone()
+    uuid_guardado = factura.uuid
+    if existente:
+        uuid_guardado = existente["uuid_cfdi"] if isinstance(existente, dict) else existente[0]
     cursor.execute(
         """
         INSERT INTO facturas (
@@ -50,36 +59,56 @@ def _insertar_factura(cursor, tenant_id, factura: Factura) -> UUID:
             %(desglose_impuestos)s, %(procedencia)s
         )
         ON CONFLICT (tenant_id, uuid_cfdi) DO UPDATE SET
-            total           = EXCLUDED.total,
+            -- Un XML es la única fuente fiscal autoritativa: al llegar sobre
+            -- una hoja/PDF/CSV reemplaza todos los datos fiscales, incluidos
+            -- tipo, fecha, RFC, moneda, método y forma de pago. Un documento
+            -- no XML nunca pisa una fila que ya tiene XML (el WHERE de abajo
+            -- lo impide y, si ocurriera una carrera, se conserva el XML).
+            tipo            = CASE WHEN EXCLUDED.procedencia = 'xml' THEN EXCLUDED.tipo ELSE facturas.tipo END,
+            rfc_emisor      = CASE WHEN EXCLUDED.procedencia = 'xml' THEN EXCLUDED.rfc_emisor ELSE facturas.rfc_emisor END,
+            nombre_emisor   = CASE WHEN EXCLUDED.procedencia = 'xml' THEN EXCLUDED.nombre_emisor ELSE facturas.nombre_emisor END,
+            rfc_receptor    = CASE WHEN EXCLUDED.procedencia = 'xml' THEN EXCLUDED.rfc_receptor ELSE facturas.rfc_receptor END,
+            nombre_receptor = CASE WHEN EXCLUDED.procedencia = 'xml' THEN EXCLUDED.nombre_receptor ELSE COALESCE(NULLIF(EXCLUDED.nombre_receptor, ''), facturas.nombre_receptor) END,
+            fecha           = CASE WHEN EXCLUDED.procedencia = 'xml' THEN EXCLUDED.fecha ELSE facturas.fecha END,
+            fecha_hora      = CASE WHEN EXCLUDED.procedencia = 'xml' THEN EXCLUDED.fecha_hora ELSE COALESCE(EXCLUDED.fecha_hora, facturas.fecha_hora) END,
+            moneda          = CASE WHEN EXCLUDED.procedencia = 'xml' THEN EXCLUDED.moneda ELSE facturas.moneda END,
+            tipo_cambio     = CASE WHEN EXCLUDED.procedencia = 'xml' THEN EXCLUDED.tipo_cambio ELSE facturas.tipo_cambio END,
+            metodo_pago     = CASE WHEN EXCLUDED.procedencia = 'xml' THEN EXCLUDED.metodo_pago ELSE facturas.metodo_pago END,
+            forma_pago      = CASE WHEN EXCLUDED.procedencia = 'xml' THEN EXCLUDED.forma_pago ELSE facturas.forma_pago END,
             subtotal        = EXCLUDED.subtotal,
             descuento       = EXCLUDED.descuento,
+            total           = EXCLUDED.total,
             iva_trasladado  = EXCLUDED.iva_trasladado,
             iva_retenido    = EXCLUDED.iva_retenido,
             isr_retenido    = EXCLUDED.isr_retenido,
             ieps            = EXCLUDED.ieps,
             -- Reimportar el XML no debe borrar un estatus ya consultado al SAT
             -- (cancelada, no encontrada): el XML no trae estatus y el parser
-            -- propone "vigente" por omisión.
+            -- propone "vigente" por omisión. Pero si la fila venía de una hoja,
+            -- el XML reemplaza también el estatus que hubiera puesto la hoja.
             estatus_sat     = CASE
+                WHEN EXCLUDED.procedencia = 'xml'
+                     AND lower(COALESCE(facturas.procedencia, '')) <> 'xml'
+                THEN EXCLUDED.estatus_sat
                 WHEN EXCLUDED.estatus_sat = 'vigente' AND facturas.estatus_sat <> 'vigente'
                 THEN facturas.estatus_sat
                 ELSE EXCLUDED.estatus_sat
             END,
             xml_hash        = EXCLUDED.xml_hash,
-            fecha_hora      = COALESCE(EXCLUDED.fecha_hora, facturas.fecha_hora),
             -- Un documento sin XML (PDF/Excel) no borra las claves ya guardadas.
-            nombre_receptor = COALESCE(NULLIF(EXCLUDED.nombre_receptor, ''), facturas.nombre_receptor),
-            uso_cfdi        = COALESCE(NULLIF(EXCLUDED.uso_cfdi, ''), facturas.uso_cfdi),
-            exportacion     = COALESCE(NULLIF(EXCLUDED.exportacion, ''), facturas.exportacion),
-            regimen_emisor  = COALESCE(NULLIF(EXCLUDED.regimen_emisor, ''), facturas.regimen_emisor),
-            regimen_receptor = COALESCE(NULLIF(EXCLUDED.regimen_receptor, ''), facturas.regimen_receptor),
+            uso_cfdi        = CASE WHEN EXCLUDED.procedencia = 'xml' THEN EXCLUDED.uso_cfdi ELSE COALESCE(NULLIF(EXCLUDED.uso_cfdi, ''), facturas.uso_cfdi) END,
+            exportacion     = CASE WHEN EXCLUDED.procedencia = 'xml' THEN EXCLUDED.exportacion ELSE COALESCE(NULLIF(EXCLUDED.exportacion, ''), facturas.exportacion) END,
+            regimen_emisor  = CASE WHEN EXCLUDED.procedencia = 'xml' THEN EXCLUDED.regimen_emisor ELSE COALESCE(NULLIF(EXCLUDED.regimen_emisor, ''), facturas.regimen_emisor) END,
+            regimen_receptor = CASE WHEN EXCLUDED.procedencia = 'xml' THEN EXCLUDED.regimen_receptor ELSE COALESCE(NULLIF(EXCLUDED.regimen_receptor, ''), facturas.regimen_receptor) END,
             desglose_impuestos = EXCLUDED.desglose_impuestos,
             procedencia = EXCLUDED.procedencia
+        WHERE EXCLUDED.procedencia = 'xml'
+           OR lower(COALESCE(facturas.procedencia, '')) <> 'xml'
         RETURNING id
         """,
         {
             "tenant_id": str(tenant_id),
-            "uuid_cfdi": factura.uuid,
+            "uuid_cfdi": uuid_guardado,
             "tipo": factura.tipo or "I",
             "rfc_emisor": factura.rfc_emisor,
             "nombre_emisor": factura.nombre_emisor,
@@ -109,7 +138,14 @@ def _insertar_factura(cursor, tenant_id, factura: Factura) -> UUID:
             "procedencia": factura.procedencia or "xml",
         },
     )
-    return cursor.fetchone()[0]
+    fila = cursor.fetchone()
+    if fila:
+        return fila[0]
+    existente = cursor.execute(
+        "SELECT id FROM facturas WHERE tenant_id = %s AND uuid_cfdi = %s",
+        (str(tenant_id), uuid_guardado),
+    ).fetchone()
+    return existente[0] if existente else None
 
 
 def _guardar_conceptos(cursor, tenant_id, factura_id, factura: Factura) -> int:
@@ -379,38 +415,151 @@ def _periodos_lote(lote: Lote) -> list[tuple[int, int]]:
     return sorted(periodos)
 
 
-def _bloquear_periodos_cambio(conexion, tenant_id: str, lote: Lote) -> None:
+def _bloquear_periodos_cambio(conexion, tenant_id: str, periodos: list[tuple[int, int]]) -> None:
     """Candados compartidos por periodo, sostenidos hasta el commit del lote."""
-    from datetime import date
-
     import puente_cierre
 
-    for anio, mes in _periodos_lote(lote):
+    for anio, mes in sorted(periodos):
         puente_cierre.bloquear_cambio_periodo(conexion, tenant_id, anio, mes)
 
 
-def _preparar_escritura_lote(conexion, tenant_id, lote: Lote) -> None:
-    """Concurrencia con el cierre (Contabilidad) y constancia de cierre (Auditoría)."""
-    from datetime import date
+def _clave_importacion_tenant(tenant_id: str) -> int:
+    digest = hashlib.sha256(f"auditoria_importacion_tenant:{tenant_id}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big", signed=True)
 
+
+def _preparar_escritura_lote(
+    conexion, tenant_id, lote: Lote
+) -> tuple[dict[tuple[int, int], dict[str, str]], dict[str, tuple[int, int]]]:
+    """Candados de escritura y periodos bloqueados del lote.
+
+    En Auditoría se serializan las importaciones de una misma empresa con un
+    candado de transacción para que una hoja y un XML simultáneos no se pisen,
+    y se toman los candados compartidos de todos los periodos afectados: los
+    nuevos del lote y los anteriores de las filas que serán reemplazadas. Un
+    periodo cerrado o con constancia no tumba los demás archivos: se devuelve
+    como bloqueado para marcarlo como tardío sin tocar ese mes.
+    """
     import servicio
 
-    periodos = _periodos_lote(lote)
-    if not periodos:
-        return
+    periodos_nuevos = _periodos_lote(lote)
     if servicio.es_contabilidad():
-        import cierre_mes
+        if periodos_nuevos:
+            import cierre_mes
 
-        cierre_mes.bloquear_lectura_cierre(conexion, tenant_id, periodos)
-    else:
-        import puente_cierre
+            cierre_mes.bloquear_lectura_cierre(conexion, tenant_id, periodos_nuevos)
+        return {}, {}
+    if not periodos_nuevos and not any(getattr(r, "factura", None) for r in lote.resultados):
+        return {}, {}
+    import puente_cierre
 
-        _bloquear_periodos_cambio(conexion, tenant_id, lote)
-        for anio, mes in periodos:
-            # Bajo el candado compartido se vuelve a comprobar el cierre y la
-            # constancia; no puede aparecer una constancia hasta nuestro commit.
-            puente_cierre.exigir_sin_constancia(conexion, tenant_id, date(anio, mes, 1))
-            puente_cierre.exigir_sin_cierre_local(conexion, tenant_id, date(anio, mes, 1))
+    conexion.execute("SELECT pg_advisory_xact_lock(%s)", (_clave_importacion_tenant(str(tenant_id)),))
+    uuids = sorted({
+        str(r.factura.uuid).lower()
+        for r in lote.resultados
+        if getattr(r, "factura", None) is not None and getattr(r.factura, "uuid", None)
+    })
+    viejos: dict[str, tuple[int, int]] = {}
+    periodos_anteriores: set[tuple[int, int]] = set()
+    if uuids:
+        filas = conexion.execute(
+            "SELECT lower(uuid_cfdi) AS uuid, fecha FROM facturas "
+            "WHERE tenant_id = %s AND lower(uuid_cfdi) = ANY(%s::text[])",
+            (str(tenant_id), uuids),
+        ).fetchall()
+        for fila in filas:
+            uuid_fila = fila["uuid"] if isinstance(fila, dict) else fila[0]
+            fecha_fila = fila["fecha"] if isinstance(fila, dict) else fila[1]
+            if fecha_fila is not None:
+                periodo = (int(fecha_fila.year), int(fecha_fila.month))
+                viejos[str(uuid_fila).lower()] = periodo
+                periodos_anteriores.add(periodo)
+    periodos = sorted(set(periodos_nuevos) | periodos_anteriores)
+    _bloquear_periodos_cambio(conexion, tenant_id, periodos)
+    bloqueados: dict[tuple[int, int], dict[str, str]] = {}
+    for anio, mes in periodos:
+        local = puente_cierre._estado_local(conexion, tenant_id, anio, mes)
+        aviso = puente_cierre._aviso_local(conexion, tenant_id, anio, mes)
+        if (local and local.get("estado") == "cerrado") or (aviso and aviso.get("estado") == "cerrado"):
+            bloqueados[(anio, mes)] = {
+                "codigo": "periodo_cerrado",
+                "motivo": (
+                    f"Periodo {mes:02d}/{anio} cerrado en Contabilidad; la factura queda tardía "
+                    "y no se guarda en el mes cerrado."
+                ),
+            }
+            continue
+        if puente_cierre._tabla_existe(conexion, "flujo_cierre_constancias"):
+            activa = conexion.execute(
+                "SELECT 1 FROM flujo_cierre_constancias "
+                "WHERE tenant_id = %s AND anio = %s AND mes = %s "
+                "  AND estado = 'vigente' AND expira_en > now() LIMIT 1",
+                (str(tenant_id), int(anio), int(mes)),
+            ).fetchone()
+            if activa:
+                # A1 sigue vigente: mientras hay una constancia de cierre en
+                # curso no entra ninguna carga en ese periodo; se rechaza el
+                # lote completo en vez de dejarlo pasar como tardío.
+                raise ErrorPanel(
+                    "Hay un cierre de mes en curso para este periodo en Contabilidad; "
+                    "espera a que termine antes de ajustar o reprocesar.",
+                    409,
+                    "cierre_en_curso",
+                )
+    return bloqueados, viejos
+
+
+def _marcar_tardias(
+    lote: Lote,
+    bloqueados: dict[tuple[int, int], dict[str, str]],
+    viejos: dict[str, tuple[int, int]],
+) -> list[dict[str, str]]:
+    """Marca facturas de periodos bloqueados como tardías sin escribir en ellos."""
+    if not bloqueados:
+        return []
+    tardias: list[dict[str, str]] = []
+    for resultado in lote.resultados:
+        factura = getattr(resultado, "factura", None)
+        if factura is None or not getattr(factura, "uuid", None) or not getattr(factura, "fecha", None):
+            continue
+        if resultado.descartado:
+            continue
+        periodos = [(int(factura.fecha.year), int(factura.fecha.month))]
+        anterior = viejos.get(str(factura.uuid).lower())
+        if anterior is not None and anterior not in periodos:
+            periodos.append(anterior)
+        motivo_info = None
+        periodo_info = periodos[0]
+        for periodo in periodos:
+            if periodo in bloqueados:
+                motivo_info = bloqueados[periodo]
+                periodo_info = periodo
+                break
+        if motivo_info is None:
+            continue
+        motivo = motivo_info["motivo"]
+        codigo = motivo_info.get("codigo") or "periodo_cerrado"
+        resultado.tardia = motivo
+        resultado.descartado = f"tardía: {motivo}"
+        resultado.hallazgos.append(
+            Hallazgo(
+                "PERIODO_CERRADO_TARDIA" if codigo == "periodo_cerrado" else "CIERRE_EN_CURSO_TARDIA",
+                "INFO",
+                motivo,
+                "periodo abierto",
+                f"{periodo_info[1]:02d}/{periodo_info[0]}",
+                "sistema",
+                "no se guarda en el mes; espera su reapertura o carga en un periodo abierto",
+            )
+        )
+        tardias.append({
+            "nombre": resultado.nombre,
+            "uuid_cfdi": factura.uuid,
+            "fecha": factura.fecha.isoformat(),
+            "codigo": codigo,
+            "motivo": motivo,
+        })
+    return tardias
 
 
 def _descartar_documentos_sobre_xml_guardado(cursor, tenant_id: str, lote: Lote) -> int:
@@ -494,7 +643,8 @@ def guardar_lote(
     webhooks_encolados = 0
 
     with repo.sesion(tenant_id) as conexion:
-        _preparar_escritura_lote(conexion, tenant_id, lote)
+        bloqueados, viejos = _preparar_escritura_lote(conexion, tenant_id, lote)
+        tardias = _marcar_tardias(lote, bloqueados, viejos)
         with conexion.cursor() as cursor:
             _descartar_documentos_sobre_xml_guardado(cursor, tenant_id, lote)
             resumen = lote.resumen
@@ -542,16 +692,19 @@ def guardar_lote(
                         str(importacion_id),
                         resultado.nombre,
                         resultado.sha256,
-                        resultado.estado,
+                        "TARDIA" if getattr(resultado, "tardia", "") else resultado.estado,
                         resultado.factura.uuid if resultado.factura and resultado.factura.uuid else resultado.meta.uuid or None,
                         [h.codigo for h in resultado.hallazgos],
-                        resultado.descartado
+                        getattr(resultado, "tardia", "")
+                        or resultado.descartado
                         or (resultado.bloqueos[0].mensaje if resultado.bloqueos else None),
                     ),
                 )
                 if observador is not None:
                     datos_lectura = _datos_evento_factura(resultado, factura)
-                    if resultado.descartado:
+                    if getattr(resultado, "tardia", ""):
+                        estado_lectura, detalle_lectura = "omitido", f"Tardía: {resultado.tardia}"
+                    elif resultado.descartado:
                         estado_lectura, detalle_lectura = "omitido", f"Descartado: {resultado.descartado}"
                     elif factura is not None and uuid_cfdi:
                         estado_lectura = "ok"
@@ -595,10 +748,11 @@ def guardar_lote(
                             puente_cierre.exigir_sin_cierre_local(cursor, tenant_id, resultado.factura.fecha)
                         if resultado.factura is not None and resultado.factura.uuid:
                             previa_version = cursor.execute(
-                                "SELECT xml_hash FROM facturas WHERE tenant_id = %s AND uuid_cfdi = %s",
+                                "SELECT id, uuid_cfdi, xml_hash, procedencia FROM facturas "
+                                "WHERE tenant_id = %s AND lower(uuid_cfdi) = lower(%s) FOR UPDATE",
                                 (str(tenant_id), resultado.factura.uuid),
                             ).fetchone()
-                            xml_anterior = previa_version[0] if previa_version else None
+                            xml_anterior = previa_version[2] if previa_version else None
                             factura_id = _insertar_factura(cursor, tenant_id, resultado.factura)
                             conceptos += _guardar_conceptos(cursor, tenant_id, factura_id, resultado.factura)
                             facturas += 1
@@ -723,4 +877,5 @@ def guardar_lote(
         "hallazgos_guardados": hallazgos,
         "avisos_creados": avisos,
         "webhooks_encolados": webhooks_encolados,
+        "tardias": tardias,
     }

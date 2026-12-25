@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import io
 import json
+import os
 import re
+import time
 import zipfile
 from collections import defaultdict
 from decimal import Decimal
@@ -59,7 +62,60 @@ from paneles import (
 
 NOMBRES_IMP = {"001": "ISR", "002": "IVA", "003": "IEPS", "004": "IEH"}
 ESTADOS_RESULTADO = ("LISTO", "EXCEPCION")
-_CODIGOS_CIERRE = ("cierre_en_curso", "periodo_cerrado", "cierre_no_verificable")
+_CODIGOS_CIERRE_DEFINITIVOS = ("periodo_cerrado",)
+_CODIGOS_REINTENTO_CIERRE = ("cierre_en_curso", "cierre_no_verificable")
+_CODIGOS_CIERRE = (*_CODIGOS_REINTENTO_CIERRE, *_CODIGOS_CIERRE_DEFINITIVOS)
+_CODIGO_PENDIENTE_CIERRE = "REAUDITORIA_PENDIENTE_CIERRE"
+
+
+def _regreso_es_pendiente_cierre(regreso: dict | None) -> bool:
+    if not regreso:
+        return False
+    bloqueos = regreso.get("bloqueos_detalle") or []
+    if isinstance(bloqueos, str):
+        try:
+            bloqueos = json.loads(bloqueos)
+        except json.JSONDecodeError:
+            bloqueos = []
+    return any(
+        isinstance(b, dict) and str(b.get("codigo") or "") == _CODIGO_PENDIENTE_CIERRE
+        for b in bloqueos
+    )
+
+
+def _llamar_reauditar_aislada(
+    dsn: str,
+    tenant_id: str,
+    uuid_cfdi: str,
+    usuario_id: Any = None,
+    *,
+    contexto: Contexto | None = None,
+    permitir_pendiente: bool = False,
+) -> dict | None:
+    """Llama la reauditoría conservando compatibilidad con ganchos de prueba."""
+    funcion = _reauditar_factura_aislada
+    try:
+        parametros = inspect.signature(funcion).parameters
+        acepta_kwargs = "contexto" in parametros or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in parametros.values()
+        )
+    except (TypeError, ValueError):
+        acepta_kwargs = True
+    if acepta_kwargs:
+        return funcion(
+            dsn, tenant_id, uuid_cfdi, usuario_id,
+            contexto=contexto, permitir_pendiente=permitir_pendiente,
+        )
+    return funcion(dsn, tenant_id, uuid_cfdi, usuario_id)
+
+
+def _llamar_latido(latido) -> None:
+    if latido is None:
+        return
+    try:
+        latido()
+    except Exception:  # noqa: BLE001 - el latido no debe cortar el lote
+        pass
 
 
 def _bitacora(registrar, con, tenant_id, usuario_id, evento, detalle):
@@ -651,7 +707,13 @@ def listar_ajustes(con, tenant_id: str, uuid_cfdi: str | None = None) -> dict:
 
 
 def _reauditar_factura_aislada(
-    dsn: str, tenant_id: str, uuid_cfdi: str, usuario_id: Any = None
+    dsn: str,
+    tenant_id: str,
+    uuid_cfdi: str,
+    usuario_id: Any = None,
+    *,
+    contexto: Contexto | None = None,
+    permitir_pendiente: bool = False,
 ) -> dict | None:
     from bitacora import registrar_evento
 
@@ -667,6 +729,13 @@ def _reauditar_factura_aislada(
             if not fila:
                 return None
             exigir_periodo_abierto(con, tenant_id, fila.get("fecha"))
+            regreso = regreso_vigente(con, tenant_id, fila["id"])
+            regreso_pendiente = None
+            if regreso:
+                if permitir_pendiente and _regreso_es_pendiente_cierre(regreso):
+                    regreso_pendiente = regreso
+                else:
+                    return None
             datos_factura = dict(fila)
             anterior = con.execute(
                 "SELECT id, estado FROM auditorias WHERE tenant_id = %s AND factura_id = %s "
@@ -680,15 +749,17 @@ def _reauditar_factura_aislada(
             )
             if previa_estado != "LISTO" and not manual_listo:
                 return None
-            if regreso_vigente(con, tenant_id, fila["id"]):
-                return None
             firma_antes = (
                 segunda_revision.firma_auditoria_guardada(con, tenant_id, anterior["id"])
                 if anterior else segunda_revision.firma_sin_auditoria()
             )
             datos_factura["procedencia"] = _procedencia_para_reproceso(con, tenant_id, datos_factura)
             factura = _factura_dominio(con, datos_factura)
-            revision = auditar(factura, _contexto_dominio(con, tenant_id), setup=Setup())
+            revision = auditar(
+                factura,
+                contexto if contexto is not None else _contexto_dominio(con, tenant_id),
+                setup=Setup(),
+            )
             decisiones_previas: list[dict] = []
             if anterior:
                 filas_decision = con.execute(
@@ -721,6 +792,21 @@ def _reauditar_factura_aislada(
                 if h.gravedad == "BLOQUEO"
             ]
             bloqueos = hallazgos_con_vigencia({"hallazgos": bloqueos}, datos_factura.get("estatus_sat"))
+            if regreso_pendiente is not None:
+                # El aviso provisional se anula solo cuando la reauditoría real
+                # termina. Si el resultado sigue bloqueado se registra el
+                # regreso real abajo; si ya no hay bloqueo, la factura puede
+                # volver a su estado efectivo normal (pendiente de segunda revisión).
+                con.execute(
+                    "UPDATE flujo_regresos_revision "
+                    "   SET estado = 'anulado', revisado_en = now(), motivo_revision = %s "
+                    " WHERE tenant_id = %s AND id = %s AND estado = 'vigente'",
+                    (
+                        "Reintento de reauditoría pendiente: se verificó el periodo y se reauditó la factura",
+                        str(tenant_id),
+                        str(regreso_pendiente["id"]),
+                    ),
+                )
             regreso_id = registrar_regreso_tras_auditoria(
                 con, tenant_id, datos_factura, auditoria_id, bloqueos, previa_estado,
             )
@@ -733,6 +819,7 @@ def _reauditar_factura_aislada(
                     "hallazgos_guardados": guardados,
                     "decisiones_arrastradas": arrastrados,
                     "regreso_revision_id": regreso_id,
+                    "reintento_pendiente": regreso_pendiente is not None,
                 },
             )
             return {
@@ -740,13 +827,27 @@ def _reauditar_factura_aislada(
                 "auditoria_id": auditoria_id,
                 "estado": revision.estado,
                 "regreso_revision_id": regreso_id,
+                "reintento_pendiente": regreso_pendiente is not None,
             }
 
 
 def _registrar_regreso_por_reauditoria_fallida(
-    dsn: str, tenant_id: str, uuid_cfdi: str, error: Exception, usuario_id: Any = None
+    dsn: str,
+    tenant_id: str,
+    uuid_cfdi: str,
+    error: Exception,
+    usuario_id: Any = None,
+    *,
+    pendiente_cierre: bool = False,
 ) -> dict | None:
-    """No deja una factura LISTO si su reauditoría no se pudo hacer (N2)."""
+    """Regresa la factura a revisión si la reauditoría no se pudo completar.
+
+    Con ``pendiente_cierre`` el aviso es provisional y se guarda sin consultar
+    el periodo: el servicio que verifica el cierre no responde o hay un cierre
+    en curso, y es mejor bloquear el mes que dejar una factura LISTO sin su
+    bloqueo real. El reintento automático sustituye este aviso por el resultado
+    verdadero en cuanto el periodo se pueda verificar.
+    """
     from bitacora import registrar_evento
 
     with psycopg.connect(dsn, row_factory=dict_row) as con:
@@ -760,7 +861,8 @@ def _registrar_regreso_por_reauditoria_fallida(
             ).fetchone()
             if not fila:
                 return None
-            exigir_periodo_abierto(con, tenant_id, fila.get("fecha"))
+            if not pendiente_cierre:
+                exigir_periodo_abierto(con, tenant_id, fila.get("fecha"))
             anterior = con.execute(
                 "SELECT id, estado FROM auditorias WHERE tenant_id = %s AND factura_id = %s "
                 "ORDER BY ejecutada_en DESC, id DESC LIMIT 1",
@@ -776,25 +878,45 @@ def _registrar_regreso_por_reauditoria_fallida(
             if regreso_vigente(con, tenant_id, fila["id"]):
                 return None
             mensaje = str(getattr(error, "mensaje", None) or str(error))[:500]
-            bloqueo = {
-                "gate": "G4",
-                "codigo": "REAUDITORIA_NO_VERIFICABLE",
-                "gravedad": "BLOQUEO",
-                "mensaje": f"No se pudo reauditar la factura tras el complemento o la pasada: {mensaje}",
-                "esperado": "reauditoría con procedencia conocida",
-                "encontrado": "procedencia desconocida o archivo no recuperable",
-            }
+            motivo_cierre = str(getattr(error, "codigo", None) or "")[:80]
+            if pendiente_cierre:
+                bloqueo = {
+                    "gate": "G4",
+                    "codigo": _CODIGO_PENDIENTE_CIERRE,
+                    "gravedad": "BLOQUEO",
+                    "mensaje": (
+                        "No se pudo verificar si el periodo está cerrado para reauditar la factura "
+                        f"tras el complemento o la pasada ({motivo_cierre or 'cierre no verificable'}): {mensaje}. "
+                        "La factura queda pendiente de reintento automático."
+                    ),
+                    "esperado": "periodo verificable para reauditar",
+                    "encontrado": motivo_cierre or "cierre no verificable",
+                }
+            else:
+                bloqueo = {
+                    "gate": "G4",
+                    "codigo": "REAUDITORIA_NO_VERIFICABLE",
+                    "gravedad": "BLOQUEO",
+                    "mensaje": f"No se pudo reauditar la factura tras el complemento o la pasada: {mensaje}",
+                    "esperado": "reauditoría con procedencia conocida",
+                    "encontrado": "procedencia desconocida o archivo no recuperable",
+                }
             regreso_id = registrar_regreso_tras_auditoria(
                 con, tenant_id, {"id": fila["id"], "uuid_cfdi": fila["uuid_cfdi"]},
                 anterior["id"] if anterior else None, [bloqueo],
                 previa_estado or ("LISTO" if manual_listo else None),
             )
             registrar_evento(
-                con, tenant_id, usuario_id, "panel_factura_reauditoria_fallida",
+                con,
+                tenant_id,
+                usuario_id,
+                "panel_factura_reauditoria_pendiente" if pendiente_cierre else "panel_factura_reauditoria_fallida",
                 {
                     "uuid_cfdi": fila["uuid_cfdi"],
                     "error": mensaje,
+                    "motivo_cierre": motivo_cierre or None,
                     "regreso_revision_id": regreso_id,
+                    "pendiente_reintento": bool(pendiente_cierre),
                 },
             )
             return {
@@ -803,7 +925,93 @@ def _registrar_regreso_por_reauditoria_fallida(
                 "estado": "EXCEPCION",
                 "regreso_revision_id": regreso_id,
                 "error": mensaje[:300],
+                "motivo_cierre": motivo_cierre or None,
+                "pendiente_reintento": bool(pendiente_cierre),
             }
+
+
+def _resolver_fallo_reauditoria(
+    dsn: str,
+    tenant_id: str,
+    uuid_cfdi: str,
+    error: Exception,
+    usuario_id: Any,
+) -> dict:
+    """Clasifica un fallo de reauditoría: definitivo, pendiente o no verificado.
+
+    Solo ``periodo_cerrado`` permite omitir la factura para siempre. Los fallos
+    transitorios de verificación del cierre (``cierre_no_verificable`` y
+    ``cierre_en_curso``) dejan un regreso provisional con código
+    ``REAUDITORIA_PENDIENTE_CIERRE`` para que el mes no cierre y el reintento
+    automático lo sustituya cuando el periodo se pueda verificar.
+    """
+    codigo = str(getattr(error, "codigo", None) or "")
+    if codigo in _CODIGOS_REINTENTO_CIERRE:
+        try:
+            pendiente = _registrar_regreso_por_reauditoria_fallida(
+                dsn, tenant_id, uuid_cfdi, error, usuario_id, pendiente_cierre=True
+            )
+            if pendiente:
+                return {**pendiente, "omitida": False, "motivo_cierre": codigo}
+            return {
+                "uuid_cfdi": uuid_cfdi,
+                "omitida": False,
+                "motivo_cierre": codigo,
+                "pendiente_reintento": True,
+                "error": f"{type(error).__name__}: {getattr(error, 'mensaje', error)}"[:300],
+            }
+        except Exception as error_fallback:  # noqa: BLE001
+            return {
+                "uuid_cfdi": uuid_cfdi,
+                "omitida": False,
+                "motivo_cierre": codigo,
+                "pendiente_reintento": True,
+                "error": f"{type(error_fallback).__name__}: {error_fallback}"[:300],
+            }
+    if codigo in _CODIGOS_CIERRE_DEFINITIVOS:
+        return {"uuid_cfdi": uuid_cfdi, "omitida": True, "motivo_cierre": codigo}
+    try:
+        fallback = _registrar_regreso_por_reauditoria_fallida(
+            dsn, tenant_id, uuid_cfdi, error, usuario_id
+        )
+        if fallback:
+            return fallback
+        return {
+            "uuid_cfdi": uuid_cfdi,
+            "omitida": False,
+            "error": f"{type(error).__name__}: {getattr(error, 'mensaje', error)}"[:300],
+        }
+    except ErrorPanel as error_fallback:
+        if str(getattr(error_fallback, "codigo", None)) in _CODIGOS_REINTENTO_CIERRE:
+            try:
+                pendiente = _registrar_regreso_por_reauditoria_fallida(
+                    dsn, tenant_id, uuid_cfdi, error_fallback, usuario_id, pendiente_cierre=True
+                )
+                if pendiente:
+                    return {
+                        **pendiente,
+                        "omitida": False,
+                        "motivo_cierre": str(error_fallback.codigo),
+                    }
+            except Exception as nested:  # noqa: BLE001
+                return {
+                    "uuid_cfdi": uuid_cfdi,
+                    "omitida": False,
+                    "motivo_cierre": str(error_fallback.codigo),
+                    "pendiente_reintento": True,
+                    "error": f"{type(nested).__name__}: {nested}"[:300],
+                }
+        if str(getattr(error_fallback, "codigo", None)) in _CODIGOS_CIERRE_DEFINITIVOS:
+            return {"uuid_cfdi": uuid_cfdi, "omitida": True, "motivo_cierre": str(error_fallback.codigo)}
+        return {
+            "uuid_cfdi": uuid_cfdi,
+            "error": f"{type(error_fallback).__name__}: {error_fallback}"[:300],
+        }
+    except Exception as error_fallback:  # noqa: BLE001
+        return {
+            "uuid_cfdi": uuid_cfdi,
+            "error": f"{type(error_fallback).__name__}: {error_fallback}"[:300],
+        }
 
 
 def reauditar_facturas_afectadas(dsn: str, tenant_id: str, uuids: list[str], usuario_id: Any = None) -> list[dict]:
@@ -811,7 +1019,9 @@ def reauditar_facturas_afectadas(dsn: str, tenant_id: str, uuids: list[str], usu
 
     Cada factura se aísla en su propia transacción. Si una no tiene origen
     recuperable, no corta a las demás: registra un regreso a revisión con aviso
-    de reauditoría no verificable y sigue con la siguiente.
+    de reauditoría no verificable y sigue con la siguiente. Si el cierre no se
+    puede verificar por un fallo pasajero, deja un aviso provisional que el
+    reintento automático reemplaza por el bloqueo real.
     """
     resultados: list[dict] = []
     vistos: set[str] = set()
@@ -825,61 +1035,87 @@ def reauditar_facturas_afectadas(dsn: str, tenant_id: str, uuids: list[str], usu
             if resultado:
                 resultados.append(resultado)
         except ErrorPanel as error:
-            if error.codigo in _CODIGOS_CIERRE:
-                resultados.append({
-                    "uuid_cfdi": uuid_cfdi,
-                    "omitida": True,
-                    "motivo_cierre": error.codigo,
-                })
-                continue
-            try:
-                fallback = _registrar_regreso_por_reauditoria_fallida(
-                    dsn, tenant_id, uuid_cfdi, error, usuario_id
-                )
-                if fallback:
-                    resultados.append(fallback)
-            except ErrorPanel as error_fallback:
-                if error_fallback.codigo in _CODIGOS_CIERRE:
-                    resultados.append({
-                        "uuid_cfdi": uuid_cfdi,
-                        "omitida": True,
-                        "motivo_cierre": error_fallback.codigo,
-                    })
-                else:
-                    resultados.append({
-                        "uuid_cfdi": uuid_cfdi,
-                        "error": f"{type(error_fallback).__name__}: {error_fallback}"[:300],
-                    })
-            except Exception as error_fallback:  # noqa: BLE001
-                resultados.append({
-                    "uuid_cfdi": uuid_cfdi,
-                    "error": f"{type(error_fallback).__name__}: {error_fallback}"[:300],
-                })
+            resultados.append(_resolver_fallo_reauditoria(dsn, tenant_id, uuid_cfdi, error, usuario_id))
         except Exception as error:  # noqa: BLE001 - se aísla por factura
-            try:
-                fallback = _registrar_regreso_por_reauditoria_fallida(
-                    dsn, tenant_id, uuid_cfdi, error, usuario_id
-                )
-                if fallback:
-                    resultados.append(fallback)
-            except ErrorPanel as error_fallback:
-                if error_fallback.codigo in _CODIGOS_CIERRE:
-                    resultados.append({
-                        "uuid_cfdi": uuid_cfdi,
-                        "omitida": True,
-                        "motivo_cierre": error_fallback.codigo,
-                    })
-                else:
-                    resultados.append({
-                        "uuid_cfdi": uuid_cfdi,
-                        "error": f"{type(error_fallback).__name__}: {error_fallback}"[:300],
-                    })
-            except Exception as error_fallback:  # noqa: BLE001
-                resultados.append({
-                    "uuid_cfdi": uuid_cfdi,
-                    "error": f"{type(error_fallback).__name__}: {error_fallback}"[:300],
-                })
+            resultados.append(_resolver_fallo_reauditoria(dsn, tenant_id, uuid_cfdi, error, usuario_id))
     return resultados
+
+
+def _contexto_tenant(dsn: str, tenant_id: str) -> Contexto:
+    """Carga el contexto de dominio una sola vez para una empresa."""
+    with psycopg.connect(dsn, row_factory=dict_row) as con:
+        con.execute("SET ROLE rol_app")
+        con.execute("SELECT set_config('app.tenant_id', %s, false)", (str(tenant_id),))
+        con.commit()
+        contexto = _contexto_dominio(con, tenant_id)
+        con.commit()
+        return contexto
+
+
+def reintentar_reaudiciones_pendientes(
+    dsn: str,
+    tenant_id: str | None = None,
+    usuario_id: Any = None,
+    *,
+    contexto: Contexto | None = None,
+    obtener_contexto=None,
+    latido=None,
+) -> dict:
+    """Reintenta las reauditorías cuyo regreso provisional espera verificación."""
+    if tenant_id:
+        tenants = [str(tenant_id)]
+    else:
+        with psycopg.connect(dsn) as con:
+            tenants = [str(f[0]) for f in con.execute("SELECT id FROM tenants ORDER BY id").fetchall()]
+    detalle: list[dict] = []
+    resueltas = pendientes = 0
+    for tenant in tenants:
+        with psycopg.connect(dsn, row_factory=dict_row) as con:
+            con.execute("SET ROLE rol_app")
+            con.execute("SELECT set_config('app.tenant_id', %s, false)", (tenant,))
+            con.commit()
+            filas = con.execute(
+                """
+                SELECT DISTINCT f.uuid_cfdi
+                  FROM facturas f
+                  JOIN flujo_regresos_revision r
+                    ON r.tenant_id = f.tenant_id AND r.factura_id = f.id
+                 WHERE f.tenant_id = %s AND r.estado = 'vigente'
+                   AND EXISTS (
+                       SELECT 1 FROM jsonb_array_elements(r.bloqueos_detalle) b
+                        WHERE b->>'codigo' = %s
+                   )
+                 ORDER BY f.uuid_cfdi
+                """,
+                (tenant, _CODIGO_PENDIENTE_CIERRE),
+            ).fetchall()
+            con.commit()
+        if not filas:
+            continue
+        ctx = contexto
+        if ctx is None:
+            ctx = obtener_contexto() if obtener_contexto is not None else _contexto_tenant(dsn, tenant)
+        for fila in filas:
+            uuid_cfdi = str(fila["uuid_cfdi"])
+            _llamar_latido(latido)
+            try:
+                resultado = _llamar_reauditar_aislada(
+                    dsn, tenant, uuid_cfdi, usuario_id, contexto=ctx, permitir_pendiente=True
+                )
+                if resultado:
+                    resueltas += 1
+                    detalle.append(resultado)
+                else:
+                    pendientes += 1
+            except Exception as error:  # noqa: BLE001 - si sigue caído, se conserva el provisional
+                pendientes += 1
+                detalle.append({
+                    "uuid_cfdi": uuid_cfdi,
+                    "pendiente_reintento": True,
+                    "motivo_cierre": str(getattr(error, "codigo", None) or ""),
+                    "error": f"{type(error).__name__}: {getattr(error, 'mensaje', error)}"[:300],
+                })
+    return {"resueltas": resueltas, "pendientes": pendientes, "detalle": detalle}
 
 
 def reconciliar_listos_historicos(
@@ -889,6 +1125,10 @@ def reconciliar_listos_historicos(
     *,
     omitir_claves: set[str] | None = None,
     crear_regreso_por_fallo: bool = True,
+    presupuesto_segundos: float | None = None,
+    latido=None,
+    progreso=None,
+    bloque_avance: int = 25,
 ) -> dict:
     """Pasada posterior a la migración: reaudita facturas LISTO históricas.
 
@@ -896,8 +1136,15 @@ def reconciliar_listos_historicos(
     que quedaron sin materializar como regreso. No toca XML ni ajustes. Con
     ``crear_regreso_por_fallo=False`` una falla pasajera deja la factura para
     reintento en la siguiente vuelta en lugar de marcarla no verificable.
+
+    Reutiliza un solo contexto de dominio por empresa, late entre facturas y
+    puede cortar por tiempo para no acaparar al worker. Las facturas que
+    quedaron con un regreso provisional por cierre no verificable se incluyen
+    en la siguiente vuelta.
     """
     omitir = {str(k).lower() for k in (omitir_claves or set())}
+    inicio = time.monotonic()
+    bloque = max(1, int(bloque_avance or 25))
     if tenant_id:
         tenants = [str(tenant_id)]
     else:
@@ -907,6 +1154,21 @@ def reconciliar_listos_historicos(
     errores: list[dict] = []
     procesadas: list[str] = []
     fallidas: list[str] = []
+    interrumpida = False
+    restantes = 0
+    intentos_desde_aviso = 0
+    ultimo_aviso = time.monotonic()
+
+    def instantanea() -> dict[str, Any]:
+        return {
+            "revisadas": total_revisadas,
+            "regresos": total_regresos,
+            "omitidas_cierre": total_omitidas,
+            "errores": list(errores),
+            "procesadas": list(procesadas),
+            "fallidas": list(fallidas),
+        }
+
     for tenant in tenants:
         with psycopg.connect(dsn, row_factory=dict_row) as con:
             con.execute("SET ROLE rol_app")
@@ -928,55 +1190,73 @@ def reconciliar_listos_historicos(
                        ORDER BY am.creado_en DESC, am.id DESC LIMIT 1
                   ) aj ON TRUE
                   LEFT JOIN LATERAL (
-                      SELECT rr.id FROM flujo_regresos_revision rr
+                      SELECT rr.id, rr.bloqueos_detalle FROM flujo_regresos_revision rr
                        WHERE rr.tenant_id = f.tenant_id AND rr.factura_id = f.id
                          AND rr.estado = 'vigente'
                        ORDER BY rr.desde DESC, rr.id DESC LIMIT 1
                   ) r ON TRUE
-                 WHERE f.tenant_id = %s AND r.id IS NULL
+                 WHERE f.tenant_id = %s
+                   AND (
+                       r.id IS NULL
+                       OR EXISTS (
+                           SELECT 1 FROM jsonb_array_elements(r.bloqueos_detalle) b
+                            WHERE b->>'codigo' = %s
+                       )
+                   )
                    AND (a.estado = 'LISTO' OR aj.valor_nuevo = 'LISTO')
                  ORDER BY f.fecha, f.uuid_cfdi
                 """,
-                (tenant,),
+                (tenant, _CODIGO_PENDIENTE_CIERRE),
             ).fetchall()
-        for fila in filas:
+            con.commit()
+        contexto = None
+        for indice, fila in enumerate(filas):
+            if presupuesto_segundos is not None and (time.monotonic() - inicio) >= float(presupuesto_segundos):
+                interrumpida = True
+                restantes += len(filas) - indice
+                break
             uuid_cfdi = str(fila["uuid_cfdi"])
             clave_factura = f"{tenant}:{uuid_cfdi.lower()}"
             if clave_factura in omitir:
                 continue
             total_revisadas += 1
+            _llamar_latido(latido)
+            resultado = None
+            fallo = False
+            registrada_procesada = False
             try:
-                resultado = _reauditar_factura_aislada(dsn, tenant, uuid_cfdi, usuario_id)
+                if contexto is None:
+                    contexto = _contexto_tenant(dsn, tenant)
+                resultado = _llamar_reauditar_aislada(
+                    dsn,
+                    tenant,
+                    uuid_cfdi,
+                    usuario_id,
+                    contexto=contexto,
+                    permitir_pendiente=True,
+                )
             except ErrorPanel as error:
-                if error.codigo in _CODIGOS_CIERRE:
+                codigo = str(getattr(error, "codigo", None) or "")
+                if codigo in _CODIGOS_CIERRE_DEFINITIVOS:
                     total_omitidas += 1
                     procesadas.append(clave_factura)
-                    continue
-                if crear_regreso_por_fallo:
-                    try:
-                        resultado = _registrar_regreso_por_reauditoria_fallida(
-                            dsn, tenant, uuid_cfdi, error, usuario_id
-                        )
-                    except ErrorPanel as error_fallback:
-                        if error_fallback.codigo in _CODIGOS_CIERRE:
-                            total_omitidas += 1
-                            procesadas.append(clave_factura)
-                            continue
-                        errores.append({
-                            "tenant_id": tenant,
-                            "uuid_cfdi": uuid_cfdi,
-                            "error": f"{type(error_fallback).__name__}: {error_fallback}"[:300],
-                        })
+                    registrada_procesada = True
+                    resultado = None
+                elif codigo in _CODIGOS_REINTENTO_CIERRE or crear_regreso_por_fallo:
+                    respuesta = _resolver_fallo_reauditoria(dsn, tenant, uuid_cfdi, error, usuario_id)
+                    if respuesta.get("regreso_revision_id"):
+                        total_regresos += 1
+                    if respuesta.get("omitida"):
+                        total_omitidas += 1
+                        procesadas.append(clave_factura)
+                        registrada_procesada = True
+                        respuesta = None
+                    elif respuesta.get("error") or respuesta.get("pendiente_reintento"):
+                        errores.append({"tenant_id": tenant, **respuesta})
                         fallidas.append(clave_factura)
-                        continue
-                    except Exception as error_fallback:  # noqa: BLE001
-                        errores.append({
-                            "tenant_id": tenant,
-                            "uuid_cfdi": uuid_cfdi,
-                            "error": f"{type(error_fallback).__name__}: {error_fallback}"[:300],
-                        })
-                        fallidas.append(clave_factura)
-                        continue
+                        fallo = True
+                        respuesta = None
+                    resultado = respuesta
                 else:
                     errores.append({
                         "tenant_id": tenant,
@@ -984,33 +1264,24 @@ def reconciliar_listos_historicos(
                         "error": f"{type(error).__name__}: {getattr(error, 'mensaje', error)}"[:300],
                     })
                     fallidas.append(clave_factura)
-                    continue
+                    fallo = True
+                    resultado = None
             except Exception as error:  # noqa: BLE001 - se aísla por factura
                 if crear_regreso_por_fallo:
-                    try:
-                        resultado = _registrar_regreso_por_reauditoria_fallida(
-                            dsn, tenant, uuid_cfdi, error, usuario_id
-                        )
-                    except ErrorPanel as error_fallback:
-                        if error_fallback.codigo in _CODIGOS_CIERRE:
-                            total_omitidas += 1
-                            procesadas.append(clave_factura)
-                            continue
-                        errores.append({
-                            "tenant_id": tenant,
-                            "uuid_cfdi": uuid_cfdi,
-                            "error": f"{type(error_fallback).__name__}: {error_fallback}"[:300],
-                        })
+                    respuesta = _resolver_fallo_reauditoria(dsn, tenant, uuid_cfdi, error, usuario_id)
+                    if respuesta.get("regreso_revision_id"):
+                        total_regresos += 1
+                    if respuesta.get("omitida"):
+                        total_omitidas += 1
+                        procesadas.append(clave_factura)
+                        registrada_procesada = True
+                        respuesta = None
+                    elif respuesta.get("error") or respuesta.get("pendiente_reintento"):
+                        errores.append({"tenant_id": tenant, **respuesta})
                         fallidas.append(clave_factura)
-                        continue
-                    except Exception as error_fallback:  # noqa: BLE001
-                        errores.append({
-                            "tenant_id": tenant,
-                            "uuid_cfdi": uuid_cfdi,
-                            "error": f"{type(error_fallback).__name__}: {error_fallback}"[:300],
-                        })
-                        fallidas.append(clave_factura)
-                        continue
+                        fallo = True
+                        respuesta = None
+                    resultado = respuesta
                 else:
                     errores.append({
                         "tenant_id": tenant,
@@ -1018,15 +1289,28 @@ def reconciliar_listos_historicos(
                         "error": f"{type(error).__name__}: {error}"[:300],
                     })
                     fallidas.append(clave_factura)
-                    continue
-            if resultado:
+                    fallo = True
+                    resultado = None
+            if resultado is not None:
                 if resultado.get("regreso_revision_id"):
                     total_regresos += 1
                 if resultado.get("error"):
                     errores.append({"tenant_id": tenant, **resultado})
                     fallidas.append(clave_factura)
-                    continue
-            procesadas.append(clave_factura)
+                    fallo = True
+                    resultado = None
+            if not fallo and not registrada_procesada:
+                procesadas.append(clave_factura)
+            intentos_desde_aviso += 1
+            ahora = time.monotonic()
+            if progreso is not None and (intentos_desde_aviso >= bloque or (ahora - ultimo_aviso) >= 2.0):
+                progreso(instantanea())
+                intentos_desde_aviso = 0
+                ultimo_aviso = ahora
+        if interrumpida:
+            break
+    if progreso is not None and intentos_desde_aviso:
+        progreso(instantanea())
     return {
         "revisadas": total_revisadas,
         "regresos": total_regresos,
@@ -1034,21 +1318,36 @@ def reconciliar_listos_historicos(
         "procesadas": procesadas,
         "fallidas": fallidas,
         "omitidas_cierre": total_omitidas,
+        "interrumpida": interrumpida,
+        "restantes": restantes,
     }
 
 
-def ejecutar_pasada_posterior_migracion(dsn: str, tenant_id: str | None = None) -> dict:
-    """Corre una sola vez la reauditoría histórica y deja marca en la base.
+def ejecutar_pasada_posterior_migracion(
+    dsn: str,
+    tenant_id: str | None = None,
+    *,
+    presupuesto_segundos: float | None = None,
+    latido=None,
+    bloque_avance: int = 25,
+) -> dict:
+    """Corre la reauditoría histórica y deja marca reanudable en la base.
 
-    Si alguna factura falla, guarda el avance por factura y deja la marca sin
-    completar: la siguiente vuelta reintenta solo las fallidas.
+    Guarda avance por bloques y por tiempo. Si falla o se corta el presupuesto,
+    deja la marca sin completar para reintentar solo lo pendiente en la
+    siguiente vuelta; no repite lo ya procesado.
     """
+    if presupuesto_segundos is None:
+        try:
+            presupuesto_segundos = float(os.environ.get("AUDITORIA_PASADA_PRESUPUESTO_SEGUNDOS", "10"))
+        except (TypeError, ValueError):
+            presupuesto_segundos = 10.0
     clave = "reauditoria_listos_048" + (f":{tenant_id}" if tenant_id else "")
     with psycopg.connect(dsn, row_factory=dict_row) as con:
         con.execute("SELECT pg_advisory_lock(742049)")
         try:
             fila = con.execute(
-                "SELECT detalle FROM flujo_pasadas_panel WHERE clave = %s FOR UPDATE", (clave,)
+                "SELECT detalle FROM flujo_pasadas_panel WHERE clave = %s", (clave,)
             ).fetchone()
             estado: dict[str, Any] = {}
             if fila:
@@ -1060,35 +1359,69 @@ def ejecutar_pasada_posterior_migracion(dsn: str, tenant_id: str | None = None) 
                     return {"omitida": True, "revisadas": 0, "regresos": 0}
             omitir = {str(x).lower() for x in (estado.get("procesadas") or [])}
             intentos = int(estado.get("intentos") or 0)
+            base_revisadas = int(estado.get("revisadas") or 0)
+            base_regresos = int(estado.get("regresos") or 0)
             con.commit()
+            persistidas = set(omitir)
+            ultimo_guardado = time.monotonic()
+
+            def guardar_avance(detalle: dict[str, Any]) -> None:
+                with psycopg.connect(dsn) as con_avance:
+                    con_avance.execute(
+                        "INSERT INTO flujo_pasadas_panel (clave, detalle) VALUES (%s, %s::jsonb) "
+                        "ON CONFLICT (clave) DO UPDATE SET "
+                        "completada_en = now(), detalle = EXCLUDED.detalle",
+                        (clave, json.dumps(detalle, ensure_ascii=False)),
+                    )
+                    con_avance.commit()
+
+            def progreso_parcial(snapshot: dict[str, Any]) -> None:
+                nonlocal ultimo_guardado
+                actuales = {str(x).lower() for x in (snapshot.get("procesadas") or [])}
+                nuevas = actuales - persistidas
+                if len(nuevas) < max(1, int(bloque_avance or 25)) and (time.monotonic() - ultimo_guardado) < 2.0:
+                    return
+                persistidas.update(actuales)
+                todas = sorted(persistidas)
+                detalle_parcial = {
+                    "completada": False,
+                    "revisadas": base_revisadas + int(snapshot.get("revisadas") or 0),
+                    "regresos": base_regresos + int(snapshot.get("regresos") or 0),
+                    "procesadas": todas,
+                    "errores": len(snapshot.get("errores") or []),
+                    "intentos": intentos + 1,
+                    "fallidas": sorted({str(x).lower() for x in (snapshot.get("fallidas") or [])}),
+                }
+                guardar_avance(detalle_parcial)
+                ultimo_guardado = time.monotonic()
+
             resumen = reconciliar_listos_historicos(
                 dsn,
                 tenant_id=tenant_id,
                 omitir_claves=omitir,
                 crear_regreso_por_fallo=False,
+                presupuesto_segundos=presupuesto_segundos,
+                latido=latido,
+                progreso=progreso_parcial,
+                bloque_avance=bloque_avance,
             )
             errores = list(resumen.get("errores") or [])
             procesadas = sorted(omitir | {str(x).lower() for x in (resumen.get("procesadas") or [])})
-            completada = not errores
+            interrumpida = bool(resumen.get("interrumpida"))
+            completada = not errores and not interrumpida
             detalle_nuevo: dict[str, Any] = {
                 "completada": completada,
-                "revisadas": int(estado.get("revisadas") or 0) + int(resumen.get("revisadas") or 0),
-                "regresos": int(estado.get("regresos") or 0) + int(resumen.get("regresos") or 0),
+                "revisadas": base_revisadas + int(resumen.get("revisadas") or 0),
+                "regresos": base_regresos + int(resumen.get("regresos") or 0),
                 "procesadas": procesadas,
                 "errores": len(errores),
                 "intentos": intentos + 1,
             }
-            if errores:
+            if errores or interrumpida:
                 detalle_nuevo["fallidas"] = sorted(
                     {str(x).lower() for x in (resumen.get("fallidas") or [])}
                 )
-            con.execute(
-                "INSERT INTO flujo_pasadas_panel (clave, detalle) VALUES (%s, %s::jsonb) "
-                "ON CONFLICT (clave) DO UPDATE SET "
-                "completada_en = now(), detalle = EXCLUDED.detalle",
-                (clave, json.dumps(detalle_nuevo, ensure_ascii=False)),
-            )
-            con.commit()
+            guardar_avance(detalle_nuevo)
             return {
                 **resumen,
                 "omitida": False,
@@ -1109,13 +1442,16 @@ def ejecutar_ciclo_segunda_revision(
     tenant_id: str | None = None,
     hoy=None,
     limite: int = 100,
+    presupuesto_segundos: float | None = None,
+    latido=None,
 ) -> dict[str, Any]:
     """Inicia o pone al corriente la auditoría del sistema de la segunda revisión.
 
     Es idempotente: si la auditoría del sistema o la confirmación vigentes ya
     corresponden a la factura, no crea otra. Filtra en la consulta las que no
     están en LISTO y procesa como máximo ``limite`` auditorías reales por
-    vuelta; el trabajador sigue atendiendo la cola entre vueltas.
+    vuelta; también corta por tiempo para no acaparar al worker. El contexto de
+    dominio se carga una sola vez por empresa y vuelta y se late entre facturas.
     """
     from datetime import date as _date
 
@@ -1124,6 +1460,13 @@ def ejecutar_ciclo_segunda_revision(
     except (TypeError, ValueError):
         limite_i = 100
     limite_i = max(1, min(limite_i, 1000))
+    if presupuesto_segundos is None:
+        try:
+            presupuesto_segundos = float(os.environ.get("AUDITORIA_CICLO_PRESUPUESTO_SEGUNDOS", "10"))
+        except (TypeError, ValueError):
+            presupuesto_segundos = 10.0
+    inicio = time.monotonic()
+    agotado = False
     dia_hoy = hoy or calendario_cierre.hoy_mexico()
     with psycopg.connect(dsn) as crudo:
         if tenant_id:
@@ -1138,9 +1481,13 @@ def ejecutar_ciclo_segunda_revision(
         "omitidas": 0,
         "errores": 0,
         "restantes": 0,
+        "reintentos_pendientes": 0,
+        "interrumpido": False,
         "detalle_errores": [],
     }
     for tenant in tenants:
+        if agotado:
+            break
         with psycopg.connect(dsn, row_factory=dict_row) as con:
             con.execute("SET ROLE rol_app")
             con.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant,))
@@ -1156,7 +1503,31 @@ def ejecutar_ciclo_segunda_revision(
             ).fetchall()
             con.commit()
         resumen["tenants"] += 1
+        contexto_cache: dict[str, Contexto | None] = {"obj": None}
+
+        def obtener_contexto(tenant_actual: str = tenant) -> Contexto:
+            if contexto_cache["obj"] is None:
+                contexto_cache["obj"] = _contexto_tenant(dsn, tenant_actual)
+            return contexto_cache["obj"]  # type: ignore[return-value]
+
+        try:
+            reintento = reintentar_reaudiciones_pendientes(
+                dsn,
+                tenant_id=tenant,
+                obtener_contexto=obtener_contexto,
+                latido=latido,
+            )
+            resumen["reintentos_pendientes"] += int(reintento.get("resueltas") or 0)
+        except Exception as error:  # noqa: BLE001 - no corta el ciclo normal
+            resumen["detalle_errores"].append({"uuid_cfdi": "*", "error": f"reintento: {type(error).__name__}: {error}"[:200]})
+
         for periodo in periodos:
+            if agotado:
+                break
+            if (time.monotonic() - inicio) >= float(presupuesto_segundos or 0):
+                agotado = True
+                resumen["interrumpido"] = True
+                break
             a, m = int(periodo["anio"]), int(periodo["mes"])
             with psycopg.connect(dsn, row_factory=dict_row) as con:
                 con.execute("SET ROLE rol_app")
@@ -1185,7 +1556,10 @@ def ejecutar_ciclo_segunda_revision(
                            ORDER BY am.creado_en DESC, am.id DESC LIMIT 1
                       ) aj ON TRUE
                      WHERE f.tenant_id = %s AND f.fecha >= %s AND f.fecha < %s
-                       AND COALESCE(UPPER(f.tipo), 'I') <> 'T'
+                       AND NOT (
+                           COALESCE(UPPER(f.tipo), 'I') = 'T'
+                           AND lower(COALESCE(f.procedencia, '')) = 'xml'
+                       )
                        AND lower(COALESCE(f.estatus_sat, 'vigente')) = 'vigente'
                        AND NOT EXISTS (
                            SELECT 1 FROM flujo_regresos_revision r
@@ -1223,21 +1597,41 @@ def ejecutar_ciclo_segunda_revision(
             resumen["candidatas"] += len(necesitan)
             lote = necesitan[:limite_i]
             resumen["restantes"] += max(0, len(necesitan) - len(lote))
-            for uuid_cfdi in lote:
+            for indice_lote, uuid_cfdi in enumerate(lote):
+                if (time.monotonic() - inicio) >= float(presupuesto_segundos or 0):
+                    agotado = True
+                    resumen["interrumpido"] = True
+                    resumen["restantes"] += len(lote) - indice_lote
+                    break
+                _llamar_latido(latido)
                 try:
-                    resultado = _auditar_sistema_aislada(dsn, tenant, uuid_cfdi)
+                    resultado = _auditar_sistema_aislada(
+                        dsn,
+                        tenant,
+                        uuid_cfdi,
+                        contexto=obtener_contexto(),
+                    )
                     if resultado and not resultado.get("omitida"):
                         resumen["auditadas"] += 1
                     elif resultado and resultado.get("omitida"):
                         resumen["omitidas"] += 1
                 except ErrorPanel as error:
-                    if error.codigo in ("no_listo", "factura_excluida", *_CODIGOS_CIERRE):
+                    if error.codigo in ("no_listo", "factura_excluida"):
                         continue
+                    if error.codigo in _CODIGOS_CIERRE:
+                        resumen["restantes"] += len(lote) - indice_lote
+                        resumen["detalle_errores"].append({
+                            "uuid_cfdi": uuid_cfdi,
+                            "error": f"cierre no verificable: {error.codigo}",
+                        })
+                        break
                     resumen["errores"] += 1
                     resumen["detalle_errores"].append({"uuid_cfdi": uuid_cfdi, "error": error.mensaje[:200]})
                 except Exception as error:  # noqa: BLE001
                     resumen["errores"] += 1
                     resumen["detalle_errores"].append({"uuid_cfdi": uuid_cfdi, "error": f"{type(error).__name__}: {error}"[:200]})
+            if agotado:
+                break
     return resumen
 
 
@@ -1278,6 +1672,8 @@ def _auditar_sistema_en_transaccion(
     tenant_id: str,
     factura: dict[str, Any],
     usuario_id: Any = None,
+    *,
+    contexto: Contexto | None = None,
 ) -> dict[str, Any] | None:
     """Reaudita la factura con el sistema y guarda el resultado del segundo paso.
 
@@ -1318,7 +1714,11 @@ def _auditar_sistema_en_transaccion(
     datos_factura = dict(factura)
     datos_factura["procedencia"] = _procedencia_para_reproceso(con, tenant_id, datos_factura)
     factura_dom = _factura_dominio(con, datos_factura)
-    revision = auditar(factura_dom, _contexto_dominio(con, tenant_id), setup=Setup())
+    revision = auditar(
+        factura_dom,
+        contexto if contexto is not None else _contexto_dominio(con, tenant_id),
+        setup=Setup(),
+    )
     anterior = con.execute(
         "SELECT id, estado FROM auditorias WHERE tenant_id = %s AND factura_id = %s "
         "ORDER BY ejecutada_en DESC, id DESC LIMIT 1",
@@ -1428,7 +1828,12 @@ def _auditar_sistema_en_transaccion(
 
 
 def _auditar_sistema_aislada(
-    dsn: str, tenant_id: str, uuid_cfdi: str, usuario_id: Any = None
+    dsn: str,
+    tenant_id: str,
+    uuid_cfdi: str,
+    usuario_id: Any = None,
+    *,
+    contexto: Contexto | None = None,
 ) -> dict[str, Any] | None:
     with psycopg.connect(dsn, row_factory=dict_row) as con:
         con.execute("SET ROLE rol_app")
@@ -1442,7 +1847,9 @@ def _auditar_sistema_aislada(
             if not fila:
                 return None
             exigir_periodo_abierto(con, tenant_id, fila.get("fecha"))
-            return _auditar_sistema_en_transaccion(con, tenant_id, dict(fila), usuario_id)
+            return _auditar_sistema_en_transaccion(
+                con, tenant_id, dict(fila), usuario_id, contexto=contexto
+            )
 
 
 def asegurar_auditoria_sistema(

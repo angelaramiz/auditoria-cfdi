@@ -2424,6 +2424,7 @@ export default function App() {
                               ))
                             )}
                             {t.resultado.omitidos?.length > 0 && <span className="chip chip-warn">{t.resultado.omitidos.length} omitido(s)</span>}
+                            {(t.resultado.tardias?.length ?? 0) > 0 && <span className="chip chip-warn">{t.resultado.tardias?.length} tardía(s) de un periodo cerrado</span>}
                             {t.resultado.facturas_guardadas > 0 && (
                               <button
                                 className="boton boton-secundario"
@@ -2442,6 +2443,11 @@ export default function App() {
                     {t.estado === "fallido" && <div className="aviso aviso-error">{t.error || "El trabajo falló sin detalle."}</div>}
                     {t.estado === "terminado" && t.resultado?.omitidos?.slice(0, 3).map((m, i) => (
                       <div key={i} className="nota">Omitido: {m}</div>
+                    ))}
+                    {t.estado === "terminado" && t.resultado?.tardias?.slice(0, 5).map((x, i) => (
+                      <div key={`tard-${i}`} className="nota">
+                        Tardía: {x.nombre} · {x.uuid_cfdi} · {x.motivo}
+                      </div>
                     ))}
                   </article>
                 );

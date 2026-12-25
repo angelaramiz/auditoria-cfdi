@@ -85,6 +85,7 @@ class ResultadoCFDI:
     hallazgos: list[Hallazgo] = field(default_factory=list)
     esquema: ResultadoEsquema | None = None
     descartado: str = ""  # duplicado o superado: no cuenta para el contexto
+    tardia: str = ""  # no se guardó porque su periodo está cerrado o en cierre
 
     @property
     def estado(self) -> str:

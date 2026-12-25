@@ -300,6 +300,13 @@ export type Trabajo = {
     auditorias_guardadas: number;
     hallazgos_guardados: number;
     omitidos: string[];
+    tardias?: Array<{
+      nombre: string;
+      uuid_cfdi: string;
+      fecha: string;
+      codigo: string;
+      motivo: string;
+    }>;
     contabilidad?: Array<{
       anio: number;
       mes: number;
