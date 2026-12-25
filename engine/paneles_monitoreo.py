@@ -17,6 +17,7 @@ from paneles import (
     parametros_panel,
     resultado_efectivo,
     texto,
+    validar_uuid,
 )
 
 
@@ -370,6 +371,7 @@ def listar_facturas_etapa(con, tenant_id: str, etapa: str) -> dict:
 
 
 def recorrido_factura(con, tenant_id: str, uuid_cfdi: str, servicio: str = "auditoria") -> dict:
+    uuid_cfdi = validar_uuid(uuid_cfdi, "la factura")
     factura = con.execute(
         "SELECT * FROM facturas WHERE tenant_id = %s AND uuid_cfdi = %s",
         (str(tenant_id), uuid_cfdi),

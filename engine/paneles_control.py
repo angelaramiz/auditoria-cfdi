@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
+import zipfile
+from collections import defaultdict
 from decimal import Decimal
 from typing import Any
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import psycopg
 from psycopg.rows import dict_row
 
+import almacen
+import cargador
 from configuracion import Setup
 from dominio import (
     ComplementoPago,
@@ -35,9 +41,11 @@ from paneles import (
     iso,
     parametros_panel,
     periodo_cerrado,
+    rechazar_nulo,
     resultado_efectivo,
     texto,
     usuario_publico,
+    validar_uuid,
 )
 
 NOMBRES_IMP = {"001": "ISR", "002": "IVA", "003": "IEPS", "004": "IEH"}
@@ -102,6 +110,7 @@ def cambiar_pausa(
     pausado: bool,
     motivo: str,
 ) -> dict:
+    rechazar_nulo(motivo, "El motivo")
     limpio = (motivo or "").strip()
     if len(limpio) < 3:
         raise ErrorPanel("Escribe un motivo de al menos 3 caracteres para pausar o reanudar.", 400, "motivo_requerido")
@@ -200,18 +209,8 @@ def actualizar_parametros(
     return {"ok": True, "parametros": parametros_panel(con, tenant_id), "cambios": detalle_nuevo}
 
 
-def _validar_uuid(valor: Any, que: str) -> str:
-    if not isinstance(valor, str) or "\x00" in valor or len(valor) > 64:
-        raise ErrorPanel(f"El identificador de {que} no es válido.", 422, "identificador_invalido")
-    try:
-        UUID(valor)
-    except (ValueError, AttributeError, TypeError) as error:
-        raise ErrorPanel(f"El identificador de {que} no es válido.", 422, "identificador_invalido") from error
-    return valor
-
-
 def _factura_por_uuid(con, tenant_id: str, uuid_cfdi: str, *, bloquear: bool = False) -> dict:
-    limpio = _validar_uuid(uuid_cfdi, "la factura")
+    limpio = validar_uuid(uuid_cfdi, "la factura")
     fila = con.execute(
         "SELECT * FROM facturas WHERE tenant_id = %s AND uuid_cfdi = %s"
         + (" FOR UPDATE" if bloquear else ""),
@@ -234,12 +233,14 @@ def encolar_reproceso(
 ) -> dict:
     if desde_etapa not in ETAPAS:
         raise ErrorPanel(f"Etapa desconocida: {desde_etapa}.", 400, "etapa_desconocida")
+    rechazar_nulo(motivo, "El motivo")
     limpio = (motivo or "").strip()
     if len(limpio) < 5:
         raise ErrorPanel("Escribe un motivo de al menos 5 caracteres para reprocesar.", 400, "motivo_requerido")
-    uuid_cfdi = _validar_uuid(uuid_cfdi, "la factura")
+    uuid_cfdi = validar_uuid(uuid_cfdi, "la factura")
     factura = _factura_por_uuid(con, tenant_id, uuid_cfdi, bloquear=True)
     exigir_periodo_abierto(con, tenant_id, factura.get("fecha"))
+    _procedencia_para_reproceso(con, tenant_id, factura)
     existente = con.execute(
         """
         SELECT id, estado FROM trabajos
@@ -354,6 +355,8 @@ def crear_ajuste(
 ) -> dict:
     if tipo not in ("resultado", "clasificacion"):
         raise ErrorPanel("El tipo de ajuste debe ser resultado o clasificacion.", 400, "tipo_invalido")
+    rechazar_nulo(valor, "El valor")
+    rechazar_nulo(motivo, "El motivo")
     limpio = (motivo or "").strip()
     if len(limpio) < 5:
         raise ErrorPanel("Escribe un motivo de al menos 5 caracteres para el ajuste manual.", 400, "motivo_requerido")
@@ -369,7 +372,7 @@ def crear_ajuste(
         campo = "cuenta"
         if len(nuevo) > 120:
             raise ErrorPanel("La clasificación manual no puede exceder 120 caracteres.", 400, "valor_invalido")
-    uuid_cfdi = _validar_uuid(uuid_cfdi, "la factura")
+    uuid_cfdi = validar_uuid(uuid_cfdi, "la factura")
     factura = _factura_por_uuid(con, tenant_id, uuid_cfdi, bloquear=True)
     exigir_periodo_abierto(con, tenant_id, factura.get("fecha"))
     automatico = auditoria_automatica(con, tenant_id, factura["id"])
@@ -443,10 +446,11 @@ def deshacer_ajuste(
     *,
     motivo: str,
 ) -> dict:
+    rechazar_nulo(motivo, "El motivo")
     limpio = (motivo or "").strip()
     if len(limpio) < 5:
         raise ErrorPanel("Escribe un motivo de al menos 5 caracteres para deshacer el ajuste.", 400, "motivo_requerido")
-    ajuste_id = _validar_uuid(ajuste_id, "el ajuste")
+    ajuste_id = validar_uuid(ajuste_id, "el ajuste")
     fila = con.execute(
         "SELECT * FROM flujo_ajustes_manuales WHERE id = %s AND tenant_id = %s FOR UPDATE",
         (ajuste_id, str(tenant_id)),
@@ -497,9 +501,10 @@ def deshacer_ajuste(
 def listar_ajustes(con, tenant_id: str, uuid_cfdi: str | None = None) -> dict:
     condiciones = ["a.tenant_id = %s"]
     valores: list[Any] = [str(tenant_id)]
-    if uuid_cfdi:
+    if uuid_cfdi is not None and uuid_cfdi != "":
+        filtro_uuid = validar_uuid(uuid_cfdi, "la factura")
         condiciones.append("a.factura_uuid = %s")
-        valores.append(uuid_cfdi)
+        valores.append(filtro_uuid)
     filas = con.execute(
         "SELECT a.*, u.email, u.nombre FROM flujo_ajustes_manuales a "
         "LEFT JOIN usuarios u ON u.id = a.creado_por WHERE " + " AND ".join(condiciones) +
@@ -532,6 +537,98 @@ def _impuesto_dominio(fila: dict) -> ImpuestoConcepto:
         tipo_factor=factor,
         tasa_o_cuota=tasa,
         importe=importe,
+    )
+
+
+_CLASES_PROCEDENCIA = {"xml": "xml", "excel": "excel", "csv": "csv", "pdf": "pdf", "imagen": "ocr"}
+
+
+def _clasificar_archivo_guardado(ruta, xml_hash: str, uuid_cfdi: str) -> str | None:
+    """Deduce el origen real del documento guardado (XML, Excel, CSV, PDF u OCR)."""
+    try:
+        if zipfile.is_zipfile(ruta):
+            with zipfile.ZipFile(ruta) as paquete:
+                for info in sorted(paquete.infolist(), key=lambda i: i.file_size):
+                    if info.is_dir() or info.file_size > 60 * 1024 * 1024:
+                        continue
+                    with paquete.open(info) as manejador:
+                        datos = manejador.read(60 * 1024 * 1024 + 1)
+                    coincide_hash = bool(xml_hash) and hashlib.sha256(datos).hexdigest() == xml_hash
+                    coincide_uuid = uuid_cfdi.encode("ascii", "ignore").lower() in datos[:2048].lower()
+                    if not (coincide_hash or coincide_uuid):
+                        continue
+                    clase = cargador.clasificar(info.filename, datos)
+                    if clase in _CLASES_PROCEDENCIA:
+                        return _CLASES_PROCEDENCIA[clase]
+            return None
+        if ruta.stat().st_size > 60 * 1024 * 1024:
+            return None
+        datos = ruta.read_bytes()
+        clase = cargador.clasificar(ruta.name, datos)
+        return _CLASES_PROCEDENCIA.get(clase)
+    except (OSError, zipfile.BadZipFile, ValueError):
+        return None
+
+
+def _recuperar_procedencia_guardada(con, tenant_id: str, fila: dict) -> str | None:
+    xml_hash = str(fila.get("xml_hash") or "").strip()
+    uuid_cfdi = str(fila.get("uuid_cfdi") or "")
+    candidatos = con.execute(
+        """
+        SELECT id, parametros FROM trabajos
+         WHERE tenant_id = %s AND tipo = 'importacion'
+           AND (
+             (%s <> '' AND sha256 = %s)
+             OR resultado->>'importacion_id' IN (
+                SELECT ia.importacion_id::text FROM importacion_archivos ia
+                 WHERE ia.tenant_id = %s AND ia.uuid_cfdi = %s
+             )
+           )
+         ORDER BY creado_en DESC
+         LIMIT 50
+        """,
+        (str(tenant_id), xml_hash, xml_hash, str(tenant_id), uuid_cfdi),
+    ).fetchall()
+    for candidato in candidatos:
+        parametros = candidato.get("parametros") or {}
+        if isinstance(parametros, str):
+            try:
+                parametros = json.loads(parametros)
+            except json.JSONDecodeError:
+                continue
+        ruta_relativa = parametros.get("ruta_relativa") if isinstance(parametros, dict) else None
+        if not ruta_relativa:
+            continue
+        try:
+            ruta = almacen.resolver(str(ruta_relativa))
+        except (FileNotFoundError, ValueError):
+            continue
+        recuperada = _clasificar_archivo_guardado(ruta, xml_hash, uuid_cfdi)
+        if recuperada:
+            return recuperada
+    return None
+
+
+def _procedencia_para_reproceso(con, tenant_id: str, fila: dict) -> str:
+    """Procedencia real para reprocesar; rechaza con 409 si no se puede saber."""
+    actual = fila.get("procedencia")
+    if actual:
+        return str(actual).strip().lower()
+    if fila.get("desglose_impuestos"):
+        return "xml"
+    recuperada = _recuperar_procedencia_guardada(con, tenant_id, fila)
+    if recuperada:
+        con.execute(
+            "UPDATE facturas SET procedencia = %s WHERE tenant_id = %s AND id = %s",
+            (recuperada, str(tenant_id), str(fila["id"])),
+        )
+        return recuperada
+    raise ErrorPanel(
+        "Esta factura es anterior a la migración de procedencia y no se encontró su archivo original "
+        "guardado para saber si vino de XML, Excel, CSV o PDF. Vuelve a cargar el archivo original "
+        "de esta factura y reintenta el reproceso; no se creó una auditoría nueva.",
+        409,
+        "procedencia_desconocida",
     )
 
 
@@ -671,7 +768,32 @@ def _contexto_dominio(con, tenant_id: str) -> Contexto:
     return ctx
 
 
-def _guardar_revision(con, tenant_id: str, factura_id: Any, revision, previa: dict | None = None) -> tuple[int, str, int]:
+_RE_NUMERO = re.compile(r"(?<![0-9.])(-?[0-9]+(?:\.[0-9]+)?)(?![0-9.])")
+
+
+def _normalizar_texto_hallazgo(valor: Any) -> str:
+    if valor is None:
+        return ""
+    limpio = " ".join(str(valor).split())
+    def _numero(coincidencia):
+        try:
+            return format(Decimal(coincidencia.group(1)).normalize(), "f")
+        except Exception:  # noqa: BLE001 - si no es decimal, se deja tal cual
+            return coincidencia.group(1)
+    return _RE_NUMERO.sub(_numero, limpio)
+
+
+def _clave_hallazgo(gate: Any, codigo: Any, mensaje: Any, esperado: Any, encontrado: Any) -> tuple[str, str, str, str, str]:
+    return (
+        str(gate or "").strip(),
+        str(codigo or "").strip(),
+        _normalizar_texto_hallazgo(mensaje),
+        _normalizar_texto_hallazgo(esperado),
+        _normalizar_texto_hallazgo(encontrado),
+    )
+
+
+def _guardar_revision(con, tenant_id: str, factura_id: Any, revision, previa: list[dict] | None = None) -> tuple[int, str, int]:
     fila = con.execute(
         "INSERT INTO auditorias (tenant_id, factura_id, estado, cuenta, total) "
         "VALUES (%s, %s, %s, %s, %s) RETURNING id",
@@ -679,36 +801,69 @@ def _guardar_revision(con, tenant_id: str, factura_id: Any, revision, previa: di
     ).fetchone()
     auditoria_id = str(fila["id"])
     guardados = 0
+    insertados: list[dict] = []
     for gate in revision.gates:
         for h in gate.hallazgos:
-            con.execute(
+            nueva = con.execute(
                 """
                 INSERT INTO hallazgos (
                     tenant_id, auditoria_id, gate, codigo, gravedad, mensaje,
                     esperado, encontrado, causante, accion
                 ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING id
                 """,
                 (
                     str(tenant_id), auditoria_id, gate.codigo, h.codigo, h.gravedad, h.mensaje,
                     h.esperado, h.encontrado, h.causante, h.accion,
                 ),
+            ).fetchone()
+            insertados.append(
+                {
+                    "id": nueva["id"],
+                    "gate": gate.codigo,
+                    "codigo": h.codigo,
+                    "mensaje": h.mensaje,
+                    "esperado": h.esperado,
+                    "encontrado": h.encontrado,
+                }
             )
             guardados += 1
     arrastrados = 0
     if previa:
-        for (gate, codigo), decision in previa.items():
+        nuevos_por_clave: dict[tuple[str, str, str, str, str], list[dict]] = defaultdict(list)
+        for h in insertados:
+            nuevos_por_clave[_clave_hallazgo(h["gate"], h["codigo"], h["mensaje"], h["esperado"], h["encontrado"])].append(h)
+        previos_por_clave: dict[tuple[str, str, str, str, str], list[dict]] = defaultdict(list)
+        for d in previa:
+            previos_por_clave[
+                _clave_hallazgo(d.get("gate"), d.get("codigo"), d.get("mensaje"), d.get("esperado"), d.get("encontrado"))
+            ].append(d)
+        for clave, previos in previos_por_clave.items():
+            nuevos = nuevos_por_clave.get(clave, [])
+            if len(previos) != 1 or len(nuevos) != 1:
+                # Sin correspondencia única no se arrastra ninguna decisión: queda abierto.
+                continue
+            decision = previos[0]
+            nuevo = nuevos[0]
+            estado = "abierto" if decision.get("estado") == "resuelto" else decision.get("estado")
             actualizados = con.execute(
                 """
                 UPDATE hallazgos
-                   SET estado = %s, nota = %s
-                 WHERE tenant_id = %s AND auditoria_id = %s
-                   AND btrim(gate) = %s AND codigo = %s
+                   SET estado = %s, nota = %s, actualizado_por = %s, actualizado_en = %s
+                 WHERE tenant_id = %s AND auditoria_id = %s AND id = %s
                 """,
-                (decision["estado"], decision["nota"], str(tenant_id), auditoria_id, gate, codigo),
+                (
+                    estado,
+                    decision.get("nota"),
+                    decision.get("actualizado_por"),
+                    decision.get("actualizado_en"),
+                    str(tenant_id),
+                    auditoria_id,
+                    nuevo["id"],
+                ),
             ).rowcount
             arrastrados += int(actualizados or 0)
     return guardados, auditoria_id, arrastrados
-
 
 def _eventos_reproceso(observador, uuid_cfdi: str, factura: Factura, revision, desde_etapa: str) -> None:
     indice_desde = ETAPAS.index(desde_etapa)
@@ -789,7 +944,9 @@ def ejecutar_reproceso_trabajo(dsn: str, trabajo: dict) -> dict:
                 if not fila:
                     raise ErrorPanel("Factura no encontrada en esta empresa.", 404, "factura_no_encontrada")
                 exigir_periodo_abierto(con, tenant_id, fila.get("fecha"))
-                factura = _factura_dominio(con, dict(fila))
+                datos_factura = dict(fila)
+                datos_factura["procedencia"] = _procedencia_para_reproceso(con, tenant_id, datos_factura)
+                factura = _factura_dominio(con, datos_factura)
                 contexto = _contexto_dominio(con, tenant_id)
                 revision = auditar(factura, contexto, setup=Setup())
                 anterior = con.execute(
@@ -797,16 +954,16 @@ def ejecutar_reproceso_trabajo(dsn: str, trabajo: dict) -> dict:
                     "ORDER BY ejecutada_en DESC, id DESC LIMIT 1",
                     (tenant_id, str(fila["id"])),
                 ).fetchone()
-                decisiones_previas: dict[tuple[str, str], dict] = {}
+                decisiones_previas: list[dict] = []
                 if anterior:
                     filas_decision = con.execute(
-                        "SELECT btrim(gate) AS gate, codigo, estado, nota FROM hallazgos "
+                        "SELECT btrim(gate) AS gate, codigo, mensaje, esperado, encontrado, "
+                        "estado, nota, actualizado_por, actualizado_en FROM hallazgos "
                         "WHERE tenant_id = %s AND auditoria_id = %s "
                         "AND (estado <> 'abierto' OR (nota IS NOT NULL AND btrim(nota) <> ''))",
                         (tenant_id, str(anterior["id"])),
                     ).fetchall()
-                    for d in filas_decision:
-                        decisiones_previas[(d["gate"], d["codigo"])] = {"estado": d["estado"], "nota": d["nota"]}
+                    decisiones_previas = [dict(d) for d in filas_decision]
                 guardados, auditoria_id, decisiones_arrastradas = _guardar_revision(
                     con, tenant_id, fila["id"], revision, decisiones_previas
                 )

@@ -177,8 +177,11 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
     @router.get("/control/ajustes")
     def control_ajustes(uuid_cfdi: str | None = None, sesion: dict = Depends(sesion_actual)) -> dict:
         _exigir_lectura(sesion)
-        with conexion(sesion["tenant_id"]) as con:
-            return paneles_control.listar_ajustes(con, sesion["tenant_id"], uuid_cfdi.strip() if uuid_cfdi else None)
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                return paneles_control.listar_ajustes(con, sesion["tenant_id"], uuid_cfdi.strip() if uuid_cfdi else None)
+        except ErrorPanel as error:
+            raise _error(error) from error
 
     @router.get("/control/facturas/{uuid_cfdi}")
     def control_factura(uuid_cfdi: str, sesion: dict = Depends(sesion_actual)) -> dict:

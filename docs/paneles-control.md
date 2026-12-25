@@ -108,3 +108,21 @@ Migraciones aditivas `046_paneles_control.sql` y `047_paneles_procedencia_latido
    mismo resultado efectivo.
 3. **Roles:** sin cambios: administrador y fiscalista ajustan, deshacen, pausan y reprocesan; auditor y
    capturista solo consultan.
+
+## Correcciones de la revisión de openbot-vm sobre 24c5ca3 (M1, M4 y B6)
+
+- **M1 (históricos sin procedencia):** `facturas.procedencia` es NULL en las filas anteriores a la 047. Al
+  reprocesar una de ellas, si `desglose_impuestos` no permite deducir XML, se busca el archivo original en el
+  almacén (`trabajos` por `sha256` o por el `importacion_id` de `importacion_archivos`) y se clasifica por su
+  contenido real, incluso dentro de un ZIP. El origen recuperado se persiste en `facturas.procedencia`. Si no
+  hay archivo guardado y no se puede saber el origen, el reproceso se rechaza con 409
+  (`procedencia_desconocida`) sin crear auditoría nueva, y se pide volver a cargar el archivo original.
+  Así un XML sin conceptos o un PUE con forma 99 anterior a la 047 conservan sus bloqueos al reprocesar.
+- **M4 (arrastre uno a uno):** las decisiones previas (aceptado, en revisión, resuelto o con nota) se
+  emparejan una a una con el hallazgo equivalente por gate, código, mensaje, esperado y encontrado, con
+  normalización de decimales (`0.150000` y `0.1500` son iguales). Solo se arrastra si hay una única
+  correspondencia; estado, nota, autor y fecha se conservan. Si el mensaje o los importes cambian, el nuevo
+  hallazgo queda abierto; un hallazgo marcado `resuelto` que reaparece se reabre (`abierto`).
+- **B6 restante:** los UUID se normalizan con `str(UUID(...))` (acepta `urn:uuid:...`) y se rechazan con 422
+  los caracteres nulos en valor, motivo, rutas de monitoreo y filtro de ajustes; el filtro de ajustes también
+  normaliza el UUID.

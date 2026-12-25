@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timezone
 from typing import Any
+from uuid import UUID
 
 import psycopg
 
@@ -48,6 +49,23 @@ class ErrorPanel(ValueError):
 
 def ahora() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def validar_uuid(valor: Any, que: str) -> str:
+    """Valida y normaliza un UUID (acepta también la forma urn:uuid:...)."""
+    if not isinstance(valor, str) or "\x00" in valor or len(valor) > 64:
+        raise ErrorPanel(f"El identificador de {que} no es válido.", 422, "identificador_invalido")
+    try:
+        return str(UUID(valor.strip()))
+    except (ValueError, AttributeError, TypeError) as error:
+        raise ErrorPanel(f"El identificador de {que} no es válido.", 422, "identificador_invalido") from error
+
+
+def rechazar_nulo(valor: Any, que: str) -> Any:
+    """PostgreSQL no admite NUL en texto: se rechaza con 422 antes de tocar la base."""
+    if isinstance(valor, str) and "\x00" in valor:
+        raise ErrorPanel(f"{que} no puede contener caracteres nulos.", 422, "texto_invalido")
+    return valor
 
 
 def iso(valor: Any) -> str | None:

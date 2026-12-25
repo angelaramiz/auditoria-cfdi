@@ -94,6 +94,42 @@ def subir(token: str, nombre: str) -> dict:
     return respuesta.json()["trabajo"]
 
 
+def subir_bytes(token: str, nombre: str, contenido: bytes) -> dict:
+    respuesta = cliente.post(
+        "/api/v1/archivos",
+        headers=cabecera(token),
+        files={"archivo": (nombre, contenido, "application/xml")},
+    )
+    assert respuesta.status_code == 202, respuesta.text
+    return respuesta.json()["trabajo"]
+
+
+def hallazgos_ultima(tenant_id: str, uuid_cfdi: str) -> list[dict]:
+    with psycopg.connect(DSN) as con:
+        con.execute("SET ROLE rol_app")
+        con.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
+        filas = con.execute(
+            "SELECT h.id, h.gate, h.codigo, h.mensaje, h.esperado, h.encontrado, "
+            "h.estado, h.nota, h.actualizado_por, h.actualizado_en "
+            "FROM hallazgos h JOIN auditorias a ON a.id = h.auditoria_id AND a.tenant_id = h.tenant_id "
+            "JOIN facturas f ON f.id = a.factura_id AND f.tenant_id = a.tenant_id "
+            "WHERE a.tenant_id = %s AND f.uuid_cfdi = %s "
+            "AND a.id = (SELECT a2.id FROM auditorias a2 JOIN facturas f2 ON f2.id = a2.factura_id "
+            "            WHERE a2.tenant_id = a.tenant_id AND f2.uuid_cfdi = f.uuid_cfdi "
+            "            ORDER BY a2.ejecutada_en DESC, a2.id DESC LIMIT 1) "
+            "ORDER BY h.id",
+            (tenant_id, uuid_cfdi),
+        ).fetchall()
+    return [
+        {
+            "id": f[0], "gate": f[1], "codigo": f[2], "mensaje": f[3], "esperado": f[4],
+            "encontrado": f[5], "estado": f[6], "nota": f[7], "actualizado_por": f[8],
+            "actualizado_en": f[9],
+        }
+        for f in filas
+    ]
+
+
 def aplicar_migraciones() -> None:
     resultado = subprocess.run(
         [sys.executable, str(RAIZ / "db" / "aplicar.py")],
@@ -612,6 +648,259 @@ def main() -> int:
         revisar(pendientes_03 == 1, "tras la concurrencia queda un solo reproceso en cola")
         with psycopg.connect(DSN, autocommit=True) as con:
             con.execute("DELETE FROM trabajos WHERE tenant_id = %s AND tipo = 'reproceso_factura' AND estado = 'pendiente'", (empresa_a,))
+
+        print("M1 históricos: recuperar procedencia del archivo guardado o rechazar sin auditar")
+        auto_hist = ultima_auditoria(empresa_c, UUID_13)
+        with psycopg.connect(DSN, autocommit=True) as con:
+            con.execute(
+                "UPDATE facturas SET procedencia = NULL, desglose_impuestos = false "
+                "WHERE tenant_id = %s AND uuid_cfdi = %s",
+                (empresa_c, UUID_13),
+            )
+        r_hist = cliente.post(
+            f"/api/v1/paneles/control/facturas/{UUID_13}/reprocesar",
+            headers=cabecera(token_c),
+            json={"desde_etapa": "recepcion", "motivo": "reproceso histórico tras migración 047"},
+        )
+        revisar(r_hist.status_code in (202, 409), f"el reproceso histórico se encola o se rechaza claro ({r_hist.status_code})")
+        if r_hist.status_code == 202:
+            salida_hist = worker.procesar_siguiente(tenant_id=empresa_c)
+            revisar(salida_hist is not None and salida_hist["estado"] == "terminado", f"el worker reprocesa el histórico recuperando el origen ({salida_hist and salida_hist.get('error')})")
+            repro_hist = ultima_auditoria(empresa_c, UUID_13)
+            revisar(repro_hist["id"] != auto_hist["id"] and repro_hist["estado"] == auto_hist["estado"] and sorted(repro_hist["codigos"]) == sorted(auto_hist["codigos"]), "un XML sin conceptos anterior a la 047 conserva estado y bloqueos al reprocesar (M1)")
+            with psycopg.connect(DSN, autocommit=True) as con:
+                proc_13 = con.execute("SELECT procedencia FROM facturas WHERE tenant_id = %s AND uuid_cfdi = %s", (empresa_c, UUID_13)).fetchone()[0]
+            revisar(proc_13 == "xml", "la procedencia recuperada del XML guardado queda persistida en la factura")
+
+        pue99 = (FIX / "01_pue_correcta.xml").read_text(encoding="utf-8")
+        pue99 = pue99.replace('FormaPago="03"', 'FormaPago="99"').replace(
+            "11111111-1111-1111-1111-111111111111", "dddddddd-dddd-dddd-dddd-dddddddddddd"
+        ).replace('Folio="1001"', 'Folio="2001"')
+        UUID_PUE99 = "dddddddd-dddd-dddd-dddd-dddddddddddd"
+        subir_bytes(token_c, "pue_forma_99.xml", pue99.encode("utf-8"))
+        proc_pue99 = worker.procesar_siguiente(tenant_id=empresa_c)
+        revisar(proc_pue99 is not None and proc_pue99["estado"] == "terminado", "se importa el caso PUE con forma de pago 99")
+        auto_pue99 = ultima_auditoria(empresa_c, UUID_PUE99)
+        revisar(auto_pue99["estado"] == "EXCEPCION" and "FISCAL_FORMA_PAGO_99" in auto_pue99["codigos"], "el PUE con forma 99 queda en EXCEPCION con FISCAL_FORMA_PAGO_99")
+        with psycopg.connect(DSN, autocommit=True) as con:
+            con.execute(
+                "UPDATE facturas SET procedencia = NULL, desglose_impuestos = false "
+                "WHERE tenant_id = %s AND uuid_cfdi = %s",
+                (empresa_c, UUID_PUE99),
+            )
+        r_hist_pue = cliente.post(
+            f"/api/v1/paneles/control/facturas/{UUID_PUE99}/reprocesar",
+            headers=cabecera(token_c),
+            json={"desde_etapa": "recepcion", "motivo": "reproceso histórico PUE forma 99"},
+        )
+        revisar(r_hist_pue.status_code == 202, "se encola el reproceso histórico del PUE forma 99")
+        salida_hist_pue = worker.procesar_siguiente(tenant_id=empresa_c)
+        revisar(salida_hist_pue is not None and salida_hist_pue["estado"] == "terminado", f"el worker reprocesa el PUE histórico sin perder su origen ({salida_hist_pue and salida_hist_pue.get('error')})")
+        repro_pue99 = ultima_auditoria(empresa_c, UUID_PUE99)
+        revisar(repro_pue99["estado"] == "EXCEPCION" and "FISCAL_FORMA_PAGO_99" in repro_pue99["codigos"], "un PUE forma 99 anterior a la 047 conserva FISCAL_FORMA_PAGO_99 al reprocesar (M1)")
+
+        auto_sin_archivo = ultima_auditoria(empresa_c, UUID_PUE99)
+        with psycopg.connect(DSN, autocommit=True) as con:
+            con.execute(
+                "UPDATE facturas SET procedencia = NULL, desglose_impuestos = false "
+                "WHERE tenant_id = %s AND uuid_cfdi = %s",
+                (empresa_c, UUID_PUE99),
+            )
+            con.execute(
+                "UPDATE trabajos SET parametros = parametros - 'ruta_relativa' "
+                "WHERE tenant_id = %s AND tipo = 'importacion' AND sha256 = %s",
+                (empresa_c, snapshot_factura(empresa_c, UUID_PUE99).get("hash") or ""),
+            )
+        r_sin_archivo = cliente.post(
+            f"/api/v1/paneles/control/facturas/{UUID_PUE99}/reprocesar",
+            headers=cabecera(token_c),
+            json={"desde_etapa": "recepcion", "motivo": "reproceso sin archivo original disponible"},
+        )
+        revisar(r_sin_archivo.status_code == 409, f"sin archivo guardado ni procedencia responde 409 claro ({r_sin_archivo.status_code})")
+        tras_rechazo = ultima_auditoria(empresa_c, UUID_PUE99)
+        revisar(tras_rechazo["id"] == auto_sin_archivo["id"], "el rechazo por procedencia desconocida no crea una auditoría nueva")
+
+        print("M4: arrastre uno a uno de decisiones solo al hallazgo equivalente")
+        base_tasas = (FIX / "02_iva_tasa_invalida.xml").read_text(encoding="utf-8")
+        import re as _re
+        conceptos_dos = """<cfdi:Conceptos>
+    <cfdi:Concepto ClaveProdServ="81111500" Cantidad="1" ClaveUnidad="E48" Descripcion="Servicio con tasa quince" ValorUnitario="1000.00" Importe="1000.00" ObjetoImp="02">
+      <cfdi:Impuestos><cfdi:Traslados><cfdi:Traslado Base="1000.00" Impuesto="002" TipoFactor="Tasa" TasaOCuota="0.150000" Importe="150.00"/></cfdi:Traslados></cfdi:Impuestos>
+    </cfdi:Concepto>
+    <cfdi:Concepto ClaveProdServ="81111500" Cantidad="1" ClaveUnidad="E48" Descripcion="Servicio con tasa veinte" ValorUnitario="500.00" Importe="500.00" ObjetoImp="02">
+      <cfdi:Impuestos><cfdi:Traslados><cfdi:Traslado Base="500.00" Impuesto="002" TipoFactor="Tasa" TasaOCuota="0.200000" Importe="100.00"/></cfdi:Traslados></cfdi:Impuestos>
+    </cfdi:Concepto>
+  </cfdi:Conceptos>"""
+        impuestos_dos = """<cfdi:Impuestos TotalImpuestosTrasladados="250.00">
+    <cfdi:Traslados>
+      <cfdi:Traslado Base="1000.00" Impuesto="002" TipoFactor="Tasa" TasaOCuota="0.150000" Importe="150.00"/>
+      <cfdi:Traslado Base="500.00" Impuesto="002" TipoFactor="Tasa" TasaOCuota="0.200000" Importe="100.00"/>
+    </cfdi:Traslados>
+  </cfdi:Impuestos>"""
+        base_tasas = _re.sub(r"<cfdi:Conceptos>.*?</cfdi:Conceptos>", conceptos_dos, base_tasas, flags=_re.S)
+        base_tasas = _re.sub(r'<cfdi:Impuestos TotalImpuestosTrasladados=.*?</cfdi:Impuestos>', impuestos_dos, base_tasas, flags=_re.S)
+        base_tasas = (
+            base_tasas.replace("22222222-2222-2222-2222-222222222222", "cccccccc-cccc-cccc-cccc-cccccccccccc")
+            .replace('Folio="1002"', 'Folio="2002"')
+            .replace('SubTotal="1000.00"', 'SubTotal="1500.00"')
+            .replace('Total="1150.00"', 'Total="1750.00"')
+        )
+        UUID_TASAS = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+        subir_bytes(token_c, "dos_tasas_invalidas.xml", base_tasas.encode("utf-8"))
+        proc_tasas = worker.procesar_siguiente(tenant_id=empresa_c)
+        revisar(proc_tasas is not None and proc_tasas["estado"] == "terminado", "se importa el CFDI con dos tasas inválidas")
+        hall_tasas = [h for h in hallazgos_ultima(empresa_c, UUID_TASAS) if h["codigo"] == "FISCAL_TASA_INVALIDA"]
+        revisar(len(hall_tasas) == 2, f"el CFDI tiene dos hallazgos FISCAL_TASA_INVALIDA ({len(hall_tasas)})")
+        elegido = hall_tasas[0]
+        r_acepta_uno = cliente.patch(
+            f"/api/v1/excepciones/{elegido['id']}",
+            headers=cabecera(token_c),
+            json={"estado": "aceptado", "nota": "solo la primera tasa está aceptada"},
+        )
+        revisar(r_acepta_uno.status_code == 200, "se acepta solo uno de los dos hallazgos de tasa")
+        with psycopg.connect(DSN) as con:
+            con.execute("SET ROLE rol_app")
+            con.execute("SELECT set_config('app.tenant_id', %s, true)", (empresa_c,))
+            prev_tasas = con.execute(
+                "SELECT id, estado, nota, actualizado_por, actualizado_en FROM hallazgos WHERE id = %s",
+                (elegido["id"],),
+            ).fetchone()
+        cliente.post(
+            f"/api/v1/paneles/control/facturas/{UUID_TASAS}/reprocesar",
+            headers=cabecera(token_c),
+            json={"desde_etapa": "recepcion", "motivo": "reproceso para probar arrastre uno a uno"},
+        )
+        salida_tasas = worker.procesar_siguiente(tenant_id=empresa_c)
+        revisar(salida_tasas is not None and salida_tasas["estado"] == "terminado", "se reprocesa el CFDI de dos tasas inválidas")
+        hall_tasas2 = [h for h in hallazgos_ultima(empresa_c, UUID_TASAS) if h["codigo"] == "FISCAL_TASA_INVALIDA"]
+        estados_tasas = sorted(h["estado"] for h in hall_tasas2)
+        revisar(len(hall_tasas2) == 2 and estados_tasas == ["abierto", "aceptado"], f"tras reprocesar queda uno aceptado y el otro abierto ({estados_tasas}) (M4a)")
+        aceptado_2 = next((h for h in hall_tasas2 if h["estado"] == "aceptado"), {})
+        abierto_2 = next((h for h in hall_tasas2 if h["estado"] == "abierto"), {})
+        revisar(aceptado_2.get("nota") == "solo la primera tasa está aceptada" and abierto_2.get("nota") in (None, ""), "la nota de la decisión solo se copia al hallazgo equivalente (M4a)")
+        with psycopg.connect(DSN) as con:
+            con.execute("SET ROLE rol_app")
+            con.execute("SELECT set_config('app.tenant_id', %s, true)", (empresa_c,))
+            nuevo_tasas = con.execute(
+                "SELECT id, actualizado_por, actualizado_en FROM hallazgos WHERE id = %s",
+                (aceptado_2["id"],),
+            ).fetchone()
+        revisar(prev_tasas[2] == aceptado_2.get("nota") and nuevo_tasas[1] == prev_tasas[3] and nuevo_tasas[2] == prev_tasas[4], "el hallazgo equivalente conserva autor y fecha de la decisión (M4)")
+
+        base_oc = (FIX / "01_pue_correcta.xml").read_text(encoding="utf-8")
+        base_oc = base_oc.replace("11111111-1111-1111-1111-111111111111", "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee").replace('Folio="1001"', 'Folio="3001"')
+        UUID_OC = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"
+        subir_bytes(token_c, "oc_para_reproceso.xml", base_oc.encode("utf-8"))
+        proc_oc = worker.procesar_siguiente(tenant_id=empresa_c)
+        revisar(proc_oc is not None and proc_oc["estado"] == "terminado", "se importa el CFDI para la prueba de cotización")
+        with psycopg.connect(DSN, autocommit=True) as con:
+            con.execute(
+                "INSERT INTO cotizaciones (tenant_id, uuid_factura, folio, rfc_proveedor, monto, aprobada) "
+                "VALUES (%s, %s, 'OC-ARR-1', 'NDI150203K21', 1200.00, true)",
+                (empresa_c, UUID_OC),
+            )
+        cliente.post(
+            f"/api/v1/paneles/control/facturas/{UUID_OC}/reprocesar",
+            headers=cabecera(token_c),
+            json={"desde_etapa": "recepcion", "motivo": "reproceso con cotización 1200"},
+        )
+        salida_oc1 = worker.procesar_siguiente(tenant_id=empresa_c)
+        revisar(salida_oc1 is not None and salida_oc1["estado"] == "terminado", "se reprocesa con cotización de 1200")
+        hall_oc = [h for h in hallazgos_ultima(empresa_c, UUID_OC) if h["codigo"] == "CONC_DIFERENCIA_OC"]
+        revisar(len(hall_oc) == 1, "la cotización de 1200 genera CONC_DIFERENCIA_OC")
+        r_acepta_oc = cliente.patch(
+            f"/api/v1/excepciones/{hall_oc[0]['id']}",
+            headers=cabecera(token_c),
+            json={"estado": "aceptado", "nota": "diferencia autorizada"},
+        )
+        revisar(r_acepta_oc.status_code == 200, "se acepta el CONC_DIFERENCIA_OC")
+        with psycopg.connect(DSN) as con:
+            con.execute("SET ROLE rol_app")
+            con.execute("SELECT set_config('app.tenant_id', %s, true)", (empresa_c,))
+            prev_oc = con.execute(
+                "SELECT estado, nota, actualizado_por, actualizado_en FROM hallazgos WHERE id = %s",
+                (hall_oc[0]["id"],),
+            ).fetchone()
+        cliente.post(
+            f"/api/v1/paneles/control/facturas/{UUID_OC}/reprocesar",
+            headers=cabecera(token_c),
+            json={"desde_etapa": "recepcion", "motivo": "reproceso sin cambios de cotización"},
+        )
+        salida_oc2 = worker.procesar_siguiente(tenant_id=empresa_c)
+        revisar(salida_oc2 is not None and salida_oc2["estado"] == "terminado", "se reprocesa sin cambios la cotización")
+        hall_oc2 = [h for h in hallazgos_ultima(empresa_c, UUID_OC) if h["codigo"] == "CONC_DIFERENCIA_OC"]
+        revisar(len(hall_oc2) == 1 and hall_oc2[0]["estado"] == "aceptado" and hall_oc2[0]["nota"] == "diferencia autorizada", "sin cambios, la decisión y la nota se conservan")
+        with psycopg.connect(DSN) as con:
+            con.execute("SET ROLE rol_app")
+            con.execute("SELECT set_config('app.tenant_id', %s, true)", (empresa_c,))
+            new_oc = con.execute(
+                "SELECT actualizado_por, actualizado_en FROM hallazgos WHERE id = %s",
+                (hall_oc2[0]["id"],),
+            ).fetchone()
+        revisar(new_oc[0] == prev_oc[2] and new_oc[1] == prev_oc[3], "sin cambios, el hallazgo conserva autor y fecha de la decisión")
+        with psycopg.connect(DSN, autocommit=True) as con:
+            con.execute("UPDATE cotizaciones SET monto = 100.00 WHERE tenant_id = %s AND uuid_factura = %s", (empresa_c, UUID_OC))
+        cliente.post(
+            f"/api/v1/paneles/control/facturas/{UUID_OC}/reprocesar",
+            headers=cabecera(token_c),
+            json={"desde_etapa": "recepcion", "motivo": "reproceso con cotización cambiada a 100"},
+        )
+        salida_oc3 = worker.procesar_siguiente(tenant_id=empresa_c)
+        revisar(salida_oc3 is not None and salida_oc3["estado"] == "terminado", "se reprocesa con la cotización cambiada")
+        hall_oc3 = [h for h in hallazgos_ultima(empresa_c, UUID_OC) if h["codigo"] == "CONC_DIFERENCIA_OC"]
+        revisar(len(hall_oc3) == 1 and hall_oc3[0]["estado"] == "abierto", "si el hallazgo cambia de monto, la nueva versión queda abierta y no hereda la aceptación (M4b)")
+
+        with psycopg.connect(DSN, autocommit=True) as con:
+            con.execute(
+                "UPDATE hallazgos SET estado = 'resuelto', nota = 'resuelto antes de reprocesar' "
+                "WHERE tenant_id = %s AND id = %s",
+                (empresa_c, aceptado_2["id"]),
+            )
+        cliente.post(
+            f"/api/v1/paneles/control/facturas/{UUID_TASAS}/reprocesar",
+            headers=cabecera(token_c),
+            json={"desde_etapa": "recepcion", "motivo": "reproceso con hallazgo resuelto que reaparece"},
+        )
+        salida_reabre = worker.procesar_siguiente(tenant_id=empresa_c)
+        revisar(salida_reabre is not None and salida_reabre["estado"] == "terminado", "se reprocesa con un hallazgo resuelto que reaparece")
+        hall_reabre = [h for h in hallazgos_ultima(empresa_c, UUID_TASAS) if h["codigo"] == "FISCAL_TASA_INVALIDA"]
+        revisar(len(hall_reabre) == 2 and all(h["estado"] == "abierto" for h in hall_reabre), "un hallazgo resuelto que reaparece se reabre (M4c)")
+
+        print("B6 restante: UUID normalizado, nulos rechazados y filtro de ajustes")
+        r_aj_urn_base = cliente.post(
+            f"/api/v1/paneles/control/facturas/{UUID_13}/ajustes",
+            headers=cabecera(token_c),
+            json={"tipo": "resultado", "valor": "LISTO", "motivo": "ajuste para probar UUID urn"},
+        )
+        revisar(r_aj_urn_base.status_code == 201, "se crea un ajuste para probar el UUID urn")
+        ajuste_urn_id = r_aj_urn_base.json()["ajuste"]["id"]
+        r_desh_urn = cliente_seguro.post(
+            f"/api/v1/paneles/control/ajustes/urn:uuid:{ajuste_urn_id}/deshacer",
+            headers=cabecera(token_c),
+            json={"motivo": "deshacer con uuid urn normalizado"},
+        )
+        revisar(r_desh_urn.status_code == 200, f"deshacer acepta urn:uuid y normaliza el identificador ({r_desh_urn.status_code})")
+        r_nul_valor = cliente_seguro.post(
+            f"/api/v1/paneles/control/facturas/{UUID_13}/ajustes",
+            headers=cabecera(token_c),
+            json={"tipo": "clasificacion", "valor": "610.02\x00nulo", "motivo": "motivo válido sin nulo"},
+        )
+        revisar(r_nul_valor.status_code == 422, f"un carácter nulo en el valor responde 422 y no 500 ({r_nul_valor.status_code})")
+        r_nul_motivo = cliente_seguro.post(
+            f"/api/v1/paneles/control/facturas/{UUID_13}/ajustes",
+            headers=cabecera(token_c),
+            json={"tipo": "clasificacion", "valor": "610.02 Pruebas", "motivo": "motivo con\x00nulo"},
+        )
+        revisar(r_nul_motivo.status_code == 422, f"un carácter nulo en el motivo responde 422 y no 500 ({r_nul_motivo.status_code})")
+        r_nul_mon = cliente_seguro.get("/api/v1/paneles/monitoreo/facturas/%00", headers=cabecera(token_c))
+        revisar(r_nul_mon.status_code in (400, 404, 422), f"un carácter nulo en monitoreo/facturas responde 4xx y no 500 ({r_nul_mon.status_code})")
+        r_nul_aj = cliente_seguro.get("/api/v1/paneles/control/ajustes?uuid_cfdi=%00", headers=cabecera(token_c))
+        revisar(r_nul_aj.status_code in (400, 404, 422), f"un carácter nulo en el filtro de ajustes responde 4xx y no 500 ({r_nul_aj.status_code})")
+        r_aj_urn = cliente.get(
+            f"/api/v1/paneles/control/ajustes?uuid_cfdi=urn:uuid:{UUID_13}",
+            headers=cabecera(token_c),
+        )
+        revisar(r_aj_urn.status_code == 200 and all(a["factura_uuid"] == UUID_13 for a in r_aj_urn.json()["ajustes"]), "el filtro de ajustes también normaliza urn:uuid")
 
         print("Latido del worker no escribible por rol_app (B13)")
         try:
