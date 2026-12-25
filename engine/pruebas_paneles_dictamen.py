@@ -374,11 +374,11 @@ def main() -> int:
         )
         original_reauditar = paneles_control._reauditar_factura_aislada
         llamadas = {"n": 0}
-        def falla_pasajera(dsn, tenant_id, uuid_cfdi, usuario_id=None):
+        def falla_pasajera(dsn, tenant_id, uuid_cfdi, usuario_id=None, **kwargs):
             llamadas["n"] += 1
             if llamadas["n"] in (1, 3):
                 raise psycopg.OperationalError("caída pasajera de prueba")
-            return original_reauditar(dsn, tenant_id, uuid_cfdi, usuario_id)
+            return original_reauditar(dsn, tenant_id, uuid_cfdi, usuario_id, **kwargs)
         paneles_control._reauditar_factura_aislada = falla_pasajera
         try:
             r1 = paneles_control.ejecutar_pasada_posterior_migracion(DSN, tenant_id=tenant_m1)

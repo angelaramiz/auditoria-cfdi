@@ -427,3 +427,30 @@ anterior de la regla del segundo LISTO.
   aviso y sin tocar el mes cerrado. Una constancia de cierre vigente sigue
   rechazando la carga completa (A1).
 - Pruebas nuevas: `engine/pruebas_paneles_correccion.py` (N1, N2, M4b y N3).
+
+### Correcciones del dictamen c-my2y9mc9-bef5 (25-dic-2026)
+- **F1, mes cerrado sin perder las dos revisiones:** si el aviso local vigente
+  dice `cerrado` y Contabilidad no contesta, `estado_periodo` devuelve
+  `cerrado` (origen `aviso_contabilidad`) y la factura del mes cerrado se omite
+  sin crear provisional. El regreso provisional por `cierre_no_verificable` o
+  `cierre_en_curso` ya no anula la segunda revisión: al confirmar
+  `periodo_cerrado`, el reintento del ciclo o la pasada retira el provisional y
+  la factura vuelve a `LISTO` con su segunda revisión vigente. Si el cierre está
+  en curso (`cierre_en_curso`), se libera la constancia vigente del periodo para
+  que el cierre no pueda responder 200 con una factura en `EXCEPCION`; al
+  volver a pedir la constancia se recalcula y responde 409 mientras el aviso
+  siga vigente.
+- **F2, XML sobre hoja con estatus SAT confirmado:** al reemplazar por XML una
+  fila que no venía de XML, `ingesta` toma el último estatus guardado en
+  `sat_estatus_cfdi` (`cancelado` → `cancelada`, `no_encontrado` →
+  `no_encontrada`); una hoja sin consulta SAT sigue tomando el estatus del XML.
+- **F3, reintento acotado:** `reintentar_reaudiciones_pendientes` recibe el
+  presupuesto restante del ciclo y, tras el primer `cierre_no_verificable`, deja
+  los demás pendientes para la siguiente vuelta; el ciclo termina sin esperar
+  una vez por factura. Al volver Contabilidad, las siguientes vueltas resuelven
+  los pendientes.
+- **Observaciones:** la pasada ya no suma en `revisadas` las facturas omitidas
+  por `periodo_cerrado`; se retiró `_llamar_reauditar_aislada` y las llamadas
+  usan directamente `_reauditar_factura_aislada`.
+- Pruebas nuevas: `engine/pruebas_paneles_regresiones.py` (F1, F2, F3 y
+  observaciones).

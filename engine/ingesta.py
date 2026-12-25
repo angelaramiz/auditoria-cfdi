@@ -82,17 +82,40 @@ def _insertar_factura(cursor, tenant_id, factura: Factura) -> UUID | None:
             iva_retenido    = EXCLUDED.iva_retenido,
             isr_retenido    = EXCLUDED.isr_retenido,
             ieps            = EXCLUDED.ieps,
-            -- Reimportar el XML no debe borrar un estatus ya consultado al SAT
-            -- (cancelada, no encontrada): el XML no trae estatus y el parser
-            -- propone "vigente" por omisión. Pero si la fila venía de una hoja,
-            -- el XML reemplaza también el estatus que hubiera puesto la hoja.
+            -- Un XML no debe borrar el estatus confirmado por el SAT
+            -- (cancelada, no encontrada): si hay una consulta guardada en
+            -- sat_estatus_cfdi, esa manda. Sólo se descarta el estatus que
+            -- vino de una hoja sin consulta SAT; al reimportar un XML ya
+            -- existente también se conserva un estatus no vigente.
             estatus_sat     = CASE
-                WHEN EXCLUDED.procedencia = 'xml'
-                     AND lower(COALESCE(facturas.procedencia, '')) <> 'xml'
-                THEN EXCLUDED.estatus_sat
-                WHEN EXCLUDED.estatus_sat = 'vigente' AND facturas.estatus_sat <> 'vigente'
-                THEN facturas.estatus_sat
-                ELSE EXCLUDED.estatus_sat
+                WHEN EXCLUDED.procedencia = 'xml' THEN COALESCE(
+                    (
+                        SELECT CASE lower(se.estado)
+                            WHEN 'cancelado' THEN 'cancelada'
+                            WHEN 'cancelada' THEN 'cancelada'
+                            WHEN 'no_encontrado' THEN 'no_encontrada'
+                            WHEN 'no_encontrada' THEN 'no_encontrada'
+                            ELSE se.estado
+                        END
+                          FROM sat_estatus_cfdi se
+                         WHERE se.tenant_id = facturas.tenant_id
+                           AND se.factura_id = facturas.id
+                         ORDER BY se.consultado_en DESC, se.id DESC
+                         LIMIT 1
+                    ),
+                    CASE
+                        WHEN lower(COALESCE(facturas.procedencia, '')) = 'xml'
+                             AND EXCLUDED.estatus_sat = 'vigente'
+                             AND facturas.estatus_sat <> 'vigente'
+                        THEN facturas.estatus_sat
+                        ELSE EXCLUDED.estatus_sat
+                    END
+                )
+                ELSE CASE
+                    WHEN EXCLUDED.estatus_sat = 'vigente' AND facturas.estatus_sat <> 'vigente'
+                    THEN facturas.estatus_sat
+                    ELSE EXCLUDED.estatus_sat
+                END
             END,
             xml_hash        = EXCLUDED.xml_hash,
             -- Un documento sin XML (PDF/Excel) no borra las claves ya guardadas.

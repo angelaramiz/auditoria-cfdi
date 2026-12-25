@@ -293,6 +293,7 @@ def registrar_regreso_tras_auditoria(
     previa_estado: str | None,
     *,
     origen_forzado: str | None = None,
+    invalidar_segunda: bool = True,
 ) -> str | None:
     """Registra el regreso a revisión cuando un LISTO recibe un bloqueo posterior.
 
@@ -390,7 +391,7 @@ def registrar_regreso_tras_auditoria(
             ),
         ).fetchone()
         creado = str(_val(fila, "id", 0))
-    if creado:
+    if creado and invalidar_segunda:
         try:
             from segunda_revision import invalidar_segunda_revision
 

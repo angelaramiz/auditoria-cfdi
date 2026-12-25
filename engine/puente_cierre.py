@@ -125,6 +125,25 @@ def _aviso_local(con, tenant_id: str, anio: int, mes: int) -> dict | None:
     return {"estado": fila[0], "version": fila[1], "actualizado_en": fila[2]}
 
 
+def _aviso_cerrado(base: dict[str, Any], aviso: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Si el último aviso local dice cerrado, se usa cuando Contabilidad no contesta."""
+    if not aviso or aviso.get("estado") != "cerrado":
+        return None
+    version = int(aviso.get("version") or 0)
+    return {
+        **base,
+        "estado": "cerrado",
+        "verificable": True,
+        "bloquea": False,
+        "origen": "aviso_contabilidad",
+        "version": version,
+        "mensaje": (
+            f"Periodo {int(base['mes']):02d}/{int(base['anio'])} cerrado en Contabilidad (versión {version}); "
+            "reábrelo antes de ajustar o reprocesar."
+        ),
+    }
+
+
 def estado_periodo(con, tenant_id: str, fecha: date | None) -> dict[str, Any]:
     if fecha is None:
         return {
@@ -148,6 +167,9 @@ def estado_periodo(con, tenant_id: str, fecha: date | None) -> dict[str, Any]:
     try:
         remoto = _config_remota(con, tenant_id, "contabilidad")
     except ErrorPanel as error:
+        cerrado = _aviso_cerrado(base, aviso)
+        if cerrado:
+            return cerrado
         return {
             **base,
             "estado": "no_verificable",
@@ -198,6 +220,9 @@ def estado_periodo(con, tenant_id: str, fecha: date | None) -> dict[str, Any]:
                 "mensaje": None,
             }
         except Exception as error:  # noqa: BLE001 - se informa como bloqueo
+            cerrado = _aviso_cerrado(base, aviso)
+            if cerrado:
+                return cerrado
             detalle = str(error).strip()[:240] or type(error).__name__
             return {
                 **base,
@@ -212,20 +237,9 @@ def estado_periodo(con, tenant_id: str, fecha: date | None) -> dict[str, Any]:
             }
 
     if aviso:
-        if aviso.get("estado") == "cerrado":
-            version = int(aviso.get("version") or 0)
-            return {
-                **base,
-                "estado": "cerrado",
-                "verificable": True,
-                "bloquea": False,
-                "origen": "aviso_contabilidad",
-                "version": version,
-                "mensaje": (
-                    f"Periodo {mes:02d}/{anio} cerrado en Contabilidad (versión {version}); "
-                    "reábrelo antes de ajustar o reprocesar."
-                ),
-            }
+        cerrado = _aviso_cerrado(base, aviso)
+        if cerrado:
+            return cerrado
         return {
             **base,
             "estado": "abierto",
