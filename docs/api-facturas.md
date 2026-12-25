@@ -132,3 +132,19 @@ desarrollo); por omisión ya están permitidos.
 ```powershell
 ..\.venv\Scripts\python.exe pruebas_m2.py
 ```
+
+
+## Segunda revisión obligatoria y cierre
+
+- `GET /api/v1/paneles/control/segunda-revision?anio=2026&mes=11` devuelve
+  `total`, `con_segunda_revision`, `faltan`, `porcentaje` y `facturas`; con
+  `solo_faltan=true` lista solo las pendientes. Cada factura trae
+  `segunda_revision` (`id`, `origen`, `otorgado_por`, `otorgado_en`, `motivo`) y
+  `motivo` de falta si aplica.
+- `POST /api/v1/paneles/control/facturas/{uuid}/segunda-revision` con
+  `{"motivo": "..."}` opcional registra el segundo LISTO. Solo sobre factura
+  LISTO, sin bloqueo posterior sin revisar y con rol administrador o fiscalista.
+- El cierre de mes (`POST /api/v1/contabilidad/periodos/{anio}/{mes}/cerrar`)
+  responde 409 `segunda_revision_faltante` con `faltantes: [{uuid_cfdi, motivo}]`
+  si alguna factura del periodo no tiene segunda revisión vigente o está en
+  revisión. La comprobación ocurre en la misma transacción del cierre.

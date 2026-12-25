@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any
 
@@ -904,6 +904,91 @@ def _evento(con, tenant_id, anio, mes, version, evento, usuario_id, email, motiv
     )
 
 
+def revisar_segunda_revision(con, tenant_id, anio: int, mes: int) -> dict:
+    """Exige el segundo LISTO vigente en todas las facturas del periodo (Angel).
+
+    Se llama dentro de la misma transacción del cierre. Devuelve el resumen si
+    todo está corroborado; si falta alguna factura levanta ConflictoCierre con
+    el detalle de cuáles impiden cerrar y por qué.
+    """
+    from psycopg.rows import dict_row
+
+    anio, mes = validar_periodo(anio, mes)
+    inicio = date(anio, mes, 1)
+    fin = date(anio + 1, 1, 1) if mes == 12 else date(anio, mes + 1, 1)
+    with con.cursor(row_factory=dict_row) as cursor:
+        filas = cursor.execute(
+            """
+            SELECT f.id, f.uuid_cfdi,
+                   sr.id AS sr_id, sr.otorgado_por, sr.otorgado_por_email,
+                   sr.otorgado_por_nombre, sr.otorgado_en, sr.origen, sr.motivo,
+                   EXISTS (
+                       SELECT 1 FROM flujo_regresos_revision rr
+                        WHERE rr.tenant_id = f.tenant_id AND rr.factura_id = f.id
+                          AND rr.estado = 'vigente'
+                   ) AS en_revision,
+                   a.estado AS estado_auto,
+                   aj.valor_nuevo AS estado_manual
+              FROM facturas f
+              LEFT JOIN LATERAL (
+                  SELECT au.id, au.estado FROM auditorias au
+                   WHERE au.tenant_id = f.tenant_id AND au.factura_id = f.id
+                   ORDER BY au.ejecutada_en DESC, au.id DESC LIMIT 1
+              ) a ON TRUE
+              LEFT JOIN LATERAL (
+                  SELECT am.id, am.valor_nuevo FROM flujo_ajustes_manuales am
+                   WHERE am.tenant_id = f.tenant_id AND am.factura_id = f.id
+                     AND am.tipo = 'resultado' AND am.estado = 'vigente'
+                   ORDER BY am.creado_en DESC, am.id DESC LIMIT 1
+              ) aj ON TRUE
+              LEFT JOIN LATERAL (
+                  SELECT s.* FROM flujo_segunda_revision s
+                   WHERE s.tenant_id = f.tenant_id AND s.factura_id = f.id
+                     AND s.estado = 'vigente'
+                   ORDER BY s.otorgado_en DESC, s.id DESC LIMIT 1
+              ) sr ON TRUE
+             WHERE f.tenant_id = %s AND f.fecha >= %s AND f.fecha < %s
+             ORDER BY f.uuid_cfdi
+            """,
+            (str(tenant_id), inicio, fin),
+        ).fetchall()
+    faltantes: list[dict] = []
+    for fila in filas:
+        motivo = None
+        if fila["en_revision"]:
+            motivo = "en_revision"
+        elif fila["sr_id"] is None:
+            estado_manual = fila.get("estado_manual")
+            estado_auto = fila.get("estado_auto")
+            if estado_manual == "LISTO" or estado_auto == "LISTO":
+                motivo = "sin_segunda_revision"
+            elif estado_manual == "EXCEPCION" or estado_auto == "EXCEPCION":
+                motivo = "excepcion"
+            elif estado_manual or estado_auto:
+                motivo = "sin_auditoria"
+            else:
+                motivo = "sin_segunda_revision"
+        if motivo:
+            faltantes.append({"uuid_cfdi": fila["uuid_cfdi"], "motivo": motivo})
+    resumen = {
+        "total_facturas": len(filas),
+        "con_segunda_revision": len(filas) - len(faltantes),
+        "numero_faltantes": len(faltantes),
+        "faltantes": faltantes,
+    }
+    if faltantes:
+        listado = ", ".join(f"{f['uuid_cfdi']} ({f['motivo']})" for f in faltantes[:20])
+        if len(faltantes) > 20:
+            listado += f", ... y {len(faltantes) - 20} más"
+        raise ConflictoCierre(
+            f"No se puede cerrar {mes:02d}/{anio}: faltan {len(faltantes)} factura(s) "
+            f"por su segunda revisión antes de cerrar el mes ({listado}).",
+            codigo="segunda_revision_faltante",
+            detalles=resumen,
+        )
+    return resumen
+
+
 def cerrar_periodo(
     con,
     tenant_id,
@@ -1015,6 +1100,9 @@ def cerrar_periodo(
 
     if not sin_iva and isinstance(libro_iva, dict):
         _comparar_facturas_libro(con, tenant_id, anio, mes, libro_iva)
+
+    if con is not None:
+        revisar_segunda_revision(con, tenant_id, anio, mes)
 
     polizas = resultados.generar_polizas(estado)
     balanza = resultados.generar_balanza(estado)

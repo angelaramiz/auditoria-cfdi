@@ -74,6 +74,19 @@ const recorrido = {
   resultado_automatico: { auditoria_id: "aud-1", estado: "EXCEPCION", cuenta: "610.01 Servicios", ejecutada_en: new Date(Date.now() - 3600000).toISOString(), bloqueos: 1, alertas: 1, hallazgos: [{ id: 1, gate: "G3", codigo: "FISCAL_IVA", gravedad: "BLOQUEO", mensaje: "El IVA trasladado no coincide con la suma de conceptos.", estado: "abierto" }] },
   resultado_efectivo: { estado: "LISTO", cuenta: "610.01 Servicios", fuente_estado: "manual", fuente_cuenta: "automatico", vigente: "manual" },
 };
+const progresoSegunda = {
+  periodo: { anio: 2026, mes: 11 },
+  total: 13,
+  con_segunda_revision: 11,
+  faltan: 2,
+  porcentaje: 84.62,
+  solo_faltan: false,
+  puede_controlar: true,
+  facturas: [
+    { id: "f-1", uuid_cfdi: uuid1, rfc_emisor: "NDI150203K21", nombre_emisor: "NDI Servicios, S.A.", fecha: "2026-11-20", total: "1160.00", moneda: "MXN", estado_efectivo: "LISTO", fuente_estado: "manual", segunda_revision: { id: "sr-1", origen: "usuario", otorgado_por: { id: "u-1", email: "fiscal@empresa.mx", nombre: "Fiscal" }, otorgado_en: new Date(Date.now() - 3600000).toISOString(), motivo: "Revisada la tasa contra el XML", estado: "vigente" }, falta: false, motivo: null },
+    { id: "f-2", uuid_cfdi: uuid2, rfc_emisor: "LAC850101AB1", nombre_emisor: "Lácteos del Bajío, S.A.", fecha: "2026-11-21", total: "3480.00", moneda: "MXN", estado_efectivo: "LISTO", fuente_estado: "manual", segunda_revision: null, falta: true, motivo: "sin_segunda_revision" },
+  ],
+};
 const control = {
   pausado: false, motivo: null, actualizado_por: null, actualizado_en: null,
   parametros: { umbral_etapa_minutos: 30, umbral_worker_segundos: 120 },
@@ -137,6 +150,7 @@ await pagina.route("**/api/v1/**", async (route) => {
   if (ruta.startsWith("/api/v1/paneles/monitoreo/etapas/")) return json({ etapa: "dictamen", nombre: "Dictamen de la factura", total: 2, facturas: facturaEtapa });
   if (ruta.startsWith("/api/v1/paneles/monitoreo/facturas/")) return json(recorrido);
   if (ruta === "/api/v1/paneles/control" && metodo === "GET") return json(control);
+  if (ruta === "/api/v1/paneles/control/segunda-revision") return json(progresoSegunda);
   if (ruta.startsWith("/api/v1/paneles/control/facturas/")) return json(detalleControl);
   if (ruta === "/api/v1/paneles/control/ajustes" || ruta.includes("/ajustes")) return json({ ajustes: control.ajustes_recientes });
   if (ruta === "/api/v1/paneles/analisis") return json(analisis);

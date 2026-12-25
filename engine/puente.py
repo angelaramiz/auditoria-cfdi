@@ -29,6 +29,7 @@ from boveda import cifrar_secreto, descifrar_secreto
 from conceptos import sincronizar_conceptos
 from seguridad import huella_token
 from servicio import NOMBRES, SERVICIO_PAR, SERVICIOS, nombre_servicio, servicio_actual
+import segunda_revision
 
 
 class ErrorPuente(ValueError):
@@ -268,6 +269,16 @@ def paquete_auditoria(con, tenant_id, anio: int, mes: int) -> dict:
         (inicio, fin),
     ).fetchall()
     ids = [f["id"] for f in filas]
+    segundas_por_factura: dict[Any, dict] = {}
+    if ids:
+        filas_segunda = con.execute(
+            "SELECT * FROM flujo_segunda_revision "
+            "WHERE tenant_id = %s AND factura_id = ANY(%s) AND estado = 'vigente' "
+            "ORDER BY otorgado_en DESC, id DESC",
+            (str(tenant_id), ids),
+        ).fetchall()
+        for fila_segunda in filas_segunda:
+            segundas_por_factura.setdefault(fila_segunda["factura_id"], dict(fila_segunda))
     facturas_con_desglose = {f["id"] for f in filas if f["desglose_impuestos"]}
     conceptos_por: dict[Any, list[dict]] = {}
     if ids:
@@ -369,6 +380,9 @@ def paquete_auditoria(con, tenant_id, anio: int, mes: int) -> dict:
                 "desglose_impuestos": bool(f["desglose_impuestos"]),
                 "conceptos": conceptos_por.get(f["id"], []),
                 "verificacion": verificacion.get(uuid),
+                "segunda_revision": segunda_revision.segunda_revision_publica(
+                    segundas_por_factura.get(f["id"])
+                ),
             }
         )
     return {
@@ -427,6 +441,54 @@ ON CONFLICT (tenant_id, uuid_cfdi) DO UPDATE SET
     desglose_impuestos = (facturas.desglose_impuestos OR EXCLUDED.desglose_impuestos)
 RETURNING id, (xmax = 0) AS creada
 """
+
+def _sincronizar_segunda_revision_puente(con, tenant_id: str, factura_id: Any, uuid: str, seg: Any) -> None:
+    """Refleja en Contabilidad la segunda revisión vigente que reporta Auditoría."""
+    existente = con.execute(
+        "SELECT * FROM flujo_segunda_revision "
+        "WHERE tenant_id = %s AND factura_id = %s AND estado = 'vigente' "
+        "ORDER BY otorgado_en DESC, id DESC LIMIT 1 FOR UPDATE",
+        (tenant_id, str(factura_id)),
+    ).fetchone()
+    activa = isinstance(seg, dict) and seg.get("estado", "vigente") == "vigente" and bool(seg.get("huella_resultado"))
+    if not activa:
+        if existente:
+            con.execute(
+                "UPDATE flujo_segunda_revision SET estado = 'anulada', anulado_en = now(), "
+                "motivo_anulacion = 'Auditoría reportó que la segunda revisión ya no está vigente' "
+                "WHERE id = %s",
+                (existente["id"],),
+            )
+        return
+    actor = seg.get("otorgado_por") if isinstance(seg.get("otorgado_por"), dict) else {}
+    if existente and existente.get("huella_resultado") == seg.get("huella_resultado")             and existente.get("otorgado_por_email") == actor.get("email")             and existente.get("motivo") == seg.get("motivo"):
+        return
+    if existente:
+        con.execute(
+            "UPDATE flujo_segunda_revision SET estado = 'anulada', anulado_en = now(), "
+            "motivo_anulacion = 'Reemplazada por una segunda revisión más reciente de Auditoría' "
+            "WHERE id = %s",
+            (existente["id"],),
+        )
+    con.execute(
+        "INSERT INTO flujo_segunda_revision "
+        "(tenant_id, factura_id, factura_uuid, origen, otorgado_por, otorgado_por_email, "
+        " otorgado_por_nombre, otorgado_en, motivo, huella_resultado, estado) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, COALESCE(%s::timestamptz, now()), %s, %s, 'vigente')",
+        (
+            tenant_id,
+            str(factura_id),
+            uuid,
+            seg.get("origen") or "usuario",
+            actor.get("id"),
+            actor.get("email"),
+            actor.get("nombre"),
+            seg.get("otorgado_en"),
+            seg.get("motivo"),
+            seg.get("huella_resultado"),
+        ),
+    )
+
 
 def importar_paquete_auditoria(con, tenant_id, paquete: dict) -> dict:
     """Guarda en la base de Contabilidad las facturas que comparte Auditoría."""
@@ -500,6 +562,10 @@ def importar_paquete_auditoria(con, tenant_id, paquete: dict) -> dict:
         else:
             actualizadas += 1
         factura_id = fila["id"]
+        if "segunda_revision" in f:
+            _sincronizar_segunda_revision_puente(
+                con, str(tenant_id), factura_id, uuid, f.get("segunda_revision")
+            )
         nuevos = f.get("conceptos") or []
         if not isinstance(nuevos, list):
             raise ErrorPuente("El paquete de Auditoría trae conceptos inválidos.")

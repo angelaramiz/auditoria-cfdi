@@ -1,5 +1,5 @@
 import { FormEvent, useCallback, useEffect, useState } from "react";
-import { pedir } from "./api";
+import { pedir, ProgresoSegundaRevision, SegundaRevision } from "./api";
 import { ETIQUETAS_ESTADO, horaLocal, textoError } from "./panelesComun";
 import "./paneles.css";
 
@@ -89,6 +89,7 @@ type DetalleFactura = {
   };
   periodo_cerrado: null | { anio: number; mes: number; version: number };
   periodo_cierre?: { estado: string; verificable: boolean; anio: number | null; mes: number | null; mensaje: string | null };
+  segunda_revision?: SegundaRevision | null;
   puede_controlar: boolean;
 };
 
@@ -127,6 +128,14 @@ export default function ControlManualVista({ servidor, token, recarga }: Props) 
   const [motivoClasificacion, setMotivoClasificacion] = useState("");
   const [motivosDeshacer, setMotivosDeshacer] = useState<Record<string, string>>({});
   const [ajustesHistorial, setAjustesHistorial] = useState<Ajuste[]>([]);
+  const hoy = new Date();
+  const [anioRevision, setAnioRevision] = useState(String(hoy.getFullYear()));
+  const [mesRevision, setMesRevision] = useState(String(hoy.getMonth() + 1));
+  const [soloFaltan, setSoloFaltan] = useState(false);
+  const [progresoRevision, setProgresoRevision] = useState<ProgresoSegundaRevision | null>(null);
+  const [errorRevision, setErrorRevision] = useState("");
+  const [motivosSegunda, setMotivosSegunda] = useState<Record<string, string>>({});
+  const [versionRevision, setVersionRevision] = useState(0);
 
   const cargarControl = useCallback(async () => {
     try {
@@ -144,6 +153,24 @@ export default function ControlManualVista({ servidor, token, recarga }: Props) 
   useEffect(() => {
     void cargarControl();
   }, [cargarControl, recarga]);
+
+  useEffect(() => {
+    let activo = true;
+    async function cargarRevision() {
+      try {
+        const consulta = new URLSearchParams({ anio: anioRevision, mes: mesRevision });
+        if (soloFaltan) consulta.set("solo_faltan", "true");
+        const respuesta = await pedir<ProgresoSegundaRevision>(
+          servidor, token, `/api/v1/paneles/control/segunda-revision?${consulta.toString()}`,
+        );
+        if (activo) { setProgresoRevision(respuesta); setErrorRevision(""); }
+      } catch (fallo) {
+        if (activo) { setProgresoRevision(null); setErrorRevision(textoError(fallo)); }
+      }
+    }
+    void cargarRevision();
+    return () => { activo = false; };
+  }, [servidor, token, anioRevision, mesRevision, soloFaltan, recarga, versionRevision]);
 
   async function buscarFactura(uuidObjetivo = uuid) {
     const limpio = uuidObjetivo.trim();
@@ -174,6 +201,7 @@ export default function ControlManualVista({ servidor, token, recarga }: Props) 
       await accion();
       setAviso(mensaje);
       await cargarControl();
+      setVersionRevision((v) => v + 1);
       if (detalle) await buscarFactura(detalle.factura.uuid_cfdi);
     } catch (fallo) {
       setError(textoError(fallo));
@@ -247,6 +275,18 @@ export default function ControlManualVista({ servidor, token, recarga }: Props) 
     setMotivosDeshacer((actual) => ({ ...actual, [ajusteId]: "" }));
   }
 
+  async function darSegundaRevision(uuidObjetivo: string) {
+    const motivo = (motivosSegunda[uuidObjetivo] || "").trim();
+    await ejecutar(
+      () => pedir(servidor, token, `/api/v1/paneles/control/facturas/${encodeURIComponent(uuidObjetivo)}/segunda-revision`, {
+        method: "POST",
+        body: JSON.stringify({ motivo }),
+      }),
+      "Segundo LISTO registrado; queda separado del primero y no toca el XML.",
+    );
+    setMotivosSegunda((actual) => ({ ...actual, [uuidObjetivo]: "" }));
+  }
+
   if (!control) {
     return (
       <section className="panel-vista">
@@ -303,6 +343,72 @@ export default function ControlManualVista({ servidor, token, recarga }: Props) 
           </div>
           <button type="submit" className="boton boton-secundario" disabled={!puede || ocupado}>Guardar parámetros</button>
         </form>
+      </div>
+
+      <div className="panel-tarjeta">
+        <div className="panel-titulo-fila">
+          <h3>Segunda revisión obligatoria antes de cerrar el mes</h3>
+          <span className={`panel-chip ${progresoRevision && progresoRevision.faltan === 0 ? "panel-chip-ok" : "panel-chip-alerta"}`}>
+            {progresoRevision ? `${progresoRevision.con_segunda_revision} de ${progresoRevision.total}` : "…"}
+          </span>
+        </div>
+        <p className="panel-nota">Cada factura del mes necesita su segundo LISTO, separado del primero y sin tocar el XML. Mientras falte una, el servidor rechaza el cierre del mes.</p>
+        <div className="panel-fila-form">
+          <label className="campo">
+            <span>Año</span>
+            <input type="number" min={2000} max={2100} value={anioRevision} onChange={(e) => setAnioRevision(e.target.value)} />
+          </label>
+          <label className="campo">
+            <span>Mes</span>
+            <input type="number" min={1} max={12} value={mesRevision} onChange={(e) => setMesRevision(e.target.value)} />
+          </label>
+          <label className="campo-check">
+            <input type="checkbox" checked={soloFaltan} onChange={(e) => setSoloFaltan(e.target.checked)} />
+            Solo faltantes
+          </label>
+        </div>
+        {errorRevision && <div className="aviso aviso-error" role="alert">{errorRevision}</div>}
+        {progresoRevision && progresoRevision.facturas.length === 0 && (
+          <p className="panel-nota">{soloFaltan ? "No faltan segundas revisiones en este periodo." : "No hay facturas en este periodo."}</p>
+        )}
+        {progresoRevision && progresoRevision.facturas.length > 0 && (
+          <div className="tabla-scroll">
+            <table className="tabla">
+              <thead><tr><th>CFDI</th><th>Fecha</th><th>Estado</th><th>Segundo LISTO</th><th>Motivo de falta</th><th>Acción</th></tr></thead>
+              <tbody>
+                {progresoRevision.facturas.map((f) => (
+                  <tr key={f.uuid_cfdi}>
+                    <td><strong>{f.nombre_emisor}</strong><div className="mono subtexto">{f.uuid_cfdi.slice(0, 8)}…</div></td>
+                    <td>{horaLocal(f.fecha)}</td>
+                    <td><span className={`panel-chip ${f.estado_efectivo === "LISTO" ? "panel-chip-ok" : "panel-chip-alerta"}`}>{ETIQUETAS_ESTADO[f.estado_efectivo] || f.estado_efectivo}</span></td>
+                    <td>
+                      {f.segunda_revision ? (
+                        <span title={f.segunda_revision.motivo || ""}>
+                          <span className="panel-chip panel-chip-ok">corroborada</span>
+                          <div className="subtexto">{f.segunda_revision.otorgado_por?.email || f.segunda_revision.origen} · {horaLocal(f.segunda_revision.otorgado_en)}</div>
+                        </span>
+                      ) : <span className="panel-chip panel-chip-alerta">falta</span>}
+                    </td>
+                    <td>{f.motivo ? ({
+                      sin_segunda_revision: "Falta su segundo LISTO",
+                      excepcion: "Está en EXCEPCIÓN",
+                      en_revision: "En revisión por bloqueo posterior",
+                      sin_auditoria: "Sin auditoría o sin terminar",
+                    }[f.motivo] || f.motivo) : "—"}</td>
+                    <td>
+                      {f.falta && f.estado_efectivo === "LISTO" && puede ? (
+                        <div className="panel-fila-form">
+                          <input value={motivosSegunda[f.uuid_cfdi] || ""} onChange={(e) => setMotivosSegunda((m) => ({ ...m, [f.uuid_cfdi]: e.target.value }))} placeholder="Motivo (opcional)" aria-label="Motivo de segunda revisión" disabled={ocupado} maxLength={500} />
+                          <button type="button" className="boton boton-petroleo" disabled={ocupado} onClick={() => void darSegundaRevision(f.uuid_cfdi)}>Dar segundo LISTO</button>
+                        </div>
+                      ) : f.falta ? <small>Primero revisa o corrige la factura</small> : <span className="panel-nota">Lista</span>}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
 
       <div className="panel-tarjeta">
@@ -388,6 +494,13 @@ export default function ControlManualVista({ servidor, token, recarga }: Props) 
               </details>
             )}
           </div>
+
+          {detalle.segunda_revision && (
+            <div className="aviso aviso-ok">
+              <strong>Segundo LISTO vigente:</strong> {detalle.segunda_revision.otorgado_por?.email || detalle.segunda_revision.origen} · {horaLocal(detalle.segunda_revision.otorgado_en)}
+              {detalle.segunda_revision.motivo ? ` · ${detalle.segunda_revision.motivo}` : ""}
+            </div>
+          )}
 
           {vigentes.length > 0 && (
             <div className="panel-tarjeta">

@@ -334,6 +334,7 @@ export default function ContabilidadVista({
   const [motivoReapertura, setMotivoReapertura] = useState("");
   const [mensaje, setMensaje] = useState("");
   const [mensajeTipo, setMensajeTipo] = useState<"info" | "error">("info");
+  const [faltantesSegunda, setFaltantesSegunda] = useState<Array<{ uuid_cfdi: string; motivo: string }>>([]);
   const [version, setVersion] = useState(0);
   const preparandoRef = useRef(false);
   const cerrandoRef = useRef(false);
@@ -473,6 +474,7 @@ export default function ContabilidadVista({
     setCerrando(true);
     setMensaje("");
     setPuedeCerrarSinIva(false);
+    setFaltantesSegunda([]);
     const confirmaSinIva = confirmarSinIva;
     const motivo = motivoSinIva;
     try {
@@ -496,6 +498,14 @@ export default function ContabilidadVista({
           || (e.codigo === undefined && /Libro de IVA/i.test(e.message)))
       ) {
         setPuedeCerrarSinIva(true);
+      }
+      if (e instanceof ErrorApi && e.detalles && Array.isArray(e.detalles.faltantes)) {
+        setFaltantesSegunda(
+          (e.detalles.faltantes as Array<{ uuid_cfdi?: unknown; motivo?: unknown }>).map((f) => ({
+            uuid_cfdi: String(f.uuid_cfdi || ""),
+            motivo: String(f.motivo || ""),
+          })),
+        );
       }
       informar(mensajeDe(e), "error");
     } finally {
@@ -1096,6 +1106,16 @@ export default function ContabilidadVista({
           </p>
         )}
         {mensaje && <div className={mensajeTipo === "error" ? "aviso aviso-error" : "aviso aviso-info"}>{mensaje}</div>}
+        {faltantesSegunda.length > 0 && (
+          <div className="aviso aviso-error" role="alert">
+            <strong>Estas facturas impiden cerrar el mes por su segunda revisión:</strong>
+            <ul>
+              {faltantesSegunda.map((f) => (
+                <li key={f.uuid_cfdi}><span className="mono">{f.uuid_cfdi}</span> · {f.motivo === "sin_segunda_revision" ? "falta su segundo LISTO" : f.motivo === "excepcion" ? "está en EXCEPCION" : f.motivo === "en_revision" ? "está en revisión por bloqueo posterior" : f.motivo === "sin_auditoria" ? "sin auditoría o sin terminar" : f.motivo}</li>
+              ))}
+            </ul>
+          </div>
+        )}
         {cargando && !estado && <div className="vacio"><strong>Cargando estado de resultados.</strong></div>}
         {estado && (
           <>

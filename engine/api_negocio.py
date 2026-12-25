@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field
 import almacen
 import verdad
 from paneles import (
+    ESTADO_EFECTIVO_SQL,
     ErrorPanel,
     bloqueo_vigencia_sintetico,
     evaluar_cambio_despues_ajuste,
@@ -263,25 +264,14 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
         LEFT JOIN LATERAL (
             SELECT consultado_en
             FROM sat_estatus_cfdi sc
-            WHERE sc.tenant_id = f.tenant_id AND lower(sc.uuid_cfdi) = lower(f.uuid_cfdi)
+            WHERE sc.tenant_id = f.tenant_id AND sc.factura_id = f.id
               AND sc.consultado_en IS NOT NULL
             ORDER BY sc.consultado_en DESC, sc.id DESC
             LIMIT 1
         ) sc ON TRUE
         LEFT JOIN usuarios u ON u.id = aj.creado_por
     """
-    _ESTADO_EFECTIVO_SQL = """(
-        CASE
-            WHEN r.id IS NOT NULL THEN 'EXCEPCION'
-            WHEN aj.valor_nuevo = 'LISTO' AND lower(COALESCE(f.estatus_sat, 'vigente')) <> 'vigente'
-                 AND NOT COALESCE((aj.resultado_automatico->'bloqueos_detalle') @> '[{"codigo":"VIG_ESTATUS"}]'::jsonb, false)
-                THEN 'EXCEPCION'
-            WHEN aj.valor_nuevo IS NULL AND a.estado = 'LISTO'
-                 AND lower(COALESCE(f.estatus_sat, 'vigente')) <> 'vigente'
-                THEN 'EXCEPCION'
-            ELSE COALESCE(aj.valor_nuevo, a.estado)
-        END
-    )"""
+    _ESTADO_EFECTIVO_SQL = ESTADO_EFECTIVO_SQL
     _SQL_FACTURA = """
         SELECT f.*,
                a.id AS auditoria_id, a.estado AS estado_automatico, a.cuenta AS cuenta_automatica,
@@ -476,12 +466,18 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
         condiciones: list[str] = []
         valores: list[Any] = []
         if estado is not None:
-            rechazar_nulo(estado, "El estado")
+            try:
+                rechazar_nulo(estado, "El estado")
+            except ErrorPanel as error:
+                raise HTTPException(status_code=error.status, detail=error.mensaje) from error
             if estado:
                 condiciones.append(_ESTADO_EFECTIVO_SQL + " = %s")
                 valores.append(estado.strip().upper())
         if texto is not None:
-            rechazar_nulo(texto, "El texto")
+            try:
+                rechazar_nulo(texto, "El texto")
+            except ErrorPanel as error:
+                raise HTTPException(status_code=error.status, detail=error.mensaje) from error
         if texto and texto.strip():
             patron = f"%{texto.strip()}%"
             condiciones.append(

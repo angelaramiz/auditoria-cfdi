@@ -177,3 +177,77 @@ Migraciones aditivas `046_paneles_control.sql` y `047_paneles_procedencia_latido
   sustituido se responde 409 `procedencia_desconocida` sin crear auditoría.
 
 - Al ingerir un complemento de pago posterior, el worker reaudita las facturas LISTO referidas por sus documentos para detectar bloqueos nuevos y registrarlos como regreso a revisión; un fallo de esa reauditoría no tumba la importación ya guardada.
+
+
+## Revisión intermedia N1-N7 y segunda revisión obligatoria (25-dic-2026)
+
+### N1 rendimiento de bandeja y análisis
+- La última consulta SAT por factura se busca por `factura_id` con el índice
+  `sat_estatus_cfdi_factura_idx (tenant_id, factura_id, consultado_en DESC, id DESC)`.
+  La bandeja y el análisis dejan de hacer `lower(uuid_cfdi)` por factura.
+- Medición local con rol_app, 6000 facturas y 6000 consultas SAT: bandeja
+  alrededor de 0.25 s y análisis alrededor de 0.27 s (límite de aceptación < 1 s).
+### N2 complemento con factura sin origen
+- `reauditar_facturas_afectadas` aísla cada factura en su propia transacción.
+  Si una no tiene procedencia recuperable, no corta el ciclo: registra un
+  regreso a revisión con bloqueo `REAUDITORIA_NO_VERIFICABLE` y aviso, y sigue
+  con las demás. Ambas quedan en EXCEPCION aunque la primera no se pueda reauditar.
+### N3 datos previos y ajustes sin detalle
+- La pasada posterior a la migración `reconciliar_listos_historicos` reaudita
+  facturas LISTO históricas (incluidas las afectadas por complementos malos ya
+  guardados) y registra su regreso. `ejecutar_pasada_posterior_migracion` corre
+  una sola vez por worker y deja marca en `flujo_pasadas_panel`.
+- Un ajuste viejo sin `bloqueos_detalle` se trata de forma conservadora: si hay
+  cualquier bloqueo vigente, la factura regresa a revisión (no se puede demostrar
+  que ya existiera al ajustar). Al reprocesar se materializa el regreso.
+- El análisis incluye los hallazgos automáticos completos para comparar igual que
+  el panel de control.
+### N4 y N6 expresión compartida
+- Bandeja y agente usan `ESTADO_EFECTIVO_SQL` de `paneles.py`: una cancelación ya
+  revisada con LISTO manual no queda EXCEPCION en el agente mientras el resto la
+  muestra LISTO. Una factura sin auditoría cancelada y revisada se ve igual en
+  bandeja, detalle, control, análisis y agente, y se puede volver a marcar LISTO
+  con motivo (antes daba 409 sin cambio).
+### N5 folios en mayúsculas
+- SAT (consulta e historial), tratamiento de IVA (poner y quitar) y fuente de
+  verdad (expediente, verificar, descartar y reabrir) comparan con
+  `lower(uuid_cfdi) = lower(%s)` sin cambiar el folio guardado.
+### N7 reimportación con OC aprobada
+- Al guardar un lote se completa el contexto con cotizaciones, pagos y
+  complementos ya guardados de la empresa; reimportar un XML no inventa
+  `CONC_SIN_OC` si la OC aprobada ya existe.
+### Segunda revisión obligatoria antes de cerrar el mes (regla de Angel)
+- Texto de Angel (25-dic-2026, 2:22 AM UTC-6): «que se haga una re revisión antes
+  de cerra mes para colaborara, hasta todas las sfacturas no tenga un segundo
+  "listo" no se ciera el mes». Antes de cerrar se corrobora cada factura; mientras
+  a una le falte el segundo LISTO, el mes no se cierra.
+- La migración `049_paneles_revision_cierre.sql` crea `flujo_segunda_revision`:
+  segundo LISTO separado del primero, con origen (`usuario` o `sistema`), quién o
+  qué lo dio, email/nombre, cuándo, motivo y huella del resultado. No sustituye al
+  primer LISTO ni toca XML ni importes. Al invalidarse queda en historial como
+  `anulada`.
+- Decisión pendiente de Angel sobre quién puede dar el segundo LISTO: está
+  aislada en `segunda_revision.permitir_segunda_revision`. Valor provisional:
+  administrador o fiscalista, sin exigir que sea distinta de quien dio el primero.
+  Cambiar solo esa función cuando Angel responda.
+- Endpoints: `GET /api/v1/paneles/control/segunda-revision?anio=&mes=&solo_faltan=`
+  devuelve avance (`con_segunda_revision`, `total`, `faltan`, porcentaje y por
+  factura estado, revisión y motivo de falta); `POST
+  /api/v1/paneles/control/facturas/{uuid}/segunda-revision` da el segundo LISTO a
+  una factura LISTO y sin bloqueo posterior sin revisar. Roles de lectura ven el
+  avance; solo administrador o fiscalista otorgan.
+- Se pierde el segundo LISTO al regresar a revisión por cualquier bloqueo, al
+  reprocesar o reimportar con resultado distinto, o al crear/deshacer un ajuste
+  manual. Reprocesar sin cambiar el resultado lo conserva. En mes reabierto, toda
+  factura que haya cambiado necesita de nuevo su segundo LISTO.
+- El cierre en Contabilidad comprueba dentro de la misma transacción que todas
+  las facturas del periodo tengan segunda revisión vigente y que no estén en
+  revisión. Si falta alguna responde 409 `segunda_revision_faltante` con la lista
+  de UUID y motivo (`sin_segunda_revision`, `excepcion`, `en_revision`,
+  `sin_auditoria`). Los meses ya cerrados antes del cambio permanecen cerrados y
+  no se rellenan segundas revisiones que nadie dio. El puente copia al espejo de
+  Contabilidad la segunda revisión vigente que reporta Auditoría y la retira si
+  deja de estar vigente.
+- Pantalla: Control manual muestra el avance «N de M», filtro de faltantes y
+  botón para dar el segundo LISTO; Contabilidad muestra al rechazar el cierre
+  cuáles facturas lo impiden y por qué.

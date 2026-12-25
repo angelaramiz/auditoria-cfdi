@@ -26,6 +26,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field
 
 import identidad
+from paneles import ESTADO_EFECTIVO_SQL
 import verdad
 import webauthn as W
 from seguridad import (
@@ -206,13 +207,10 @@ def crear_router_agente(conexion, bitacora, sesion_actual, verificar_totp_usuari
         donde = (" WHERE " + " AND ".join(condiciones)) if condiciones else ""
         with conexion(agente["tenant_id"]) as con:
             filas = con.execute(
-                """
+                f"""
                 SELECT f.uuid_cfdi, f.tipo, f.rfc_emisor, f.nombre_emisor, f.rfc_receptor, f.fecha,
                        f.moneda, f.subtotal, f.total, f.iva_trasladado, f.estatus_sat,
-                       (CASE WHEN r.id IS NOT NULL THEN 'EXCEPCION'
-                             WHEN aj.valor_nuevo = 'LISTO' AND lower(COALESCE(f.estatus_sat, 'vigente')) <> 'vigente' THEN 'EXCEPCION'
-                             WHEN aj.valor_nuevo IS NULL AND a.estado = 'LISTO' AND lower(COALESCE(f.estatus_sat, 'vigente')) <> 'vigente' THEN 'EXCEPCION'
-                             ELSE COALESCE(aj.valor_nuevo, a.estado, 'SIN_AUDITORIA') END) AS estado_auditoria,
+                       {ESTADO_EFECTIVO_SQL} AS estado_auditoria,
                        COALESCE(a.estado, 'SIN_AUDITORIA') AS estado_automatico,
                        CASE WHEN r.id IS NOT NULL THEN 'revision'
                             WHEN aj.id IS NOT NULL THEN 'manual'
@@ -224,7 +222,7 @@ def crear_router_agente(conexion, bitacora, sesion_actual, verificar_totp_usuari
                     ORDER BY au.ejecutada_en DESC, au.id DESC LIMIT 1
                 ) a ON TRUE
                 LEFT JOIN LATERAL (
-                    SELECT am.id, am.valor_nuevo FROM flujo_ajustes_manuales am
+                    SELECT am.id, am.valor_nuevo, am.resultado_automatico FROM flujo_ajustes_manuales am
                     WHERE am.tenant_id = f.tenant_id AND am.factura_id = f.id
                       AND am.tipo = 'resultado' AND am.estado = 'vigente'
                     ORDER BY am.creado_en DESC, am.id DESC LIMIT 1
@@ -271,14 +269,11 @@ def crear_router_agente(conexion, bitacora, sesion_actual, verificar_totp_usuari
         uuid_norm = _uuid_cfdi(uuid_cfdi)
         with conexion(agente["tenant_id"]) as con:
             f = con.execute(
-                """
+                f"""
                 SELECT f.id, f.uuid_cfdi, f.tipo, f.rfc_emisor, f.nombre_emisor, f.rfc_receptor, f.fecha,
                        f.moneda, f.tipo_cambio, f.metodo_pago, f.forma_pago, f.subtotal, f.descuento,
                        f.total, f.iva_trasladado, f.iva_retenido, f.isr_retenido, f.ieps, f.estatus_sat,
-                       (CASE WHEN r.id IS NOT NULL THEN 'EXCEPCION'
-                             WHEN aj.valor_nuevo = 'LISTO' AND lower(COALESCE(f.estatus_sat, 'vigente')) <> 'vigente' THEN 'EXCEPCION'
-                             WHEN aj.valor_nuevo IS NULL AND a.estado = 'LISTO' AND lower(COALESCE(f.estatus_sat, 'vigente')) <> 'vigente' THEN 'EXCEPCION'
-                             ELSE COALESCE(aj.valor_nuevo, a.estado, 'SIN_AUDITORIA') END) AS estado_auditoria,
+                       {ESTADO_EFECTIVO_SQL} AS estado_auditoria,
                        COALESCE(a.estado, 'SIN_AUDITORIA') AS estado_automatico,
                        CASE WHEN r.id IS NOT NULL THEN 'revision'
                             WHEN aj.id IS NOT NULL THEN 'manual'
@@ -290,7 +285,7 @@ def crear_router_agente(conexion, bitacora, sesion_actual, verificar_totp_usuari
                     ORDER BY au.ejecutada_en DESC, au.id DESC LIMIT 1
                 ) a ON TRUE
                 LEFT JOIN LATERAL (
-                    SELECT am.id, am.valor_nuevo FROM flujo_ajustes_manuales am
+                    SELECT am.id, am.valor_nuevo, am.resultado_automatico FROM flujo_ajustes_manuales am
                     WHERE am.tenant_id = f.tenant_id AND am.factura_id = f.id
                       AND am.tipo = 'resultado' AND am.estado = 'vigente'
                     ORDER BY am.creado_en DESC, am.id DESC LIMIT 1

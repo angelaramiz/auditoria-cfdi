@@ -1644,6 +1644,29 @@ def probar_integracion() -> None:
         with _entorno("auditoria", aud_dsn, str(archivos_aud)):
             procesados_extra = worker.procesar_todos(tenant_id=aud_tenant, limite=10)
         revisar(bool(procesados_extra), "Auditoría procesa la factura exenta del cierre")
+        # La segunda revisión obligatoria se da en Auditoría y viaja por el puente.
+        from datetime import date as _date_seg
+        with psycopg.connect(aud_dsn, autocommit=True) as con_seg:
+            usuario_seg = con_seg.execute(
+                "SELECT id, email, nombre FROM usuarios WHERE tenant_id = %s ORDER BY creado_en LIMIT 1",
+                (str(aud_tenant),),
+            ).fetchone()
+            con_seg.execute(
+                "INSERT INTO flujo_segunda_revision "
+                "(tenant_id, factura_id, factura_uuid, origen, otorgado_por, otorgado_por_email, "
+                " otorgado_por_nombre, motivo, huella_resultado) "
+                "SELECT f.tenant_id, f.id, f.uuid_cfdi, 'usuario', %s, %s, %s, "
+                "       'segunda revisión antes del cierre', repeat('a', 64) "
+                "  FROM facturas f "
+                " WHERE f.tenant_id = %s AND f.fecha >= %s AND f.fecha < %s "
+                "   AND NOT EXISTS (SELECT 1 FROM flujo_segunda_revision sr "
+                "                    WHERE sr.tenant_id = f.tenant_id AND sr.factura_id = f.id "
+                "                      AND sr.estado = 'vigente')",
+                (
+                    str(usuario_seg[0]), usuario_seg[1], usuario_seg[2], str(aud_tenant),
+                    _date_seg(2026, 11, 1), _date_seg(2026, 12, 1),
+                ),
+            )
         estado, _ = _http(
             "POST", url_cont + "/api/v1/puente/sincronizar", token=tok_cont_admin,
             cuerpo={"anio": 2026, "mes": 11},

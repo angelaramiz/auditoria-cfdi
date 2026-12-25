@@ -25,6 +25,7 @@ from configuracion import Setup
 from dominio import Factura
 from gates import auditar
 from paneles import hallazgos_con_vigencia, registrar_regreso_tras_auditoria
+import segunda_revision
 from repositorio import Repositorio
 
 
@@ -283,6 +284,87 @@ def _eventos_de_revision(observador, uuid_cfdi: str, revision, resultado) -> Non
     )
 
 
+def _completar_contexto_guardado(cursor, tenant_id, contexto):
+    """Suma al contexto del lote lo ya guardado en la empresa (N7).
+
+    Una reimportación de XML no debe olvidar la OC aprobada, los pagos o los
+    complementos que ya viven en la base y que la cadena de puertas necesita
+    para conciliar igual que un reproceso.
+    """
+    from decimal import Decimal
+
+    from dominio import ComplementoPago, Cotizacion, DoctoRelacionado, Pago
+
+    tenant = str(tenant_id)
+    for fila in cursor.execute(
+        "SELECT uuid_factura, folio, rfc_proveedor, monto, aprobada FROM cotizaciones "
+        "WHERE tenant_id = %s ORDER BY id",
+        (tenant,),
+    ).fetchall():
+        contexto.cotizaciones.setdefault(
+            fila[0],
+            Cotizacion(
+                folio=fila[1],
+                rfc_proveedor=fila[2],
+                monto=Decimal(str(fila[3])),
+                aprobada=bool(fila[4]),
+            ),
+        )
+    for fila in cursor.execute(
+        "SELECT uuid_factura, monto, fecha, referencia FROM pagos "
+        "WHERE tenant_id = %s ORDER BY id",
+        (tenant,),
+    ).fetchall():
+        contexto.pagos.append(
+            Pago(
+                uuid_factura=fila[0],
+                monto=Decimal(str(fila[1])),
+                fecha=fila[2],
+                referencia=fila[3] or "",
+            )
+        )
+    existentes = {str(c.uuid).lower() for c in contexto.complementos if getattr(c, "uuid", None)}
+    for comp in cursor.execute(
+        "SELECT id, uuid_rep, rfc_emisor, rfc_receptor, fecha_pago, forma_pago, moneda, "
+        "tipo_cambio, monto_total FROM complementos_pago WHERE tenant_id = %s "
+        "ORDER BY fecha_pago, uuid_rep",
+        (tenant,),
+    ).fetchall():
+        if str(comp[1]).lower() in existentes:
+            continue
+        doctos = cursor.execute(
+            "SELECT uuid_factura, moneda_dr, equivalencia, num_parcialidad, imp_pagado, "
+            "saldo_anterior, saldo_insoluto FROM doctos_pago "
+            "WHERE tenant_id = %s AND complemento_id = %s ORDER BY id",
+            (tenant, str(comp[0])),
+        ).fetchall()
+        contexto.complementos.append(
+            ComplementoPago(
+                uuid=comp[1],
+                rfc_emisor=comp[2],
+                rfc_receptor=comp[3],
+                fecha_pago=comp[4],
+                forma_pago=str(comp[5]),
+                moneda=str(comp[6]),
+                tipo_cambio=Decimal(str(comp[7] or 1)),
+                monto_total_pagos=Decimal(str(comp[8] or 0)),
+                doctos=[
+                    DoctoRelacionado(
+                        uuid=d[0],
+                        moneda_dr=str(d[1]),
+                        equivalencia_dr=Decimal(str(d[2] or 1)),
+                        num_parcialidad=int(d[3]),
+                        imp_pagado=Decimal(str(d[4] or 0)),
+                        saldo_anterior=Decimal(str(d[5] or 0)),
+                        saldo_insoluto=Decimal(str(d[6] or 0)),
+                    )
+                    for d in doctos
+                ],
+            )
+        )
+    return contexto
+
+
 def guardar_lote(
     repo: Repositorio,
     tenant_id: str | UUID,
@@ -301,7 +383,7 @@ def guardar_lote(
     los avisos a los responsables que correspondan.
     """
     resumen = lote.resumen
-    contexto = lote.contexto()
+    contexto = None
     setup = setup or Setup()
     facturas = 0
     conceptos = 0
@@ -313,6 +395,7 @@ def guardar_lote(
 
     with repo.sesion(tenant_id) as conexion:
         with conexion.cursor() as cursor:
+            contexto = _completar_contexto_guardado(cursor, tenant_id, lote.contexto())
             cursor.execute(
                 """
                 INSERT INTO importaciones (
@@ -403,8 +486,17 @@ def guardar_lote(
                                 (str(tenant_id), str(factura_id)),
                             ).fetchone()
                             previa_estado = previa[1] if previa else None
+                            firma_antes = (
+                                segunda_revision.firma_auditoria_guardada(cursor, str(tenant_id), previa[0])
+                                if previa else segunda_revision.firma_sin_auditoria()
+                            )
                             revision = auditar(resultado.factura, contexto, setup=setup)
                             guardados, auditoria_id = _guardar_auditoria(cursor, tenant_id, factura_id, revision)
+                            segunda_revision.invalidar_si_cambio_resultado(
+                                cursor, str(tenant_id), str(factura_id), firma_antes,
+                                segunda_revision.firma_revision(revision),
+                                "La reimportación cambió el resultado de la factura",
+                            )
                             hallazgos += guardados
                             auditorias += 1
                             fila_factura = cursor.execute(

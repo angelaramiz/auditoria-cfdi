@@ -197,3 +197,20 @@ unitarias y de integración de la foto, versiones y diferencias.
 
 No se ejecutaron aquí las pruebas con PostgreSQL/API ni Node/Electron por
 faltar esas dependencias en esta VM; quedan para `grokbot`.
+
+
+## Segunda revisión obligatoria antes de cerrar (25-dic-2026)
+
+- Todas las facturas del mes deben tener un segundo LISTO vigente en
+  `flujo_segunda_revision` (ver `docs/paneles-control.md`).
+- La comprobación se hace dentro de la transacción de `cerrar_periodo`, después
+  de las validaciones existentes, y devuelve 409 `segunda_revision_faltante`
+  con `faltantes`, `total_facturas`, `con_segunda_revision` y `numero_faltantes`.
+- En la API de cierre la transacción usa aislamiento SERIALIZABLE para que una
+  carga o bloqueo concurrente no quede fuera de la comprobación.
+- Un mes ya cerrado antes del cambio permanece cerrado y no recibe segundas
+  revisiones retroactivas. Tras reabrir, lo que cambió requiere nuevo segundo
+  LISTO antes de volver a cerrar.
+- El puente Auditoría -> Contabilidad sincroniza la segunda revisión vigente en
+  el espejo local de Contabilidad; si Auditoría la anula o reemplaza, el espejo
+  se anula o reemplaza con el siguiente paquete.

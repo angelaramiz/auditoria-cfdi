@@ -29,6 +29,40 @@ export type RegresoRevision = {
   aviso?: string;
 }
 
+export type SegundaRevision = {
+  id: string;
+  factura_uuid?: string | null;
+  origen: "usuario" | "sistema" | string;
+  otorgado_por: { id: string | null; email: string | null; nombre: string | null };
+  otorgado_en: string | null;
+  motivo: string | null;
+  estado: string;
+};
+
+export type ProgresoSegundaRevision = {
+  periodo: { anio: number; mes: number };
+  total: number;
+  con_segunda_revision: number;
+  faltan: number;
+  porcentaje: number;
+  solo_faltan: boolean;
+  puede_controlar: boolean;
+  facturas: Array<{
+    id: string;
+    uuid_cfdi: string;
+    rfc_emisor: string;
+    nombre_emisor: string;
+    fecha: string | null;
+    total: string | null;
+    moneda: string;
+    estado_efectivo: string;
+    fuente_estado: string;
+    segunda_revision: SegundaRevision | null;
+    falta: boolean;
+    motivo: string | null;
+  }>;
+};
+
 export interface Factura {
   id: string;
   uuid_cfdi: string;
@@ -70,6 +104,7 @@ export interface Factura {
   }>;
   aviso_cambio_ajuste?: string | null;
   regreso_revision?: RegresoRevision | null;
+  segunda_revision?: SegundaRevision | null;
   en_revision_por_bloqueo?: boolean;
   regresada_en?: string | null;
   estatus_sat: string;
@@ -139,6 +174,7 @@ export type DetalleFactura = {
     aviso_cambio_ajuste?: string | null;
     regreso_revision?: RegresoRevision | null;
   };
+  segunda_revision?: SegundaRevision | null;
   auditoria: null | {
     id: string;
     estado: string;
@@ -267,10 +303,12 @@ declare global {
 export class ErrorApi extends Error {
   status: number;
   codigo?: string;
-  constructor(status: number, mensaje: string, codigo?: string) {
+  detalles?: Record<string, unknown>;
+  constructor(status: number, mensaje: string, codigo?: string, detalles?: Record<string, unknown>) {
     super(mensaje);
     this.status = status;
     this.codigo = codigo;
+    this.detalles = detalles;
   }
 }
 
@@ -313,7 +351,8 @@ export async function pedir<T>(
       datos && typeof datos === "object" && "codigo" in datos && typeof (datos as { codigo: unknown }).codigo === "string"
         ? String((datos as { codigo: unknown }).codigo)
         : undefined;
-    throw new ErrorApi(respuesta.status, detalle, codigo);
+    const detalles = datos && typeof datos === "object" ? (datos as Record<string, unknown>) : undefined;
+    throw new ErrorApi(respuesta.status, detalle, codigo, detalles);
   }
   return datos as T;
 }

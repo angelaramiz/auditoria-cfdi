@@ -45,6 +45,10 @@ class DeshacerEntrada(BaseModel):
     motivo: str = Field(min_length=5, max_length=500)
 
 
+class SegundaRevisionEntrada(BaseModel):
+    motivo: str = Field(default="", max_length=500)
+
+
 def _error(error: ErrorPanel) -> HTTPException:
     return HTTPException(status_code=error.status, detail=error.mensaje)
 
@@ -191,6 +195,45 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                 detalle = paneles_control.detalle_control_factura(con, sesion["tenant_id"], uuid_cfdi.strip())
                 detalle["puede_controlar"] = sesion["rol"] in ROLES_CONTROL
                 return detalle
+        except ErrorPanel as error:
+            raise _error(error) from error
+
+    @router.get("/control/segunda-revision")
+    def segunda_revision(
+        sesion: dict = Depends(sesion_actual),
+        anio: int | None = None,
+        mes: int | None = None,
+        solo_faltan: bool = False,
+    ) -> dict:
+        _exigir_lectura(sesion)
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                resultado = paneles_control.listar_segunda_revision(
+                    con, sesion["tenant_id"], anio, mes, solo_faltan=solo_faltan
+                )
+                resultado["puede_controlar"] = sesion["rol"] in ROLES_CONTROL
+                return resultado
+        except ErrorPanel as error:
+            raise _error(error) from error
+
+    @router.post("/control/facturas/{uuid_cfdi}/segunda-revision", status_code=201)
+    def otorgar_segunda_revision(
+        uuid_cfdi: str,
+        entrada: SegundaRevisionEntrada,
+        sesion: dict = Depends(sesion_actual),
+    ) -> dict:
+        _exigir_control(sesion)
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                return paneles_control.otorgar_segunda_revision(
+                    con,
+                    bitacora,
+                    sesion["tenant_id"],
+                    sesion["usuario_id"],
+                    sesion.get("rol"),
+                    uuid_cfdi.strip(),
+                    motivo=entrada.motivo,
+                )
         except ErrorPanel as error:
             raise _error(error) from error
 

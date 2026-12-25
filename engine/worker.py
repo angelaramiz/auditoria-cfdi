@@ -734,6 +734,24 @@ def _despachar_webhooks_en_hilo(dsn: str | None = None, limite: int = 50) -> boo
     return True
 
 
+def ejecutar_pasadas_panel_si_pendientes(dsn: str | None = None) -> None:
+    """Corre una sola vez la reauditoría de facturas LISTO históricas."""
+    if es_contabilidad():
+        return
+    try:
+        import paneles_control
+
+        resumen = paneles_control.ejecutar_pasada_posterior_migracion(dsn or _dsn(None))
+        if not resumen.get("omitida") and (resumen.get("revisadas") or resumen.get("regresos")):
+            print(
+                f"paneles: pasada histórica revisó {resumen.get('revisadas', 0)} factura(s), "
+                f"registró {resumen.get('regresos', 0)} regreso(s)",
+                flush=True,
+            )
+    except Exception as error:  # noqa: BLE001
+        print(f"Worker: no se pudo ejecutar la pasada de paneles: {error}", file=sys.stderr, flush=True)
+
+
 def bucle(intervalo: float = 2.0, dsn: str | None = None) -> None:
     print(f"Worker de {NOMBRES[servicio_actual()]} escuchando trabajos...", flush=True)
     try:
@@ -776,6 +794,7 @@ def bucle(intervalo: float = 2.0, dsn: str | None = None) -> None:
                         print(f"sat: {encolados_sat} solicitud(es) de descarga encolada(s)", flush=True)
                 except Exception as error:  # noqa: BLE001
                     print(f"Worker: no se pudieron encolar solicitudes SAT: {error}", file=sys.stderr, flush=True)
+                ejecutar_pasadas_panel_si_pendientes(dsn)
             resultado = procesar_siguiente(dsn=dsn)
             if resultado is None:
                 _actualizar_estado(ultimo_error=None)

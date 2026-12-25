@@ -277,7 +277,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             factura = con.execute(
                 """
                 SELECT id, uuid_cfdi, rfc_emisor, rfc_receptor, fecha, total, estatus_sat
-                  FROM facturas WHERE uuid_cfdi = %s
+                  FROM facturas WHERE lower(uuid_cfdi) = lower(%s)
                 """,
                 (uuid_norm,),
             ).fetchone()
@@ -400,7 +400,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             factura = con.execute(
                 """
                 SELECT uuid_cfdi, estatus_sat, rfc_emisor, rfc_receptor, total
-                  FROM facturas WHERE uuid_cfdi = %s
+                  FROM facturas WHERE lower(uuid_cfdi) = lower(%s)
                 """,
                 (uuid_norm,),
             ).fetchone()
@@ -410,7 +410,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                 """
                 SELECT id, estado, estado_anterior, codigo, mensaje, consultado_por, consultado_en
                   FROM sat_estatus_cfdi
-                 WHERE uuid_cfdi = %s
+                 WHERE lower(uuid_cfdi) = lower(%s)
                  ORDER BY consultado_en DESC, id DESC
                  LIMIT 20
                 """,

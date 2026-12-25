@@ -458,6 +458,33 @@ def probar_con_base() -> None:
         with psycopg.connect(dsn, autocommit=True) as con:
             con.execute("DELETE FROM tenants WHERE rfc IN (%s, %s, %s)", (GHA_RFC, NDI_RFC, RFC_B))
 
+    def marcar_segunda_revision_prueba(tenant_id: str, anio: int, mes: int) -> int:
+        """Simula las segundas revisiones que Auditoría comparte por el puente."""
+        from datetime import date as _date
+        inicio = _date(anio, mes, 1)
+        fin = _date(anio + 1, 1, 1) if mes == 12 else _date(anio, mes + 1, 1)
+        with _psycopg.connect(dsn, autocommit=True) as con_seg:
+            usuario = con_seg.execute(
+                "SELECT id, email, nombre FROM usuarios WHERE tenant_id = %s ORDER BY creado_en LIMIT 1",
+                (str(tenant_id),),
+            ).fetchone()
+            if not usuario:
+                return 0
+            cursor = con_seg.execute(
+                "INSERT INTO flujo_segunda_revision "
+                "(tenant_id, factura_id, factura_uuid, origen, otorgado_por, otorgado_por_email, "
+                " otorgado_por_nombre, motivo, huella_resultado) "
+                "SELECT f.tenant_id, f.id, f.uuid_cfdi, 'usuario', %s, %s, %s, "
+                "       'segunda revisión de prueba', repeat('0', 64) "
+                "  FROM facturas f "
+                " WHERE f.tenant_id = %s AND f.fecha >= %s AND f.fecha < %s "
+                "   AND NOT EXISTS (SELECT 1 FROM flujo_segunda_revision sr "
+                "                    WHERE sr.tenant_id = f.tenant_id AND sr.factura_id = f.id "
+                "                      AND sr.estado = 'vigente')",
+                (str(usuario[0]), usuario[1], usuario[2], str(tenant_id), inicio, fin),
+            )
+            return int(cursor.rowcount or 0)
+
     def login(empresa: str, email: str) -> str:
         return cliente.post("/api/v1/sesiones", json={"empresa": empresa, "email": email, "password": PWD}).json()["token"]
 
@@ -1031,6 +1058,27 @@ def probar_con_base() -> None:
             and post_json("/api/v1/contabilidad/periodos/2026/11/cerrar", tok_captura, {}).status_code == 403,
             "auditor y capturista reciben 403 al cerrar",
         )
+        sin_segunda = post_json(
+            "/api/v1/contabilidad/periodos/2026/11/cerrar", tok_fiscal,
+            {"sin_iva": True, "motivo_sin_iva": "Prueba sin segunda revisión"},
+        )
+        detalles_sin_seg = {}
+        try:
+            detalles_sin_seg = sin_segunda.json()
+        except ValueError:
+            detalles_sin_seg = {}
+        revisar(
+            sin_segunda.status_code == 409
+            and detalles_sin_seg.get("codigo") == "segunda_revision_faltante"
+            and bool(detalles_sin_seg.get("faltantes"))
+            and all("uuid_cfdi" in f and "motivo" in f for f in detalles_sin_seg.get("faltantes", [])),
+            "el servidor rechaza cerrar el mes si falta la segunda revisión e indica cuáles y por qué",
+        )
+        revisar(
+            marcar_segunda_revision_prueba(rec_id, 2026, 11) >= 11,
+            "se preparan las segundas revisiones simuladas de Auditoría para el mes completo",
+        )
+
         import cierre_mes as _cierre_mes
         _evento_original = _cierre_mes._evento
 

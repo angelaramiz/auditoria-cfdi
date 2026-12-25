@@ -40,7 +40,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             raise HTTPException(status_code=400, detail="Para marcar una factura como no acreditable indica el motivo.")
         with conexion(sesion["tenant_id"]) as con:
             factura = con.execute(
-                "SELECT id, uuid_cfdi FROM facturas WHERE uuid_cfdi = %s",
+                "SELECT id, uuid_cfdi FROM facturas WHERE lower(uuid_cfdi) = lower(%s)",
                 (uuid_cfdi.strip(),),
             ).fetchone()
             if not factura:
@@ -81,7 +81,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             raise HTTPException(status_code=403, detail="Solo administrador o fiscalista cambian el tratamiento de IVA.")
         with conexion(sesion["tenant_id"]) as con:
             factura = con.execute(
-                "SELECT id, uuid_cfdi FROM facturas WHERE uuid_cfdi = %s",
+                "SELECT id, uuid_cfdi FROM facturas WHERE lower(uuid_cfdi) = lower(%s)",
                 (uuid_cfdi.strip(),),
             ).fetchone()
             if not factura:

@@ -531,7 +531,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                     )
             with conexion(
                 sesion["tenant_id"],
-                aislamiento="REPEATABLE READ",
+                aislamiento="SERIALIZABLE",
                 bloqueo_sesion=cierre_mes.clave_bloqueo_cierre(sesion["tenant_id"], anio_ok, mes_ok),
             ) as con:
                 cierre = cierre_mes.cerrar_periodo(

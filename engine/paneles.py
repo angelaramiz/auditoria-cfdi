@@ -39,6 +39,23 @@ UMBRALES_PERMITIDOS = {
 }
 PARAMETROS_DEFECTO = {"umbral_etapa_minutos": 30, "umbral_worker_segundos": 120}
 
+# Expresión SQL compartida para el estado efectivo de una factura. Usa los
+# alias f (facturas), a (última auditoría), aj (ajuste de resultado vigente) y
+# r (regreso a revisión vigente). La misma definición se usa en bandeja y
+# agente para que no divergan (N4).
+ESTADO_EFECTIVO_SQL = """(
+    CASE
+        WHEN r.id IS NOT NULL THEN 'EXCEPCION'
+        WHEN aj.valor_nuevo = 'LISTO' AND lower(COALESCE(f.estatus_sat, 'vigente')) <> 'vigente'
+             AND NOT COALESCE((aj.resultado_automatico->'bloqueos_detalle') @> '[{"codigo":"VIG_ESTATUS"}]'::jsonb, false)
+            THEN 'EXCEPCION'
+        WHEN aj.valor_nuevo IS NULL AND a.estado = 'LISTO'
+             AND lower(COALESCE(f.estatus_sat, 'vigente')) <> 'vigente'
+            THEN 'EXCEPCION'
+        ELSE COALESCE(aj.valor_nuevo, a.estado, 'SIN_AUDITORIA')
+    END
+)"""
+
 
 class ErrorPanel(ValueError):
     """Error de negocio de los paneles, con estado HTTP sugerido."""
@@ -160,7 +177,7 @@ def evaluar_cambio_despues_ajuste(
         ),
         None,
     )
-    if not automatico or not vigente or vigente.get("valor_nuevo") != "LISTO":
+    if not vigente or vigente.get("valor_nuevo") != "LISTO":
         return vacio
     snapshot = vigente.get("resultado_automatico") or {}
     if isinstance(snapshot, str):
@@ -171,7 +188,7 @@ def evaluar_cambio_despues_ajuste(
     if not isinstance(snapshot, dict):
         snapshot = {}
     actuales = [
-        h for h in hallazgos_con_vigencia(automatico, estatus_sat)
+        h for h in hallazgos_con_vigencia(automatico or {"hallazgos": []}, estatus_sat)
         if h.get("gravedad") == "BLOQUEO"
     ]
     if "bloqueos_detalle" in snapshot:
@@ -186,13 +203,10 @@ def evaluar_cambio_despues_ajuste(
             else:
                 nuevos.append(h)
     else:
-        # Ajustes anteriores sin detalle: solo podemos comparar auditoría y conteo.
-        misma_auditoria = str(snapshot.get("auditoria_id") or "") == str(automatico.get("auditoria_id") or "")
-        anteriores = int(snapshot.get("bloqueos") or 0)
-        if misma_auditoria:
-            nuevos = actuales[anteriores:] if len(actuales) > anteriores else []
-        else:
-            nuevos = actuales[anteriores:] if len(actuales) > anteriores else []
+        # Regla conservadora (B18): un ajuste viejo sin detalle no permite
+        # demostrar que los bloqueos actuales ya estuvieran revisados. Cualquier
+        # bloqueo vigente, aunque sea el mismo conteo, obliga a revisar de nuevo.
+        nuevos = actuales
     if not nuevos:
         return vacio
     detalle = [
@@ -355,6 +369,18 @@ def registrar_regreso_tras_auditoria(
             ),
         ).fetchone()
         creado = str(_val(fila, "id", 0))
+    if creado:
+        try:
+            from segunda_revision import invalidar_segunda_revision
+
+            invalidar_segunda_revision(
+                cursor,
+                tenant,
+                factura_id,
+                "La factura regresó a revisión por un bloqueo posterior al LISTO",
+            )
+        except Exception:  # noqa: BLE001 - la regla de regreso no debe romperse por la tabla auxiliar
+            pass
     return creado
 
 

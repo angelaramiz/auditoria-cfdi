@@ -599,7 +599,7 @@ def _hecho_estatus_sat(con, factura, ahora: datetime) -> dict[str, Any]:
         """
         SELECT estado, codigo, mensaje, consultado_en
           FROM sat_estatus_cfdi
-         WHERE uuid_cfdi = %s
+         WHERE lower(uuid_cfdi) = lower(%s)
          ORDER BY consultado_en DESC, id DESC
          LIMIT 1
         """,
@@ -1866,7 +1866,7 @@ def _hecho_publico(fila: dict[str, Any], descartes: dict[str, dict[str, Any]]) -
 
 def _expediente_publico(con, tenant_id, factura_uuid: str) -> dict[str, Any] | None:
     exp = con.execute(
-        "SELECT * FROM verdad_expedientes WHERE factura_id IN (SELECT id FROM facturas WHERE uuid_cfdi = %s)",
+        "SELECT * FROM verdad_expedientes WHERE factura_id IN (SELECT id FROM facturas WHERE lower(uuid_cfdi) = lower(%s))",
         (factura_uuid,),
     ).fetchone()
     if not exp:
@@ -1908,7 +1908,7 @@ def verificar_factura(
 ) -> dict[str, Any]:
     """Recalcula el expediente de verdad de una factura y lo devuelve."""
     uuid_norm = _normalizar_uuid(factura_uuid)
-    factura = con.execute("SELECT * FROM facturas WHERE uuid_cfdi = %s", (uuid_norm,)).fetchone()
+    factura = con.execute("SELECT * FROM facturas WHERE lower(uuid_cfdi) = lower(%s)", (uuid_norm,)).fetchone()
     if not factura:
         raise NoEncontrada("Factura no encontrada en la empresa.")
     empresa = con.execute("SELECT rfc FROM tenants WHERE id = %s", (str(tenant_id),)).fetchone()
@@ -2000,7 +2000,7 @@ def descartar_hecho(con, tenant_id, factura_uuid: str, clave: str, motivo: str, 
 def reabrir_hecho(con, tenant_id, factura_uuid: str, clave: str) -> dict[str, Any]:
     """Quita el descarte activo de un hecho y vuelve a verificar la factura."""
     uuid_norm = _normalizar_uuid(factura_uuid)
-    factura = con.execute("SELECT id FROM facturas WHERE uuid_cfdi = %s", (uuid_norm,)).fetchone()
+    factura = con.execute("SELECT id FROM facturas WHERE lower(uuid_cfdi) = lower(%s)", (uuid_norm,)).fetchone()
     if not factura:
         raise NoEncontrada("Factura no encontrada en la empresa.")
     fila = con.execute(

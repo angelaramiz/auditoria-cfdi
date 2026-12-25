@@ -52,13 +52,18 @@ def _cargar(con, tenant_id: str, anio: int | None, mes: int | None) -> dict:
                u.ejecutada_en, COALESCE(c.bloqueos, 0) AS bloqueos,
                COALESCE(c.alertas, 0) AS alertas,
                COALESCE(c.total_hallazgos, 0) AS total_hallazgos,
-               (SELECT sc.consultado_en FROM sat_estatus_cfdi sc
-                 WHERE sc.tenant_id = f.tenant_id AND lower(sc.uuid_cfdi) = lower(f.uuid_cfdi)
-                   AND sc.consultado_en IS NOT NULL
-                 ORDER BY sc.consultado_en DESC, sc.id DESC LIMIT 1) AS sat_consultado_en
+               sc.consultado_en AS sat_consultado_en
           FROM facturas f
           LEFT JOIN ultima u ON u.factura_id = f.id
           LEFT JOIN conteos c ON c.auditoria_id = u.id
+          LEFT JOIN LATERAL (
+              SELECT s.consultado_en
+                FROM sat_estatus_cfdi s
+               WHERE s.tenant_id = f.tenant_id AND s.factura_id = f.id
+                 AND s.consultado_en IS NOT NULL
+               ORDER BY s.consultado_en DESC, s.id DESC
+               LIMIT 1
+          ) sc ON TRUE
          WHERE f.tenant_id = %s{filtro_fecha}
          ORDER BY f.fecha DESC, f.uuid_cfdi
         """,
@@ -70,7 +75,7 @@ def _cargar(con, tenant_id: str, anio: int | None, mes: int | None) -> dict:
     if ids:
         filas_h = con.execute(
             """
-            SELECT auditoria_id, gate, codigo, gravedad, mensaje
+            SELECT auditoria_id, gate, codigo, gravedad, mensaje, esperado, encontrado
               FROM hallazgos
              WHERE tenant_id = %s AND auditoria_id = ANY(%s)
              ORDER BY id
@@ -101,6 +106,7 @@ def _cargar(con, tenant_id: str, anio: int | None, mes: int | None) -> dict:
                 "estado": factura.get("estado_auto"),
                 "cuenta": factura.get("cuenta_auto"),
                 "ejecutada_en": factura.get("ejecutada_en"),
+                "hallazgos": hallazgos_por_auditoria.get(factura["auditoria_id"], []),
             }
         efectivo = resultado_efectivo(
             automatico,
