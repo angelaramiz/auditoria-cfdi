@@ -277,7 +277,13 @@ def paquete_auditoria(con, tenant_id, anio: int, mes: int) -> dict:
             "ORDER BY otorgado_en DESC, id DESC",
             (str(tenant_id), ids),
         ).fetchall()
+        facturas_por_id = {f["id"]: dict(f) for f in filas}
         for fila_segunda in filas_segunda:
+            factura = facturas_por_id.get(fila_segunda["factura_id"])
+            if not factura:
+                continue
+            if not segunda_revision.vigente_valida(con, str(tenant_id), factura):
+                continue
             segundas_por_factura.setdefault(fila_segunda["factura_id"], dict(fila_segunda))
     facturas_con_desglose = {f["id"] for f in filas if f["desglose_impuestos"]}
     conceptos_por: dict[Any, list[dict]] = {}
@@ -461,7 +467,7 @@ def _sincronizar_segunda_revision_puente(con, tenant_id: str, factura_id: Any, u
             )
         return
     actor = seg.get("otorgado_por") if isinstance(seg.get("otorgado_por"), dict) else {}
-    if existente and existente.get("huella_resultado") == seg.get("huella_resultado")             and existente.get("otorgado_por_email") == actor.get("email")             and existente.get("motivo") == seg.get("motivo"):
+    if existente and existente.get("huella_resultado") == seg.get("huella_resultado")             and existente.get("otorgado_por_email") == actor.get("email")             and existente.get("motivo") == seg.get("motivo")             and existente.get("huella_factura") == seg.get("huella_factura"):
         return
     if existente:
         con.execute(
@@ -470,11 +476,15 @@ def _sincronizar_segunda_revision_puente(con, tenant_id: str, factura_id: Any, u
             "WHERE id = %s",
             (existente["id"],),
         )
+    # El espejo de Contabilidad no tiene la fila de auditoría del sistema de
+    # Auditoría (vive en otra base); guarda su referencia informativa y los
+    # datos de la confirmación. La constancia de cierre se pide en vivo.
     con.execute(
         "INSERT INTO flujo_segunda_revision "
         "(tenant_id, factura_id, factura_uuid, origen, otorgado_por, otorgado_por_email, "
-        " otorgado_por_nombre, otorgado_en, motivo, huella_resultado, estado) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s, COALESCE(%s::timestamptz, now()), %s, %s, 'vigente')",
+        " otorgado_por_nombre, otorgado_en, motivo, huella_resultado, huella_factura, "
+        " auditoria_sistema_id, sistema_version_reglas, sistema_ejecutada_en, sistema_resultado, estado) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, COALESCE(%s::timestamptz, now()), %s, %s, %s, NULL, %s, %s, %s, 'vigente')",
         (
             tenant_id,
             str(factura_id),
@@ -486,6 +496,10 @@ def _sincronizar_segunda_revision_puente(con, tenant_id: str, factura_id: Any, u
             seg.get("otorgado_en"),
             seg.get("motivo"),
             seg.get("huella_resultado"),
+            seg.get("huella_factura"),
+            seg.get("sistema_version_reglas"),
+            seg.get("sistema_ejecutada_en"),
+            seg.get("sistema_resultado"),
         ),
     )
 
@@ -1158,7 +1172,16 @@ def sincronizar(conexion, tenant_id, usuario_id, anio: int, mes: int) -> dict:
     with conexion(tenant_id) as con:
         if actual == "contabilidad":
             import cola_contable
+            import cierre_mes
+            from datetime import date as _date_cls
 
+            periodos_paquete = sorted({
+                (int(str(f["fecha"])[:4]), int(str(f["fecha"])[5:7]))
+                for f in (paquete.get("facturas") or [])
+                if f.get("fecha") and len(str(f["fecha"])) >= 7
+            })
+            if periodos_paquete:
+                cierre_mes.bloquear_lectura_cierre(con, tenant_id, periodos_paquete)
             resultado = importar_paquete_auditoria(con, tenant_id, paquete)
             preparados = []
             for periodo in resultado["periodos"]:
@@ -1228,3 +1251,131 @@ def sincronizar(conexion, tenant_id, usuario_id, anio: int, mes: int) -> dict:
         )
     logging.getLogger(__name__).info("Puente sincronizado %s %04d-%02d", remoto, anio, mes)
     return guardado
+
+
+# --- llamadas de cierre y segunda revisión entre servicios -------------------
+
+def _pedir_json_servicio(
+    url: str,
+    token: str,
+    ruta: str,
+    *,
+    servicio_esperado: str,
+    nombre_remoto: str,
+    metodo: str = "GET",
+    cuerpo: dict | None = None,
+    timeout: float = 12.0,
+) -> dict:
+    """Llama a una ruta de servicio del par con token de enlace y valida el servicio."""
+    destino = f"{url.rstrip('/')}{ruta}"
+    datos_envio = None
+    cabeceras = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    if cuerpo is not None:
+        cabeceras["Content-Type"] = "application/json"
+        datos_envio = json.dumps(cuerpo, ensure_ascii=False).encode("utf-8")
+    try:
+        estado, _cabeceras, respuesta = red_segura.pedir_http_publica(
+            destino,
+            metodo=metodo,
+            cabeceras=cabeceras,
+            cuerpo=datos_envio,
+            timeout=timeout,
+            exigir_https=True,
+        )
+    except red_segura.ErrorRed as error:
+        mensaje = str(error)
+        if "No se pudo conectar" in mensaje:
+            raise ErrorPuente(f"No se pudo conectar con {nombre_remoto}. Revisa la URL y que esté encendido.") from error
+        raise ErrorPuente(mensaje) from error
+    if 300 <= estado < 400:
+        raise ErrorPuente(f"{nombre_remoto} respondió con una redirección no permitida.")
+    if estado in (401, 403):
+        raise ErrorPuente(f"{nombre_remoto} rechazó el token de enlace. Revisa que sea la clave correcta y que siga activa.")
+    if estado >= 400:
+        detalle = ""
+        try:
+            datos_error = json.loads(respuesta.decode("utf-8", errors="replace"))
+            detalle = str(datos_error.get("detail") or datos_error.get("mensaje") or "")[:240]
+        except Exception:  # noqa: BLE001
+            detalle = ""
+        raise ErrorPuente(f"{nombre_remoto} respondió {estado}: {detalle or 'sin detalle'}")
+    if estado < 200 or estado >= 300:
+        raise ErrorPuente(f"{nombre_remoto} no devolvió una respuesta válida.")
+    try:
+        datos = json.loads(respuesta.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as error:
+        raise ErrorPuente(f"{nombre_remoto} no devolvió una respuesta válida.") from error
+    if not isinstance(datos, dict) or datos.get("servicio") != servicio_esperado:
+        raise ErrorPuente(f"{nombre_remoto} contestó con un producto distinto al esperado.")
+    return datos
+
+
+def traer_estado_cierre_contabilidad(url: str, token: str, anio: int, mes: int, timeout: float = 8.0) -> dict:
+    """Pregunta a Contabilidad si el periodo está cerrado (consulta viva)."""
+    anio, mes = _validar_periodo(anio, mes)
+    consulta = urllib.parse.urlencode({"anio": anio, "mes": mes})
+    datos = _pedir_json_servicio(
+        url,
+        token,
+        f"/api/v1/puente/cierre/estado?{consulta}",
+        servicio_esperado="contabilidad",
+        nombre_remoto="Contabilidad",
+        timeout=timeout,
+    )
+    if not isinstance(datos.get("cerrado"), bool):
+        raise ErrorPuente("Contabilidad no devolvió un estado de cierre válido.")
+    return datos
+
+
+def solicitar_constancia_cierre(url: str, token: str, anio: int, mes: int, timeout: float = 25.0) -> dict:
+    """Pide a Auditoría la constancia de que todas las facturas tienen segunda revisión."""
+    anio, mes = _validar_periodo(anio, mes)
+    datos = _pedir_json_servicio(
+        url,
+        token,
+        "/api/v1/puente/segunda-revision/constancia",
+        servicio_esperado="auditoria",
+        nombre_remoto="Auditoría",
+        metodo="POST",
+        cuerpo={"anio": anio, "mes": mes},
+        timeout=timeout,
+    )
+    if not isinstance(datos.get("otorgada"), bool):
+        raise ErrorPuente("Auditoría no devolvió una constancia de segunda revisión válida.")
+    if datos.get("otorgada"):
+        if not isinstance(datos.get("constancia"), dict):
+            raise ErrorPuente("Auditoría no devolvió la constancia de segunda revisión.")
+    return datos
+
+
+def resolver_constancia_cierre(url: str, token: str, constancia_id: str, accion: str, timeout: float = 10.0) -> dict:
+    if accion not in ("usar", "liberar"):
+        raise ErrorPuente("Acción de constancia no válida.")
+    return _pedir_json_servicio(
+        url,
+        token,
+        f"/api/v1/puente/segunda-revision/constancia/{constancia_id}/{accion}",
+        servicio_esperado="auditoria",
+        nombre_remoto="Auditoría",
+        metodo="POST",
+        cuerpo={},
+        timeout=timeout,
+    )
+
+
+def enviar_aviso_cierre(
+    url: str, token: str, anio: int, mes: int, estado: str, version: int | None = None, timeout: float = 8.0
+) -> dict:
+    anio, mes = _validar_periodo(anio, mes)
+    if estado not in ("abierto", "cerrado"):
+        raise ErrorPuente("Estado de cierre no válido.")
+    return _pedir_json_servicio(
+        url,
+        token,
+        "/api/v1/puente/cierre/aviso",
+        servicio_esperado="auditoria",
+        nombre_remoto="Auditoría",
+        metodo="POST",
+        cuerpo={"anio": anio, "mes": mes, "estado": estado, "version": version},
+        timeout=timeout,
+    )

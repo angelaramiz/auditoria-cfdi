@@ -1644,29 +1644,9 @@ def probar_integracion() -> None:
         with _entorno("auditoria", aud_dsn, str(archivos_aud)):
             procesados_extra = worker.procesar_todos(tenant_id=aud_tenant, limite=10)
         revisar(bool(procesados_extra), "Auditoría procesa la factura exenta del cierre")
-        # La segunda revisión obligatoria se da en Auditoría y viaja por el puente.
-        from datetime import date as _date_seg
-        with psycopg.connect(aud_dsn, autocommit=True) as con_seg:
-            usuario_seg = con_seg.execute(
-                "SELECT id, email, nombre FROM usuarios WHERE tenant_id = %s ORDER BY creado_en LIMIT 1",
-                (str(aud_tenant),),
-            ).fetchone()
-            con_seg.execute(
-                "INSERT INTO flujo_segunda_revision "
-                "(tenant_id, factura_id, factura_uuid, origen, otorgado_por, otorgado_por_email, "
-                " otorgado_por_nombre, motivo, huella_resultado) "
-                "SELECT f.tenant_id, f.id, f.uuid_cfdi, 'usuario', %s, %s, %s, "
-                "       'segunda revisión antes del cierre', repeat('a', 64) "
-                "  FROM facturas f "
-                " WHERE f.tenant_id = %s AND f.fecha >= %s AND f.fecha < %s "
-                "   AND NOT EXISTS (SELECT 1 FROM flujo_segunda_revision sr "
-                "                    WHERE sr.tenant_id = f.tenant_id AND sr.factura_id = f.id "
-                "                      AND sr.estado = 'vigente')",
-                (
-                    str(usuario_seg[0]), usuario_seg[1], usuario_seg[2], str(aud_tenant),
-                    _date_seg(2026, 11, 1), _date_seg(2026, 12, 1),
-                ),
-            )
+        # La segunda revisión obligatoria (sistema + persona distinta) se da en
+        # Auditoría y viaja por el puente como confirmación vigente.
+        _segundas_revisiones_validas(aud_dsn, str(aud_tenant), 2026, 11)
         estado, _ = _http(
             "POST", url_cont + "/api/v1/puente/sincronizar", token=tok_cont_admin,
             cuerpo={"anio": 2026, "mes": 11},
@@ -1815,11 +1795,38 @@ def probar_integracion() -> None:
         )
         revisar(
             estado_b2b == 409
-            and (cuerpo_b2b or {}).get("codigo") == "libro_desactualizado"
-            and UUID_01 in (cuerpo_b2b or {}).get("faltan_en_libro", [])
+            and ((cuerpo_b2b or {}).get("codigo") == "libro_desactualizado"
+                 or ((cuerpo_b2b or {}).get("codigo") == "segunda_revision_faltante"
+                     and any(f.get("uuid_cfdi") == UUID_01 for f in (cuerpo_b2b or {}).get("faltantes", []))))
             and UUID_01 in str((cuerpo_b2b or {}).get("detail", ""))
             and estado_vers_b2b == 200 and (versions_b2b or {}).get("versiones") == [],
-            "B2b: una factura cancelada en Auditoría y vigente en Contabilidad responde 409 libro_desactualizado con su UUID y no crea foto",
+            "B2b: una factura cancelada en Auditoría sin revisar bloquea el cierre con su UUID y no crea foto",
+        )
+        # Si Auditoría no responde, Contabilidad no cierra con una copia local.
+        with psycopg.connect(cont_dsn, autocommit=True) as con_caida:
+            url_buena = con_caida.execute(
+                "SELECT url FROM puente_conexiones WHERE tenant_id = %s AND servicio_remoto = 'auditoria'",
+                (str(cont_tenant),),
+            ).fetchone()[0]
+            con_caida.execute(
+                "UPDATE puente_conexiones SET url = 'http://127.0.0.1:9' "
+                "WHERE tenant_id = %s AND servicio_remoto = 'auditoria'",
+                (str(cont_tenant),),
+            )
+        try:
+            estado_caida, cuerpo_caida = _http(
+                "POST", url_cont + "/api/v1/contabilidad/periodos/2026/11/cerrar", token=tok_cont_fiscal, cuerpo={}
+            )
+        finally:
+            with psycopg.connect(cont_dsn, autocommit=True) as con_caida:
+                con_caida.execute(
+                    "UPDATE puente_conexiones SET url = %s "
+                    "WHERE tenant_id = %s AND servicio_remoto = 'auditoria'",
+                    (url_buena, str(cont_tenant)),
+                )
+        revisar(
+            estado_caida == 409 and (cuerpo_caida or {}).get("codigo") == "segunda_revision_no_disponible",
+            "si Auditoría no responde, Contabilidad se niega a cerrar y no usa una copia vieja de la segunda revisión",
         )
         estado, cierre_v1 = _http(
             "POST", url_cont + "/api/v1/contabilidad/periodos/2026/11/cerrar", token=tok_cont_fiscal, cuerpo={}
@@ -1929,9 +1936,55 @@ def probar_integracion() -> None:
             and bool(cierre_v1_detalle.get("avisos_iva")),
             "la versión 1 conserva la foto original del Libro y avisa que el Libro actual difiere",
         )
+        with psycopg.connect(aud_dsn, autocommit=True) as con_aj:
+            ajuste_cerrado = con_aj.execute(
+                "SELECT id FROM flujo_ajustes_manuales WHERE tenant_id = %s AND estado = 'vigente' "
+                "ORDER BY creado_en LIMIT 1",
+                (str(aud_tenant),),
+            ).fetchone()
+        ajuste_cerrado_id = str(ajuste_cerrado[0]) if ajuste_cerrado else None
+        estado_listo_cerr, _ = _http(
+            "POST", url_aud + f"/api/v1/paneles/control/facturas/{UUID_01}/ajustes", token=tok_aud_admin,
+            cuerpo={"tipo": "resultado", "valor": "EXCEPCION", "motivo": "intento de LISTO en mes cerrado"},
+        )
+        estado_repro_cerr, _ = _http(
+            "POST", url_aud + f"/api/v1/paneles/control/facturas/{UUID_01}/reprocesar", token=tok_aud_admin,
+            cuerpo={"desde_etapa": "recepcion", "motivo": "intento de reproceso en mes cerrado"},
+        )
+        estado_desh_cerr, cuerpo_desh_cerr = _http(
+            "POST", url_aud + f"/api/v1/paneles/control/ajustes/{ajuste_cerrado_id}/deshacer", token=tok_aud_admin,
+            cuerpo={"motivo": "intento de deshacer en mes cerrado"},
+        )
+        revisar(
+            estado_listo_cerr == 409 and estado_repro_cerr == 409 and estado_desh_cerr == 409
+            and ajuste_cerrado_id is not None,
+            "con dos bases y el mes cerrado en Contabilidad, LISTO, deshacer y reproceso en Auditoría dan 409",
+        )
         estado, reabierto_cont = _http(
             "POST", url_cont + "/api/v1/contabilidad/periodos/2026/11/reabrir", token=tok_cont_fiscal,
             cuerpo={"motivo": "Cerrar versión 2 con el IVA actualizado"},
+        )
+        # Tras reabrir, deshacer y reprocesar vuelven a funcionar; se restaura la
+        # segunda revisión válida antes de recerrar.
+        estado_desh_abierto, _ = _http(
+            "POST", url_aud + f"/api/v1/paneles/control/ajustes/{ajuste_cerrado_id}/deshacer", token=tok_aud_admin,
+            cuerpo={"motivo": "deshacer tras reabrir el mes"},
+        )
+        estado_repro_abierto, _ = _http(
+            "POST", url_aud + f"/api/v1/paneles/control/facturas/{UUID_01}/reprocesar", token=tok_aud_admin,
+            cuerpo={"desde_etapa": "recepcion", "motivo": "reproceso tras reabrir el mes"},
+        )
+        with psycopg.connect(aud_dsn, autocommit=True) as con_repro:
+            con_repro.execute(
+                "DELETE FROM trabajos WHERE tenant_id = %s AND tipo = 'reproceso_factura' AND estado = 'pendiente' "
+                "AND parametros->>'uuid_cfdi' = %s",
+                (str(aud_tenant), UUID_01),
+            )
+        _segundas_revisiones_validas(aud_dsn, str(aud_tenant), 2026, 11)
+        revisar(
+            reabierto_cont.get("reabierto") is True
+            and estado_desh_abierto == 200 and estado_repro_abierto == 202,
+            "tras reabrir el mes, deshacer y reprocesar en Auditoría vuelven a funcionar",
         )
         estado_c, cierre_v2 = _http(
             "POST", url_cont + "/api/v1/contabilidad/periodos/2026/11/cerrar", token=tok_cont_admin, cuerpo={}
@@ -2511,6 +2564,145 @@ def probar_integracion() -> None:
         with contextlib.suppress(Exception):
             _sql(cont_dsn, "DELETE FROM tenants WHERE rfc = %s", ("IVA200101AB1",))
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _segundas_revisiones_validas(dsn: str, tenant_id: str, anio: int, mes: int) -> int:
+    """Deja el mes de prueba LISTO y con segunda revisión completa en Auditoría.
+
+    Para el escenario de cierre de esta suite se aceptan manualmente con motivo
+    las facturas que estaban en EXCEPCION y se confirman con una persona
+    distinta; luego se guardan la auditoría del sistema y la confirmación
+    vigentes con sus huellas reales.
+    """
+    import json
+    import psycopg
+    from psycopg.rows import dict_row
+    from datetime import date as _date
+    from uuid import uuid4
+
+    import paneles
+    import segunda_revision
+
+    inicio = _date(anio, mes, 1)
+    fin = _date(anio + 1, 1, 1) if mes == 12 else _date(anio, mes + 1, 1)
+    marcadas = 0
+    with psycopg.connect(dsn, row_factory=dict_row) as con:
+        con.execute("SET ROLE rol_app")
+        con.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
+        usuarios = con.execute(
+            "SELECT id, email, nombre FROM usuarios WHERE tenant_id = %s ORDER BY creado_en",
+            (tenant_id,),
+        ).fetchall()
+        if not usuarios:
+            return 0
+        primera = usuarios[0]
+        segunda = usuarios[1] if len(usuarios) > 1 else usuarios[0]
+        facturas = con.execute(
+            "SELECT f.* FROM facturas f WHERE f.tenant_id = %s AND f.fecha >= %s AND f.fecha < %s "
+            " AND NOT EXISTS (SELECT 1 FROM flujo_segunda_revision sr WHERE sr.tenant_id = f.tenant_id "
+            "                   AND sr.factura_id = f.id AND sr.estado = 'vigente') "
+            "ORDER BY f.fecha, f.uuid_cfdi",
+            (tenant_id, inicio, fin),
+        ).fetchall()
+        for factura in facturas:
+            factura = dict(factura)
+            auto = paneles.auditoria_automatica(con, tenant_id, factura["id"])
+            ajustes = paneles.ajustes_vigentes(con, tenant_id, factura["id"])
+            regreso = paneles.regreso_vigente(con, tenant_id, factura["id"])
+            efectivo = paneles.resultado_efectivo(
+                auto, ajustes, estatus_sat=factura.get("estatus_sat"), regreso=regreso,
+                version_factura=factura.get("xml_hash"),
+            )
+            if efectivo.get("estado") != "LISTO" or regreso or efectivo.get("fuente_estado") == "revision":
+                # Aceptación manual LISTO de la primera revisión para el escenario
+                # de cierre: la foto de bloqueos incluye los actuales para que la
+                # aceptación corresponda a esta versión.
+                bloqueos = [
+                    h for h in paneles.hallazgos_con_vigencia(auto, factura.get("estatus_sat"))
+                    if h.get("gravedad") == "BLOQUEO"
+                ]
+                snapshot = {
+                    "auditoria_id": (auto or {}).get("auditoria_id"),
+                    "estado": (auto or {}).get("estado"),
+                    "cuenta": (auto or {}).get("cuenta"),
+                    "ejecutada_en": (auto or {}).get("ejecutada_en"),
+                    "bloqueos": len(bloqueos),
+                    "alertas": (auto or {}).get("alertas") or 0,
+                    "bloqueos_detalle": [
+                        {"gate": h.get("gate"), "codigo": h.get("codigo"), "mensaje": h.get("mensaje"),
+                         "esperado": h.get("esperado"), "encontrado": h.get("encontrado")}
+                        for h in bloqueos
+                    ],
+                    "version_factura": factura.get("xml_hash") or "",
+                }
+                con.execute(
+                    "UPDATE flujo_ajustes_manuales SET estado = 'reemplazado' "
+                    "WHERE tenant_id = %s AND factura_id = %s AND tipo = 'resultado' AND estado = 'vigente'",
+                    (tenant_id, str(factura["id"])),
+                )
+                con.execute(
+                    "INSERT INTO flujo_ajustes_manuales "
+                    "(id, tenant_id, factura_id, factura_uuid, tipo, campo, valor_anterior, valor_nuevo, "
+                    " resultado_automatico, motivo, estado, creado_por, creado_en) "
+                    "VALUES (%s, %s, %s, %s, 'resultado', 'estado', %s, 'LISTO', %s::jsonb, "
+                    "        'ajuste de prueba para cierre', 'vigente', %s, now())",
+                    (str(uuid4()), tenant_id, str(factura["id"]), factura["uuid_cfdi"],
+                     efectivo.get("estado"), json.dumps(snapshot, ensure_ascii=False),
+                     str(primera["id"])),
+                )
+                con.execute(
+                    "UPDATE flujo_regresos_revision SET estado = 'revisado', revisado_por = %s, "
+                    "revisado_en = now(), motivo_revision = 'revisión de prueba para cierre' "
+                    "WHERE tenant_id = %s AND factura_id = %s AND estado = 'vigente'",
+                    (str(primera["id"]), tenant_id, str(factura["id"])),
+                )
+                ajustes = paneles.ajustes_vigentes(con, tenant_id, factura["id"])
+                regreso = paneles.regreso_vigente(con, tenant_id, factura["id"])
+                efectivo = paneles.resultado_efectivo(
+                    auto, ajustes, estatus_sat=factura.get("estatus_sat"), regreso=regreso,
+                    version_factura=factura.get("xml_hash"),
+                )
+                if efectivo.get("estado") != "LISTO":
+                    continue
+            primer = segunda_revision.primer_listo(con, tenant_id, factura, auto, ajustes)
+            confirmador = segunda if (primer and primer.get("usuario_id") == str(primera["id"])) else primera
+            huella = segunda_revision.huella_efectiva(
+                con, tenant_id, factura, automatico=auto, ajustes=ajustes, regreso=regreso
+            )
+            huella_fact = segunda_revision.huella_factura(factura)
+            sistema_existente = con.execute(
+                "SELECT id FROM flujo_segunda_revision_auditoria WHERE tenant_id = %s "
+                "AND factura_id = %s AND estado = 'vigente' LIMIT 1",
+                (tenant_id, str(factura["id"])),
+            ).fetchone()
+            if sistema_existente:
+                sistema_id = sistema_existente["id"]
+            else:
+                sistema_id = con.execute(
+                    "INSERT INTO flujo_segunda_revision_auditoria "
+                    "(tenant_id, factura_id, factura_uuid, auditoria_id, version_reglas, resultado, "
+                    " resultado_efectivo, hallazgos, bloqueos, huella_resultado, huella_factura, estado) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, 'LISTO', '[]'::jsonb, '[]'::jsonb, %s, %s, 'vigente') "
+                    "RETURNING id",
+                    (tenant_id, str(factura["id"]), factura["uuid_cfdi"],
+                     str((auto or {}).get("auditoria_id")) if auto else None,
+                     segunda_revision.VERSION_REGLAS, (auto or {}).get("estado") or "EXCEPCION",
+                     huella, huella_fact),
+                ).fetchone()["id"]
+            con.execute(
+                "INSERT INTO flujo_segunda_revision "
+                "(tenant_id, factura_id, factura_uuid, origen, otorgado_por, otorgado_por_email, "
+                " otorgado_por_nombre, motivo, huella_resultado, huella_factura, auditoria_sistema_id, "
+                " sistema_version_reglas, sistema_ejecutada_en, sistema_resultado, estado) "
+                "VALUES (%s, %s, %s, 'usuario', %s, %s, %s, 'segunda revisión de prueba distinta', %s, %s, %s, %s, now(), 'LISTO', 'vigente') "
+                "ON CONFLICT DO NOTHING",
+                (tenant_id, str(factura["id"]), factura["uuid_cfdi"], str(confirmador["id"]),
+                 confirmador["email"], confirmador["nombre"], huella, huella_fact, str(sistema_id),
+                 segunda_revision.VERSION_REGLAS),
+            )
+            marcadas += 1
+        con.commit()
+    return marcadas
 
 
 def main() -> int:

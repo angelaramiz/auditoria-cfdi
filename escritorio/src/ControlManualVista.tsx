@@ -90,6 +90,15 @@ type DetalleFactura = {
   periodo_cerrado: null | { anio: number; mes: number; version: number };
   periodo_cierre?: { estado: string; verificable: boolean; anio: number | null; mes: number | null; mensaje: string | null };
   segunda_revision?: SegundaRevision | null;
+  auditoria_sistema?: {
+    id: string;
+    ejecutada_en: string | null;
+    version_reglas: string;
+    resultado: string;
+    resultado_efectivo?: string | null;
+    estado: string;
+  } | null;
+  motivo_exclusion?: string | null;
   puede_controlar: boolean;
 };
 
@@ -135,6 +144,10 @@ export default function ControlManualVista({ servidor, token, recarga }: Props) 
   const [progresoRevision, setProgresoRevision] = useState<ProgresoSegundaRevision | null>(null);
   const [errorRevision, setErrorRevision] = useState("");
   const [motivosSegunda, setMotivosSegunda] = useState<Record<string, string>>({});
+  const [motivosSistema, setMotivosSistema] = useState<Record<string, string>>({});
+  const [fechaPrevista, setFechaPrevista] = useState("");
+  const [diasHabiles, setDiasHabiles] = useState("5");
+  const [motivoCalendario, setMotivoCalendario] = useState("");
   const [versionRevision, setVersionRevision] = useState(0);
 
   const cargarControl = useCallback(async () => {
@@ -163,7 +176,14 @@ export default function ControlManualVista({ servidor, token, recarga }: Props) 
         const respuesta = await pedir<ProgresoSegundaRevision>(
           servidor, token, `/api/v1/paneles/control/segunda-revision?${consulta.toString()}`,
         );
-        if (activo) { setProgresoRevision(respuesta); setErrorRevision(""); }
+        if (activo) {
+          setProgresoRevision(respuesta);
+          setErrorRevision("");
+          if (respuesta.calendario) {
+            setFechaPrevista(respuesta.calendario.fecha_prevista);
+            setDiasHabiles(String(respuesta.calendario.dias_habiles));
+          }
+        }
       } catch (fallo) {
         if (activo) { setProgresoRevision(null); setErrorRevision(textoError(fallo)); }
       }
@@ -275,6 +295,34 @@ export default function ControlManualVista({ servidor, token, recarga }: Props) 
     setMotivosDeshacer((actual) => ({ ...actual, [ajusteId]: "" }));
   }
 
+  async function guardarCalendario(evento: FormEvent) {
+    evento.preventDefault();
+    await ejecutar(
+      () => pedir(servidor, token, `/api/v1/paneles/control/calendario-cierre/${anioRevision}/${mesRevision}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          fecha_prevista: fechaPrevista || null,
+          dias_habiles: Number(diasHabiles),
+          motivo: motivoCalendario,
+        }),
+      }),
+      "Calendario de cierre actualizado y registrado con su historial.",
+    );
+    setMotivoCalendario("");
+  }
+
+  async function reauditarSistema(uuidObjetivo: string) {
+    const motivo = (motivosSistema[uuidObjetivo] || "").trim();
+    await ejecutar(
+      () => pedir(servidor, token, `/api/v1/paneles/control/facturas/${encodeURIComponent(uuidObjetivo)}/segunda-revision/sistema`, {
+        method: "POST",
+        body: JSON.stringify({ motivo }),
+      }),
+      "El sistema reauditó la factura; ahora puede confirmarla otra persona autorizada.",
+    );
+    setMotivosSistema((actual) => ({ ...actual, [uuidObjetivo]: "" }));
+  }
+
   async function darSegundaRevision(uuidObjetivo: string) {
     const motivo = (motivosSegunda[uuidObjetivo] || "").trim();
     await ejecutar(
@@ -282,7 +330,7 @@ export default function ControlManualVista({ servidor, token, recarga }: Props) 
         method: "POST",
         body: JSON.stringify({ motivo }),
       }),
-      "Segundo LISTO registrado; queda separado del primero y no toca el XML.",
+      "Segunda revisión confirmada; queda separada del primer LISTO y no toca el XML.",
     );
     setMotivosSegunda((actual) => ({ ...actual, [uuidObjetivo]: "" }));
   }
@@ -352,7 +400,49 @@ export default function ControlManualVista({ servidor, token, recarga }: Props) 
             {progresoRevision ? `${progresoRevision.con_segunda_revision} de ${progresoRevision.total}` : "…"}
           </span>
         </div>
-        <p className="panel-nota">Cada factura del mes necesita su segundo LISTO, separado del primero y sin tocar el XML. Mientras falte una, el servidor rechaza el cierre del mes.</p>
+        <p className="panel-nota">
+          La segunda revisión son dos pasos: el sistema vuelve a auditar la factura y después la confirma una persona distinta de quien dio el primer LISTO.
+          Si la factura cambia después de la auditoría del sistema, se repiten los dos pasos. Canceladas y traslados salen aparte y no detienen el cierre.
+        </p>
+        {progresoRevision?.calendario && (
+          <div className="panel-rejilla-dos">
+            <div className="panel-tarjeta">
+              <strong>Calendario de cierre</strong>
+              <p className="panel-nota">
+                Fecha prevista: {progresoRevision.calendario.fecha_prevista} · inicia segunda revisión: {progresoRevision.calendario.inicio_segunda_revision} ·
+                {" "}faltan {progresoRevision.dias_restantes} día(s) · {progresoRevision.calendario.segunda_revision_iniciada ? "ventana abierta" : "ventana aún no abierta"}
+                {progresoRevision.calendario.cierre_vencido ? " · cierre vencido con faltantes" : ""}
+              </p>
+              <p className="panel-nota">
+                Por confirmar: {progresoRevision.pendientes_confirmar ?? 0} · en revisión: {progresoRevision.en_revision ?? 0} ·
+                {" "}atrasadas: {progresoRevision.atrasadas ?? 0} · excluidas: {progresoRevision.numero_excluidas ?? 0}
+              </p>
+            </div>
+            {puede && (
+              <form className="panel-tarjeta" onSubmit={(e) => void guardarCalendario(e)}>
+                <strong>Ajustar calendario de este mes</strong>
+                <div className="panel-fila-form">
+                  <label className="campo">
+                    <span>Fecha prevista de cierre</span>
+                    <input type="date" value={fechaPrevista} onChange={(e) => setFechaPrevista(e.target.value)} disabled={ocupado} />
+                  </label>
+                  <label className="campo">
+                    <span>Días hábiles antes (empresa)</span>
+                    <input type="number" min={1} max={30} value={diasHabiles} onChange={(e) => setDiasHabiles(e.target.value)} disabled={ocupado} />
+                  </label>
+                  <label className="campo">
+                    <span>Motivo del cambio</span>
+                    <input value={motivoCalendario} onChange={(e) => setMotivoCalendario(e.target.value)} placeholder="Mínimo 5 caracteres" maxLength={500} disabled={ocupado} />
+                  </label>
+                  <button type="submit" className="boton boton-secundario" disabled={ocupado || motivoCalendario.trim().length < 5}>Guardar calendario</button>
+                </div>
+                {progresoRevision.calendario && progresoRevision.calendario.segunda_revision_iniciada === false && (
+                  <p className="panel-nota">Si mueves la fecha, la ventana se recalcula; nunca hay cierre forzado.</p>
+                )}
+              </form>
+            )}
+          </div>
+        )}
         <div className="panel-fila-form">
           <label className="campo">
             <span>Año</span>
@@ -374,13 +464,23 @@ export default function ControlManualVista({ servidor, token, recarga }: Props) 
         {progresoRevision && progresoRevision.facturas.length > 0 && (
           <div className="tabla-scroll">
             <table className="tabla">
-              <thead><tr><th>CFDI</th><th>Fecha</th><th>Estado</th><th>Segundo LISTO</th><th>Motivo de falta</th><th>Acción</th></tr></thead>
+              <thead><tr><th>CFDI</th><th>Fecha</th><th>Estado</th><th>Sistema</th><th>Confirmación</th><th>Motivo de falta</th><th>Acción</th></tr></thead>
               <tbody>
                 {progresoRevision.facturas.map((f) => (
                   <tr key={f.uuid_cfdi}>
                     <td><strong>{f.nombre_emisor}</strong><div className="mono subtexto">{f.uuid_cfdi.slice(0, 8)}…</div></td>
                     <td>{horaLocal(f.fecha)}</td>
                     <td><span className={`panel-chip ${f.estado_efectivo === "LISTO" ? "panel-chip-ok" : "panel-chip-alerta"}`}>{ETIQUETAS_ESTADO[f.estado_efectivo] || f.estado_efectivo}</span></td>
+                    <td>
+                      {f.auditoria_sistema ? (
+                        <span title={`Reglas ${f.auditoria_sistema.version_reglas}`}>
+                          <span className={`panel-chip ${f.auditoria_sistema.resultado_efectivo === "LISTO" ? "panel-chip-ok" : "panel-chip-alerta"}`}>
+                            {f.auditoria_sistema.resultado_efectivo === "LISTO" ? "reauditada" : "bloqueada"}
+                          </span>
+                          <div className="subtexto">{horaLocal(f.auditoria_sistema.ejecutada_en)} · {f.auditoria_sistema.version_reglas}</div>
+                        </span>
+                      ) : <span className="panel-chip panel-chip-alerta">falta</span>}
+                    </td>
                     <td>
                       {f.segunda_revision ? (
                         <span title={f.segunda_revision.motivo || ""}>
@@ -390,6 +490,8 @@ export default function ControlManualVista({ servidor, token, recarga }: Props) 
                       ) : <span className="panel-chip panel-chip-alerta">falta</span>}
                     </td>
                     <td>{f.motivo ? ({
+                      sin_auditoria_sistema: "Falta la nueva auditoría del sistema",
+                      sin_confirmacion: "Falta la confirmación de otra persona",
                       sin_segunda_revision: "Falta su segundo LISTO",
                       excepcion: "Está en EXCEPCIÓN",
                       en_revision: "En revisión por bloqueo posterior",
@@ -398,8 +500,22 @@ export default function ControlManualVista({ servidor, token, recarga }: Props) 
                     <td>
                       {f.falta && f.estado_efectivo === "LISTO" && puede ? (
                         <div className="panel-fila-form">
-                          <input value={motivosSegunda[f.uuid_cfdi] || ""} onChange={(e) => setMotivosSegunda((m) => ({ ...m, [f.uuid_cfdi]: e.target.value }))} placeholder="Motivo (opcional)" aria-label="Motivo de segunda revisión" disabled={ocupado} maxLength={500} />
-                          <button type="button" className="boton boton-petroleo" disabled={ocupado} onClick={() => void darSegundaRevision(f.uuid_cfdi)}>Dar segundo LISTO</button>
+                          {!f.auditoria_sistema && (
+                            <>
+                              <input value={motivosSistema[f.uuid_cfdi] || ""} onChange={(e) => setMotivosSistema((m) => ({ ...m, [f.uuid_cfdi]: e.target.value }))} placeholder="Motivo para el sistema (opcional)" aria-label="Motivo de reauditoría" disabled={ocupado} maxLength={500} />
+                              <button type="button" className="boton boton-secundario" disabled={ocupado} onClick={() => void reauditarSistema(f.uuid_cfdi)}>Reauditar con el sistema</button>
+                            </>
+                          )}
+                          {f.lista_para_confirmar && f.puede_confirmar && (
+                            <>
+                              <input value={motivosSegunda[f.uuid_cfdi] || ""} onChange={(e) => setMotivosSegunda((m) => ({ ...m, [f.uuid_cfdi]: e.target.value }))} placeholder={f.requiere_motivo_confirmacion ? "Motivo propio de la segunda persona (obligatorio)" : "Motivo (opcional)"} aria-label="Motivo de segunda revisión" disabled={ocupado} maxLength={500} />
+                              <button type="button" className="boton boton-petroleo" disabled={ocupado} onClick={() => void darSegundaRevision(f.uuid_cfdi)}>Confirmar segunda revisión</button>
+                            </>
+                          )}
+                          {f.lista_para_confirmar && !f.puede_confirmar && f.misma_persona_que_primero && (
+                            <small>La confirmación debe hacerla otra persona distinta de quien dio el primer LISTO. Si eres la única persona autorizada, el mes no se podrá cerrar hasta que haya otra.</small>
+                          )}
+                          {f.auditoria_sistema && !f.lista_para_confirmar && <small>La factura cambió o tiene un bloqueo nuevo; el sistema debe reauditarla.</small>}
                         </div>
                       ) : f.falta ? <small>Primero revisa o corrige la factura</small> : <span className="panel-nota">Lista</span>}
                     </td>
@@ -407,6 +523,29 @@ export default function ControlManualVista({ servidor, token, recarga }: Props) 
                 ))}
               </tbody>
             </table>
+          </div>
+        )}
+        {progresoRevision && (progresoRevision.excluidas?.length || 0) > 0 && (
+          <div className="panel-tarjeta">
+            <div className="panel-titulo-fila">
+              <h3>Excluidas de la segunda revisión</h3>
+              <span className="panel-chip">{progresoRevision.excluidas?.length}</span>
+            </div>
+            <p className="panel-nota">Canceladas y traslados no detienen el cierre; salen en esta lista aparte con su motivo.</p>
+            <div className="tabla-scroll">
+              <table className="tabla">
+                <thead><tr><th>CFDI</th><th>Fecha</th><th>Motivo</th></tr></thead>
+                <tbody>
+                  {(progresoRevision.excluidas || []).map((f) => (
+                    <tr key={f.uuid_cfdi}>
+                      <td><strong>{f.nombre_emisor}</strong><div className="mono subtexto">{f.uuid_cfdi.slice(0, 8)}…</div></td>
+                      <td>{horaLocal(f.fecha)}</td>
+                      <td>{f.motivo_exclusion === "cancelada" ? "Cancelada en el SAT" : f.motivo_exclusion === "traslado" ? "Traslado (comprobante T)" : f.motivo_exclusion}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
       </div>
@@ -495,6 +634,12 @@ export default function ControlManualVista({ servidor, token, recarga }: Props) 
             )}
           </div>
 
+          {detalle.auditoria_sistema && (
+            <div className="aviso">
+              <strong>Auditoría del sistema para la segunda revisión:</strong>{" "}
+              {detalle.auditoria_sistema.resultado_efectivo || detalle.auditoria_sistema.resultado} · {horaLocal(detalle.auditoria_sistema.ejecutada_en)} · reglas {detalle.auditoria_sistema.version_reglas} · {detalle.auditoria_sistema.estado}
+            </div>
+          )}
           {detalle.segunda_revision && (
             <div className="aviso aviso-ok">
               <strong>Segundo LISTO vigente:</strong> {detalle.segunda_revision.otorgado_por?.email || detalle.segunda_revision.origen} · {horaLocal(detalle.segunda_revision.otorgado_en)}

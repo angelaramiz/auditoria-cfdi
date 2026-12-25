@@ -226,16 +226,23 @@ Migraciones aditivas `046_paneles_control.sql` y `047_paneles_procedencia_latido
   qué lo dio, email/nombre, cuándo, motivo y huella del resultado. No sustituye al
   primer LISTO ni toca XML ni importes. Al invalidarse queda en historial como
   `anulada`.
-- Decisión pendiente de Angel sobre quién puede dar el segundo LISTO: está
-  aislada en `segunda_revision.permitir_segunda_revision`. Valor provisional:
-  administrador o fiscalista, sin exigir que sea distinta de quien dio el primero.
-  Cambiar solo esa función cuando Angel responda.
+- Decisión de Angel (25-dic-2026, 2:26 AM, textual «sistema y persona
+  distinta»): el segundo LISTO requiere dos pasos, nueva auditoría del sistema
+  y después confirmación de una persona con rol que ya pueda ajustar
+  (`administrador` o `fiscalista`), distinta de quien dio el primer LISTO. El
+  servidor compara identificadores de usuario, no nombres. Si el primer LISTO
+  fue automático (sistema), cualquier persona autorizada puede confirmar. Si la
+  única persona autorizada dio el primer LISTO, no puede confirmar y el mes no
+  cierra hasta que exista otra persona; la pantalla lo explica. El detalle está
+  en la sección «Segunda revisión en dos pasos y calendario de cierre».
 - Endpoints: `GET /api/v1/paneles/control/segunda-revision?anio=&mes=&solo_faltan=`
   devuelve avance (`con_segunda_revision`, `total`, `faltan`, porcentaje y por
-  factura estado, revisión y motivo de falta); `POST
-  /api/v1/paneles/control/facturas/{uuid}/segunda-revision` da el segundo LISTO a
-  una factura LISTO y sin bloqueo posterior sin revisar. Roles de lectura ven el
-  avance; solo administrador o fiscalista otorgan.
+  factura estado, auditoría del sistema, confirmación y motivo de falta);
+  `POST /api/v1/paneles/control/facturas/{uuid}/segunda-revision/sistema`
+  ejecuta o reutiliza la auditoría del sistema; `POST
+  /api/v1/paneles/control/facturas/{uuid}/segunda-revision` confirma con una
+  persona distinta. Roles de lectura ven el avance; solo administrador o
+  fiscalista ejecutan la auditoría del sistema y confirman.
 - Se pierde el segundo LISTO al regresar a revisión por cualquier bloqueo, al
   reprocesar o reimportar con resultado distinto, o al crear/deshacer un ajuste
   manual. Reprocesar sin cambiar el resultado lo conserva. En mes reabierto, toda
@@ -251,3 +258,110 @@ Migraciones aditivas `046_paneles_control.sql` y `047_paneles_procedencia_latido
 - Pantalla: Control manual muestra el avance «N de M», filtro de faltantes y
   botón para dar el segundo LISTO; Contabilidad muestra al rechazar el cierre
   cuáles facturas lo impiden y por qué.
+
+
+## Segunda revisión en dos pasos y calendario de cierre (25-dic-2026)
+
+Esta sección completa y, donde haya diferencia, prevalece sobre el resumen
+anterior de la regla del segundo LISTO.
+
+### Calendario de cierre por empresa y mes
+- `flujo_cierre_fechas` guarda la fecha prevista de cierre por empresa y mes;
+  si no se configuró, se usa el último día del mes.
+- `flujo_cierre_parametros` guarda los días hábiles de anticipación por empresa
+  (5 por omisión, configurable entre 1 y 30).
+- La segunda revisión inicia `dias_habiles` días hábiles antes de la fecha
+  prevista. Se cuentan de lunes a viernes en la zona `America/Mexico_City`; por
+  ahora no se descuentan feriados oficiales.
+- Cada cambio de fecha o de días queda en
+  `flujo_cierre_calendario_historial` con quién, cuándo, valor anterior, valor
+  nuevo y motivo. Endpoints: `GET /api/v1/paneles/control/calendario-cierre?anio=&mes=`
+  y `PUT /api/v1/paneles/control/calendario-cierre/{anio}/{mes}` (solo
+  administrador o fiscalista).
+- Si el servicio estaba apagado el día de inicio, la primera corrida del worker
+  alcanza a todas las facturas LISTO del periodo; la corrida es idempotente y
+  no duplica auditorías ni confirmaciones. Mientras la empresa está en pausa,
+  el ciclo automático espera.
+- Las facturas que llegan, cambian o se corrigen después del inicio pasan por
+  los dos pasos conforme quedan LISTO; no esperan al último día.
+- Mover la fecha prevista o no alcanzar el tiempo no fuerza el cierre: el mes
+  sigue sin cerrar mientras falte una confirmación.
+
+### Dos pasos obligatorios y orden
+1. **Auditoría del sistema**: se vuelve a auditar la factura con las reglas
+   vigentes y se guarda en `flujo_segunda_revision_auditoria` la fecha, la
+   versión de reglas (`VERSION_REGLAS`), el resultado automático y efectivo,
+   los hallazgos, la huella del resultado y la huella de la factura. La
+   auditoría del sistema por sí sola no marca la segunda revisión como
+   completa.
+2. **Confirmación de una persona distinta**: se guarda en
+   `flujo_segunda_revision` con origen `usuario`, quién, cuándo, motivo,
+   huellas y la referencia a la auditoría del sistema. El servidor rechaza a
+   quien dio el primer LISTO cuando ese primer LISTO fue un ajuste manual; si
+   fue automático, el primero lo dio el sistema y cualquier administrador o
+   fiscalista puede confirmar.
+- Si la factura cambia después de la auditoría del sistema (por ejemplo cambia
+  su XML o su versión), se invalidan la auditoría del sistema y la
+  confirmación anteriores: hay que repetir los dos pasos. Un bloqueo nuevo en la
+  nueva auditoría regresa la factura a EXCEPCION y no se puede confirmar.
+- Si una aceptación manual con motivo de la primera revisión sigue vigente, la
+  segunda persona debe escribir su propio motivo (mínimo 5 caracteres); no se
+  copia el de la primera. La aceptación vale solo para ese bloqueo concreto y
+  esa versión de la factura (`version_factura` guardada en la foto del ajuste).
+  Un bloqueo distinto o posterior, o un cambio de versión, la regresa a
+  EXCEPCION. Aceptar no corrige datos, no toca XML ni vuelve acreditable un IVA
+  que el motor rechaza.
+- Reprocesar o reimportar la factura: la auditoría del sistema y la confirmación se invalidan
+  en ajustes manuales nuevos o deshechos, al cambiar el resultado de una
+  reauditoría/reproceso/reimportación y al regresar a revisión por cualquier
+  bloqueo. Reprocesar sin cambiar resultado ni versión conserva ambas.
+
+### Qué facturas necesitan segunda revisión (respuestas de Angel, 2:37 AM)
+- **Canceladas y traslados (tipo T)**: no detienen el cierre; salen en la lista
+  aparte `excluidas` con motivo `cancelada` o `traslado`. La exclusión se basa
+  en datos comprobados (`estatus_sat` cancelada o tipo T), no en una marca
+  manual. Si una factura se cancela después del segundo LISTO, primero regresa
+  a revisión por la regla vigente; deja de bloquear y pasa a excluidas cuando
+  alguien la revisa con motivo.
+- **Facturas en dólares u otra moneda**: sí necesitan la segunda revisión. Las
+  cifras del cierre no cambian: las monedas distintas de MXN siguen como hoy y
+  no se suman como pesos.
+- **Emitidas a clientes**: sí necesitan la segunda revisión; no se les exige
+  orden de compra. Solo se quitó ese requisito; las demás puertas siguen
+  igual. En el contexto de auditoría se compara el RFC emisor con el de la
+  empresa (`Contexto.rfc_empresa`).
+- **Sin orden de compra o con error del proveedor**: pueden aceptarse con
+  motivo escrito en la primera revisión (LISTO manual) y luego confirmarse con
+  motivo propio de la persona distinta. No se convierte en un atajo general:
+  otro bloqueo o un bloqueo posterior vuelve a EXCEPCION.
+- **No encontradas en SAT y de total cero**: sí pasan por la segunda revisión;
+  no se excluyen. Solo `cancelada` y tipo `T` se excluyen.
+
+### Cierre entre las dos bases
+- Al cerrar en Contabilidad, si hay conexión activa con Auditoría, Contabilidad
+  pide a Auditoría una constancia viva de segunda revisión
+  (`POST /api/v1/puente/segunda-revision/constancia`). La constancia incluye
+  resumen (`requeridas`, `excluidas`, `faltantes`), hora de generación y
+  vencimiento corto (5 minutos). Si Auditoría no responde, la constancia está
+  vencida o llega vieja, Contabilidad se niega a cerrar (`segunda_revision_no_disponible`
+  o `segunda_revision_dato_vencido`). No usa la copia espejo como sustituto.
+- Mientras la constancia está vigente, Auditoría rechaza ajustes, deshacer,
+  reproceso y nuevas cargas que afecten ese periodo (`cierre_en_curso`), para
+  que no cambie una factura entre la verificación y la foto. Al cerrar, la
+  constancia se marca usada; si el cierre falla, se libera.
+- El cierre sin IVA también pide la constancia de segunda revisión: no hay
+  atajo por `sin_iva`.
+- Al cerrar o reabrir, Contabilidad avisa a Auditoría
+  (`POST /api/v1/puente/cierre/aviso`). Además, si Auditoría tiene conexión
+  activa con Contabilidad, consulta el cierre en vivo
+  (`GET /api/v1/puente/cierre/estado`). Si la consulta falla con conexión
+  configurada, Auditoría bloquea ajustes y reprocesos (`cierre_no_verificable`);
+  no supone abierto. Con el mes cerrado en Contabilidad, LISTO, deshacer y
+  reproceso en Auditoría responden 409; tras reabrir vuelven a funcionar.
+- La carga de facturas en Contabilidad toma un candado compartido por periodo
+  (`bloquear_lectura_cierre`) que se contrapone al candado exclusivo de cierre y
+  reapertura; así una importación o sincronización no cruza la foto a medias,
+  también en cierres sin IVA. Las cargas en Auditoría se rechazan mientras hay
+  constancia vigente de ese periodo.
+- El puente sigue copiando la confirmación vigente al espejo de Contabilidad
+  para consulta, pero la comprobación de cierre usa la constancia viva.

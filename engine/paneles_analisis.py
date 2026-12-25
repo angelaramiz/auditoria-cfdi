@@ -114,6 +114,7 @@ def _cargar(con, tenant_id: str, anio: int | None, mes: int | None) -> dict:
             estatus_sat=factura.get("estatus_sat"),
             regreso=regreso_por_factura.get(factura["id"]),
             sat_desde=factura.get("sat_consultado_en"),
+            version_factura=factura.get("xml_hash"),
         )
         estado = efectivo["estado"]
         if not factura.get("auditoria_id") and not acc.get("resultado"):

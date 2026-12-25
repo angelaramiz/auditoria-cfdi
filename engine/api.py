@@ -1305,6 +1305,7 @@ if _es_auditoria:
     from api_flujo import crear_router as _crear_router_flujo  # noqa: E402
     from api_paneles import crear_router as _crear_router_paneles  # noqa: E402
     from api_webhooks import crear_router as _crear_router_webhooks  # noqa: E402
+    from api_puente_servicios import crear_router_puente_auditoria as _crear_router_puente_auditoria  # noqa: E402
 
     aplicacion.include_router(_crear_router_canales(conexion, _bitacora, sesion_actual))
     aplicacion.include_router(_crear_router_iva(conexion, _bitacora, sesion_actual))
@@ -1315,10 +1316,13 @@ if _es_auditoria:
     aplicacion.include_router(_crear_router_flujo(conexion, _bitacora, sesion_actual))
     aplicacion.include_router(_crear_router_paneles(conexion, _bitacora, sesion_actual))
     aplicacion.include_router(_crear_router_webhooks(conexion, _bitacora, sesion_actual))
+    aplicacion.include_router(_crear_router_puente_auditoria(conexion))
 else:
     from api_contabilidad import crear_router as _crear_router_contabilidad  # noqa: E402
+    from api_puente_servicios import crear_router_puente_contabilidad as _crear_router_puente_contabilidad  # noqa: E402
 
     aplicacion.include_router(_crear_router_contabilidad(conexion, _bitacora, sesion_actual))
+    aplicacion.include_router(_crear_router_puente_contabilidad(conexion))
 
 # --- Cuenta base, soporte técnico, agentes CLI y PWA de aprobaciones -------
 from api_cuenta import crear_router as _crear_router_cuenta  # noqa: E402

@@ -214,3 +214,32 @@ faltar esas dependencias en esta VM; quedan para `grokbot`.
 - El puente Auditoría -> Contabilidad sincroniza la segunda revisión vigente en
   el espejo local de Contabilidad; si Auditoría la anula o reemplaza, el espejo
   se anula o reemplaza con el siguiente paquete.
+
+
+## Segunda revisión en dos pasos, constancia viva y concurrencia (25-dic-2026)
+
+- La comprobación de cierre exige la segunda revisión completa: auditoría
+  vigente del sistema y confirmación vigente de una persona distinta de quien
+  dio el primer LISTO. Los meses ya cerrados antes del cambio siguen cerrados
+  y no reciben segundas revisiones retroactivas.
+- Con bases separadas, Contabilidad no confía en el espejo local: pide a
+  Auditoría una constancia viva justo antes de abrir la transacción de cierre.
+  La constancia vence a los 5 minutos y se contrasta dentro de la transacción
+  con la hora de la base (`segunda_revision_dato_vencido` si es vieja o
+  vencida). Si Auditoría no responde o rechaza el enlace, el cierre se rechaza
+  con `segunda_revision_no_disponible`. Esto aplica también cuando el cierre es
+  sin IVA.
+- Mientras la constancia está vigente, Auditoría bloquea cambios del periodo
+  (`cierre_en_curso`). Al cerrar se marca usada; si el cierre falla, se libera.
+- Las cargas de facturas en Contabilidad (archivo por worker y sincronización
+  del puente) toman candados compartidos por periodo con
+  `bloquear_lectura_cierre`; cerrar y reabrir toman el candado exclusivo de
+  sesión con la misma clave. Una carga espera a que termine el cierre y el
+  cierre espera a las cargas activas; esto cubre también `sin_iva`.
+- Al cerrar o reabrir, Contabilidad envía un aviso a Auditoría; Auditoría
+  consulta además el estado vivo en Contabilidad si tiene conexión inversa y,
+  si esa consulta falla con conexión configurada, bloquea ajustes y reprocesos
+  con `cierre_no_verificable` en lugar de suponer abierto.
+- Las canceladas y los traslados (tipo T) que no están pendientes de revisión
+  no bloquean: se listan en `excluidas`. El resto de facturas del periodo debe
+  tener segunda revisión completa.

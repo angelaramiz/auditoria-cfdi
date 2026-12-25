@@ -189,3 +189,5 @@ class Contexto:
     pagos: list[Pago] = field(default_factory=list)
     pagos_previos: dict[str, int] = field(default_factory=dict)
     catalogo_cuentas: dict[str, str] = field(default_factory=dict)
+    # RFC de la empresa que audita; permite distinguir emitidas de recibidas.
+    rfc_empresa: str = ""

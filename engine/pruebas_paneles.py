@@ -434,7 +434,7 @@ def main() -> int:
 
         print("Mes cerrado: no cambia por ajuste manual ni reproceso")
         det_abierto = cliente.get(f"/api/v1/paneles/control/facturas/{UUID_01}", headers=cabecera(token_admin)).json()
-        revisar(det_abierto.get("periodo_cierre", {}).get("estado") == "no_verificable", "sin fila de cierre en esta base el detalle avisa no verificable y no aparenta abierto")
+        revisar(det_abierto.get("periodo_cierre", {}).get("estado") == "abierto" and det_abierto["periodo_cierre"].get("origen") == "sin_contabilidad", "sin fila de cierre y sin Contabilidad conectada el detalle muestra abierto (solo Auditoría)")
         cerrar_periodo(empresa_a, fecha_factura.year, fecha_factura.month)
         det_cerrado = cliente.get(f"/api/v1/paneles/control/facturas/{UUID_01}", headers=cabecera(token_admin)).json()
         revisar(det_cerrado.get("periodo_cierre", {}).get("estado") == "cerrado", "con el periodo cerrado el detalle muestra el cierre como cerrado")

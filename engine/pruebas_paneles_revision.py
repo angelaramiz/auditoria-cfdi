@@ -494,6 +494,7 @@ def main() -> int:
         )
         revisar(r_sin_rol.status_code == 403, f"un rol sin permiso no da el segundo LISTO ({r_sin_rol.status_code})")
         xml_r1 = json.dumps({k: fila_factura(tenant_f, u_r1)[k] for k in ("uuid_cfdi", "subtotal", "total", "iva_trasladado", "xml_hash")}, default=str, sort_keys=True)
+        paneles_control.ejecutar_ciclo_segunda_revision(DSN, tenant_id=tenant_f)
         r_seg1 = cliente.post(
             f"/api/v1/paneles/control/facturas/{u_r1}/segunda-revision",
             headers=cabecera(tok_f["fiscal"]),
@@ -545,6 +546,7 @@ def main() -> int:
             json={"tipo": "resultado", "valor": "LISTO", "motivo": "ajuste manual revisado para segunda revisión"},
         )
         aj5 = r_aj5.json()["ajuste"]["id"]
+        paneles_control.ejecutar_ciclo_segunda_revision(DSN, tenant_id=tenant_f)
         r_seg5 = cliente.post(
             f"/api/v1/paneles/control/facturas/{u_r5}/segunda-revision",
             headers=cabecera(tok_f["admin"]),
@@ -560,6 +562,7 @@ def main() -> int:
         det_r5 = cliente.get(f"/api/v1/paneles/control/facturas/{u_r5}", headers=cabecera(tok_f["auditor"])).json()
         revisar(not det_r5.get("segunda_revision") and det_r5["resultado_efectivo"]["estado"] == "EXCEPCION", "deshacer el ajuste quita el segundo LISTO")
         # Bloqueo posterior al segundo LISTO: pierde la corroboración.
+        paneles_control.ejecutar_ciclo_segunda_revision(DSN, tenant_id=tenant_f)
         r_seg2 = cliente.post(
             f"/api/v1/paneles/control/facturas/{u_r2}/segunda-revision",
             headers=cabecera(tok_f["fiscal"]),
@@ -607,6 +610,7 @@ def main() -> int:
         agregar_oc(tenant_h, u_h1)
         subir_xml(tok_h["admin"], u_h1, "01_pue_correcta.xml", "7701")
         procesar_empresa(tenant_h)
+        paneles_control.ejecutar_ciclo_segunda_revision(DSN, tenant_id=tenant_h)
         r_h1 = cliente.post(
             f"/api/v1/paneles/control/facturas/{u_h1}/segunda-revision",
             headers=cabecera(tok_h["fiscal"]),
@@ -630,7 +634,8 @@ def main() -> int:
                 revisar(False, "una factura cargada tarde debe impedir cerrar")
             except cierre_mes.ConflictoCierre as error:
                 faltan = error.detalles.get("faltantes") or []
-                revisar(error.codigo == "segunda_revision_faltante" and any(f["uuid_cfdi"] == u_h2 and f["motivo"] == "sin_segunda_revision" for f in faltan), "la factura cargada tarde impide cerrar hasta tener su segunda revisión")
+                revisar(error.codigo == "segunda_revision_faltante" and any(f["uuid_cfdi"] == u_h2 and f["motivo"] == "sin_auditoria_sistema" for f in faltan), "la factura cargada tarde impide cerrar hasta tener su segunda revisión")
+        paneles_control.ejecutar_ciclo_segunda_revision(DSN, tenant_id=tenant_h)
         r_h2 = cliente.post(
             f"/api/v1/paneles/control/facturas/{u_h2}/segunda-revision",
             headers=cabecera(tok_h["fiscal"]),

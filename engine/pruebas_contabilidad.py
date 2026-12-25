@@ -459,31 +459,84 @@ def probar_con_base() -> None:
             con.execute("DELETE FROM tenants WHERE rfc IN (%s, %s, %s)", (GHA_RFC, NDI_RFC, RFC_B))
 
     def marcar_segunda_revision_prueba(tenant_id: str, anio: int, mes: int) -> int:
-        """Simula las segundas revisiones que Auditoría comparte por el puente."""
+        """Simula segundas revisiones completas (sistema + persona) del mes."""
         from datetime import date as _date
+        import json as _json
+
+        import paneles as _paneles
+        import segunda_revision as _seg
+
         inicio = _date(anio, mes, 1)
         fin = _date(anio + 1, 1, 1) if mes == 12 else _date(anio, mes + 1, 1)
-        with _psycopg.connect(dsn, autocommit=True) as con_seg:
+        marcadas = 0
+        with _psycopg.connect(dsn, row_factory=_dict_row) as con_seg:
+            con_seg.execute("SET ROLE rol_app")
+            con_seg.execute("SELECT set_config('app.tenant_id', %s, true)", (str(tenant_id),))
             usuario = con_seg.execute(
                 "SELECT id, email, nombre FROM usuarios WHERE tenant_id = %s ORDER BY creado_en LIMIT 1",
                 (str(tenant_id),),
             ).fetchone()
             if not usuario:
                 return 0
-            cursor = con_seg.execute(
-                "INSERT INTO flujo_segunda_revision "
-                "(tenant_id, factura_id, factura_uuid, origen, otorgado_por, otorgado_por_email, "
-                " otorgado_por_nombre, motivo, huella_resultado) "
-                "SELECT f.tenant_id, f.id, f.uuid_cfdi, 'usuario', %s, %s, %s, "
-                "       'segunda revisión de prueba', repeat('0', 64) "
-                "  FROM facturas f "
-                " WHERE f.tenant_id = %s AND f.fecha >= %s AND f.fecha < %s "
-                "   AND NOT EXISTS (SELECT 1 FROM flujo_segunda_revision sr "
-                "                    WHERE sr.tenant_id = f.tenant_id AND sr.factura_id = f.id "
-                "                      AND sr.estado = 'vigente')",
-                (str(usuario[0]), usuario[1], usuario[2], str(tenant_id), inicio, fin),
-            )
-            return int(cursor.rowcount or 0)
+            facturas = con_seg.execute(
+                "SELECT f.* FROM facturas f "
+                "WHERE f.tenant_id = %s AND f.fecha >= %s AND f.fecha < %s "
+                " AND NOT EXISTS (SELECT 1 FROM flujo_segunda_revision sr "
+                "                  WHERE sr.tenant_id = f.tenant_id AND sr.factura_id = f.id "
+                "                    AND sr.estado = 'vigente') "
+                "ORDER BY f.fecha, f.uuid_cfdi",
+                (str(tenant_id), inicio, fin),
+            ).fetchall()
+            for factura in facturas:
+                factura = dict(factura)
+                auto = _paneles.auditoria_automatica(con_seg, tenant_id, factura["id"])
+                if not auto or auto.get("estado") != "LISTO":
+                    aud = con_seg.execute(
+                        "INSERT INTO auditorias (tenant_id, factura_id, estado, cuenta, total, ejecutada_en) "
+                        "VALUES (%s, %s, 'LISTO', '610.01', %s, now()) RETURNING id",
+                        (str(tenant_id), str(factura["id"]), factura["total"]),
+                    ).fetchone()
+                    auto = _paneles.auditoria_automatica(con_seg, tenant_id, factura["id"])
+                ajustes = _paneles.ajustes_vigentes(con_seg, tenant_id, factura["id"])
+                regreso = _paneles.regreso_vigente(con_seg, tenant_id, factura["id"])
+                # Si la factura tiene un ajuste manual LISTO, la confirmación la
+                # da otra persona (fiscalista) para respetar la persona distinta.
+                confirmador = usuario
+                if any(a.get("creado_por") == usuario["id"] for a in ajustes):
+                    otro = con_seg.execute(
+                        "SELECT id, email, nombre FROM usuarios WHERE tenant_id = %s AND id <> %s "
+                        "ORDER BY creado_en LIMIT 1",
+                        (str(tenant_id), str(usuario["id"])),
+                    ).fetchone()
+                    if not otro:
+                        continue
+                    confirmador = otro
+                huella = _seg.huella_efectiva(
+                    con_seg, tenant_id, factura, automatico=auto, ajustes=ajustes, regreso=regreso
+                )
+                huella_fact = _seg.huella_factura(factura)
+                sistema_id = con_seg.execute(
+                    "INSERT INTO flujo_segunda_revision_auditoria "
+                    "(tenant_id, factura_id, factura_uuid, auditoria_id, version_reglas, resultado, "
+                    " resultado_efectivo, hallazgos, bloqueos, huella_resultado, huella_factura, estado) "
+                    "VALUES (%s, %s, %s, %s, %s, 'LISTO', 'LISTO', '[]'::jsonb, '[]'::jsonb, %s, %s, 'vigente') "
+                    "RETURNING id",
+                    (str(tenant_id), str(factura["id"]), factura["uuid_cfdi"], str(auto["auditoria_id"]),
+                     _seg.VERSION_REGLAS, huella, huella_fact),
+                ).fetchone()["id"]
+                con_seg.execute(
+                    "INSERT INTO flujo_segunda_revision "
+                    "(tenant_id, factura_id, factura_uuid, origen, otorgado_por, otorgado_por_email, "
+                    " otorgado_por_nombre, motivo, huella_resultado, huella_factura, auditoria_sistema_id, "
+                    " sistema_version_reglas, sistema_ejecutada_en, sistema_resultado, estado) "
+                    "VALUES (%s, %s, %s, 'usuario', %s, %s, %s, 'segunda revisión de prueba', %s, %s, %s, %s, now(), 'LISTO', 'vigente')",
+                    (str(tenant_id), str(factura["id"]), factura["uuid_cfdi"], str(confirmador["id"]),
+                     confirmador["email"], confirmador["nombre"], huella, huella_fact, str(sistema_id),
+                     _seg.VERSION_REGLAS),
+                )
+                marcadas += 1
+            con_seg.commit()
+        return marcadas
 
     def login(empresa: str, email: str) -> str:
         return cliente.post("/api/v1/sesiones", json={"empresa": empresa, "email": email, "password": PWD}).json()["token"]

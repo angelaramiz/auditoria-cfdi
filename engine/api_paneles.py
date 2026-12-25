@@ -5,6 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
+import calendario_cierre
 import paneles_analisis
 import paneles_control
 import paneles_monitoreo
@@ -47,6 +48,12 @@ class DeshacerEntrada(BaseModel):
 
 class SegundaRevisionEntrada(BaseModel):
     motivo: str = Field(default="", max_length=500)
+
+
+class CalendarioEntrada(BaseModel):
+    fecha_prevista: str | None = Field(default=None, max_length=10)
+    dias_habiles: int | None = None
+    motivo: str = Field(min_length=5, max_length=500)
 
 
 def _error(error: ErrorPanel) -> HTTPException:
@@ -212,9 +219,84 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                     con, sesion["tenant_id"], anio, mes, solo_faltan=solo_faltan
                 )
                 resultado["puede_controlar"] = sesion["rol"] in ROLES_CONTROL
+                for factura in resultado.get("facturas", []):
+                    primer = factura.get("primer_listo") or {}
+                    usuario_primer = primer.get("usuario") or {}
+                    misma = (
+                        primer.get("origen") == "usuario"
+                        and str(usuario_primer.get("id") or "") == str(sesion["usuario_id"])
+                    )
+                    factura["misma_persona_que_primero"] = misma
+                    factura["puede_confirmar"] = bool(
+                        sesion["rol"] in ROLES_CONTROL
+                        and not misma
+                        and factura.get("lista_para_confirmar")
+                    )
                 return resultado
         except ErrorPanel as error:
             raise _error(error) from error
+
+    @router.post("/control/facturas/{uuid_cfdi}/segunda-revision/sistema", status_code=201)
+    def auditar_sistema_segunda_revision(
+        uuid_cfdi: str,
+        entrada: SegundaRevisionEntrada | None = None,
+        sesion: dict = Depends(sesion_actual),
+    ) -> dict:
+        _exigir_control(sesion)
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                return paneles_control.asegurar_auditoria_sistema(
+                    con,
+                    bitacora,
+                    sesion["tenant_id"],
+                    sesion["usuario_id"],
+                    sesion.get("rol"),
+                    uuid_cfdi.strip(),
+                    motivo=(entrada.motivo if entrada else ""),
+                )
+        except ErrorPanel as error:
+            raise _error(error) from error
+
+    @router.get("/control/calendario-cierre")
+    def obtener_calendario_cierre(
+        anio: int,
+        mes: int,
+        sesion: dict = Depends(sesion_actual),
+    ) -> dict:
+        _exigir_lectura(sesion)
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                cal = calendario_cierre.calendario(con, sesion["tenant_id"], anio, mes)
+                cal["historial"] = calendario_cierre.historial(con, sesion["tenant_id"], anio, mes)
+                cal["puede_controlar"] = sesion["rol"] in ROLES_CONTROL
+                return cal
+        except calendario_cierre.ErrorCalendario as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+
+    @router.put("/control/calendario-cierre/{anio}/{mes}")
+    def actualizar_calendario_cierre(
+        anio: int,
+        mes: int,
+        entrada: CalendarioEntrada,
+        sesion: dict = Depends(sesion_actual),
+    ) -> dict:
+        _exigir_control(sesion)
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                resultado = calendario_cierre.actualizar(
+                    con,
+                    sesion["tenant_id"],
+                    sesion["usuario_id"],
+                    anio,
+                    mes,
+                    fecha_prevista=entrada.fecha_prevista,
+                    dias_habiles=entrada.dias_habiles,
+                    motivo=entrada.motivo,
+                )
+                resultado["puede_controlar"] = sesion["rol"] in ROLES_CONTROL
+                return resultado
+        except calendario_cierre.ErrorCalendario as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
 
     @router.post("/control/facturas/{uuid_cfdi}/segunda-revision", status_code=201)
     def otorgar_segunda_revision(

@@ -148,3 +148,49 @@ desarrollo); por omisión ya están permitidos.
   responde 409 `segunda_revision_faltante` con `faltantes: [{uuid_cfdi, motivo}]`
   si alguna factura del periodo no tiene segunda revisión vigente o está en
   revisión. La comprobación ocurre en la misma transacción del cierre.
+
+
+## Segunda revisión en dos pasos, calendario y cierre entre servicios (25-dic-2026)
+
+- `GET /api/v1/paneles/control/segunda-revision?anio=2026&mes=11(&solo_faltan=true)`
+  devuelve `total` (requeridas, sin excluidas), `total_facturas`,
+  `con_segunda_revision`, `faltan`, `porcentaje`, `pendientes_confirmar`,
+  `en_revision`, `atrasadas`, `excluidas`, `calendario` y `facturas`. Cada
+  factura trae `auditoria_sistema`, `segunda_revision`, `primer_listo`,
+  `lista_para_confirmar`, `misma_persona_que_primero`, `puede_confirmar`,
+  `requiere_motivo_confirmacion`, `falta`, `motivo` y `atrasada`. Los motivos
+  de falta son `sin_auditoria_sistema`, `sin_confirmacion`, `excepcion`,
+  `en_revision`, `sin_auditoria` o el estado en minúsculas.
+- `POST /api/v1/paneles/control/facturas/{uuid}/segunda-revision/sistema` con
+  `{"motivo": "..."}` opcional ejecuta (idempotente) la auditoría del sistema
+  para la segunda revisión. Requiere administrador o fiscalista, ventana de
+  segunda revisión iniciada, empresa no pausada, factura en LISTO y sin bloqueo
+  posterior sin revisar. Responde `auditoria_sistema` con `ejecutada_en`,
+  `version_reglas`, `resultado`, `resultado_efectivo`, `hallazgos`, `bloqueos`,
+  `huella_factura`, `estado` (`vigente` o `bloqueada`).
+- `POST /api/v1/paneles/control/facturas/{uuid}/segunda-revision` con
+  `{"motivo": "..."}` confirma la segunda revisión: exige auditoría del sistema
+  vigente para la versión actual y persona distinta de quien dio el primer
+  LISTO. Si el primer LISTO fue automático, puede confirmar cualquier
+  administrador o fiscalista. Responde 403 `misma_persona` si intenta confirmar
+  quien dio el primer LISTO manual; 409 `sin_auditoria_sistema` si falta la
+  auditoría del sistema o la factura cambió; 400 si falta el motivo propio en
+  una aceptación con motivo o si se copia el motivo de la primera revisión.
+- `GET /api/v1/paneles/control/calendario-cierre?anio=2026&mes=11` devuelve
+  fecha prevista, origen, días hábiles, inicio de la segunda revisión, días
+  restantes, si la ventana está iniciada y el historial.
+- `PUT /api/v1/paneles/control/calendario-cierre/{anio}/{mes}` con
+  `{"fecha_prevista": "2026-11-27", "dias_habiles": 7, "motivo": "..."}`
+  actualiza fecha y/o días (mínimo 5 caracteres de motivo) y registra quién y
+  los valores anterior y nuevo.
+- `POST /api/v1/contabilidad/periodos/{anio}/{mes}/cerrar` con puente activo
+  pide a Auditoría la constancia viva de segunda revisión. Si falta alguna
+  confirmación responde 409 `segunda_revision_faltante` con `faltantes:
+  [{uuid_cfdi, motivo}]` y `excluidas: [{uuid_cfdi, motivo}]`; si Auditoría no
+  responde responde 409 `segunda_revision_no_disponible`; si el dato está viejo
+  o la constancia vencida, 409 `segunda_revision_dato_vencido`.
+- Rutas de servicio con token de enlace:
+  `POST /api/v1/puente/segunda-revision/constancia` (Auditoría),
+  `POST /api/v1/puente/segunda-revision/constancia/{id}/usar|liberar`
+  (Auditoría), `POST /api/v1/puente/cierre/aviso` (Auditoría) y
+  `GET /api/v1/puente/cierre/estado?anio=&mes=` (Contabilidad).

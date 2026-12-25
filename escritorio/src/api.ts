@@ -37,30 +37,98 @@ export type SegundaRevision = {
   otorgado_en: string | null;
   motivo: string | null;
   estado: string;
+  huella_resultado?: string | null;
+  huella_factura?: string | null;
+  auditoria_sistema_id?: string | null;
+  sistema_version_reglas?: string | null;
+  sistema_ejecutada_en?: string | null;
+  sistema_resultado?: string | null;
+};
+
+export type AuditoriaSistemaSegunda = {
+  id: string;
+  auditoria_id?: string | null;
+  ejecutada_en: string | null;
+  version_reglas: string;
+  resultado: string;
+  resultado_efectivo?: string | null;
+  hallazgos: Array<{ gate: string; codigo: string; gravedad: string; mensaje: string }>;
+  bloqueos: Array<{ gate: string; codigo: string; gravedad?: string; mensaje: string }>;
+  estado: string;
+};
+
+export type CalendarioCierre = {
+  periodo: { anio: number; mes: number };
+  fecha_prevista: string;
+  origen_fecha: string;
+  dias_habiles: number;
+  inicio_segunda_revision: string;
+  hoy: string;
+  dias_restantes: number;
+  segunda_revision_iniciada: boolean;
+  cierre_vencido: boolean;
+};
+
+export type FacturaProgresoSegunda = {
+  id: string;
+  uuid_cfdi: string;
+  rfc_emisor: string;
+  nombre_emisor: string;
+  fecha: string | null;
+  total: string | null;
+  moneda: string;
+  estado_efectivo: string;
+  fuente_estado: string;
+  segunda_revision: SegundaRevision | null;
+  auditoria_sistema?: AuditoriaSistemaSegunda | null;
+  primer_listo?: {
+    origen: string;
+    usuario?: { id: string | null; email: string | null; nombre: string | null } | null;
+    motivo?: string | null;
+  } | null;
+  requiere_motivo_confirmacion?: boolean;
+  lista_para_confirmar?: boolean;
+  misma_persona_que_primero?: boolean;
+  puede_confirmar?: boolean;
+  bloqueos_pendientes?: number;
+  falta: boolean;
+  motivo: string | null;
+  atrasada?: boolean;
+};
+
+export type ExcluidaSegunda = {
+  id: string;
+  uuid_cfdi: string;
+  rfc_emisor: string;
+  nombre_emisor: string;
+  fecha: string | null;
+  total: string | null;
+  moneda: string;
+  estado_efectivo: string;
+  motivo_exclusion: "cancelada" | "traslado" | string;
 };
 
 export type ProgresoSegundaRevision = {
   periodo: { anio: number; mes: number };
   total: number;
+  total_facturas?: number;
   con_segunda_revision: number;
   faltan: number;
   porcentaje: number;
+  pendientes_confirmar?: number;
+  listas_para_confirmar?: number;
+  en_revision?: number;
+  atrasadas?: number;
+  excluidas?: ExcluidaSegunda[];
+  numero_excluidas?: number;
+  calendario?: CalendarioCierre;
+  dias_restantes?: number;
+  fecha_prevista?: string;
+  inicio_segunda_revision?: string;
+  segunda_revision_iniciada?: boolean;
   solo_faltan: boolean;
   puede_controlar: boolean;
-  facturas: Array<{
-    id: string;
-    uuid_cfdi: string;
-    rfc_emisor: string;
-    nombre_emisor: string;
-    fecha: string | null;
-    total: string | null;
-    moneda: string;
-    estado_efectivo: string;
-    fuente_estado: string;
-    segunda_revision: SegundaRevision | null;
-    falta: boolean;
-    motivo: string | null;
-  }>;
+  facturas: FacturaProgresoSegunda[];
 };
 
 export interface Factura {

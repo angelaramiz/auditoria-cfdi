@@ -101,6 +101,73 @@ def clave_bloqueo_cierre(tenant_id: Any, anio: int, mes: int) -> int:
     return int.from_bytes(digest[:8], "big", signed=True)
 
 
+def bloquear_lectura_cierre(con, tenant_id, periodos) -> None:
+    """Toma candados compartidos por periodo para que una carga no cruce un cierre.
+
+    El cierre y la reapertura toman el candado exclusivo de sesión con la misma
+    clave. La carga de facturas (archivo o puente) toma el compartido; así una
+    carga espera si hay cierre en curso y el cierre espera a las cargas activas.
+    """
+    claves = sorted({clave_bloqueo_cierre(tenant_id, int(a), int(m)) for a, m in periodos})
+    for clave in claves:
+        con.execute("SELECT pg_advisory_xact_lock_shared(%s)", (int(clave),))
+
+
+def _constancia_fresca(constancia: dict | None, ahora: datetime | None = None) -> None:
+    """Valida que la constancia de segunda revisión de Auditoría siga vigente y fresca."""
+    if not isinstance(constancia, dict):
+        raise ConflictoCierre(
+            "No se obtuvo la constancia viva de segunda revisión de Auditoría; no se cierra sin verificarla.",
+            codigo="segunda_revision_no_disponible",
+        )
+    ahora = ahora or datetime.now(timezone.utc)
+    try:
+        generado = datetime.fromisoformat(str(constancia.get("generado_en")).replace("Z", "+00:00"))
+        if generado.tzinfo is None:
+            generado = generado.replace(tzinfo=timezone.utc)
+    except ValueError as error:
+        raise ConflictoCierre(
+            "La constancia de segunda revisión de Auditoría no trae una hora válida; no se usa un dato viejo.",
+            codigo="segunda_revision_dato_invalido",
+        ) from error
+    edad = abs((ahora - generado.astimezone(timezone.utc)).total_seconds())
+    if edad > 300:
+        raise ConflictoCierre(
+            "La constancia de segunda revisión de Auditoría está vieja; vuelve a intentar el cierre para pedir una nueva.",
+            codigo="segunda_revision_dato_vencido",
+        )
+    try:
+        expira = datetime.fromisoformat(str(constancia.get("expira_en")).replace("Z", "+00:00"))
+        if expira.tzinfo is None:
+            expira = expira.replace(tzinfo=timezone.utc)
+    except ValueError as error:
+        raise ConflictoCierre(
+            "La constancia de segunda revisión de Auditoría no trae vencimiento válido.",
+            codigo="segunda_revision_dato_invalido",
+        ) from error
+    if expira.astimezone(timezone.utc) <= ahora:
+        raise ConflictoCierre(
+            "La constancia de segunda revisión de Auditoría ya venció; vuelve a intentar el cierre.",
+            codigo="segunda_revision_dato_vencido",
+        )
+    resumen = constancia.get("resumen")
+    if not isinstance(resumen, dict):
+        raise ConflictoCierre(
+            "La constancia de segunda revisión de Auditoría no trae el resumen de facturas.",
+            codigo="segunda_revision_dato_invalido",
+        )
+    faltantes = resumen.get("faltantes") or []
+    if faltantes:
+        listado = ", ".join(f"{f.get('uuid_cfdi')} ({f.get('motivo')})" for f in faltantes[:20])
+        if len(faltantes) > 20:
+            listado += f", ... y {len(faltantes) - 20} más"
+        raise ConflictoCierre(
+            f"No se puede cerrar: faltan {len(faltantes)} factura(s) por su segunda revisión antes de cerrar el mes ({listado}).",
+            codigo="segunda_revision_faltante",
+            detalles=resumen,
+        )
+
+
 def _foto_dict(valor: Any) -> dict:
     if isinstance(valor, str):
         try:
@@ -904,75 +971,96 @@ def _evento(con, tenant_id, anio, mes, version, evento, usuario_id, email, motiv
     )
 
 
-def revisar_segunda_revision(con, tenant_id, anio: int, mes: int) -> dict:
-    """Exige el segundo LISTO vigente en todas las facturas del periodo (Angel).
+def revisar_segunda_revision(
+    con,
+    tenant_id,
+    anio: int,
+    mes: int,
+    *,
+    resumen_externo: dict | None = None,
+) -> dict:
+    """Exige la segunda revisión completa (auditoría del sistema y persona distinta).
 
-    Se llama dentro de la misma transacción del cierre. Devuelve el resumen si
-    todo está corroborado; si falta alguna factura levanta ConflictoCierre con
-    el detalle de cuáles impiden cerrar y por qué.
+    Se llama dentro de la misma transacción del cierre. Cuando Contabilidad usa
+    el puente con Auditoría recibe el resumen de la constancia viva de Auditoría
+    (``resumen_externo``) y lo valida aquí; en instalación de una sola base lo
+    calcula con las mismas reglas de Auditoría. Las canceladas y los traslados
+    que no están pendientes de revisión no bloquean: salen en ``excluidas``.
     """
+    anio, mes = validar_periodo(anio, mes)
+    if resumen_externo is not None:
+        _constancia_fresca(resumen_externo, resumen_externo.get("_ahora"))
+        return dict(resumen_externo.get("resumen") or {})
+
+    import paneles
+    import segunda_revision
     from psycopg.rows import dict_row
 
-    anio, mes = validar_periodo(anio, mes)
+    try:
+        con.row_factory = dict_row
+    except Exception:  # noqa: BLE001
+        pass
     inicio = date(anio, mes, 1)
     fin = date(anio + 1, 1, 1) if mes == 12 else date(anio, mes + 1, 1)
-    with con.cursor(row_factory=dict_row) as cursor:
-        filas = cursor.execute(
-            """
-            SELECT f.id, f.uuid_cfdi,
-                   sr.id AS sr_id, sr.otorgado_por, sr.otorgado_por_email,
-                   sr.otorgado_por_nombre, sr.otorgado_en, sr.origen, sr.motivo,
-                   EXISTS (
-                       SELECT 1 FROM flujo_regresos_revision rr
-                        WHERE rr.tenant_id = f.tenant_id AND rr.factura_id = f.id
-                          AND rr.estado = 'vigente'
-                   ) AS en_revision,
-                   a.estado AS estado_auto,
-                   aj.valor_nuevo AS estado_manual
-              FROM facturas f
-              LEFT JOIN LATERAL (
-                  SELECT au.id, au.estado FROM auditorias au
-                   WHERE au.tenant_id = f.tenant_id AND au.factura_id = f.id
-                   ORDER BY au.ejecutada_en DESC, au.id DESC LIMIT 1
-              ) a ON TRUE
-              LEFT JOIN LATERAL (
-                  SELECT am.id, am.valor_nuevo FROM flujo_ajustes_manuales am
-                   WHERE am.tenant_id = f.tenant_id AND am.factura_id = f.id
-                     AND am.tipo = 'resultado' AND am.estado = 'vigente'
-                   ORDER BY am.creado_en DESC, am.id DESC LIMIT 1
-              ) aj ON TRUE
-              LEFT JOIN LATERAL (
-                  SELECT s.* FROM flujo_segunda_revision s
-                   WHERE s.tenant_id = f.tenant_id AND s.factura_id = f.id
-                     AND s.estado = 'vigente'
-                   ORDER BY s.otorgado_en DESC, s.id DESC LIMIT 1
-              ) sr ON TRUE
-             WHERE f.tenant_id = %s AND f.fecha >= %s AND f.fecha < %s
-             ORDER BY f.uuid_cfdi
-            """,
-            (str(tenant_id), inicio, fin),
-        ).fetchall()
+    filas = con.execute(
+        "SELECT * FROM facturas WHERE tenant_id = %s AND fecha >= %s AND fecha < %s "
+        "ORDER BY uuid_cfdi",
+        (str(tenant_id), inicio, fin),
+    ).fetchall()
     faltantes: list[dict] = []
+    excluidas: list[dict] = []
+    con_revision = 0
+    requeridas = 0
     for fila in filas:
+        factura = dict(fila)
+        automatico = paneles.auditoria_automatica(con, tenant_id, factura["id"])
+        ajustes = paneles.ajustes_vigentes(con, tenant_id, factura["id"])
+        regreso = paneles.regreso_vigente(con, tenant_id, factura["id"])
+        efectivo = paneles.resultado_efectivo(
+            automatico,
+            ajustes,
+            estatus_sat=factura.get("estatus_sat"),
+            regreso=regreso,
+            version_factura=factura.get("xml_hash"),
+        )
+        exclusion = segunda_revision.motivo_exclusion(factura, efectivo)
+        if exclusion:
+            excluidas.append({"uuid_cfdi": factura["uuid_cfdi"], "motivo": exclusion})
+            continue
+        requeridas += 1
         motivo = None
-        if fila["en_revision"]:
+        if regreso or efectivo.get("regreso_revision") or efectivo.get("fuente_estado") == "revision":
             motivo = "en_revision"
-        elif fila["sr_id"] is None:
-            estado_manual = fila.get("estado_manual")
-            estado_auto = fila.get("estado_auto")
-            if estado_manual == "LISTO" or estado_auto == "LISTO":
-                motivo = "sin_segunda_revision"
-            elif estado_manual == "EXCEPCION" or estado_auto == "EXCEPCION":
+        elif efectivo.get("estado") != "LISTO":
+            estado = efectivo.get("estado") or "SIN_AUDITORIA"
+            if estado == "EXCEPCION":
                 motivo = "excepcion"
-            elif estado_manual or estado_auto:
+            elif estado == "SIN_AUDITORIA":
                 motivo = "sin_auditoria"
             else:
-                motivo = "sin_segunda_revision"
+                motivo = str(estado).lower()
+        else:
+            sistema = segunda_revision.auditoria_sistema_valida(
+                con, tenant_id, factura, automatico=automatico, ajustes=ajustes, regreso=regreso
+            )
+            if not sistema:
+                motivo = "sin_auditoria_sistema"
+            else:
+                confirmacion = segunda_revision.vigente_valida(
+                    con, tenant_id, factura, automatico=automatico, ajustes=ajustes, regreso=regreso
+                )
+                if not confirmacion:
+                    motivo = "sin_confirmacion"
         if motivo:
-            faltantes.append({"uuid_cfdi": fila["uuid_cfdi"], "motivo": motivo})
+            faltantes.append({"uuid_cfdi": factura["uuid_cfdi"], "motivo": motivo})
+        else:
+            con_revision += 1
     resumen = {
         "total_facturas": len(filas),
-        "con_segunda_revision": len(filas) - len(faltantes),
+        "requeridas": requeridas,
+        "excluidas": excluidas,
+        "numero_excluidas": len(excluidas),
+        "con_segunda_revision": con_revision,
         "numero_faltantes": len(faltantes),
         "faltantes": faltantes,
     }
@@ -1000,6 +1088,7 @@ def cerrar_periodo(
     fallo_libro: dict | None = None,
     sin_iva: bool = False,
     motivo_sin_iva: str = "",
+    segunda_revision: dict | None = None,
 ) -> dict:
     """Crea una versión nueva de la foto de cierre de forma atómica.
 
@@ -1101,8 +1190,19 @@ def cerrar_periodo(
     if not sin_iva and isinstance(libro_iva, dict):
         _comparar_facturas_libro(con, tenant_id, anio, mes, libro_iva)
 
-    if con is not None:
-        revisar_segunda_revision(con, tenant_id, anio, mes)
+    if segunda_revision is not None:
+        # Constancia viva de Auditoría: validar frescura con la hora de la base
+        # dentro de la misma transacción del cierre.
+        ahora_db = con.execute("SELECT now() AS ahora").fetchone()["ahora"]
+        import copy as _copy
+
+        constancia = _copy.deepcopy(segunda_revision)
+        constancia["_ahora"] = ahora_db
+        resumen_revision = revisar_segunda_revision(
+            con, tenant_id, anio, mes, resumen_externo=constancia
+        )
+    else:
+        resumen_revision = revisar_segunda_revision(con, tenant_id, anio, mes)
 
     polizas = resultados.generar_polizas(estado)
     balanza = resultados.generar_balanza(estado)

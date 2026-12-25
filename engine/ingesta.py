@@ -296,6 +296,9 @@ def _completar_contexto_guardado(cursor, tenant_id, contexto):
     from dominio import ComplementoPago, Cotizacion, DoctoRelacionado, Pago
 
     tenant = str(tenant_id)
+    empresa = cursor.execute("SELECT rfc FROM tenants WHERE id = %s", (tenant,)).fetchone()
+    if empresa and getattr(contexto, "rfc_empresa", None) in (None, ""):
+        contexto.rfc_empresa = empresa[0]
     for fila in cursor.execute(
         "SELECT uuid_factura, folio, rfc_proveedor, monto, aprobada FROM cotizaciones "
         "WHERE tenant_id = %s ORDER BY id",
@@ -365,6 +368,36 @@ def _completar_contexto_guardado(cursor, tenant_id, contexto):
     return contexto
 
 
+def _periodos_lote(lote: Lote) -> list[tuple[int, int]]:
+    periodos: set[tuple[int, int]] = set()
+    for resultado in lote.resultados:
+        factura = getattr(resultado, "factura", None)
+        fecha = getattr(factura, "fecha", None) if factura is not None else None
+        if fecha is not None:
+            periodos.add((int(fecha.year), int(fecha.month)))
+    return sorted(periodos)
+
+
+def _preparar_escritura_lote(conexion, tenant_id, lote: Lote) -> None:
+    """Concurrencia con el cierre (Contabilidad) y constancia de cierre (Auditoría)."""
+    from datetime import date
+
+    import servicio
+
+    periodos = _periodos_lote(lote)
+    if not periodos:
+        return
+    if servicio.es_contabilidad():
+        import cierre_mes
+
+        cierre_mes.bloquear_lectura_cierre(conexion, tenant_id, periodos)
+    else:
+        import puente_cierre
+
+        for anio, mes in periodos:
+            puente_cierre.exigir_sin_constancia(conexion, tenant_id, date(anio, mes, 1))
+
+
 def guardar_lote(
     repo: Repositorio,
     tenant_id: str | UUID,
@@ -394,6 +427,7 @@ def guardar_lote(
     webhooks_encolados = 0
 
     with repo.sesion(tenant_id) as conexion:
+        _preparar_escritura_lote(conexion, tenant_id, lote)
         with conexion.cursor() as cursor:
             contexto = _completar_contexto_guardado(cursor, tenant_id, lote.contexto())
             cursor.execute(
@@ -477,9 +511,26 @@ def guardar_lote(
                 try:
                     with conexion.transaction():
                         if resultado.factura is not None and resultado.factura.uuid:
+                            previa_version = cursor.execute(
+                                "SELECT xml_hash FROM facturas WHERE tenant_id = %s AND uuid_cfdi = %s",
+                                (str(tenant_id), resultado.factura.uuid),
+                            ).fetchone()
+                            xml_anterior = previa_version[0] if previa_version else None
                             factura_id = _insertar_factura(cursor, tenant_id, resultado.factura)
                             conceptos += _guardar_conceptos(cursor, tenant_id, factura_id, resultado.factura)
                             facturas += 1
+                            xml_nuevo = cursor.execute(
+                                "SELECT xml_hash FROM facturas WHERE id = %s", (str(factura_id),)
+                            ).fetchone()[0]
+                            if previa_version is not None and xml_anterior != xml_nuevo:
+                                segunda_revision.invalidar_auditoria_sistema(
+                                    cursor, str(tenant_id), str(factura_id),
+                                    "La reimportación cambió la versión XML de la factura",
+                                )
+                                segunda_revision.invalidar_segunda_revision(
+                                    cursor, str(tenant_id), str(factura_id),
+                                    "La reimportación cambió la versión XML de la factura",
+                                )
                             previa = cursor.execute(
                                 "SELECT id, estado FROM auditorias WHERE tenant_id = %s AND factura_id = %s "
                                 "ORDER BY ejecutada_en DESC, id DESC LIMIT 1",
@@ -500,7 +551,7 @@ def guardar_lote(
                             hallazgos += guardados
                             auditorias += 1
                             fila_factura = cursor.execute(
-                                "SELECT id, uuid_cfdi, estatus_sat FROM facturas WHERE id = %s",
+                                "SELECT id, uuid_cfdi, estatus_sat, xml_hash FROM facturas WHERE id = %s",
                                 (str(factura_id),),
                             ).fetchone()
                             bloqueos_actuales = [
@@ -522,7 +573,12 @@ def guardar_lote(
                             registrar_regreso_tras_auditoria(
                                 cursor,
                                 tenant_id,
-                                {"id": fila_factura[0], "uuid_cfdi": fila_factura[1]},
+                                {
+                                    "id": fila_factura[0],
+                                    "uuid_cfdi": fila_factura[1],
+                                    "estatus_sat": fila_factura[2],
+                                    "xml_hash": fila_factura[3],
+                                },
                                 auditoria_id,
                                 bloqueos_actuales,
                                 previa_estado,

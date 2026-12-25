@@ -30,6 +30,7 @@ from dominio import (
     Pago,
 )
 from flujo import ETAPAS, ObservadorFlujo
+import calendario_cierre
 import segunda_revision
 from gates import auditar
 from paneles import (
@@ -310,14 +311,14 @@ def encolar_reproceso(
     return {"ok": True, "trabajo": _trabajo_publico(dict(trabajo)), "manual_preservado": bool(vigentes)}
 
 
-def _snapshot_automatico(automatico: dict | None, estatus_sat: Any = None) -> dict:
+def _snapshot_automatico(automatico: dict | None, estatus_sat: Any = None, factura: dict | None = None) -> dict:
     base = automatico or {"estado": "SIN_AUDITORIA", "cuenta": None, "auditoria_id": None, "ejecutada_en": None, "alertas": 0}
     bloqueos = [
         h
         for h in hallazgos_con_vigencia(automatico or {"hallazgos": []}, estatus_sat)
         if h.get("gravedad") == "BLOQUEO"
     ]
-    return {
+    snapshot = {
         "auditoria_id": base.get("auditoria_id"),
         "estado": base.get("estado"),
         "cuenta": base.get("cuenta"),
@@ -335,6 +336,9 @@ def _snapshot_automatico(automatico: dict | None, estatus_sat: Any = None) -> di
             for h in bloqueos
         ],
     }
+    if factura is not None:
+        snapshot["version_factura"] = factura.get("xml_hash") or ""
+    return snapshot
 
 
 def detalle_control_factura(con, tenant_id: str, uuid_cfdi: str) -> dict:
@@ -352,6 +356,7 @@ def detalle_control_factura(con, tenant_id: str, uuid_cfdi: str) -> dict:
         ajustes,
         estatus_sat=factura.get("estatus_sat"),
         regreso=regreso,
+        version_factura=factura.get("xml_hash"),
     )
     cierre = periodo_cerrado(con, tenant_id, factura.get("fecha"))
     cierre_estado = estado_periodo(con, tenant_id, factura.get("fecha"))
@@ -378,6 +383,12 @@ def detalle_control_factura(con, tenant_id: str, uuid_cfdi: str) -> dict:
         "resultado_efectivo": efectivo,
         "regreso_revision": efectivo.get("regreso_revision"),
         "segunda_revision": segunda_revision.segunda_revision_publica(segunda),
+        "auditoria_sistema": segunda_revision.auditoria_sistema_publica(
+            segunda_revision.auditoria_sistema_valida(
+                con, tenant_id, factura, automatico=automatico, ajustes=ajustes, regreso=regreso
+            ) or segunda_revision.auditoria_sistema_vigente(con, tenant_id, factura["id"])
+        ),
+        "motivo_exclusion": segunda_revision.motivo_exclusion(factura, efectivo),
         "regresos": [
             {
                 "id": str(r["id"]),
@@ -441,6 +452,7 @@ def crear_ajuste(
         vigentes,
         estatus_sat=factura.get("estatus_sat"),
         regreso=regreso,
+        version_factura=factura.get("xml_hash"),
     )
     anterior = efectivo[campo]
     if (anterior or "") == nuevo:
@@ -469,7 +481,7 @@ def crear_ajuste(
             campo,
             anterior,
             nuevo,
-            json.dumps(_snapshot_automatico(automatico, factura.get("estatus_sat")), ensure_ascii=False),
+            json.dumps(_snapshot_automatico(automatico, factura.get("estatus_sat"), factura), ensure_ascii=False),
             limpio,
             str(previo["id"]) if previo else None,
             str(usuario_id) if usuario_id else None,
@@ -491,6 +503,9 @@ def crear_ajuste(
                 str(factura["id"]),
             ),
         )
+    segunda_revision.invalidar_auditoria_sistema(
+        con, tenant_id, factura["id"], f"Se creó un ajuste manual: {limpio}", usuario_id=usuario_id
+    )
     segunda_revision.invalidar_segunda_revision(
         con, tenant_id, factura["id"], f"Se creó un ajuste manual: {limpio}",
         usuario_id=usuario_id, email=(usuario_publico(con, usuario_id).get("email") if usuario_id else None),
@@ -509,7 +524,7 @@ def crear_ajuste(
             "valor_anterior": anterior,
             "valor_nuevo": nuevo,
             "motivo": limpio,
-            "resultado_automatico": _snapshot_automatico(automatico, factura.get("estatus_sat")),
+            "resultado_automatico": _snapshot_automatico(automatico, factura.get("estatus_sat"), factura),
         },
     )
     despues = ajustes_vigentes(con, tenant_id, factura["id"])
@@ -523,6 +538,7 @@ def crear_ajuste(
             despues,
             estatus_sat=factura.get("estatus_sat"),
             regreso=regreso_despues,
+            version_factura=factura.get("xml_hash"),
         ),
     }
 
@@ -565,6 +581,9 @@ def deshacer_ajuste(
         "WHERE tenant_id = %s AND factura_id = %s AND estado = 'vigente' AND ajuste_id = %s",
         (str(tenant_id), str(factura["id"]), str(fila["id"])),
     )
+    segunda_revision.invalidar_auditoria_sistema(
+        con, tenant_id, factura["id"], f"Se deshizo el ajuste manual: {limpio}", usuario_id=usuario_id
+    )
     segunda_revision.invalidar_segunda_revision(
         con, tenant_id, factura["id"], f"Se deshizo el ajuste manual: {limpio}",
         usuario_id=usuario_id, email=(usuario_publico(con, usuario_id).get("email") if usuario_id else None),
@@ -577,6 +596,7 @@ def deshacer_ajuste(
         vigentes,
         estatus_sat=factura.get("estatus_sat"),
         regreso=regreso,
+        version_factura=factura.get("xml_hash"),
     )
     valor_automatico = automatico.get(fila["campo"]) if automatico else None
     _bitacora(
@@ -901,6 +921,357 @@ def ejecutar_pasada_posterior_migracion(dsn: str) -> dict:
             con.execute("SELECT pg_advisory_unlock(742049)")
 
 
+def ejecutar_ciclo_segunda_revision(
+    dsn: str,
+    *,
+    tenant_id: str | None = None,
+    hoy=None,
+) -> dict[str, Any]:
+    """Inicia o pone al corriente la auditoría del sistema de la segunda revisión.
+
+    Es idempotente: si la auditoría del sistema o la confirmación vigentes ya
+    corresponden a la factura, no crea otra. Si el servicio estuvo apagado el
+    día de inicio, la primera corrida alcanza a todas las facturas LISTO del
+    periodo. Respeta la pausa de la empresa y no toca meses cerrados.
+    """
+    from datetime import date as _date
+
+    dia_hoy = hoy or calendario_cierre.hoy_mexico()
+    with psycopg.connect(dsn) as crudo:
+        if tenant_id:
+            tenants = [str(tenant_id)]
+        else:
+            tenants = [str(f[0]) for f in crudo.execute("SELECT id FROM tenants ORDER BY id").fetchall()]
+    resumen = {"tenants": 0, "periodos": 0, "auditadas": 0, "omitidas": 0, "errores": 0, "detalle_errores": []}
+    for tenant in tenants:
+        with psycopg.connect(dsn, row_factory=dict_row) as con:
+            con.execute("SET ROLE rol_app")
+            con.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant,))
+            pausa = con.execute(
+                "SELECT pausado FROM control_automatico_empresa WHERE tenant_id = %s", (tenant,)
+            ).fetchone()
+            if pausa and pausa["pausado"]:
+                continue
+            periodos = con.execute(
+                "SELECT DISTINCT EXTRACT(YEAR FROM fecha)::int AS anio, EXTRACT(MONTH FROM fecha)::int AS mes "
+                "FROM facturas WHERE tenant_id = %s ORDER BY 1, 2",
+                (tenant,),
+            ).fetchall()
+            con.commit()
+        resumen["tenants"] += 1
+        for periodo in periodos:
+            a, m = int(periodo["anio"]), int(periodo["mes"])
+            with psycopg.connect(dsn, row_factory=dict_row) as con:
+                con.execute("SET ROLE rol_app")
+                con.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant,))
+                cal = calendario_cierre.calendario(con, tenant, a, m, hoy=dia_hoy)
+                if not cal["segunda_revision_iniciada"]:
+                    continue
+                estado = estado_periodo(con, tenant, _date(a, m, 1))
+                if estado.get("estado") == "cerrado":
+                    continue
+                if estado.get("estado") == "no_verificable" and estado.get("bloquea"):
+                    continue
+                uuids = [f["uuid_cfdi"] for f in con.execute(
+                    "SELECT f.uuid_cfdi FROM facturas f "
+                    "WHERE f.tenant_id = %s AND f.fecha >= %s AND f.fecha < %s "
+                    "  AND NOT EXISTS (SELECT 1 FROM flujo_segunda_revision sr "
+                    "                   WHERE sr.tenant_id = f.tenant_id AND sr.factura_id = f.id AND sr.estado = 'vigente') "
+                    "  AND NOT EXISTS (SELECT 1 FROM flujo_segunda_revision_auditoria sa "
+                    "                   WHERE sa.tenant_id = f.tenant_id AND sa.factura_id = f.id AND sa.estado = 'vigente') "
+                    "ORDER BY f.fecha, f.uuid_cfdi",
+                    (tenant, _date(a, m, 1), _date(a + 1, 1, 1) if m == 12 else _date(a, m + 1, 1)),
+                ).fetchall()]
+                con.commit()
+            resumen["periodos"] += 1
+            for uuid_cfdi in uuids:
+                try:
+                    resultado = _auditar_sistema_aislada(dsn, tenant, uuid_cfdi)
+                    if resultado and not resultado.get("omitida"):
+                        resumen["auditadas"] += 1
+                    elif resultado and resultado.get("omitida"):
+                        resumen["omitidas"] += 1
+                except ErrorPanel as error:
+                    if error.codigo in ("no_listo", "factura_excluida"):
+                        continue
+                    resumen["errores"] += 1
+                    resumen["detalle_errores"].append({"uuid_cfdi": uuid_cfdi, "error": error.mensaje[:200]})
+                except Exception as error:  # noqa: BLE001
+                    resumen["errores"] += 1
+                    resumen["detalle_errores"].append({"uuid_cfdi": uuid_cfdi, "error": f"{type(error).__name__}: {error}"[:200]})
+    return resumen
+
+
+def _error_calendario(error: Exception) -> ErrorPanel:
+    return ErrorPanel(
+        getattr(error, "mensaje", str(error)),
+        getattr(error, "status", 400),
+        getattr(error, "codigo", "calendario_invalido"),
+    )
+
+
+def _empresa_pausada(con, tenant_id: str) -> bool:
+    fila = con.execute(
+        "SELECT pausado FROM control_automatico_empresa WHERE tenant_id = %s",
+        (str(tenant_id),),
+    ).fetchone()
+    return bool(fila and fila["pausado"])
+
+
+def _hallazgos_revision(revision) -> list[dict]:
+    return [
+        {
+            "gate": gate.codigo,
+            "codigo": h.codigo,
+            "gravedad": h.gravedad,
+            "mensaje": h.mensaje,
+            "esperado": h.esperado,
+            "encontrado": h.encontrado,
+            "causante": getattr(h, "causante", None),
+        }
+        for gate in revision.gates
+        for h in gate.hallazgos
+    ]
+
+
+def _auditar_sistema_en_transaccion(
+    con,
+    tenant_id: str,
+    factura: dict[str, Any],
+    usuario_id: Any = None,
+) -> dict[str, Any] | None:
+    """Reaudita la factura con el sistema y guarda el resultado del segundo paso.
+
+    Debe llamarse con la fila de la factura bloqueada. No confirma: la
+    confirmación de la persona es un acto separado. Si ya existe una segunda
+    revisión completa vigente o no aplica, devuelve None.
+    """
+    from bitacora import registrar_evento
+
+    automatico = auditoria_automatica(con, tenant_id, factura["id"])
+    vigentes = ajustes_vigentes(con, tenant_id, factura["id"])
+    regreso = regreso_vigente(con, tenant_id, factura["id"])
+    efectivo = resultado_efectivo(
+        automatico,
+        vigentes,
+        estatus_sat=factura.get("estatus_sat"),
+        regreso=regreso,
+        version_factura=factura.get("xml_hash"),
+    )
+    if segunda_revision.vigente_valida(
+        con, tenant_id, factura, automatico=automatico, ajustes=vigentes, regreso=regreso
+    ):
+        return None
+    if efectivo.get("estado") != "LISTO" or regreso or efectivo.get("fuente_estado") == "revision":
+        return None
+    if segunda_revision.motivo_exclusion(factura, efectivo):
+        return None
+    existente = segunda_revision.auditoria_sistema_valida(
+        con, tenant_id, factura, automatico=automatico, ajustes=vigentes, regreso=regreso
+    )
+    if existente:
+        return {
+            "ok": True,
+            "omitida": True,
+            "auditoria_sistema": segunda_revision.auditoria_sistema_publica(existente),
+        }
+
+    datos_factura = dict(factura)
+    datos_factura["procedencia"] = _procedencia_para_reproceso(con, tenant_id, datos_factura)
+    factura_dom = _factura_dominio(con, datos_factura)
+    revision = auditar(factura_dom, _contexto_dominio(con, tenant_id), setup=Setup())
+    anterior = con.execute(
+        "SELECT id, estado FROM auditorias WHERE tenant_id = %s AND factura_id = %s "
+        "ORDER BY ejecutada_en DESC, id DESC LIMIT 1",
+        (str(tenant_id), str(factura["id"])),
+    ).fetchone()
+    previa_estado = anterior["estado"] if anterior else None
+    decisiones_previas: list[dict] = []
+    if anterior:
+        filas_decision = con.execute(
+            "SELECT btrim(gate) AS gate, codigo, mensaje, esperado, encontrado, "
+            "estado, nota, actualizado_por, actualizado_en FROM hallazgos "
+            "WHERE tenant_id = %s AND auditoria_id = %s "
+            "AND (estado <> 'abierto' OR (nota IS NOT NULL AND btrim(nota) <> ''))",
+            (str(tenant_id), str(anterior["id"])),
+        ).fetchall()
+        decisiones_previas = [dict(d) for d in filas_decision]
+    guardados, auditoria_id, arrastrados = _guardar_revision(
+        con, tenant_id, factura["id"], revision, decisiones_previas
+    )
+
+    # Una nueva pasada del sistema invalida la constancia anterior de
+    # confirmación y cualquier auditoría de sistema previa; luego se guarda la
+    # nueva. Si el resultado no cambió, el LISTO manual vigente se conserva.
+    segunda_revision.invalidar_segunda_revision(
+        con, tenant_id, factura["id"], "Se repite la auditoría del sistema para la segunda revisión",
+        usuario_id=usuario_id,
+    )
+    segunda_revision.invalidar_auditoria_sistema(
+        con, tenant_id, factura["id"], "Se repite la auditoría del sistema para la segunda revisión",
+        usuario_id=usuario_id,
+    )
+    hallazgos = _hallazgos_revision(revision)
+    bloqueos_rev = [h for h in hallazgos if h.get("gravedad") == "BLOQUEO"]
+    bloqueos_vig = hallazgos_con_vigencia({"hallazgos": bloqueos_rev}, datos_factura.get("estatus_sat"))
+    regreso_id = registrar_regreso_tras_auditoria(
+        con, tenant_id, datos_factura, auditoria_id, bloqueos_vig, previa_estado,
+    )
+
+    automatico2 = auditoria_automatica(con, tenant_id, factura["id"])
+    regreso2 = regreso_vigente(con, tenant_id, factura["id"])
+    efectivo2 = resultado_efectivo(
+        automatico2,
+        vigentes,
+        estatus_sat=datos_factura.get("estatus_sat"),
+        regreso=regreso2,
+        version_factura=datos_factura.get("xml_hash"),
+    )
+    huella_resultado = segunda_revision.huella_efectiva(
+        con, tenant_id, datos_factura, automatico=automatico2, ajustes=vigentes, regreso=regreso2
+    )
+    huella_factura = segunda_revision.huella_factura(datos_factura)
+    listo = (
+        efectivo2.get("estado") == "LISTO"
+        and not regreso2
+        and efectivo2.get("fuente_estado") != "revision"
+        and not segunda_revision.motivo_exclusion(datos_factura, efectivo2)
+    )
+    fila = con.execute(
+        """
+        INSERT INTO flujo_segunda_revision_auditoria (
+            tenant_id, factura_id, factura_uuid, auditoria_id, version_reglas,
+            resultado, resultado_efectivo, hallazgos, bloqueos,
+            huella_resultado, huella_factura, estado
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s, %s, %s)
+        RETURNING *
+        """,
+        (
+            str(tenant_id),
+            str(factura["id"]),
+            factura["uuid_cfdi"],
+            str(auditoria_id) if auditoria_id else None,
+            segunda_revision.VERSION_REGLAS,
+            revision.estado,
+            efectivo2.get("estado"),
+            json.dumps(hallazgos, ensure_ascii=False, default=str),
+            json.dumps(bloqueos_vig, ensure_ascii=False, default=str),
+            huella_resultado,
+            huella_factura,
+            "vigente" if listo else "bloqueada",
+        ),
+    ).fetchone()
+    registrar_evento(
+        con,
+        tenant_id,
+        usuario_id,
+        "panel_segunda_revision_sistema",
+        {
+            "uuid_cfdi": factura["uuid_cfdi"],
+            "auditoria_sistema_id": str(fila["id"]),
+            "auditoria_id": str(auditoria_id) if auditoria_id else None,
+            "version_reglas": segunda_revision.VERSION_REGLAS,
+            "resultado": revision.estado,
+            "resultado_efectivo": efectivo2.get("estado"),
+            "estado_auditoria_sistema": fila["estado"],
+            "regreso_revision_id": regreso_id,
+            "hallazgos_guardados": guardados,
+            "decisiones_arrastradas": arrastrados,
+        },
+    )
+    return {
+        "ok": True,
+        "omitida": False,
+        "auditoria_sistema": segunda_revision.auditoria_sistema_publica(dict(fila)),
+        "resultado_efectivo": efectivo2,
+        "regreso_revision_id": regreso_id,
+    }
+
+
+def _auditar_sistema_aislada(
+    dsn: str, tenant_id: str, uuid_cfdi: str, usuario_id: Any = None
+) -> dict[str, Any] | None:
+    with psycopg.connect(dsn, row_factory=dict_row) as con:
+        con.execute("SET ROLE rol_app")
+        con.execute("SELECT set_config('app.tenant_id', %s, false)", (str(tenant_id),))
+        con.commit()
+        with con.transaction():
+            fila = con.execute(
+                "SELECT * FROM facturas WHERE tenant_id = %s AND lower(uuid_cfdi) = lower(%s) FOR UPDATE",
+                (str(tenant_id), uuid_cfdi),
+            ).fetchone()
+            if not fila:
+                return None
+            return _auditar_sistema_en_transaccion(con, tenant_id, dict(fila), usuario_id)
+
+
+def asegurar_auditoria_sistema(
+    con,
+    registrar,
+    tenant_id: str,
+    usuario_id: Any,
+    rol: str | None,
+    uuid_cfdi: str,
+    *,
+    motivo: str = "",
+) -> dict[str, Any]:
+    """Pide o reutiliza la auditoría del sistema para la segunda revisión."""
+    if not segunda_revision.permitir_segunda_revision(rol):
+        raise ErrorPanel(
+            "Tu rol no puede solicitar la auditoría del sistema para la segunda revisión; solo administrador o fiscalista.",
+            403,
+            "rol_sin_permiso",
+        )
+    rechazar_nulo(motivo, "El motivo")
+    uuid_cfdi = validar_uuid(uuid_cfdi, "la factura")
+    factura = _factura_por_uuid(con, tenant_id, uuid_cfdi, bloquear=True)
+    exigir_periodo_abierto(con, tenant_id, factura.get("fecha"))
+    try:
+        calendario_cierre.exigir_ventana_iniciada(con, tenant_id, factura["fecha"].year, factura["fecha"].month)
+    except calendario_cierre.ErrorCalendario as error:
+        raise _error_calendario(error) from error
+    if _empresa_pausada(con, tenant_id):
+        raise ErrorPanel(
+            "La empresa está en pausa; la segunda revisión automática espera a que se quite la pausa.",
+            409,
+            "empresa_pausada",
+        )
+    resultado = _auditar_sistema_en_transaccion(con, tenant_id, factura, usuario_id)
+    if resultado is None:
+        automatico = auditoria_automatica(con, tenant_id, factura["id"])
+        vigentes = ajustes_vigentes(con, tenant_id, factura["id"])
+        regreso = regreso_vigente(con, tenant_id, factura["id"])
+        efectivo = resultado_efectivo(
+            automatico, vigentes, estatus_sat=factura.get("estatus_sat"),
+            regreso=regreso, version_factura=factura.get("xml_hash"),
+        )
+        if efectivo.get("estado") != "LISTO" or regreso or efectivo.get("fuente_estado") == "revision":
+            raise ErrorPanel(
+                "Solo se puede auditar para la segunda revisión una factura en LISTO y sin bloqueos posteriores sin revisar.",
+                409,
+                "no_listo",
+            )
+        if segunda_revision.motivo_exclusion(factura, efectivo):
+            raise ErrorPanel("La factura está excluida de la segunda revisión por cancelada o traslado.", 409, "factura_excluida")
+        confirmacion = segunda_revision.segunda_revision_vigente(con, tenant_id, factura["id"])
+        return {
+            "ok": True,
+            "omitida": True,
+            "segunda_revision_completa": True,
+            "auditoria_sistema": segunda_revision.auditoria_sistema_publica(
+                segunda_revision.auditoria_sistema_vigente(con, tenant_id, factura["id"])
+            ),
+            "segunda_revision": segunda_revision.segunda_revision_publica(confirmacion),
+            "resultado_efectivo": efectivo,
+        }
+    resultado["factura"] = {
+        "id": str(factura["id"]),
+        "uuid_cfdi": factura["uuid_cfdi"],
+        "fecha": iso(factura.get("fecha")),
+    }
+    return resultado
+
+
 def otorgar_segunda_revision(
     con,
     registrar,
@@ -910,8 +1281,14 @@ def otorgar_segunda_revision(
     uuid_cfdi: str,
     *,
     motivo: str = "",
-) -> dict:
-    """Registra el segundo LISTO de una factura ya LISTO y sin revisión pendiente."""
+) -> dict[str, Any]:
+    """Confirma la segunda revisión: persona autorizada distinta de la primera.
+
+    Antes debe existir la auditoría vigente del sistema para la versión actual
+    de la factura. La persona no puede ser quien dio el primer LISTO cuando
+    ese primer LISTO fue manual. Si hay bloqueos aceptados con motivo en la
+    primera revisión, la segunda persona escribe su propio motivo.
+    """
     if not segunda_revision.permitir_segunda_revision(rol):
         raise ErrorPanel(
             "Tu rol no puede dar el segundo LISTO; solo administrador o fiscalista.",
@@ -922,18 +1299,79 @@ def otorgar_segunda_revision(
     limpio = (motivo or "").strip()[:500]
     uuid_cfdi = validar_uuid(uuid_cfdi, "la factura")
     factura = _factura_por_uuid(con, tenant_id, uuid_cfdi, bloquear=True)
+    uuid_cfdi = factura["uuid_cfdi"]
+    exigir_periodo_abierto(con, tenant_id, factura.get("fecha"))
+    try:
+        calendario_cierre.exigir_ventana_iniciada(con, tenant_id, factura["fecha"].year, factura["fecha"].month)
+    except calendario_cierre.ErrorCalendario as error:
+        raise _error_calendario(error) from error
+
     automatico = auditoria_automatica(con, tenant_id, factura["id"])
     vigentes = ajustes_vigentes(con, tenant_id, factura["id"])
     regreso = regreso_vigente(con, tenant_id, factura["id"])
     efectivo = resultado_efectivo(
-        automatico, vigentes, estatus_sat=factura.get("estatus_sat"), regreso=regreso
+        automatico, vigentes, estatus_sat=factura.get("estatus_sat"),
+        regreso=regreso, version_factura=factura.get("xml_hash"),
     )
-    if efectivo.get("estado") != "LISTO" or regreso:
+    if efectivo.get("estado") != "LISTO" or regreso or efectivo.get("fuente_estado") == "revision":
         raise ErrorPanel(
             "Solo se puede dar el segundo LISTO a una factura en LISTO y sin bloqueos posteriores sin revisar.",
             409,
             "no_listo",
         )
+    if segunda_revision.motivo_exclusion(factura, efectivo):
+        raise ErrorPanel("La factura está excluida de la segunda revisión por cancelada o traslado.", 409, "factura_excluida")
+
+    primer = segunda_revision.primer_listo(con, tenant_id, factura, automatico, vigentes)
+    permitido, codigo = segunda_revision.puede_confirmar_persona(rol, primer, usuario_id)
+    if not permitido:
+        if codigo == "misma_persona":
+            raise ErrorPanel(
+                "La segunda revisión debe confirmarla una persona distinta de quien dio el primer LISTO. "
+                "Si eres la única persona autorizada, el mes no se podrá cerrar hasta que haya otra persona.",
+                403,
+                "misma_persona",
+            )
+        if codigo == "sin_primer_listo":
+            raise ErrorPanel("La factura no tiene un primer LISTO vigente.", 409, "no_listo")
+        raise ErrorPanel("Tu rol no puede dar el segundo LISTO; solo administrador o fiscalista.", 403, "rol_sin_permiso")
+
+    sistema = segunda_revision.auditoria_sistema_valida(
+        con, tenant_id, factura, automatico=automatico, ajustes=vigentes, regreso=regreso
+    )
+    if not sistema:
+        raise ErrorPanel(
+            "El sistema todavía no ha reauditado esta factura para la segunda revisión, o la factura cambió después de esa auditoría. "
+            "Espera la reauditoría automática o solicítala antes de confirmar.",
+            409,
+            "sin_auditoria_sistema",
+        )
+
+    bloqueos_actuales = [
+        h for h in hallazgos_con_vigencia(automatico, factura.get("estatus_sat"))
+        if h.get("gravedad") == "BLOQUEO"
+    ]
+    requiere_motivo = bool(bloqueos_actuales) or bool(
+        next(
+            (a for a in vigentes if a.get("tipo") == "resultado" and a.get("valor_nuevo") == "LISTO"),
+            None,
+        )
+    )
+    if requiere_motivo:
+        if len(limpio) < 5:
+            raise ErrorPanel(
+                "Esta factura tiene una aceptación con motivo en la primera revisión; escribe el motivo propio de la segunda persona (al menos 5 caracteres).",
+                400,
+                "motivo_requerido",
+            )
+        motivo_primero = " ".join(str((primer or {}).get("motivo") or "").split()).lower()
+        if motivo_primero and " ".join(limpio.split()).lower() == motivo_primero:
+            raise ErrorPanel(
+                "El motivo de la segunda persona se escribe aparte; no copies el motivo de la primera revisión.",
+                400,
+                "motivo_no_propio",
+            )
+
     existente = segunda_revision.segunda_revision_vigente(con, tenant_id, factura["id"])
     if existente and segunda_revision.vigente_valida(
         con, tenant_id, factura, automatico=automatico, ajustes=vigentes, regreso=regreso
@@ -945,16 +1383,21 @@ def otorgar_segunda_revision(
         )
     if existente:
         segunda_revision.invalidar_segunda_revision(
-            con, tenant_id, factura["id"], "La huella del resultado ya no coincidía con la segunda revisión",
+            con, tenant_id, factura["id"], "La confirmación anterior ya no correspondía a la versión o resultado actual",
         )
     usuario = usuario_publico(con, usuario_id)
-    huella = segunda_revision.huella_efectiva(con, tenant_id, factura)
+    huella = segunda_revision.huella_efectiva(
+        con, tenant_id, factura, automatico=automatico, ajustes=vigentes, regreso=regreso
+    )
+    huella_factura = segunda_revision.huella_factura(factura)
     fila = con.execute(
         """
         INSERT INTO flujo_segunda_revision (
             tenant_id, factura_id, factura_uuid, origen, otorgado_por,
-            otorgado_por_email, otorgado_por_nombre, motivo, huella_resultado, estado
-        ) VALUES (%s, %s, %s, 'usuario', %s, %s, %s, %s, %s, 'vigente')
+            otorgado_por_email, otorgado_por_nombre, motivo, huella_resultado,
+            huella_factura, auditoria_sistema_id, sistema_version_reglas,
+            sistema_ejecutada_en, sistema_resultado, estado
+        ) VALUES (%s, %s, %s, 'usuario', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'vigente')
         RETURNING *
         """,
         (
@@ -966,6 +1409,11 @@ def otorgar_segunda_revision(
             usuario.get("nombre"),
             limpio or None,
             huella,
+            huella_factura,
+            str(sistema["id"]),
+            sistema.get("version_reglas"),
+            sistema.get("ejecutada_en"),
+            sistema.get("resultado_efectivo") or sistema.get("resultado"),
         ),
     ).fetchone()
     _bitacora(
@@ -979,11 +1427,17 @@ def otorgar_segunda_revision(
             "uuid_cfdi": factura["uuid_cfdi"],
             "motivo": limpio or None,
             "huella_resultado": huella,
+            "auditoria_sistema_id": str(sistema["id"]),
+            "primer_listo": {
+                "origen": (primer or {}).get("origen"),
+                "usuario_id": (primer or {}).get("usuario_id"),
+            },
         },
     )
     return {
         "ok": True,
         "segunda_revision": segunda_revision.segunda_revision_publica(dict(fila)),
+        "auditoria_sistema": segunda_revision.auditoria_sistema_publica(dict(sistema)),
         "factura": {
             "id": str(factura["id"]),
             "uuid_cfdi": factura["uuid_cfdi"],
@@ -1001,42 +1455,80 @@ def listar_segunda_revision(
     mes: int | None,
     *,
     solo_faltan: bool = False,
-) -> dict:
+    hoy=None,
+) -> dict[str, Any]:
     from paneles import limites_periodo
 
     periodo = periodo_valido(anio, mes)
     if not periodo:
         raise ErrorPanel("Indica año y mes para consultar la segunda revisión.", 400, "periodo_incompleto")
     inicio, fin = limites_periodo(*periodo)
+    cal = calendario_cierre.calendario(con, tenant_id, periodo[0], periodo[1], hoy=hoy)
     filas = con.execute(
         "SELECT * FROM facturas WHERE tenant_id = %s AND fecha >= %s AND fecha < %s "
         "ORDER BY fecha, uuid_cfdi",
         (str(tenant_id), inicio, fin),
     ).fetchall()
     facturas = []
+    excluidas = []
     con_revision = 0
     faltan = 0
+    pendientes_confirmar = 0
+    en_revision_count = 0
+    listas_confirmar = 0
     for fila in filas:
         factura = dict(fila)
         automatico = auditoria_automatica(con, tenant_id, factura["id"])
         vigentes = ajustes_vigentes(con, tenant_id, factura["id"])
         regreso = regreso_vigente(con, tenant_id, factura["id"])
         efectivo = resultado_efectivo(
-            automatico, vigentes, estatus_sat=factura.get("estatus_sat"), regreso=regreso
+            automatico, vigentes, estatus_sat=factura.get("estatus_sat"),
+            regreso=regreso, version_factura=factura.get("xml_hash"),
         )
+        exclusion = segunda_revision.motivo_exclusion(factura, efectivo)
+        if exclusion:
+            excluidas.append({
+                "id": str(factura["id"]),
+                "uuid_cfdi": factura["uuid_cfdi"],
+                "rfc_emisor": factura["rfc_emisor"],
+                "nombre_emisor": factura["nombre_emisor"],
+                "fecha": iso(factura.get("fecha")),
+                "total": texto(factura.get("total")),
+                "moneda": factura.get("moneda"),
+                "estado_efectivo": efectivo.get("estado"),
+                "motivo_exclusion": exclusion,
+            })
+            continue
         revision = segunda_revision.vigente_valida(
             con, tenant_id, factura, automatico=automatico, ajustes=vigentes, regreso=regreso
         )
+        sistema = segunda_revision.auditoria_sistema_valida(
+            con, tenant_id, factura, automatico=automatico, ajustes=vigentes, regreso=regreso
+        )
+        if not sistema and revision:
+            revision = None
+        primer = segunda_revision.primer_listo(con, tenant_id, factura, automatico, vigentes)
+        bloqueos = [
+            h for h in hallazgos_con_vigencia(automatico, factura.get("estatus_sat"))
+            if h.get("gravedad") == "BLOQUEO"
+        ]
         motivo = None
-        if efectivo.get("estado") != "LISTO":
+        if efectivo.get("estado") != "LISTO" or regreso or efectivo.get("fuente_estado") == "revision":
             estado = efectivo.get("estado") or "SIN_AUDITORIA"
-            motivo = "en_revision" if regreso else ("excepcion" if estado == "EXCEPCION" else str(estado).lower())
+            motivo = "en_revision" if (regreso or efectivo.get("fuente_estado") == "revision") else ("excepcion" if estado == "EXCEPCION" else str(estado).lower())
+            if motivo == "en_revision":
+                en_revision_count += 1
+        elif not sistema:
+            motivo = "sin_auditoria_sistema"
         elif not revision:
-            motivo = "sin_segunda_revision"
+            motivo = "sin_confirmacion"
+            listas_confirmar += 1
         if revision:
             con_revision += 1
         else:
             faltan += 1
+            if motivo == "sin_confirmacion":
+                pendientes_confirmar += 1
         facturas.append({
             "id": str(factura["id"]),
             "uuid_cfdi": factura["uuid_cfdi"],
@@ -1048,18 +1540,46 @@ def listar_segunda_revision(
             "estado_efectivo": efectivo.get("estado"),
             "fuente_estado": efectivo.get("fuente_estado"),
             "segunda_revision": segunda_revision.segunda_revision_publica(revision),
+            "auditoria_sistema": segunda_revision.auditoria_sistema_publica(sistema),
+            "primer_listo": {
+                "origen": (primer or {}).get("origen"),
+                "usuario": {
+                    "id": (primer or {}).get("usuario_id"),
+                    "email": (primer or {}).get("email"),
+                    "nombre": (primer or {}).get("nombre"),
+                } if primer else None,
+                "motivo": (primer or {}).get("motivo"),
+            } if primer else None,
+            "requiere_motivo_confirmacion": bool(bloqueos) or any(
+                a.get("tipo") == "resultado" and a.get("valor_nuevo") == "LISTO" for a in vigentes
+            ),
+            "bloqueos_pendientes": len(bloqueos),
+            "lista_para_confirmar": bool(sistema and not revision and motivo == "sin_confirmacion"),
             "falta": revision is None,
             "motivo": motivo,
+            "atrasada": bool(revision is None and cal["cierre_vencido"]),
         })
-    total = len(facturas)
+    total_requeridas = len(facturas)
     visibles = [f for f in facturas if f["falta"]] if solo_faltan else facturas
     return {
         "periodo": {"anio": periodo[0], "mes": periodo[1]},
-        "total": total,
+        "total": total_requeridas,
+        "total_facturas": total_requeridas + len(excluidas),
         "con_segunda_revision": con_revision,
         "faltan": faltan,
-        "porcentaje": round((con_revision / total * 100), 2) if total else 0.0,
+        "porcentaje": round((con_revision / total_requeridas * 100), 2) if total_requeridas else 0.0,
+        "pendientes_confirmar": pendientes_confirmar,
+        "listas_para_confirmar": listas_confirmar,
+        "en_revision": en_revision_count,
+        "atrasadas": sum(1 for f in facturas if f["atrasada"]),
+        "excluidas": excluidas,
+        "numero_excluidas": len(excluidas),
         "solo_faltan": bool(solo_faltan),
+        "calendario": cal,
+        "dias_restantes": cal["dias_restantes"],
+        "fecha_prevista": cal["fecha_prevista"],
+        "inicio_segunda_revision": cal["inicio_segunda_revision"],
+        "segunda_revision_iniciada": cal["segunda_revision_iniciada"],
         "facturas": visibles,
     }
 
@@ -1333,7 +1853,8 @@ def _factura_dominio(con, fila: dict) -> Factura:
 
 
 def _contexto_dominio(con, tenant_id: str) -> Contexto:
-    ctx = Contexto()
+    empresa = con.execute("SELECT rfc FROM tenants WHERE id = %s", (str(tenant_id),)).fetchone()
+    ctx = Contexto(rfc_empresa=(empresa["rfc"] if empresa else ""))
     facturas_fila = con.execute(
         "SELECT * FROM facturas WHERE tenant_id = %s ORDER BY fecha, uuid_cfdi",
         (str(tenant_id),),

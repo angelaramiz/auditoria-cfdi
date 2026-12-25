@@ -752,6 +752,23 @@ def ejecutar_pasadas_panel_si_pendientes(dsn: str | None = None) -> None:
         print(f"Worker: no se pudo ejecutar la pasada de paneles: {error}", file=sys.stderr, flush=True)
 
 
+def ejecutar_ciclo_segunda_revision_si_aplica(dsn: str | None = None) -> None:
+    """Inicia o pone al corriente la auditoría del sistema de la segunda revisión."""
+    if es_contabilidad():
+        return
+    try:
+        import paneles_control
+
+        resumen = paneles_control.ejecutar_ciclo_segunda_revision(dsn or _dsn(None))
+        if resumen.get("auditadas"):
+            print(
+                f"paneles: segunda revisión auditó {resumen['auditadas']} factura(s) con el sistema",
+                flush=True,
+            )
+    except Exception as error:  # noqa: BLE001
+        print(f"Worker: no se pudo ejecutar el ciclo de segunda revisión: {error}", file=sys.stderr, flush=True)
+
+
 def bucle(intervalo: float = 2.0, dsn: str | None = None) -> None:
     print(f"Worker de {NOMBRES[servicio_actual()]} escuchando trabajos...", flush=True)
     try:
@@ -795,6 +812,7 @@ def bucle(intervalo: float = 2.0, dsn: str | None = None) -> None:
                 except Exception as error:  # noqa: BLE001
                     print(f"Worker: no se pudieron encolar solicitudes SAT: {error}", file=sys.stderr, flush=True)
                 ejecutar_pasadas_panel_si_pendientes(dsn)
+                ejecutar_ciclo_segunda_revision_si_aplica(dsn)
             resultado = procesar_siguiente(dsn=dsn)
             if resultado is None:
                 _actualizar_estado(ultimo_error=None)

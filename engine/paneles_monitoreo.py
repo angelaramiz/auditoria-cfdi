@@ -409,6 +409,7 @@ def recorrido_factura(con, tenant_id: str, uuid_cfdi: str, servicio: str = "audi
         estatus_sat=factura.get("estatus_sat"),
         regreso=regreso,
         sat_desde=sat["consultado_en"] if sat else None,
+        version_factura=factura.get("xml_hash"),
     )
     return {
         "factura": {

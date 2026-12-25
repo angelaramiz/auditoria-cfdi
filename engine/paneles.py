@@ -46,6 +46,10 @@ PARAMETROS_DEFECTO = {"umbral_etapa_minutos": 30, "umbral_worker_segundos": 120}
 ESTADO_EFECTIVO_SQL = """(
     CASE
         WHEN r.id IS NOT NULL THEN 'EXCEPCION'
+        WHEN aj.valor_nuevo = 'LISTO'
+             AND aj.resultado_automatico ? 'version_factura'
+             AND COALESCE(aj.resultado_automatico->>'version_factura', '') <> COALESCE(f.xml_hash, '')
+            THEN 'EXCEPCION'
         WHEN aj.valor_nuevo = 'LISTO' AND lower(COALESCE(f.estatus_sat, 'vigente')) <> 'vigente'
              AND NOT COALESCE((aj.resultado_automatico->'bloqueos_detalle') @> '[{"codigo":"VIG_ESTATUS"}]'::jsonb, false)
             THEN 'EXCEPCION'
@@ -157,6 +161,7 @@ def evaluar_cambio_despues_ajuste(
     ajustes: list[dict],
     *,
     estatus_sat: Any = None,
+    version_factura: Any = None,
 ) -> dict:
     """Compara los bloqueos actuales con los que había al ajustar a LISTO.
 
@@ -169,6 +174,7 @@ def evaluar_cambio_despues_ajuste(
         "bloqueos_nuevos_despues_ajuste": 0,
         "bloqueos_nuevos_detalle": [],
         "aviso_cambio_ajuste": None,
+        "cambio_version_factura": False,
     }
     vigente = next(
         (
@@ -207,7 +213,12 @@ def evaluar_cambio_despues_ajuste(
         # demostrar que los bloqueos actuales ya estuvieran revisados. Cualquier
         # bloqueo vigente, aunque sea el mismo conteo, obliga a revisar de nuevo.
         nuevos = actuales
-    if not nuevos:
+    version_cambio = (
+        version_factura is not None
+        and "version_factura" in snapshot
+        and str(snapshot.get("version_factura") or "") != str(version_factura or "")
+    )
+    if not nuevos and not version_cambio:
         return vacio
     detalle = [
         {
@@ -220,15 +231,24 @@ def evaluar_cambio_despues_ajuste(
         for h in nuevos
     ]
     codigos = ", ".join(sorted({str(h.get("codigo") or "") for h in nuevos if h.get("codigo")}))
+    if version_cambio and not nuevos:
+        aviso = (
+            "La factura cambió de versión después del ajuste manual. "
+            "La aceptación valía para la versión anterior; la factura regresa a revisión (EXCEPCION)."
+        )
+    else:
+        aviso = (
+            f"Cambio después del ajuste: aparecieron {len(nuevos)} bloqueo(s) nuevo(s) o distinto(s)"
+            + (f" ({codigos})" if codigos else "")
+            + (" y cambió la versión de la factura" if version_cambio else "")
+            + " desde que se puso LISTO manual. La factura regresa a revisión (EXCEPCION)."
+        )
     return {
         "cambio_despues_ajuste": True,
         "bloqueos_nuevos_despues_ajuste": len(nuevos),
         "bloqueos_nuevos_detalle": detalle,
-        "aviso_cambio_ajuste": (
-            f"Cambio después del ajuste: aparecieron {len(nuevos)} bloqueo(s) nuevo(s) o distinto(s)"
-            + (f" ({codigos})" if codigos else "")
-            + " desde que se puso LISTO manual. La factura regresa a revisión (EXCEPCION)."
-        ),
+        "aviso_cambio_ajuste": aviso,
+        "cambio_version_factura": version_cambio,
     }
 
 
@@ -322,6 +342,7 @@ def registrar_regreso_tras_auditoria(
                     "valor_nuevo": "LISTO",
                     "resultado_automatico": _val(ajuste, "resultado_automatico", 2),
                 }],
+                version_factura=factura.get("xml_hash"),
             )
             if cambio.get("cambio_despues_ajuste"):
                 fila = cursor.execute(
@@ -453,57 +474,13 @@ def limites_periodo(anio: int, mes: int) -> tuple[date, date]:
 def estado_periodo(con, tenant_id: str, fecha: date | None) -> dict:
     """Estado verificable del cierre para la fecha de una factura.
 
-    Devuelve estado abierto, cerrado o no_verificable. ``no_verificable`` se
-    usa cuando esta base no tiene la tabla de cierres (Contabilidad vive en
-    otro servicio): la pantalla debe avisarlo en vez de aparentar abierto.
+    En bases separadas consulta a Contabilidad por el puente. Si hay conexión
+    configurada y no responde, devuelve no_verificable bloqueante: no se
+    permite ajustar ni reprocesar a ciegas (ver puente_cierre).
     """
-    if fecha is None:
-        return {
-            "estado": "no_verificable",
-            "verificable": False,
-            "anio": None,
-            "mes": None,
-            "mensaje": "La factura no tiene fecha; no se puede verificar aquí si el periodo está cerrado. Confirma en Contabilidad.",
-        }
-    anio, mes = int(fecha.year), int(fecha.month)
-    existe = con.execute("SELECT to_regclass('public.cierres_contables_estado') AS tabla").fetchone()
-    if not existe or not existe["tabla"]:
-        return {
-            "estado": "no_verificable",
-            "verificable": False,
-            "anio": anio,
-            "mes": mes,
-            "mensaje": "No se puede verificar aquí si el periodo está cerrado (Contabilidad usa otra base). Confirma el cierre en Contabilidad antes de ajustar o reprocesar.",
-        }
-    fila = con.execute(
-        """
-        SELECT estado, version_actual
-          FROM cierres_contables_estado
-         WHERE tenant_id = %s AND periodo_anio = %s AND periodo_mes = %s
-        """,
-        (str(tenant_id), anio, mes),
-    ).fetchone()
-    if fila and fila["estado"] == "cerrado":
-        return {
-            "estado": "cerrado",
-            "verificable": True,
-            "anio": anio,
-            "mes": mes,
-            "version": int(fila["version_actual"] or 0),
-            "mensaje": f"Periodo {mes:02d}/{anio} cerrado; reábrelo antes de ajustar o reprocesar.",
-        }
-    if fila:
-        return {"estado": "abierto", "verificable": True, "anio": anio, "mes": mes, "mensaje": None}
-    # Sin fila en esta base no se puede distinguir un periodo nunca cerrado de
-    # una instalación con Contabilidad en otra base lógica: se avisa, no se
-    # presenta como abierto.
-    return {
-        "estado": "no_verificable",
-        "verificable": False,
-        "anio": anio,
-        "mes": mes,
-        "mensaje": "No hay cierre registrado en esta base para el periodo; si Contabilidad vive en otra base, no se puede verificar aquí. Confirma en Contabilidad antes de ajustar o reprocesar.",
-    }
+    import puente_cierre
+
+    return puente_cierre.estado_periodo(con, tenant_id, fecha)
 
 
 def periodo_cerrado(con, tenant_id: str, fecha: date | None) -> dict | None:
@@ -519,14 +496,32 @@ def periodo_cerrado(con, tenant_id: str, fecha: date | None) -> dict | None:
 
 
 def exigir_periodo_abierto(con, tenant_id: str, fecha: date | None) -> None:
-    cierre = periodo_cerrado(con, tenant_id, fecha)
-    if cierre:
+    estado = estado_periodo(con, tenant_id, fecha)
+    if estado.get("estado") == "cerrado":
+        cierre = {
+            "anio": estado["anio"],
+            "mes": estado["mes"],
+            "version": estado.get("version"),
+        }
         raise ErrorPanel(
             f"El periodo {cierre['mes']:02d}/{cierre['anio']} está cerrado (versión {cierre['version']}). "
             "Reábrelo por el procedimiento de cierre antes de hacer un ajuste o reproceso.",
             409,
             "periodo_cerrado",
         )
+    if estado.get("estado") == "no_verificable" and estado.get("bloquea"):
+        raise ErrorPanel(
+            estado.get("mensaje")
+            or "No se pudo verificar si el periodo está cerrado en Contabilidad; no se permite ajustar ni reprocesar hasta confirmarlo.",
+            409,
+            "cierre_no_verificable",
+        )
+    try:
+        import puente_cierre
+
+        puente_cierre.exigir_sin_constancia(con, tenant_id, fecha)
+    except ErrorPanel:
+        raise
 
 
 def usuario_publico(con, usuario_id: Any) -> dict:
@@ -699,6 +694,7 @@ def resultado_efectivo(
     estatus_sat: Any = None,
     regreso: dict | None = None,
     sat_desde: Any = None,
+    version_factura: Any = None,
 ) -> dict:
     """Mezcla el resultado automático con los ajustes vigentes por campo.
 
@@ -720,7 +716,9 @@ def resultado_efectivo(
     if ajuste_cuenta:
         cuenta = ajuste_cuenta["valor_nuevo"]
         fuente_cuenta = "manual"
-    cambio = evaluar_cambio_despues_ajuste(automatico, ajustes, estatus_sat=estatus_sat)
+    cambio = evaluar_cambio_despues_ajuste(
+        automatico, ajustes, estatus_sat=estatus_sat, version_factura=version_factura
+    )
     regreso_activo = regreso if regreso and regreso.get("estado", "vigente") == "vigente" else None
     regreso_obj = regreso_publico(regreso_activo) if regreso_activo else None
     if regreso_activo:

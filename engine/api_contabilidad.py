@@ -157,6 +157,53 @@ def _conflicto_concurrente() -> JSONResponse:
     )
 
 
+def _conexion_auditoria(conexion, tenant_id) -> tuple[str, str] | None:
+    """Devuelve URL y token descifrado de Auditoría si el puente está configurado."""
+    from boveda import descifrar_secreto
+
+    with conexion(tenant_id) as con:
+        fila = con.execute(
+            "SELECT url, token_cifrado, activo FROM puente_conexiones WHERE servicio_remoto = 'auditoria'"
+        ).fetchone()
+        if not fila or not fila["activo"]:
+            return None
+        url = str(fila["url"])
+        try:
+            token = descifrar_secreto(fila["token_cifrado"])
+        except Exception as error:  # noqa: BLE001
+            raise cierre_mes.ConflictoCierre(
+                "No se pudo leer el token de enlace con Auditoría para verificar la segunda revisión.",
+                codigo="segunda_revision_no_disponible",
+            ) from error
+        return url, token
+
+
+def _liberar_constancia_silencioso(url: str | None, token: str | None, constancia_id: str | None) -> None:
+    if not (url and token and constancia_id):
+        return
+    import logging
+
+    import puente
+
+    try:
+        puente.resolver_constancia_cierre(url, token, constancia_id, "liberar")
+    except Exception as error:  # noqa: BLE001 - se libera sola al vencer
+        logging.getLogger(__name__).warning("No se pudo liberar la constancia de cierre: %s", type(error).__name__)
+
+
+def _avisar_cierre_silencioso(url: str | None, token: str | None, anio: int, mes: int, estado: str, version=None) -> None:
+    if not (url and token):
+        return
+    import logging
+
+    import puente
+
+    try:
+        puente.enviar_aviso_cierre(url, token, anio, mes, estado, version)
+    except Exception as error:  # noqa: BLE001 - la consulta viva sigue funcionando si hay enlace inverso
+        logging.getLogger(__name__).warning("No se pudo avisar el cierre a Auditoría: %s", type(error).__name__)
+
+
 def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
     router = APIRouter(prefix="/api/v1/contabilidad")
 
@@ -515,6 +562,11 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
         _exigir_edicion(sesion, "Solo administrador o fiscalista cierran el mes.")
         datos = entrada or CerrarEntrada()
         sin_iva = bool(datos.sin_iva or datos.confirmar_sin_iva or datos.confirmar)
+        import puente
+
+        url_aud = token_aud = None
+        constancia_id = None
+        revision_param = None
         try:
             anio_ok, mes_ok = cierre_mes.validar_periodo(anio, mes)
             # El Libro se pide fuera de la transacción: sin candados abiertos ni
@@ -529,6 +581,37 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                         "no se omite el IVA en silencio. Vuelve a cerrar sin marcar el cierre sin IVA.",
                         codigo="iva_disponible",
                     )
+            # La segunda revisión no se toma de una copia local: con puente
+            # configurado se pide a Auditoría una constancia viva. Aplica también
+            # cuando el cierre es sin IVA (no hay atajo para la segunda revisión).
+            remoto = _conexion_auditoria(conexion, sesion["tenant_id"])
+            if remoto:
+                url_aud, token_aud = remoto
+                try:
+                    respuesta = puente.solicitar_constancia_cierre(url_aud, token_aud, anio_ok, mes_ok)
+                except Exception as error:  # noqa: BLE001
+                    raise cierre_mes.ConflictoCierre(
+                        "No se pudo obtener de Auditoría la constancia viva de segunda revisión "
+                        f"({str(error)[:200]}). No se cierra sin verificar que todas las facturas estén corroboradas.",
+                        codigo="segunda_revision_no_disponible",
+                    ) from error
+                if not respuesta.get("otorgada"):
+                    resumen = respuesta.get("resumen") or {}
+                    raise cierre_mes.ConflictoCierre(
+                        respuesta.get("mensaje") or "Faltan segundas revisiones por confirmar.",
+                        codigo=respuesta.get("codigo") or "segunda_revision_faltante",
+                        detalles=resumen,
+                    )
+                constancia = respuesta.get("constancia") or {}
+                constancia_id = constancia.get("id")
+                resumen = constancia.get("resumen") or {}
+                revision_param = {
+                    "generado_en": constancia.get("generado_en"),
+                    "expira_en": constancia.get("expira_en"),
+                    "constancia_id": constancia_id,
+                    "resumen": resumen,
+                }
+                cierre_mes._constancia_fresca(revision_param)
             with conexion(
                 sesion["tenant_id"],
                 aislamiento="SERIALIZABLE",
@@ -544,6 +627,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                     fallo_libro=fallo_libro,
                     sin_iva=sin_iva,
                     motivo_sin_iva=datos.motivo_sin_iva,
+                    segunda_revision=revision_param,
                 )
                 bitacora(
                     con,
@@ -557,13 +641,17 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                         "hash": cierre["hash"],
                         "iva_incluido": cierre["iva_incluido"],
                         "motivo_sin_iva": cierre.get("motivo_sin_iva"),
+                        "segunda_revision_constancia_id": constancia_id,
                     },
                 )
         except cierre_mes.ErrorCierre as error:
+            _liberar_constancia_silencioso(url_aud, token_aud, constancia_id)
             return _error_cierre(error)
         except contabilidad.ErrorContabilidad as error:
+            _liberar_constancia_silencioso(url_aud, token_aud, constancia_id)
             raise _cortar(error) from error
         except Exception as error:  # noqa: BLE001 - mensaje controlado, sin foto a medias
+            _liberar_constancia_silencioso(url_aud, token_aud, constancia_id)
             if _es_error_serializacion(error):
                 return _conflicto_concurrente()
             import logging
@@ -579,6 +667,14 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                     "codigo": "error_cierre_interno",
                 },
             )
+        if constancia_id and url_aud and token_aud:
+            try:
+                puente.resolver_constancia_cierre(url_aud, token_aud, constancia_id, "usar")
+            except Exception:  # noqa: BLE001
+                import logging
+
+                logging.getLogger(__name__).warning("La constancia de cierre no se pudo marcar como usada; vence sola.")
+            _avisar_cierre_silencioso(url_aud, token_aud, anio_ok, mes_ok, "cerrado", cierre.get("version"))
         return cierre
 
     @router.post("/periodos/{anio}/{mes}/reabrir")
@@ -619,6 +715,12 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             if _es_error_serializacion(error):
                 return _conflicto_concurrente()
             raise
+        try:
+            remoto = _conexion_auditoria(conexion, sesion["tenant_id"])
+            if remoto:
+                _avisar_cierre_silencioso(remoto[0], remoto[1], anio_ok, mes_ok, "abierto", None)
+        except Exception:  # noqa: BLE001 - reabrir ya quedó confirmado
+            pass
         return resultado
 
     @router.get("/periodos/{anio}/{mes}/cierre")

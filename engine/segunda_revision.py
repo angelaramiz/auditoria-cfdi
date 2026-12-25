@@ -1,14 +1,19 @@
 """Segunda revisión obligatoria antes de cerrar el mes.
 
-Regla de Angel (25-dic-2026, 2:22 AM UTC-6): antes de cerrar el mes se corrobora
-cada factura; mientras a una sola le falte el segundo LISTO, el mes no se
-cierra. El segundo LISTO es un dato separado del primero, con quién o qué lo
-dio y cuándo; no sustituye al primero ni toca el XML.
-
-La decisión pendiente de Angel sobre quién puede dar el segundo LISTO
-(persona distinta de la primera, cualquier persona autorizada o el sistema) vive
-aislada en ``permitir_segunda_revision``. Por ahora permite a administrador y
-fiscalista; cambiar solo esa función cuando Angel responda.
+Decisión de Angel (25-dic-2026):
+- «sistema y persona distinta»: la segunda revisión son dos pasos. El sistema
+  vuelve a auditar la factura y después la confirma una persona con rol que ya
+  puede ajustar, distinta de quien dio el primer LISTO. Ninguno de los dos
+  pasos basta por sí solo.
+- El segundo LISTO es un dato separado del primero, con quién y cuándo; no
+  toca el XML ni importes. Si la factura cambia después de la auditoría del
+  sistema, se repiten los dos pasos.
+- Si el primer LISTO lo dio el sistema (auditoría automática), cualquier
+  persona autorizada puede confirmar. Si lo dio una persona, el servidor
+  compara identificadores de usuario y rechaza a esa misma persona.
+- Canceladas y traslados (comprobante T) no detienen el cierre: salen en una
+  lista aparte de excluidas, salvo que estén pendientes de revisión tras una
+  cancelación posterior al LISTO.
 """
 
 from __future__ import annotations
@@ -19,26 +24,47 @@ from typing import Any
 
 import paneles
 
+VERSION_REGLAS = "2026-12-25.2"
+
 
 def permitir_segunda_revision(rol: str | None) -> bool:
-    """ÚNICO PUNTO de decisión de quién puede dar el segundo LISTO.
-
-    Decisión de Angel pendiente. Valor provisional: cualquier persona
-    autorizada para control manual (administrador o fiscalista), sin exigir
-    que sea distinta de quien dio el primer LISTO. El sistema también podrá
-    emitir un segundo LISTO con origen='sistema' cuando se decida.
-    """
+    """La persona que confirma necesita un rol que ya pueda ajustar."""
     return rol in paneles.ROLES_CONTROL
 
 
 def _hash_payload(payload: dict[str, Any]) -> str:
-    texto = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    texto = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(texto.encode("utf-8")).hexdigest()
 
 
-def _payload_resultado(estado: str | None, cuenta: str | None, bloqueos: list[Any]) -> dict[str, Any]:
-    claves = sorted(json.dumps(list(clave), ensure_ascii=False, separators=(",", ":")) for clave in bloqueos)
-    return {"estado": estado or "SIN_AUDITORIA", "cuenta": cuenta, "bloqueos": claves}
+def huella_factura(factura: dict[str, Any] | None) -> str:
+    """Versión estable de la factura para invalidar aceptaciones y auditorías.
+
+    Incluye el XML y los campos que participan en el resultado. Un cambio en la
+    factura (reimportación con otro XML o datos) cambia la huella.
+    """
+    factura = factura or {}
+    campos = (
+        "uuid_cfdi", "tipo", "rfc_emisor", "nombre_emisor", "rfc_receptor",
+        "fecha", "moneda", "tipo_cambio", "metodo_pago", "forma_pago",
+        "subtotal", "descuento", "total", "iva_trasladado", "iva_retenido",
+        "isr_retenido", "ieps", "estatus_sat", "uuid_relacionado", "xml_hash",
+    )
+    payload = {}
+    for campo in campos:
+        valor = factura.get(campo)
+        payload[campo] = None if valor is None else str(valor)
+    return _hash_payload(payload)
+
+
+def _payload_resultado(estado: str | None, cuenta: str | None, bloqueos: list[Any], *, en_revision: bool = False) -> dict[str, Any]:
+    claves = sorted(json.dumps(list(clave), ensure_ascii=False, separators=(",", ":"), default=str) for clave in bloqueos)
+    return {
+        "estado": estado or "SIN_AUDITORIA",
+        "cuenta": cuenta,
+        "bloqueos": claves,
+        "en_revision": bool(en_revision),
+    }
 
 
 def firma_sin_auditoria() -> str:
@@ -87,25 +113,231 @@ def firma_auditoria_guardada(con, tenant_id: str, auditoria_id: Any) -> str | No
     return _hash_payload(_payload_resultado(estado_fila, cuenta_fila, bloqueos))
 
 
-def huella_efectiva(con, tenant_id: str, factura: dict[str, Any]) -> str:
-    """Huella del resultado efectivo actual (incluye regreso vigente)."""
-    automatico = paneles.auditoria_automatica(con, tenant_id, factura["id"])
-    ajustes = paneles.ajustes_vigentes(con, tenant_id, factura["id"])
-    regreso = paneles.regreso_vigente(con, tenant_id, factura["id"])
-    efectivo = paneles.resultado_efectivo(
-        automatico,
-        ajustes,
-        estatus_sat=factura.get("estatus_sat"),
-        regreso=regreso,
-    )
-    bloqueos = [
+def _bloqueos_actuales(automatico: dict | None, estatus_sat: Any) -> list:
+    return [
         paneles.clave_hallazgo(h)
-        for h in paneles.hallazgos_con_vigencia(automatico, factura.get("estatus_sat"))
+        for h in paneles.hallazgos_con_vigencia(automatico, estatus_sat)
         if h.get("gravedad") == "BLOQUEO"
     ]
-    payload = _payload_resultado(efectivo.get("estado"), efectivo.get("cuenta"), bloqueos)
-    payload["en_revision"] = bool(efectivo.get("regreso_revision"))
+
+
+def huella_efectiva(
+    con,
+    tenant_id: str,
+    factura: dict[str, Any],
+    *,
+    automatico: dict[str, Any] | None = None,
+    ajustes: list[dict[str, Any]] | None = None,
+    regreso: dict[str, Any] | None = None,
+) -> str:
+    """Huella del resultado efectivo actual (incluye regreso vigente)."""
+    auto = automatico if automatico is not None else paneles.auditoria_automatica(con, tenant_id, factura["id"])
+    ajustes_usados = ajustes if ajustes is not None else paneles.ajustes_vigentes(con, tenant_id, factura["id"])
+    reg = regreso if regreso is not None else paneles.regreso_vigente(con, tenant_id, factura["id"])
+    efectivo = paneles.resultado_efectivo(
+        auto,
+        ajustes_usados,
+        estatus_sat=factura.get("estatus_sat"),
+        regreso=reg,
+        version_factura=factura.get("xml_hash"),
+    )
+    en_revision = bool(efectivo.get("regreso_revision")) or efectivo.get("fuente_estado") == "revision"
+    payload = _payload_resultado(
+        efectivo.get("estado"),
+        efectivo.get("cuenta"),
+        _bloqueos_actuales(auto, factura.get("estatus_sat")),
+        en_revision=en_revision,
+    )
     return _hash_payload(payload)
+
+
+# ---------------------------------------------------------------------------
+# Quién dio el primer LISTO y exclusiones
+# ---------------------------------------------------------------------------
+
+def primer_listo(
+    con,
+    tenant_id: str,
+    factura: dict[str, Any],
+    automatico: dict[str, Any] | None,
+    ajustes: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Devuelve quién sostiene el primer LISTO vigente de la factura.
+
+    Si hay un ajuste manual de resultado vigente con valor LISTO, la persona
+    que lo creó es quien dio el primer LISTO. Si el LISTO es automático, el
+    primero lo dio el sistema. Si la factura no está LISTO, devuelve None.
+    """
+    ajuste = next(
+        (
+            a for a in ajustes
+            if a.get("tipo") == "resultado"
+            and a.get("estado", "vigente") == "vigente"
+            and a.get("valor_nuevo") == "LISTO"
+        ),
+        None,
+    )
+    if ajuste:
+        usuario = None
+        if ajuste.get("creado_por"):
+            fila = con.execute(
+                "SELECT email, nombre FROM usuarios WHERE id = %s",
+                (str(ajuste["creado_por"]),),
+            ).fetchone()
+            usuario = dict(fila) if fila else None
+        return {
+            "origen": "usuario",
+            "usuario_id": str(ajuste["creado_por"]) if ajuste.get("creado_por") else None,
+            "email": (usuario or {}).get("email"),
+            "nombre": (usuario or {}).get("nombre"),
+            "motivo": ajuste.get("motivo"),
+            "ajuste_id": str(ajuste.get("id")) if ajuste.get("id") else None,
+        }
+    if automatico and automatico.get("estado") == "LISTO":
+        return {
+            "origen": "sistema",
+            "usuario_id": None,
+            "email": None,
+            "nombre": "Sistema",
+            "motivo": None,
+            "ajuste_id": None,
+        }
+    return None
+
+
+def motivo_exclusion(factura: dict[str, Any], efectivo: dict[str, Any]) -> str | None:
+    """Motivo por el que una factura no necesita segunda revisión, o None.
+
+    Solo datos comprobados: estatus de cancelación distinto de vigente o tipo
+    de comprobante T (traslado). Total cero o no encontrada en el SAT no
+    excluyen. Si hay una revisión pendiente tras una cancelación posterior al
+    LISTO, primero alguien debe revisarla; no se excluye todavía.
+    """
+    if efectivo.get("fuente_estado") == "revision" or efectivo.get("regreso_revision"):
+        return None
+    estatus = str(factura.get("estatus_sat") or "vigente").strip().lower()
+    if estatus in ("cancelada", "cancelado"):
+        return "cancelada"
+    if str(factura.get("tipo") or "").strip().upper() == "T":
+        return "traslado"
+    return None
+
+
+def puede_confirmar_persona(
+    rol: str | None,
+    primer: dict[str, Any] | None,
+    usuario_id: Any,
+) -> tuple[bool, str | None]:
+    """Valida rol y que la persona sea distinta de quien dio el primer LISTO."""
+    if not permitir_segunda_revision(rol):
+        return False, "rol_sin_permiso"
+    if not primer:
+        return False, "sin_primer_listo"
+    if primer.get("origen") == "usuario" and primer.get("usuario_id"):
+        if str(primer["usuario_id"]) == str(usuario_id or ""):
+            return False, "misma_persona"
+    return True, None
+
+
+# ---------------------------------------------------------------------------
+# Auditoría del sistema y confirmación de la persona
+# ---------------------------------------------------------------------------
+
+def auditoria_sistema_vigente(con, tenant_id: str, factura_id: Any) -> dict[str, Any] | None:
+    fila = con.execute(
+        "SELECT * FROM flujo_segunda_revision_auditoria "
+        "WHERE tenant_id = %s AND factura_id = %s AND estado = 'vigente' "
+        "ORDER BY ejecutada_en DESC, id DESC LIMIT 1",
+        (str(tenant_id), str(factura_id)),
+    ).fetchone()
+    return dict(fila) if fila else None
+
+
+def auditoria_sistema_publica(fila: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not fila:
+        return None
+    hallazgos = fila.get("hallazgos") or []
+    bloqueos = fila.get("bloqueos") or []
+    if isinstance(hallazgos, str):
+        hallazgos = json.loads(hallazgos)
+    if isinstance(bloqueos, str):
+        bloqueos = json.loads(bloqueos)
+    return {
+        "id": str(fila["id"]),
+        "auditoria_id": str(fila["auditoria_id"]) if fila.get("auditoria_id") else None,
+        "ejecutada_en": paneles.iso(fila.get("ejecutada_en")),
+        "version_reglas": fila.get("version_reglas"),
+        "resultado": fila.get("resultado"),
+        "resultado_efectivo": fila.get("resultado_efectivo"),
+        "hallazgos": hallazgos,
+        "bloqueos": bloqueos,
+        "huella_resultado": fila.get("huella_resultado"),
+        "huella_factura": fila.get("huella_factura"),
+        "estado": fila.get("estado") or "vigente",
+    }
+
+
+def auditoria_sistema_valida(
+    con,
+    tenant_id: str,
+    factura: dict[str, Any],
+    *,
+    automatico: dict[str, Any] | None = None,
+    ajustes: list[dict[str, Any]] | None = None,
+    regreso: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Auditoría del sistema vigente que corresponde a la versión y resultado actuales."""
+    fila = auditoria_sistema_vigente(con, tenant_id, factura["id"])
+    if not fila:
+        return None
+    auto = automatico if automatico is not None else paneles.auditoria_automatica(con, tenant_id, factura["id"])
+    ajustes_usados = ajustes if ajustes is not None else paneles.ajustes_vigentes(con, tenant_id, factura["id"])
+    reg = regreso if regreso is not None else paneles.regreso_vigente(con, tenant_id, factura["id"])
+    efectivo = paneles.resultado_efectivo(
+        auto,
+        ajustes_usados,
+        estatus_sat=factura.get("estatus_sat"),
+        regreso=reg,
+        version_factura=factura.get("xml_hash"),
+    )
+    if (
+        efectivo.get("estado") != "LISTO"
+        or efectivo.get("regreso_revision")
+        or efectivo.get("fuente_estado") == "revision"
+        or motivo_exclusion(factura, efectivo)
+    ):
+        return None
+    if fila.get("huella_factura") != huella_factura(factura):
+        return None
+    huella = _hash_payload(_payload_resultado(
+        efectivo.get("estado"),
+        efectivo.get("cuenta"),
+        _bloqueos_actuales(auto, factura.get("estatus_sat")),
+        en_revision=False,
+    ))
+    if fila.get("huella_resultado") != huella:
+        return None
+    return fila
+
+
+def invalidar_auditoria_sistema(
+    con,
+    tenant_id: str,
+    factura_id: Any,
+    motivo: str,
+    *,
+    usuario_id: Any = None,
+) -> int:
+    limpio = str(motivo or "La factura cambió después de la auditoría del sistema")[:500]
+    cursor = con.execute(
+        """
+        UPDATE flujo_segunda_revision_auditoria
+           SET estado = 'anulada', anulada_por = %s, anulada_en = now(), motivo_anulacion = %s
+         WHERE tenant_id = %s AND factura_id = %s AND estado = 'vigente'
+        """,
+        (str(usuario_id) if usuario_id else None, limpio, str(tenant_id), str(factura_id)),
+    )
+    return int(cursor.rowcount or 0)
 
 
 def segunda_revision_vigente(con, tenant_id: str, factura_id: Any) -> dict[str, Any] | None:
@@ -118,7 +350,10 @@ def segunda_revision_vigente(con, tenant_id: str, factura_id: Any) -> dict[str, 
     return dict(fila) if fila else None
 
 
-def segunda_revision_publica(fila: dict[str, Any] | None) -> dict[str, Any] | None:
+def segunda_revision_publica(con_o_fila, fila: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """Forma pública de la confirmación final (compatibilidad: recibe fila o con+fila)."""
+    if isinstance(con_o_fila, dict) and fila is None:
+        fila = con_o_fila
     if not fila:
         return None
     return {
@@ -129,15 +364,16 @@ def segunda_revision_publica(fila: dict[str, Any] | None) -> dict[str, Any] | No
             "id": str(fila["otorgado_por"]) if fila.get("otorgado_por") else None,
             "email": fila.get("otorgado_por_email"),
             "nombre": fila.get("otorgado_por_nombre"),
-        } if fila.get("origen", "usuario") == "usuario" else {
-            "id": None,
-            "email": None,
-            "nombre": "Sistema",
         },
         "otorgado_en": paneles.iso(fila.get("otorgado_en")),
         "motivo": fila.get("motivo"),
         "estado": fila.get("estado") or "vigente",
         "huella_resultado": fila.get("huella_resultado"),
+        "huella_factura": fila.get("huella_factura"),
+        "auditoria_sistema_id": str(fila["auditoria_sistema_id"]) if fila.get("auditoria_sistema_id") else None,
+        "sistema_version_reglas": fila.get("sistema_version_reglas"),
+        "sistema_ejecutada_en": paneles.iso(fila.get("sistema_ejecutada_en")),
+        "sistema_resultado": fila.get("sistema_resultado"),
     }
 
 
@@ -150,29 +386,43 @@ def vigente_valida(
     ajustes: list[dict[str, Any]] | None = None,
     regreso: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Devuelve la segunda revisión vigente solo si sigue correspondiendo al resultado actual."""
+    """Devuelve la confirmación vigente solo si consta con auditoría del sistema y persona distinta."""
     fila = segunda_revision_vigente(con, tenant_id, factura["id"])
     if not fila:
+        return None
+    if (fila.get("origen") or "usuario") != "usuario":
+        return None
+    if not fila.get("auditoria_sistema_id") or not fila.get("otorgado_por"):
         return None
     auto = automatico if automatico is not None else paneles.auditoria_automatica(con, tenant_id, factura["id"])
     ajustes_usados = ajustes if ajustes is not None else paneles.ajustes_vigentes(con, tenant_id, factura["id"])
     reg = regreso if regreso is not None else paneles.regreso_vigente(con, tenant_id, factura["id"])
+    sistema = auditoria_sistema_valida(
+        con, tenant_id, factura, automatico=auto, ajustes=ajustes_usados, regreso=reg
+    )
+    if not sistema or str(sistema["id"]) != str(fila["auditoria_sistema_id"]):
+        return None
     efectivo = paneles.resultado_efectivo(
         auto,
         ajustes_usados,
         estatus_sat=factura.get("estatus_sat"),
         regreso=reg,
+        version_factura=factura.get("xml_hash"),
     )
-    if efectivo.get("estado") != "LISTO" or efectivo.get("regreso_revision"):
+    if efectivo.get("estado") != "LISTO" or efectivo.get("regreso_revision") or efectivo.get("fuente_estado") == "revision":
         return None
-    bloqueos = [
-        paneles.clave_hallazgo(h)
-        for h in paneles.hallazgos_con_vigencia(auto, factura.get("estatus_sat"))
-        if h.get("gravedad") == "BLOQUEO"
-    ]
-    payload = _payload_resultado(efectivo.get("estado"), efectivo.get("cuenta"), bloqueos)
-    payload["en_revision"] = False
-    if _hash_payload(payload) != fila.get("huella_resultado"):
+    if fila.get("huella_factura") and fila.get("huella_factura") != huella_factura(factura):
+        return None
+    primer = primer_listo(con, tenant_id, factura, auto, ajustes_usados)
+    if primer and primer.get("origen") == "usuario" and str(primer.get("usuario_id")) == str(fila.get("otorgado_por")):
+        return None
+    huella = _hash_payload(_payload_resultado(
+        efectivo.get("estado"),
+        efectivo.get("cuenta"),
+        _bloqueos_actuales(auto, factura.get("estatus_sat")),
+        en_revision=False,
+    ))
+    if fila.get("huella_resultado") != huella:
         return None
     return fila
 
@@ -186,7 +436,7 @@ def invalidar_segunda_revision(
     usuario_id: Any = None,
     email: str | None = None,
 ) -> int:
-    """Anula la segunda revisión vigente conservando el historial."""
+    """Anula la confirmación vigente conservando el historial."""
     limpio = str(motivo or "cambió el resultado de la factura")[:500]
     fila = con.execute(
         "SELECT id FROM flujo_segunda_revision "
@@ -224,9 +474,12 @@ def invalidar_si_cambio_resultado(
     usuario_id: Any = None,
     email: str | None = None,
 ) -> int:
-    """Pierde el segundo LISTO solo si el resultado de la factura cambió."""
+    """Pierde el segundo LISTO y la auditoría del sistema si el resultado cambió."""
     if antes == despues:
         return 0
+    invalidar_auditoria_sistema(
+        con, tenant_id, factura_id, "La factura cambió después de la auditoría del sistema", usuario_id=usuario_id
+    )
     return invalidar_segunda_revision(
         con, tenant_id, factura_id, motivo, usuario_id=usuario_id, email=email
     )
