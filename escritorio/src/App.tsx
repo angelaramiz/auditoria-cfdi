@@ -27,10 +27,13 @@ import PuenteVista from "./PuenteVista";
 import FlujoVista from "./FlujoVista";
 import CorreoEntranteVista from "./CorreoEntranteVista";
 import WebhooksVista from "./WebhooksVista";
+import MonitoreoVista from "./MonitoreoVista";
+import ControlManualVista from "./ControlManualVista";
+import AnalisisVista from "./AnalisisVista";
 import OtaActualizacion from "./OtaActualizacion";
 import { ES_AUDITORIA, MARCA } from "./producto";
 
-type Vista = "facturas" | "flujo" | "excepciones" | "carga" | "sat" | "iva" | "banco" | "contabilidad" | "verdad" | "puente" | "correo" | "webhooks";
+type Vista = "facturas" | "flujo" | "excepciones" | "carga" | "sat" | "iva" | "banco" | "contabilidad" | "verdad" | "puente" | "correo" | "webhooks" | "monitoreo" | "control" | "analisis";
 
 const VISTA_INICIAL: Vista = ES_AUDITORIA ? "facturas" : "contabilidad";
 const SERVIDOR_INICIAL = MARCA.servidorLocal;
@@ -112,6 +115,28 @@ const ICONOS_NAV: Record<Vista, ReactElement> = {
       <circle cx="12" cy="12" r="2" />
       <path d="M8.2 8.2a5.4 5.4 0 0 0 0 7.6M15.8 8.2a5.4 5.4 0 0 1 0 7.6" />
       <path d="M5.3 5.3a9.5 9.5 0 0 0 0 13.4M18.7 5.3a9.5 9.5 0 0 1 0 13.4" />
+    </>
+  ),
+  monitoreo: (
+    <>
+      <rect x="3" y="4" width="18" height="13" rx="2" />
+      <path d="M6 12l2.5-3 2.5 4 2.5-2.5L16 13" />
+      <path d="M8 21h8M12 17v4" />
+    </>
+  ),
+  control: (
+    <>
+      <path d="M4 7h10M18 7h2M4 17h2M10 17h10" />
+      <circle cx="16" cy="7" r="2.2" />
+      <circle cx="8" cy="17" r="2.2" />
+      <path d="M4 12h16" />
+    </>
+  ),
+  analisis: (
+    <>
+      <path d="M4 20V4" />
+      <path d="M4 20h16" />
+      <path d="M8 16v-4M12 16V8M16 16v-6M20 16V6" />
     </>
   ),
   puente: (
@@ -1944,6 +1969,9 @@ export default function App() {
   const titulos: Record<Vista, { titulo: string; sub: string }> = {
     facturas: { titulo: "Bandeja de facturas", sub: "Facturas recibidas y su resultado en las seis puertas." },
     flujo: { titulo: "Flujo en vivo", sub: "Cómo avanza cada factura por las etapas y a qué responsable se avisa en tiempo real." },
+    monitoreo: { titulo: "Monitoreo por etapa", sub: "En espera, en proceso, terminadas, alertas, errores, tiempos y CFDI atrasados de cada etapa." },
+    control: { titulo: "Control manual", sub: "Pausa por empresa, parámetros seguros, ajustes con motivo, deshacer y reproceso sin pisar el XML." },
+    analisis: { titulo: "Análisis por empresa y periodo", sub: "Volumen, aprobados, alertas, bloqueos, causas, proveedores y resolución automática o manual." },
     excepciones: { titulo: "Excepciones", sub: "Bloqueos y alertas que necesitan a alguien del equipo." },
     carga: { titulo: "Cargar archivos", sub: "XML, ZIP, PDF, Excel o CSV; el servidor decide y procesa." },
     sat: { titulo: "Módulo SAT / PAC", sub: "Descargas de CFDI emitidos y recibidos con e.firma, programación mensual y estatus." },
@@ -1958,6 +1986,9 @@ export default function App() {
     webhooks: { titulo: "Webhooks de salida", sub: "Avisa a tu ERP cuando una factura queda auditada: URLs, firma HMAC, prueba y entregas." },
   };
   const navegacionAuditoria: Array<{ grupo: string; clave: Vista; etiqueta: string; descripcion: string; contador: string | number }> = [
+    { grupo: "Paneles", clave: "monitoreo", etiqueta: "Monitoreo por etapa", descripcion: "Etapas, atrasos, alertas y recorrido de cada CFDI", contador: "●" },
+    { grupo: "Paneles", clave: "control", etiqueta: "Control manual", descripcion: "Pausa, parámetros seguros, ajustes con motivo y reproceso", contador: "⚙" },
+    { grupo: "Paneles", clave: "analisis", etiqueta: "Análisis", descripcion: "Cifras por empresa y periodo que abren sus CFDI", contador: "▤" },
     { grupo: "Día a día", clave: "facturas", etiqueta: "Facturas", descripcion: "Bandeja de facturas recibidas y su resultado", contador: vista === "facturas" ? totalFacturas : "→" },
     { grupo: "Día a día", clave: "flujo", etiqueta: "Flujo en vivo", descripcion: "Facturas recorriendo las etapas y avisos a responsables en tiempo real", contador: "●" },
     { grupo: "Día a día", clave: "excepciones", etiqueta: "Excepciones", descripcion: "Bloqueos y alertas por resolver", contador: vista === "excepciones" ? excepciones.length : "→" },
@@ -2378,6 +2409,15 @@ export default function App() {
             recarga={recarga}
             alAbrirFactura={abrirDetalle}
           />
+        )}
+        {vista === "monitoreo" && ES_AUDITORIA && (
+          <MonitoreoVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />
+        )}
+        {vista === "control" && ES_AUDITORIA && (
+          <ControlManualVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />
+        )}
+        {vista === "analisis" && ES_AUDITORIA && (
+          <AnalisisVista servidor={config.servidor} token={sesion.token} recarga={recarga} />
         )}
         {vista === "sat" && <SatVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />}
         {vista === "iva" && (ES_AUDITORIA

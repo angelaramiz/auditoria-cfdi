@@ -154,6 +154,13 @@ def reclamar_trabajo(dsn: str | None = None, tenant_id: str | None = None) -> di
             SELECT * FROM trabajos
             WHERE estado = 'pendiente'
               AND (%s::uuid IS NULL OR tenant_id = %s::uuid)
+              AND (
+                  tipo = 'reproceso_factura'
+                  OR NOT EXISTS (
+                      SELECT 1 FROM control_automatico_empresa c
+                       WHERE c.tenant_id = trabajos.tenant_id AND c.pausado
+                  )
+              )
             ORDER BY creado_en
             FOR UPDATE SKIP LOCKED
             LIMIT 1
@@ -388,6 +395,32 @@ def encolar_sat(dsn: str | None = None, ahora: datetime | None = None) -> int:
     return encolados
 
 
+def _registrar_latido(dsn: str) -> None:
+    """Publica el latido del worker para el panel de monitoreo (no crítico)."""
+    try:
+        import paneles
+
+        paneles.registrar_latido(_dsn(dsn))
+    except Exception as error:  # noqa: BLE001
+        print(f"Worker: no se pudo registrar el latido del panel: {error}", file=sys.stderr, flush=True)
+
+
+def _procesar_reproceso(trabajo: dict, dsn: str) -> dict:
+    """Reprocesa una factura desde una etapa sin tocar XML ni ajustes manuales."""
+    tenant_id = str(trabajo["tenant_id"])
+    trabajo_id = str(trabajo["id"])
+    try:
+        import paneles_control
+
+        resultado = paneles_control.ejecutar_reproceso_trabajo(dsn, trabajo)
+        _marcar(dsn, tenant_id, trabajo_id, "terminado", progreso=100, resultado=resultado, error=None)
+        return {"id": trabajo_id, "tenant_id": tenant_id, "estado": "terminado", "resultado": resultado, "error": None}
+    except Exception as error:  # noqa: BLE001
+        mensaje = f"{type(error).__name__}: {error}"[:1000]
+        _marcar(dsn, tenant_id, trabajo_id, "fallido", progreso=0, resultado=None, error=mensaje)
+        return {"id": trabajo_id, "tenant_id": tenant_id, "estado": "fallido", "resultado": None, "error": mensaje}
+
+
 def _entero_entorno(nombre: str, por_omision: int, minimo: int, maximo: int) -> int:
     try:
         valor = int(os.environ.get(nombre, str(por_omision)))
@@ -520,6 +553,8 @@ def procesar_trabajo(trabajo: dict, dsn: str | None = None) -> dict:
         return _procesar_correo(trabajo, dsn)
     if trabajo.get("tipo") == "sat_descarga":
         return _procesar_sat(trabajo, dsn)
+    if trabajo.get("tipo") == "reproceso_factura":
+        return _procesar_reproceso(trabajo, dsn)
     tenant_id = str(trabajo["tenant_id"])
     trabajo_id = str(trabajo["id"])
     parametros = trabajo.get("parametros") or {}
@@ -688,6 +723,7 @@ def bucle(intervalo: float = 2.0, dsn: str | None = None) -> None:
     ultimo_barrido = 0.0
     while True:
         _latir()
+        _registrar_latido(dsn or _dsn(None))
         try:
             if time.monotonic() - ultimo_barrido >= barrido:
                 ultimo_barrido = time.monotonic()

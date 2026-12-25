@@ -1303,6 +1303,7 @@ if _es_auditoria:
     from api_banco import crear_router_puente as _crear_router_banco_puente  # noqa: E402
     from api_verdad import crear_router as _crear_router_verdad  # noqa: E402
     from api_flujo import crear_router as _crear_router_flujo  # noqa: E402
+    from api_paneles import crear_router as _crear_router_paneles  # noqa: E402
     from api_webhooks import crear_router as _crear_router_webhooks  # noqa: E402
 
     aplicacion.include_router(_crear_router_canales(conexion, _bitacora, sesion_actual))
@@ -1312,6 +1313,7 @@ if _es_auditoria:
     aplicacion.include_router(_crear_router_banco_puente(conexion))
     aplicacion.include_router(_crear_router_verdad(conexion, _bitacora, sesion_actual))
     aplicacion.include_router(_crear_router_flujo(conexion, _bitacora, sesion_actual))
+    aplicacion.include_router(_crear_router_paneles(conexion, _bitacora, sesion_actual))
     aplicacion.include_router(_crear_router_webhooks(conexion, _bitacora, sesion_actual))
 else:
     from api_contabilidad import crear_router as _crear_router_contabilidad  # noqa: E402
