@@ -116,33 +116,72 @@ def limites_periodo(anio: int, mes: int) -> tuple[date, date]:
     return inicio, fin_exclusivo
 
 
-def periodo_cerrado(con, tenant_id: str, fecha: date | None) -> dict | None:
-    """Consulta el cierre contable si la tabla existe en esta base.
+def estado_periodo(con, tenant_id: str, fecha: date | None) -> dict:
+    """Estado verificable del cierre para la fecha de una factura.
 
-    Auditoría y Contabilidad son servicios separados; en instalaciones con
-    bases separadas esta tabla puede no tener filas y el mes se considera
-    abierto. Si existe un cierre cerrado, se devuelve para bloquear el cambio.
+    Devuelve estado abierto, cerrado o no_verificable. ``no_verificable`` se
+    usa cuando esta base no tiene la tabla de cierres (Contabilidad vive en
+    otro servicio): la pantalla debe avisarlo en vez de aparentar abierto.
     """
     if fecha is None:
-        return None
+        return {
+            "estado": "no_verificable",
+            "verificable": False,
+            "anio": None,
+            "mes": None,
+            "mensaje": "La factura no tiene fecha; no se puede verificar aquí si el periodo está cerrado. Confirma en Contabilidad.",
+        }
+    anio, mes = int(fecha.year), int(fecha.month)
     existe = con.execute("SELECT to_regclass('public.cierres_contables_estado') AS tabla").fetchone()
     if not existe or not existe["tabla"]:
-        return None
+        return {
+            "estado": "no_verificable",
+            "verificable": False,
+            "anio": anio,
+            "mes": mes,
+            "mensaje": "No se puede verificar aquí si el periodo está cerrado (Contabilidad usa otra base). Confirma el cierre en Contabilidad antes de ajustar o reprocesar.",
+        }
     fila = con.execute(
         """
-        SELECT estado, version_actual, reabierto_en
+        SELECT estado, version_actual
           FROM cierres_contables_estado
          WHERE tenant_id = %s AND periodo_anio = %s AND periodo_mes = %s
         """,
-        (str(tenant_id), int(fecha.year), int(fecha.month)),
+        (str(tenant_id), anio, mes),
     ).fetchone()
     if fila and fila["estado"] == "cerrado":
         return {
-            "anio": int(fecha.year),
-            "mes": int(fecha.month),
+            "estado": "cerrado",
+            "verificable": True,
+            "anio": anio,
+            "mes": mes,
             "version": int(fila["version_actual"] or 0),
+            "mensaje": f"Periodo {mes:02d}/{anio} cerrado; reábrelo antes de ajustar o reprocesar.",
         }
-    return None
+    if fila:
+        return {"estado": "abierto", "verificable": True, "anio": anio, "mes": mes, "mensaje": None}
+    # Sin fila en esta base no se puede distinguir un periodo nunca cerrado de
+    # una instalación con Contabilidad en otra base lógica: se avisa, no se
+    # presenta como abierto.
+    return {
+        "estado": "no_verificable",
+        "verificable": False,
+        "anio": anio,
+        "mes": mes,
+        "mensaje": "No hay cierre registrado en esta base para el periodo; si Contabilidad vive en otra base, no se puede verificar aquí. Confirma en Contabilidad antes de ajustar o reprocesar.",
+    }
+
+
+def periodo_cerrado(con, tenant_id: str, fecha: date | None) -> dict | None:
+    """Devuelve el cierre si está cerrado en esta base; None si no o si no se puede verificar."""
+    estado = estado_periodo(con, tenant_id, fecha)
+    if estado.get("estado") != "cerrado":
+        return None
+    return {
+        "anio": estado["anio"],
+        "mes": estado["mes"],
+        "version": estado["version"],
+    }
 
 
 def exigir_periodo_abierto(con, tenant_id: str, fecha: date | None) -> None:

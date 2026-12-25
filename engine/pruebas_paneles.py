@@ -20,6 +20,7 @@ import os
 import pathlib
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 sys.stdout.reconfigure(encoding="utf-8")
@@ -64,6 +65,7 @@ from api import aplicacion  # noqa: E402
 
 RFC_A = "PAN260220AA1"
 RFC_B = "PAN260220BB2"
+RFC_C = "PAN260220CC3"
 PWD = "Clave-Paneles-2026"
 UUID_01 = "11111111-1111-1111-1111-111111111111"
 UUID_02 = "22222222-2222-2222-2222-222222222222"
@@ -107,7 +109,7 @@ def aplicar_migraciones() -> None:
 
 def limpiar() -> None:
     with psycopg.connect(DSN, autocommit=True) as con:
-        con.execute("DELETE FROM tenants WHERE rfc IN (%s, %s)", (RFC_A, RFC_B))
+        con.execute("DELETE FROM tenants WHERE rfc IN (%s, %s, %s)", (RFC_A, RFC_B, RFC_C))
         con.execute("DELETE FROM flujo_worker_latido WHERE servicio = 'auditoria'")
 
 
@@ -147,6 +149,31 @@ def snapshot_factura(tenant_id: str, uuid_cfdi: str) -> dict:
         "iva": str(fila[4]),
         "hash": fila[5],
         "estatus": fila[6],
+    }
+
+
+def ultima_auditoria(tenant_id: str, uuid_cfdi: str) -> dict:
+    with psycopg.connect(DSN) as con:
+        con.execute("SET ROLE rol_app")
+        con.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
+        fila = con.execute(
+            "SELECT a.id, a.estado, a.cuenta FROM auditorias a "
+            "JOIN facturas f ON f.id = a.factura_id AND f.tenant_id = a.tenant_id "
+            "WHERE a.tenant_id = %s AND f.uuid_cfdi = %s "
+            "ORDER BY a.ejecutada_en DESC, a.id DESC LIMIT 1",
+            (tenant_id, uuid_cfdi),
+        ).fetchone()
+        hallazgos = con.execute(
+            "SELECT gate, codigo, gravedad, estado, nota FROM hallazgos "
+            "WHERE tenant_id = %s AND auditoria_id = %s ORDER BY id",
+            (tenant_id, fila[0]),
+        ).fetchall()
+    return {
+        "id": str(fila[0]),
+        "estado": fila[1],
+        "cuenta": fila[2],
+        "codigos": [h[1] for h in hallazgos],
+        "hallazgos": [{"gate": h[0], "codigo": h[1], "gravedad": h[2], "estado": h[3], "nota": h[4]} for h in hallazgos],
     }
 
 
@@ -370,7 +397,11 @@ def main() -> int:
         revisar(snapshot_factura(empresa_a, UUID_02) == antes_xml, "el reproceso no modifica el XML de la factura")
 
         print("Mes cerrado: no cambia por ajuste manual ni reproceso")
+        det_abierto = cliente.get(f"/api/v1/paneles/control/facturas/{UUID_01}", headers=cabecera(token_admin)).json()
+        revisar(det_abierto.get("periodo_cierre", {}).get("estado") == "no_verificable", "sin fila de cierre en esta base el detalle avisa no verificable y no aparenta abierto")
         cerrar_periodo(empresa_a, fecha_factura.year, fecha_factura.month)
+        det_cerrado = cliente.get(f"/api/v1/paneles/control/facturas/{UUID_01}", headers=cabecera(token_admin)).json()
+        revisar(det_cerrado.get("periodo_cierre", {}).get("estado") == "cerrado", "con el periodo cerrado el detalle muestra el cierre como cerrado")
         r_cerrado_ajuste = cliente.post(f"/api/v1/paneles/control/facturas/{UUID_01}/ajustes", headers=cabecera(token_admin), json={"tipo": "resultado", "valor": "EXCEPCION", "motivo": "intento en mes cerrado"})
         revisar(r_cerrado_ajuste.status_code == 409 and "cerrado" in r_cerrado_ajuste.json()["detail"].lower(), "un ajuste manual en mes cerrado se bloquea con aviso de reabrir")
         r_cerrado_repro = cliente.post(f"/api/v1/paneles/control/facturas/{UUID_01}/reprocesar", headers=cabecera(token_admin), json={"desde_etapa": "g3", "motivo": "intento en mes cerrado"})
@@ -388,7 +419,9 @@ def main() -> int:
         revisar(an["empresa"]["rfc"] == RFC_A and an["periodo"]["anio"] == 2026 and an["periodo"]["mes"] == 11, "el análisis identifica empresa y periodo")
         revisar(an["volumen"] == 3, "el volumen del periodo es 3 facturas")
         figuras = {f["clave"]: f["total"] for f in an["figuras"]}
-        revisar(sum(figuras.values()) == an["volumen"], "aprobados, alertas, bloqueos y sin auditoría suman el volumen")
+        revisar(figuras["volumen"] == an["volumen"], "la cifra de volumen muestra el total del periodo")
+        revisar(sum(figuras[k] for k in ("aprobados", "alertas", "bloqueos", "sin_auditoria")) == an["volumen"], "aprobados, alertas, bloqueos y sin auditoría suman el volumen")
+        revisar(bool(an["causas"]), "las causas frecuentes no están vacías cuando hay hallazgos en el periodo")
         revisar(an["resolucion"]["solo"] + an["resolucion"]["a_mano"] + an["resolucion"]["pendientes"] == an["volumen"], "resuelto solo, a mano y pendiente suma el volumen")
         revisar(an["resolucion"]["a_mano"] == 0, "tras deshacer los ajustes no quedan facturas resueltas a mano")
         with psycopg.connect(DSN) as con:
@@ -403,7 +436,9 @@ def main() -> int:
                 f"/api/v1/paneles/analisis/facturas?anio=2026&mes=11&grupo={figura['clave']}",
                 headers=cabecera(token_auditor),
             )
-            revisar(r_fig.status_code == 200 and r_fig.json()["total"] == figura["total"], f"la cifra {figura['clave']} abre exactamente sus {figura['total']} CFDI")
+            revisar(r_fig.status_code == 200 and r_fig.json()["total"] == figura["total"] and len(r_fig.json()["facturas"]) == figura["total"], f"la cifra {figura['clave']} abre exactamente sus {figura['total']} CFDI")
+            if figura["clave"] == "volumen":
+                revisar(figura["total"] == an["volumen"] and r_fig.json()["total"] == an["volumen"], "volumen abre el mismo total del periodo")
         for causa in an["causas"][:4]:
             r_causa = cliente.get(
                 "/api/v1/paneles/analisis/facturas",
@@ -440,6 +475,95 @@ def main() -> int:
         revisar(an2["resolucion"]["a_mano"] == 1, "el análisis cuenta la factura como resuelta a mano")
         r_aprob = cliente.get("/api/v1/paneles/analisis/facturas?anio=2026&mes=11&grupo=aprobados", headers=cabecera(token_auditor)).json()
         revisar(r_aprob["total"] == fig2["aprobados"] and any(f["uuid_cfdi"] == UUID_02 and f["fuente_estado"] == "manual" for f in r_aprob["facturas"]), "la cifra de aprobados abre la factura ajustada y muestra su fuente manual")
+
+        print("Reproceso fiel: XML sin conceptos conserva estado y códigos (M1), decisiones arrastradas (B3) y usuario en bitácora (B4)")
+        empresa_c = str(api_cli.crear_empresa("Paneles de Prueba Gamma", RFC_C))
+        api_cli.crear_usuario(RFC_C, "admin.gamma@prueba.mx", "Admin Gamma", "administrador", PWD)
+        token_c = login(RFC_C, "admin.gamma@prueba.mx")
+        UUID_13 = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+        subir(token_c, "13_sin_conceptos.xml")
+        procesado_c = worker.procesar_siguiente(tenant_id=empresa_c)
+        revisar(procesado_c is not None and procesado_c["estado"] == "terminado", "el XML sin conceptos se importa y procesa")
+        auto_13 = ultima_auditoria(empresa_c, UUID_13)
+        revisar(auto_13["estado"] == "EXCEPCION" and "FISCAL_SIN_CONCEPTOS" in auto_13["codigos"], "al importar, el XML sin conceptos queda en EXCEPCION con FISCAL_SIN_CONCEPTOS y sus bloqueos")
+        with psycopg.connect(DSN, autocommit=True) as con:
+            con.execute(
+                "UPDATE hallazgos SET estado = 'aceptado', nota = 'excepción aceptada por el fiscalista' "
+                "WHERE tenant_id = %s AND auditoria_id = %s AND codigo = 'FISCAL_SIN_CONCEPTOS'",
+                (empresa_c, auto_13["id"]),
+            )
+        r_repro_c = cliente.post(f"/api/v1/paneles/control/facturas/{UUID_13}/reprocesar", headers=cabecera(token_c), json={"desde_etapa": "recepcion", "motivo": "comparar importación y reproceso"})
+        revisar(r_repro_c.status_code == 202, "se encola el reproceso del XML sin conceptos")
+        salida_c = worker.procesar_siguiente(tenant_id=empresa_c)
+        revisar(salida_c is not None and salida_c["estado"] == "terminado", f"el worker reprocesa el XML sin conceptos ({salida_c and salida_c.get('error')})")
+        repro_13 = ultima_auditoria(empresa_c, UUID_13)
+        revisar(repro_13["id"] != auto_13["id"], "el reproceso guarda una auditoría nueva")
+        revisar(repro_13["estado"] == auto_13["estado"] and sorted(repro_13["codigos"]) == sorted(auto_13["codigos"]), "importar y reprocesar el mismo XML dan igual estado y códigos (M1)")
+        aceptado = next((h for h in repro_13["hallazgos"] if h["codigo"] == "FISCAL_SIN_CONCEPTOS"), {})
+        revisar(aceptado.get("estado") == "aceptado" and aceptado.get("nota") == "excepción aceptada por el fiscalista", "la decisión y la nota de una excepción aceptada se arrastran al reprocesar (B3)")
+        ev_repro_c = bitacora_eventos(empresa_c, "panel_factura_reprocesada")
+        revisar(bool(ev_repro_c) and ev_repro_c[-1]["usuario_id"] is not None, "el evento de reproceso registra el usuario del trabajo (B4)")
+
+        print("Clasificación sola no resuelve un bloqueo (B12)")
+        r_clas_c = cliente.post(f"/api/v1/paneles/control/facturas/{UUID_13}/ajustes", headers=cabecera(token_c), json={"tipo": "clasificacion", "valor": "610.02 Pruebas", "motivo": "solo cuenta contable"})
+        revisar(r_clas_c.status_code == 201, "se registra una clasificación manual en la factura bloqueada")
+        an_c = cliente.get("/api/v1/paneles/analisis?anio=2026&mes=11", headers=cabecera(token_c)).json()
+        revisar(an_c["resolucion"]["a_mano"] == 0 and an_c["resolucion"]["pendientes"] == 1, "ajustar solo la clasificación no cuenta como resuelto a mano un CFDI bloqueado (B12)")
+
+        print("Concurrencia (B5) e identificadores inválidos (B6)")
+        cliente_seguro = TestClient(aplicacion, raise_server_exceptions=False)
+        r_inv_factura = cliente_seguro.post("/api/v1/paneles/control/facturas/NO-ES-UUID/ajustes", headers=cabecera(token_admin), json={"tipo": "resultado", "valor": "LISTO", "motivo": "uuid inválido"})
+        revisar(r_inv_factura.status_code in (404, 422), f"un UUID de factura inválido responde 404/422 y no 500 ({r_inv_factura.status_code})")
+        r_inv_ajuste = cliente_seguro.post("/api/v1/paneles/control/ajustes/NO-ES-UUID/deshacer", headers=cabecera(token_admin), json={"motivo": "id inválido"})
+        revisar(r_inv_ajuste.status_code in (404, 422), f"un id de ajuste inválido responde 404/422 y no 500 ({r_inv_ajuste.status_code})")
+        det_03 = cliente.get(f"/api/v1/paneles/control/facturas/{UUID_03}", headers=cabecera(token_admin)).json()
+        valor_03 = "EXCEPCION" if det_03["resultado_efectivo"]["estado"] != "EXCEPCION" else "LISTO"
+        def ajustar(_):
+            return cliente_seguro.post(
+                f"/api/v1/paneles/control/facturas/{UUID_03}/ajustes",
+                headers=cabecera(token_admin),
+                json={"tipo": "resultado", "valor": valor_03, "motivo": "prueba de concurrencia"},
+            ).status_code
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            estados_ajuste = list(pool.map(ajustar, range(8)))
+        revisar(estados_ajuste.count(201) == 1 and estados_ajuste.count(409) == 7, f"8 ajustes simultáneos: uno se acepta y el resto responde 409 ({estados_ajuste})")
+        with psycopg.connect(DSN) as con:
+            con.execute("SET ROLE rol_app")
+            con.execute("SELECT set_config('app.tenant_id', %s, true)", (empresa_a,))
+            vigentes_03 = con.execute(
+                "SELECT count(*) FROM flujo_ajustes_manuales a JOIN facturas f ON f.id = a.factura_id "
+                "WHERE f.uuid_cfdi = %s AND a.estado = 'vigente' AND a.tipo = 'resultado'",
+                (UUID_03,),
+            ).fetchone()[0]
+        revisar(vigentes_03 == 1, "tras la concurrencia queda un solo ajuste vigente sin pérdida")
+        with psycopg.connect(DSN, autocommit=True) as con:
+            con.execute("DELETE FROM trabajos WHERE tenant_id = %s AND tipo = 'reproceso_factura' AND estado = 'pendiente'", (empresa_a,))
+        def reprocesar(_):
+            return cliente_seguro.post(
+                f"/api/v1/paneles/control/facturas/{UUID_03}/reprocesar",
+                headers=cabecera(token_admin),
+                json={"desde_etapa": "g3", "motivo": "prueba de concurrencia"},
+            ).status_code
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            estados_repro = list(pool.map(reprocesar, range(8)))
+        revisar(estados_repro.count(202) == 1 and estados_repro.count(409) == 7, f"8 reprocesos simultáneos: uno se encola y el resto responde 409 ({estados_repro})")
+        with psycopg.connect(DSN, autocommit=True) as con:
+            pendientes_03 = con.execute(
+                "SELECT count(*) FROM trabajos WHERE tenant_id = %s AND tipo = 'reproceso_factura' AND estado = 'pendiente' AND parametros->>'uuid_cfdi' = %s",
+                (empresa_a, UUID_03),
+            ).fetchone()[0]
+        revisar(pendientes_03 == 1, "tras la concurrencia queda un solo reproceso en cola")
+        with psycopg.connect(DSN, autocommit=True) as con:
+            con.execute("DELETE FROM trabajos WHERE tenant_id = %s AND tipo = 'reproceso_factura' AND estado = 'pendiente'", (empresa_a,))
+
+        print("Latido del worker no escribible por rol_app (B13)")
+        try:
+            with psycopg.connect(DSN) as con:
+                con.execute("SET ROLE rol_app")
+                con.execute("UPDATE flujo_worker_latido SET latido = now() WHERE servicio = 'auditoria'")
+            revisar(False, "rol_app no puede falsificar el latido del worker desde SQL")
+        except psycopg.errors.InsufficientPrivilege:
+            revisar(True, "rol_app no puede falsificar el latido del worker desde SQL")
     finally:
         limpiar()
 

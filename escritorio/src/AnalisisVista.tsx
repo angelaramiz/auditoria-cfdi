@@ -11,6 +11,8 @@ type Analisis = {
   periodo: null | { anio: number; mes: number; desde: string; hasta: string };
   volumen: number;
   monto_total: string;
+  moneda_monto_total?: string;
+  montos_por_moneda?: Record<string, string>;
   figuras: Figura[];
   causas: Causa[];
   proveedores: Proveedor[];
@@ -174,7 +176,12 @@ export default function AnalisisVista({ servidor, token, recarga }: Props) {
           <div className="panel-tarjeta">
             <div className="panel-titulo-fila">
               <h3>Resolución: automático o a mano</h3>
-              <span className="panel-nota">Monto total del periodo: {datos.monto_total}</span>
+              <span className="panel-nota">
+                Monto del periodo (ingresos vigentes en {datos.moneda_monto_total || "MXN"}): {datos.monto_total}
+                {datos.montos_por_moneda && Object.keys(datos.montos_por_moneda).length > 1
+                  ? ` · Otras monedas sin mezclar: ${Object.entries(datos.montos_por_moneda).filter(([m]) => m !== (datos.moneda_monto_total || "MXN")).map(([m, v]) => `${v} ${m}`).join(", ")}`
+                  : ""}
+              </span>
             </div>
             <div className="panel-kpis">
               {([
@@ -233,7 +240,7 @@ export default function AnalisisVista({ servidor, token, recarga }: Props) {
               {datos.proveedores.length > 0 && (
                 <div className="tabla-scroll">
                   <table className="tabla">
-                    <thead><tr><th>Proveedor</th><th>CFDI</th><th>Incidencias</th><th>Monto</th><th /></tr></thead>
+                    <thead><tr><th>Proveedor</th><th>CFDI</th><th>Incidencias</th><th>Monto MXN</th><th /></tr></thead>
                     <tbody>
                       {datos.proveedores.map((prov) => (
                         <tr key={prov.rfc_emisor} className={consulta?.grupo === "proveedor" && consulta?.rfc_emisor === prov.rfc_emisor ? "fila-activa" : ""}>

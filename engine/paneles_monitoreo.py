@@ -99,6 +99,13 @@ def monitoreo(con, tenant_id: str, servicio: str = "auditoria", momento: datetim
     umbral_worker = int(params["umbral_worker_segundos"])
 
     ultimos, eventos_etapa = _eventos_por_factura(con, tenant_id)
+    # Duraciones solo entre etapas consecutivas del mismo trabajo: un reproceso
+    # parcial desde g3 no debe mezclar su g3 con el g2 antiguo de otro trabajo.
+    filas_duracion = con.execute(
+        "SELECT uuid_cfdi, etapa, trabajo_id, creado_en FROM flujo_eventos "
+        "WHERE tenant_id = %s AND uuid_cfdi IS NOT NULL ORDER BY uuid_cfdi, id",
+        (str(tenant_id),),
+    ).fetchall()
     max_etapa = len(ETAPAS) - 1
     contadores = {
         etapa: {
@@ -115,6 +122,21 @@ def monitoreo(con, tenant_id: str, servicio: str = "auditoria", momento: datetim
         for etapa in ETAPAS
     }
     duraciones: dict[str, list[float]] = {etapa: [] for etapa in ETAPAS}
+    previa = None
+    for fila in filas_duracion:
+        actual = dict(fila)
+        if (
+            previa
+            and previa["uuid_cfdi"] == actual["uuid_cfdi"]
+            and previa.get("trabajo_id") == actual.get("trabajo_id")
+            and previa["etapa"] in ETAPAS
+            and actual["etapa"] in ETAPAS
+            and ETAPAS.index(actual["etapa"]) == ETAPAS.index(previa["etapa"]) + 1
+        ):
+            delta = _segundos(_normalizar(previa["creado_en"]), _normalizar(actual["creado_en"]))
+            if delta is not None and delta >= 0:
+                duraciones[previa["etapa"]].append(delta)
+        previa = actual
     atrasadas_por_etapa: dict[str, list[dict]] = {etapa: [] for etapa in ETAPAS}
     atoradas: dict[str, dict] = {}
 
@@ -140,12 +162,6 @@ def monitoreo(con, tenant_id: str, servicio: str = "auditoria", momento: datetim
                     contador["con_alerta"] += 1
                 if evento["estado"] == "error":
                     contador["con_error"] += 1
-                if i < max_etapa:
-                    siguiente = eventos_etapa.get((uuid, ETAPAS[i + 1]))
-                    if siguiente and evento.get("creado_en") and siguiente.get("creado_en"):
-                        delta = _segundos(evento["creado_en"], siguiente["creado_en"])
-                        if delta is not None and delta >= 0:
-                            duraciones[etapa].append(delta)
 
             # La más atrasada de la etapa: la factura sin dictamen que lleva más
             # tiempo esperando en esta etapa o en una anterior.
@@ -177,13 +193,31 @@ def monitoreo(con, tenant_id: str, servicio: str = "auditoria", momento: datetim
         if candidatas:
             contador["mas_atrasada"] = max(candidatas, key=lambda item: item["horas"])
 
+    trabajos = {
+        fila["estado"]: int(fila["n"])
+        for fila in con.execute(
+            "SELECT estado, count(*) AS n FROM trabajos "
+            "WHERE tenant_id = %s AND estado IN ('pendiente', 'procesando') GROUP BY estado",
+            (str(tenant_id),),
+        ).fetchall()
+    }
     latido = latido_worker(con, servicio)
     latido_en = _normalizar(latido.get("latido"))
     edad_worker = _segundos(latido_en, referencia)
     reportando = edad_worker is not None and edad_worker <= umbral_worker
     ultimo_evento = max((_normalizar(f["creado_en"]) for f in ultimos), default=None)
     edad_evento = _segundos(ultimo_evento, referencia)
-    datos_recientes = bool(reportando and edad_evento is not None and edad_evento <= umbral_etapa * 60)
+    hay_pendientes = any(f["etapa"] != "dictamen" for f in ultimos) or bool(
+        trabajos.get("pendiente", 0) or trabajos.get("procesando", 0)
+    )
+    # Si no hay nada pendiente, el silencio es normal: basta el latido del worker.
+    datos_recientes = bool(
+        reportando
+        and (
+            not hay_pendientes
+            or (edad_evento is not None and edad_evento <= umbral_etapa * 60)
+        )
+    )
 
     alertas: list[dict] = []
     if not reportando:
@@ -213,7 +247,7 @@ def monitoreo(con, tenant_id: str, servicio: str = "auditoria", momento: datetim
                 "desde": None,
             }
         )
-    elif not datos_recientes:
+    elif hay_pendientes and not datos_recientes:
         alertas.append(
             {
                 "codigo": "sin_datos_recientes",
@@ -243,14 +277,6 @@ def monitoreo(con, tenant_id: str, servicio: str = "auditoria", momento: datetim
                 }
             )
 
-    trabajos = {
-        fila["estado"]: int(fila["n"])
-        for fila in con.execute(
-            "SELECT estado, count(*) AS n FROM trabajos "
-            "WHERE tenant_id = %s AND estado IN ('pendiente', 'procesando') GROUP BY estado",
-            (str(tenant_id),),
-        ).fetchall()
-    }
     terminadas = sum(1 for f in ultimos if f["etapa"] == "dictamen")
     en_proceso = sum(1 for f in ultimos if f["etapa"] != "dictamen")
     con_alerta = sum(

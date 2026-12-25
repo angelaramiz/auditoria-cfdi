@@ -65,6 +65,7 @@ type DetalleFactura = {
     vigente: string;
   };
   periodo_cerrado: null | { anio: number; mes: number; version: number };
+  periodo_cierre?: { estado: string; verificable: boolean; anio: number | null; mes: number | null; mensaje: string | null };
   puede_controlar: boolean;
 };
 
@@ -166,7 +167,7 @@ export default function ControlManualVista({ servidor, token, recarga }: Props) 
         method: "PUT",
         body: JSON.stringify({ pausado: !control.pausado, motivo: motivoPausa }),
       }),
-      control.pausado ? "Proceso automático reanudado." : "Proceso automático pausado.",
+      control.pausado ? "Proceso automático y cargas manuales reanudados." : "Proceso automático y cargas manuales pausados; los reprocesos de facturas siguen disponibles.",
     );
     setMotivoPausa("");
   }
@@ -248,8 +249,8 @@ export default function ControlManualVista({ servidor, token, recarga }: Props) 
           </div>
           <p className="panel-nota">
             {control.pausado
-              ? `Pausado por ${control.actualizado_por?.email || "un usuario"} el ${horaLocal(control.actualizado_en)}: ${control.motivo || "sin motivo"}.`
-              : "El worker sigue reclamando trabajos automáticos de esta empresa. Los reprocesos manuales siempre se permiten."}
+              ? `Pausado por ${control.actualizado_por?.email || "un usuario"} el ${horaLocal(control.actualizado_en)}: ${control.motivo || "sin motivo"}. Mientras dure la pausa, el worker no toma trabajos automáticos ni cargas manuales nuevas (importaciones); los reprocesos de facturas encolados desde este panel sí se ejecutan.`
+              : "El worker sigue reclamando trabajos automáticos y cargas manuales de esta empresa. Los reprocesos de facturas siempre se permiten. Al pausar, también se detienen las cargas manuales nuevas."}
           </p>
           <label className="campo">
             <span>Motivo de {control.pausado ? "reanudar" : "pausar"}</span>
@@ -303,6 +304,16 @@ export default function ControlManualVista({ servidor, token, recarga }: Props) 
             {detalle.periodo_cerrado && (
               <div className="aviso aviso-error" role="alert">
                 Periodo {String(detalle.periodo_cerrado.mes).padStart(2, "0")}/{detalle.periodo_cerrado.anio} cerrado (versión {detalle.periodo_cerrado.version}). Reábrelo antes de ajustar o reprocesar.
+              </div>
+            )}
+            {detalle.periodo_cierre?.estado === "no_verificable" && (
+              <div className="aviso" role="status">
+                <strong>Cierre del periodo: no verificable aquí.</strong> {detalle.periodo_cierre.mensaje || "Confirma en Contabilidad antes de ajustar o reprocesar."}
+              </div>
+            )}
+            {detalle.resultado_efectivo.fuente_estado === "manual" && detalle.resultado_efectivo.estado === "LISTO" && detalle.resultado_automatico?.estado === "EXCEPCION" && (
+              <div className="aviso" role="status">
+                <strong>LISTO manual:</strong> este resultado vive en los paneles y no cierra los bloqueos automáticos. La bandeja y los bloqueos abiertos siguen como EXCEPCIÓN hasta resolverse en su flujo; el XML y los hallazgos automáticos se conservan.
               </div>
             )}
             <div className="panel-rejilla-dos">

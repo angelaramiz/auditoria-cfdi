@@ -2,7 +2,7 @@
 
 Rama `feat/paneles-control-d0a44a4` desde `d0a44a4ec54a863ee059ddc12d704e8e3b77304d`, separada de
 `fix/criterios-iva-70a04d6`. Sin PR, merge, deploy, SQL en producción ni datos de producción.
-Migración aditiva `db/migraciones/046_paneles_control.sql` (incluye reversa en comentarios).
+Migraciones aditivas `046_paneles_control.sql` y `047_paneles_procedencia_latido.sql` (ambas con reversa en comentarios).
 
 ## Paso 1. Inventario: qué cubre ya cada punto y qué faltaba
 
@@ -71,3 +71,21 @@ Migración aditiva `db/migraciones/046_paneles_control.sql` (incluye reversa en 
 - Capturas de ejemplo (build del escritorio con API simulada en el navegador, sin datos reales) en
   `docs/capturas-paneles/`: monitoreo, recorrido, control manual y análisis. Script reproducible:
   `node escritorio/scripts/capturas_paneles.mjs`.
+
+## Corrección tras revisión intermedia c-my2ihm5c-f782 (NO APTA)
+
+- **M1:** se añadió `facturas.procedencia` (migración 047) y la ingesta guarda el origen real; el reproceso relee esa procedencia y ya no deduce «excel» de `desglose_impuestos`. Un XML sin conceptos conserva al reprocesar el mismo estado y códigos que al importar (`13_sin_conceptos.xml`: EXCEPCIÓN con FISCAL_SIN_CONCEPTOS, SUBTOTAL, IVA, TOTAL).
+- **M2:** las causas frecuentes cruzan los hallazgos con `auditoria_id` (no con el id de la factura); la prueba exige causas no vacías y totales exactos.
+- **M3:** la cifra Volumen es el total del periodo y su enlace abre esos mismos CFDI; la prueba valida cifra = total = lista.
+- **B1:** el detalle expone `periodo_cierre` con estado `cerrado`, `abierto` o `no_verificable`. Si la tabla no existe o no hay fila del periodo en esta base, la pantalla avisa «no verificable aquí» y pide confirmar en Contabilidad; ya no aparenta abierto.
+- **B2:** la pantalla avisa que un LISTO manual vive en los paneles y no cierra los bloqueos de la bandeja.
+- **B3:** al reprocesar se arrastran estado y nota de hallazgos aceptados/resueltos de la auditoría anterior que vuelvan a aparecer con el mismo gate y código.
+- **B4:** el evento `panel_factura_reprocesada` usa el usuario del trabajo.
+- **B5:** ajustar y encolar reproceso bloquean la fila de la factura (`FOR UPDATE`); los conflictos simultáneos responden 409 y queda un solo ajuste vigente y un solo trabajo en cola.
+- **B6:** identificadores inválidos o con carácter nulo responden 422/404, no 500.
+- **B7:** la pantalla aclara que la pausa detiene también las cargas manuales nuevas; los reprocesos de facturas siguen disponibles. El comportamiento queda a la espera de la decisión de Angel.
+- **B10:** la duración promedio solo une etapas consecutivas del mismo trabajo (un reproceso parcial no mezcla tiempos viejos) y el silencio sin nada pendiente no genera falsa alerta.
+- **B11:** `monto_total` suma solo ingresos vigentes en MXN; se agrega `montos_por_moneda` y el monto por proveedor también es MXN de ingresos vigentes.
+- **B12:** un ajuste solo de clasificación no marca como resuelto a mano un CFDI bloqueado.
+- **B13:** `rol_app` solo puede leer `flujo_worker_latido`; el latido lo escribe el worker con el dueño de la base.
+- **Pendientes bajos no incluidos en esta corrección:** B8 (latido durante un trabajo largo) y B9 (cargar toda la empresa al reprocesar una factura) quedan documentados para una iteración posterior.

@@ -47,6 +47,7 @@ def _cargar(con, tenant_id: str, anio: int | None, mes: int | None) -> dict:
              GROUP BY h.auditoria_id
         )
         SELECT f.id, f.uuid_cfdi, f.rfc_emisor, f.nombre_emisor, f.fecha, f.total, f.moneda,
+               f.tipo, f.estatus_sat,
                u.id AS auditoria_id, u.estado AS estado_auto, u.cuenta AS cuenta_auto,
                u.ejecutada_en, COALESCE(c.bloqueos, 0) AS bloqueos,
                COALESCE(c.alertas, 0) AS alertas,
@@ -60,7 +61,7 @@ def _cargar(con, tenant_id: str, anio: int | None, mes: int | None) -> dict:
         (str(tenant_id), str(tenant_id), str(tenant_id), *valores_fecha),
     ).fetchall()
     facturas = [dict(f) for f in filas]
-    ids = [f["id"] for f in facturas if f.get("auditoria_id")]
+    ids = [f["auditoria_id"] for f in facturas if f.get("auditoria_id")]
     hallazgos_por_auditoria: dict[Any, list[dict]] = defaultdict(list)
     if ids:
         filas_h = con.execute(
@@ -107,7 +108,7 @@ def _cargar(con, tenant_id: str, anio: int | None, mes: int | None) -> dict:
         else:
             categoria = "sin_auditoria"
         tiene_ajuste = bool(acc)
-        if tiene_ajuste:
+        if acc.get("resultado") or (acc.get("clasificacion") and categoria == "aprobados"):
             resolucion = "a_mano"
         elif categoria == "aprobados":
             resolucion = "solo"
@@ -164,14 +165,21 @@ def analisis(con, tenant_id: str, empresa: dict, anio: Any = None, mes: Any = No
     causas: dict[tuple[str, str, str], dict] = {}
     proveedores: dict[str, dict] = {}
     monto_total = Decimal("0")
+    montos_por_moneda: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
 
     for f in facturas:
         categoria[f["categoria"]] += 1
         resolucion[f["resolucion"]] += 1
+        es_ingreso_vigente = (f.get("tipo") or "I") == "I" and str(f.get("estatus_sat") or "vigente").lower() != "cancelada"
+        moneda = (f.get("moneda") or "MXN").upper()
         try:
-            monto_total += Decimal(str(f.get("total") or 0))
+            importe = Decimal(str(f.get("total") or 0))
         except Exception:  # noqa: BLE001
-            pass
+            importe = Decimal("0")
+        if es_ingreso_vigente:
+            montos_por_moneda[moneda] += importe
+            if moneda == "MXN":
+                monto_total += importe
         vistos: set[tuple[str, str, str]] = set()
         for h in f["hallazgos"]:
             clave = (h["codigo"], h["gate"], h["gravedad"])
@@ -202,10 +210,8 @@ def analisis(con, tenant_id: str, empresa: dict, anio: Any = None, mes: Any = No
             prov["bloqueos"] += 1
         if f["categoria"] == "alertas":
             prov["alertas"] += 1
-        try:
-            prov["monto"] += Decimal(str(f.get("total") or 0))
-        except Exception:  # noqa: BLE001
-            pass
+        if es_ingreso_vigente and moneda == "MXN":
+            prov["monto"] += importe
 
     total = len(facturas)
     causas_lista = sorted(causas.values(), key=lambda x: (-x["total"], x["codigo"]))[:12]
@@ -223,8 +229,10 @@ def analisis(con, tenant_id: str, empresa: dict, anio: Any = None, mes: Any = No
         ),
         "volumen": total,
         "monto_total": texto(monto_total),
+        "moneda_monto_total": "MXN",
+        "montos_por_moneda": {m: texto(v) for m, v in sorted(montos_por_moneda.items())},
         "figuras": [
-            {"clave": "volumen", "etiqueta": "Volumen", "total": categoria["volumen"], "grupo": "volumen"},
+            {"clave": "volumen", "etiqueta": "Volumen", "total": total, "grupo": "volumen"},
             {"clave": "aprobados", "etiqueta": "Aprobados", "total": categoria["aprobados"], "grupo": "aprobados"},
             {"clave": "alertas", "etiqueta": "Con alertas", "total": categoria["alertas"], "grupo": "alertas"},
             {"clave": "bloqueos", "etiqueta": "Con bloqueos", "total": categoria["bloqueos"], "grupo": "bloqueos"},
@@ -265,7 +273,9 @@ def facturas_analisis(
         raise ErrorPanel(f"Resolución desconocida: {resolucion}.", 400, "resolucion_invalida")
     seleccion: list[dict] = []
     for f in facturas:
-        if grupo_norm in GRUPOS_CATEGORIA and f["categoria"] != grupo_norm:
+        if grupo_norm == "volumen":
+            pass
+        elif grupo_norm in GRUPOS_CATEGORIA and f["categoria"] != grupo_norm:
             continue
         if grupo_norm in GRUPOS_RESOLUCION and f["resolucion"] != grupo_norm:
             continue
