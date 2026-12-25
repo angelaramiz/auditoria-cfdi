@@ -15,6 +15,7 @@ from paneles import (
     iso,
     latido_worker,
     parametros_panel,
+    regreso_vigente,
     resultado_efectivo,
     texto,
     validar_uuid,
@@ -373,19 +374,20 @@ def listar_facturas_etapa(con, tenant_id: str, etapa: str) -> dict:
 def recorrido_factura(con, tenant_id: str, uuid_cfdi: str, servicio: str = "auditoria") -> dict:
     uuid_cfdi = validar_uuid(uuid_cfdi, "la factura")
     factura = con.execute(
-        "SELECT * FROM facturas WHERE tenant_id = %s AND uuid_cfdi = %s",
+        "SELECT * FROM facturas WHERE tenant_id = %s AND lower(uuid_cfdi) = lower(%s)",
         (str(tenant_id), uuid_cfdi),
     ).fetchone()
     if not factura:
         raise ErrorPanel("Factura no encontrada en esta empresa.", 404, "factura_no_encontrada")
+    uuid_guardado = factura["uuid_cfdi"]
     eventos = con.execute(
         """
         SELECT id, uuid_cfdi, etapa, estado, etiqueta, detalle, datos, trabajo_id, creado_en
           FROM flujo_eventos
-         WHERE tenant_id = %s AND uuid_cfdi = %s
+         WHERE tenant_id = %s AND lower(uuid_cfdi) = lower(%s)
          ORDER BY id
         """,
-        (str(tenant_id), uuid_cfdi),
+        (str(tenant_id), uuid_guardado),
     ).fetchall()
     automatico = auditoria_automatica(con, tenant_id, factura["id"])
     vigentes = ajustes_vigentes(con, tenant_id, factura["id"])
@@ -394,7 +396,20 @@ def recorrido_factura(con, tenant_id: str, uuid_cfdi: str, servicio: str = "audi
         "ORDER BY creado_en DESC",
         (str(tenant_id), factura["id"]),
     ).fetchall()
-    efectivo = resultado_efectivo(automatico, [dict(a) for a in ajustes])
+    regreso = regreso_vigente(con, tenant_id, factura["id"])
+    sat = con.execute(
+        "SELECT consultado_en FROM sat_estatus_cfdi "
+        "WHERE tenant_id = %s AND lower(uuid_cfdi) = lower(%s) AND consultado_en IS NOT NULL "
+        "ORDER BY consultado_en DESC, id DESC LIMIT 1",
+        (str(tenant_id), uuid_guardado),
+    ).fetchone()
+    efectivo = resultado_efectivo(
+        automatico,
+        [dict(a) for a in ajustes],
+        estatus_sat=factura.get("estatus_sat"),
+        regreso=regreso,
+        sat_desde=sat["consultado_en"] if sat else None,
+    )
     return {
         "factura": {
             "id": str(factura["id"]),

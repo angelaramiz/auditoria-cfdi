@@ -209,9 +209,13 @@ def crear_router_agente(conexion, bitacora, sesion_actual, verificar_totp_usuari
                 """
                 SELECT f.uuid_cfdi, f.tipo, f.rfc_emisor, f.nombre_emisor, f.rfc_receptor, f.fecha,
                        f.moneda, f.subtotal, f.total, f.iva_trasladado, f.estatus_sat,
-                       COALESCE(aj.valor_nuevo, a.estado, 'SIN_AUDITORIA') AS estado_auditoria,
+                       (CASE WHEN r.id IS NOT NULL THEN 'EXCEPCION'
+                             WHEN aj.valor_nuevo = 'LISTO' AND lower(COALESCE(f.estatus_sat, 'vigente')) <> 'vigente' THEN 'EXCEPCION'
+                             WHEN aj.valor_nuevo IS NULL AND a.estado = 'LISTO' AND lower(COALESCE(f.estatus_sat, 'vigente')) <> 'vigente' THEN 'EXCEPCION'
+                             ELSE COALESCE(aj.valor_nuevo, a.estado, 'SIN_AUDITORIA') END) AS estado_auditoria,
                        COALESCE(a.estado, 'SIN_AUDITORIA') AS estado_automatico,
-                       CASE WHEN aj.id IS NOT NULL THEN 'manual'
+                       CASE WHEN r.id IS NOT NULL THEN 'revision'
+                            WHEN aj.id IS NOT NULL THEN 'manual'
                             WHEN a.id IS NOT NULL THEN 'automatico'
                             ELSE 'sin_auditoria' END AS fuente_estado
                 FROM facturas f
@@ -225,6 +229,11 @@ def crear_router_agente(conexion, bitacora, sesion_actual, verificar_totp_usuari
                       AND am.tipo = 'resultado' AND am.estado = 'vigente'
                     ORDER BY am.creado_en DESC, am.id DESC LIMIT 1
                 ) aj ON TRUE
+                LEFT JOIN LATERAL (
+                    SELECT rr.id FROM flujo_regresos_revision rr
+                    WHERE rr.tenant_id = f.tenant_id AND rr.factura_id = f.id AND rr.estado = 'vigente'
+                    ORDER BY rr.desde DESC, rr.id DESC LIMIT 1
+                ) r ON TRUE
                 """
                 + donde
                 + " ORDER BY f.fecha DESC, f.creado_en DESC LIMIT %s OFFSET %s",
@@ -266,9 +275,13 @@ def crear_router_agente(conexion, bitacora, sesion_actual, verificar_totp_usuari
                 SELECT f.id, f.uuid_cfdi, f.tipo, f.rfc_emisor, f.nombre_emisor, f.rfc_receptor, f.fecha,
                        f.moneda, f.tipo_cambio, f.metodo_pago, f.forma_pago, f.subtotal, f.descuento,
                        f.total, f.iva_trasladado, f.iva_retenido, f.isr_retenido, f.ieps, f.estatus_sat,
-                       COALESCE(aj.valor_nuevo, a.estado, 'SIN_AUDITORIA') AS estado_auditoria,
+                       (CASE WHEN r.id IS NOT NULL THEN 'EXCEPCION'
+                             WHEN aj.valor_nuevo = 'LISTO' AND lower(COALESCE(f.estatus_sat, 'vigente')) <> 'vigente' THEN 'EXCEPCION'
+                             WHEN aj.valor_nuevo IS NULL AND a.estado = 'LISTO' AND lower(COALESCE(f.estatus_sat, 'vigente')) <> 'vigente' THEN 'EXCEPCION'
+                             ELSE COALESCE(aj.valor_nuevo, a.estado, 'SIN_AUDITORIA') END) AS estado_auditoria,
                        COALESCE(a.estado, 'SIN_AUDITORIA') AS estado_automatico,
-                       CASE WHEN aj.id IS NOT NULL THEN 'manual'
+                       CASE WHEN r.id IS NOT NULL THEN 'revision'
+                            WHEN aj.id IS NOT NULL THEN 'manual'
                             WHEN a.id IS NOT NULL THEN 'automatico'
                             ELSE 'sin_auditoria' END AS fuente_estado
                 FROM facturas f
@@ -282,9 +295,14 @@ def crear_router_agente(conexion, bitacora, sesion_actual, verificar_totp_usuari
                       AND am.tipo = 'resultado' AND am.estado = 'vigente'
                     ORDER BY am.creado_en DESC, am.id DESC LIMIT 1
                 ) aj ON TRUE
-                WHERE f.uuid_cfdi = %s LIMIT 1
+                LEFT JOIN LATERAL (
+                    SELECT rr.id FROM flujo_regresos_revision rr
+                    WHERE rr.tenant_id = f.tenant_id AND rr.factura_id = f.id AND rr.estado = 'vigente'
+                    ORDER BY rr.desde DESC, rr.id DESC LIMIT 1
+                ) r ON TRUE
+                WHERE f.tenant_id = %s AND lower(f.uuid_cfdi) = lower(%s) LIMIT 1
                 """,
-                (uuid_norm,),
+                (agente["tenant_id"], uuid_norm),
             ).fetchone()
             if not f:
                 raise HTTPException(status_code=404, detail="Factura no encontrada.")

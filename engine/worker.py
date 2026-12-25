@@ -614,6 +614,26 @@ def procesar_trabajo(trabajo: dict, dsn: str | None = None) -> dict:
             except Exception as error:  # noqa: BLE001
                 resultado["contabilidad_error"] = f"{type(error).__name__}: {error}"[:300]
         else:
+            # Un complemento posterior puede introducir un bloqueo en una factura
+            # que ya estaba LISTO: se reaudita para que regrese a revisión.
+            try:
+                import paneles_control
+
+                afectadas = sorted({
+                    str(docto.uuid)
+                    for resultado in lote.resultados
+                    for complemento in (resultado.complementos or [])
+                    for docto in (complemento.doctos or [])
+                    if getattr(docto, "uuid", None)
+                })
+                if afectadas:
+                    reauditadas = paneles_control.reauditar_facturas_afectadas(
+                        dsn, tenant_id, afectadas, trabajo.get("usuario_id")
+                    )
+                    if reauditadas:
+                        resultado["facturas_reauditadas_complemento"] = reauditadas
+            except Exception as error:  # noqa: BLE001
+                resultado["reauditoria_complemento_error"] = f"{type(error).__name__}: {error}"[:300]
             # Fuente de verdad: cada factura importada estrena su expediente con el
             # XML original, el recálculo, el estatus SAT y los pagos disponibles. Un
             # fallo aquí no debe tumbar la importación ya guardada.

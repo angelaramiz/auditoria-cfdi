@@ -24,6 +24,7 @@ from conceptos import sincronizar_conceptos
 from configuracion import Setup
 from dominio import Factura
 from gates import auditar
+from paneles import hallazgos_con_vigencia, registrar_regreso_tras_auditoria
 from repositorio import Repositorio
 
 
@@ -396,10 +397,44 @@ def guardar_lote(
                             factura_id = _insertar_factura(cursor, tenant_id, resultado.factura)
                             conceptos += _guardar_conceptos(cursor, tenant_id, factura_id, resultado.factura)
                             facturas += 1
+                            previa = cursor.execute(
+                                "SELECT id, estado FROM auditorias WHERE tenant_id = %s AND factura_id = %s "
+                                "ORDER BY ejecutada_en DESC, id DESC LIMIT 1",
+                                (str(tenant_id), str(factura_id)),
+                            ).fetchone()
+                            previa_estado = previa[1] if previa else None
                             revision = auditar(resultado.factura, contexto, setup=setup)
                             guardados, auditoria_id = _guardar_auditoria(cursor, tenant_id, factura_id, revision)
                             hallazgos += guardados
                             auditorias += 1
+                            fila_factura = cursor.execute(
+                                "SELECT id, uuid_cfdi, estatus_sat FROM facturas WHERE id = %s",
+                                (str(factura_id),),
+                            ).fetchone()
+                            bloqueos_actuales = [
+                                {
+                                    "gate": gate.codigo,
+                                    "codigo": h.codigo,
+                                    "gravedad": h.gravedad,
+                                    "mensaje": h.mensaje,
+                                    "esperado": h.esperado,
+                                    "encontrado": h.encontrado,
+                                }
+                                for gate in revision.gates
+                                for h in gate.hallazgos
+                                if h.gravedad == "BLOQUEO"
+                            ]
+                            bloqueos_actuales = hallazgos_con_vigencia(
+                                {"hallazgos": bloqueos_actuales}, fila_factura[2]
+                            )
+                            registrar_regreso_tras_auditoria(
+                                cursor,
+                                tenant_id,
+                                {"id": fila_factura[0], "uuid_cfdi": fila_factura[1]},
+                                auditoria_id,
+                                bloqueos_actuales,
+                                previa_estado,
+                            )
                             avisos += flujo.crear_avisos(
                                 cursor,
                                 str(tenant_id),

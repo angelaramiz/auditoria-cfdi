@@ -20,6 +20,7 @@ import pac
 import sat
 import verdad
 import webhooks
+from paneles import bloqueo_vigencia_sintetico, registrar_regreso_tras_auditoria
 
 
 class SolicitudDescargaEntrada(BaseModel):
@@ -329,6 +330,21 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                     str(sesion["usuario_id"]),
                 ),
             ).fetchone()
+            previa = con.execute(
+                "SELECT id, estado FROM auditorias WHERE tenant_id = %s AND factura_id = %s "
+                "ORDER BY ejecutada_en DESC, id DESC LIMIT 1",
+                (str(sesion["tenant_id"]), str(actual["id"])),
+            ).fetchone()
+            sintetico = bloqueo_vigencia_sintetico(estatus_nuevo)
+            if sintetico:
+                registrar_regreso_tras_auditoria(
+                    con,
+                    sesion["tenant_id"],
+                    {"id": actual["id"], "uuid_cfdi": factura["uuid_cfdi"]},
+                    previa["id"] if previa else None,
+                    [sintetico],
+                    previa["estado"] if previa else None,
+                )
             bitacora(
                 con, sesion["tenant_id"], sesion["usuario_id"], "sat_estatus_consultado",
                 {

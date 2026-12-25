@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import re
 import zipfile
@@ -38,10 +39,15 @@ from paneles import (
     auditoria_automatica,
     estado_periodo,
     exigir_periodo_abierto,
+    hallazgos_con_vigencia,
     iso,
     parametros_panel,
     periodo_cerrado,
     rechazar_nulo,
+    regreso_publico,
+    regreso_vigente,
+    regresos_factura,
+    registrar_regreso_tras_auditoria,
     resultado_efectivo,
     texto,
     usuario_publico,
@@ -212,9 +218,9 @@ def actualizar_parametros(
 def _factura_por_uuid(con, tenant_id: str, uuid_cfdi: str, *, bloquear: bool = False) -> dict:
     limpio = validar_uuid(uuid_cfdi, "la factura")
     fila = con.execute(
-        "SELECT * FROM facturas WHERE tenant_id = %s AND uuid_cfdi = %s"
+        "SELECT * FROM facturas WHERE tenant_id = %s AND lower(uuid_cfdi) = %s"
         + (" FOR UPDATE" if bloquear else ""),
-        (str(tenant_id), limpio),
+        (str(tenant_id), limpio.lower()),
     ).fetchone()
     if not fila:
         raise ErrorPanel("Factura no encontrada en esta empresa.", 404, "factura_no_encontrada")
@@ -239,6 +245,7 @@ def encolar_reproceso(
         raise ErrorPanel("Escribe un motivo de al menos 5 caracteres para reprocesar.", 400, "motivo_requerido")
     uuid_cfdi = validar_uuid(uuid_cfdi, "la factura")
     factura = _factura_por_uuid(con, tenant_id, uuid_cfdi, bloquear=True)
+    uuid_cfdi = factura["uuid_cfdi"]
     exigir_periodo_abierto(con, tenant_id, factura.get("fecha"))
     _procedencia_para_reproceso(con, tenant_id, factura)
     existente = con.execute(
@@ -246,7 +253,7 @@ def encolar_reproceso(
         SELECT id, estado FROM trabajos
          WHERE tenant_id = %s AND tipo = 'reproceso_factura'
            AND estado IN ('pendiente', 'procesando')
-           AND parametros->>'uuid_cfdi' = %s
+           AND lower(parametros->>'uuid_cfdi') = lower(%s)
          LIMIT 1
         """,
         (str(tenant_id), uuid_cfdi),
@@ -293,15 +300,20 @@ def encolar_reproceso(
     return {"ok": True, "trabajo": _trabajo_publico(dict(trabajo)), "manual_preservado": bool(vigentes)}
 
 
-def _snapshot_automatico(automatico: dict | None) -> dict:
+def _snapshot_automatico(automatico: dict | None, estatus_sat: Any = None) -> dict:
     if not automatico:
         return {"estado": "SIN_AUDITORIA", "cuenta": None, "auditoria_id": None, "bloqueos_detalle": []}
+    bloqueos = [
+        h
+        for h in hallazgos_con_vigencia(automatico, estatus_sat)
+        if h.get("gravedad") == "BLOQUEO"
+    ]
     return {
         "auditoria_id": automatico["auditoria_id"],
         "estado": automatico["estado"],
         "cuenta": automatico["cuenta"],
         "ejecutada_en": automatico["ejecutada_en"],
-        "bloqueos": automatico["bloqueos"],
+        "bloqueos": len(bloqueos),
         "alertas": automatico["alertas"],
         "bloqueos_detalle": [
             {
@@ -311,8 +323,7 @@ def _snapshot_automatico(automatico: dict | None) -> dict:
                 "esperado": h.get("esperado"),
                 "encontrado": h.get("encontrado"),
             }
-            for h in (automatico.get("hallazgos") or [])
-            if h.get("gravedad") == "BLOQUEO"
+            for h in bloqueos
         ],
     }
 
@@ -326,7 +337,13 @@ def detalle_control_factura(con, tenant_id: str, uuid_cfdi: str) -> dict:
         (str(tenant_id), factura["id"]),
     ).fetchall()
     ajustes = [dict(f) for f in filas]
-    efectivo = resultado_efectivo(automatico, ajustes)
+    regreso = regreso_vigente(con, tenant_id, factura["id"])
+    efectivo = resultado_efectivo(
+        automatico,
+        ajustes,
+        estatus_sat=factura.get("estatus_sat"),
+        regreso=regreso,
+    )
     cierre = periodo_cerrado(con, tenant_id, factura.get("fecha"))
     cierre_estado = estado_periodo(con, tenant_id, factura.get("fecha"))
     return {
@@ -347,6 +364,22 @@ def detalle_control_factura(con, tenant_id: str, uuid_cfdi: str) -> dict:
             for a in ajustes
         ],
         "resultado_efectivo": efectivo,
+        "regreso_revision": efectivo.get("regreso_revision"),
+        "regresos": [
+            {
+                "id": str(r["id"]),
+                "origen": r["origen"],
+                "desde": iso(r["desde"]),
+                "estado": r["estado"],
+                "estado_anterior": r.get("estado_anterior") or "LISTO",
+                "bloqueos_detalle": r.get("bloqueos_detalle") or [],
+                "ajuste_id": str(r["ajuste_id"]) if r.get("ajuste_id") else None,
+                "revisado_en": iso(r.get("revisado_en")),
+                "motivo_revision": r.get("motivo_revision"),
+                "ajuste_revision_id": str(r["ajuste_revision_id"]) if r.get("ajuste_revision_id") else None,
+            }
+            for r in regresos_factura(con, tenant_id, factura["id"])
+        ],
         "periodo_cerrado": cierre,
         "periodo_cierre": cierre_estado,
         "puede_controlar": True,
@@ -385,10 +418,17 @@ def crear_ajuste(
             raise ErrorPanel("La clasificación manual no puede exceder 120 caracteres.", 400, "valor_invalido")
     uuid_cfdi = validar_uuid(uuid_cfdi, "la factura")
     factura = _factura_por_uuid(con, tenant_id, uuid_cfdi, bloquear=True)
+    uuid_cfdi = factura["uuid_cfdi"]
     exigir_periodo_abierto(con, tenant_id, factura.get("fecha"))
     automatico = auditoria_automatica(con, tenant_id, factura["id"])
     vigentes = ajustes_vigentes(con, tenant_id, factura["id"])
-    efectivo = resultado_efectivo(automatico, vigentes)
+    regreso = regreso_vigente(con, tenant_id, factura["id"])
+    efectivo = resultado_efectivo(
+        automatico,
+        vigentes,
+        estatus_sat=factura.get("estatus_sat"),
+        regreso=regreso,
+    )
     anterior = efectivo[campo]
     if (anterior or "") == nuevo:
         raise ErrorPanel("El valor nuevo es igual al que ya está vigente.", 409, "sin_cambio")
@@ -416,12 +456,28 @@ def crear_ajuste(
             campo,
             anterior,
             nuevo,
-            json.dumps(_snapshot_automatico(automatico), ensure_ascii=False),
+            json.dumps(_snapshot_automatico(automatico, factura.get("estatus_sat")), ensure_ascii=False),
             limpio,
             str(previo["id"]) if previo else None,
             str(usuario_id) if usuario_id else None,
         ),
     ).fetchone()
+    if tipo == "resultado" and nuevo == "LISTO":
+        con.execute(
+            """
+            UPDATE flujo_regresos_revision
+               SET estado = 'revisado', revisado_por = %s, revisado_en = now(),
+                   ajuste_revision_id = %s, motivo_revision = %s
+             WHERE tenant_id = %s AND factura_id = %s AND estado = 'vigente'
+            """,
+            (
+                str(usuario_id) if usuario_id else None,
+                str(nuevo_id),
+                limpio,
+                str(tenant_id),
+                str(factura["id"]),
+            ),
+        )
     _bitacora(
         registrar,
         con,
@@ -436,15 +492,21 @@ def crear_ajuste(
             "valor_anterior": anterior,
             "valor_nuevo": nuevo,
             "motivo": limpio,
-            "resultado_automatico": _snapshot_automatico(automatico),
+            "resultado_automatico": _snapshot_automatico(automatico, factura.get("estatus_sat")),
         },
     )
     despues = ajustes_vigentes(con, tenant_id, factura["id"])
+    regreso_despues = regreso_vigente(con, tenant_id, factura["id"])
     return {
         "ok": True,
         "ajuste": ajuste_publico(dict(fila), usuario_publico(con, usuario_id)),
         "resultado_automatico": automatico,
-        "resultado_efectivo": resultado_efectivo(automatico, despues),
+        "resultado_efectivo": resultado_efectivo(
+            automatico,
+            despues,
+            estatus_sat=factura.get("estatus_sat"),
+            regreso=regreso_despues,
+        ),
     }
 
 
@@ -481,9 +543,20 @@ def deshacer_ajuste(
         """,
         (str(usuario_id) if usuario_id else None, limpio, ajuste_id),
     ).fetchone()
+    con.execute(
+        "UPDATE flujo_regresos_revision SET estado = 'anulado' "
+        "WHERE tenant_id = %s AND factura_id = %s AND estado = 'vigente' AND ajuste_id = %s",
+        (str(tenant_id), str(factura["id"]), str(fila["id"])),
+    )
     automatico = auditoria_automatica(con, tenant_id, factura["id"])
     vigentes = ajustes_vigentes(con, tenant_id, factura["id"])
-    efectivo = resultado_efectivo(automatico, vigentes)
+    regreso = regreso_vigente(con, tenant_id, factura["id"])
+    efectivo = resultado_efectivo(
+        automatico,
+        vigentes,
+        estatus_sat=factura.get("estatus_sat"),
+        regreso=regreso,
+    )
     valor_automatico = automatico.get(fila["campo"]) if automatico else None
     _bitacora(
         registrar,
@@ -514,8 +587,8 @@ def listar_ajustes(con, tenant_id: str, uuid_cfdi: str | None = None) -> dict:
     valores: list[Any] = [str(tenant_id)]
     if uuid_cfdi is not None and uuid_cfdi != "":
         filtro_uuid = validar_uuid(uuid_cfdi, "la factura")
-        condiciones.append("a.factura_uuid = %s")
-        valores.append(filtro_uuid)
+        condiciones.append("lower(a.factura_uuid) = %s")
+        valores.append(filtro_uuid.lower())
     filas = con.execute(
         "SELECT a.*, u.email, u.nombre FROM flujo_ajustes_manuales a "
         "LEFT JOIN usuarios u ON u.id = a.creado_por WHERE " + " AND ".join(condiciones) +
@@ -531,6 +604,109 @@ def listar_ajustes(con, tenant_id: str, uuid_cfdi: str | None = None) -> dict:
             for f in filas
         ]
     }
+
+
+
+
+def reauditar_facturas_afectadas(dsn: str, tenant_id: str, uuids: list[str], usuario_id: Any = None) -> list[dict]:
+    """Reaudita facturas LISTO afectadas por un complemento posterior.
+
+    Si el complemento recién guardado introduce un bloqueo en una factura que
+    estaba LISTO (automático o manual), la auditoría nueva y el registro de
+    regreso la pasan a revisión (EXCEPCION) sin tocar su XML ni sus ajustes.
+    """
+    from bitacora import registrar_evento
+
+    resultados: list[dict] = []
+    vistos: set[str] = set()
+    for uuid_cfdi in uuids:
+        clave = str(uuid_cfdi or "").strip().lower()
+        if not clave or clave in vistos:
+            continue
+        vistos.add(clave)
+        with psycopg.connect(dsn, row_factory=dict_row) as con:
+            con.execute("SET ROLE rol_app")
+            con.execute("SELECT set_config('app.tenant_id', %s, false)", (str(tenant_id),))
+            con.commit()
+            with con.transaction():
+                fila = con.execute(
+                    "SELECT * FROM facturas WHERE tenant_id = %s AND lower(uuid_cfdi) = lower(%s) FOR UPDATE",
+                    (str(tenant_id), uuid_cfdi),
+                ).fetchone()
+                if not fila:
+                    continue
+                datos_factura = dict(fila)
+                anterior = con.execute(
+                    "SELECT id, estado FROM auditorias WHERE tenant_id = %s AND factura_id = %s "
+                    "ORDER BY ejecutada_en DESC, id DESC LIMIT 1",
+                    (str(tenant_id), str(fila["id"])),
+                ).fetchone()
+                previa_estado = anterior["estado"] if anterior else None
+                vigentes = ajustes_vigentes(con, tenant_id, fila["id"])
+                manual_listo = any(a.get("tipo") == "resultado" and a.get("valor_nuevo") == "LISTO" for a in vigentes)
+                if previa_estado != "LISTO" and not manual_listo:
+                    continue
+                if regreso_vigente(con, tenant_id, fila["id"]):
+                    continue
+                datos_factura["procedencia"] = _procedencia_para_reproceso(con, tenant_id, datos_factura)
+                factura = _factura_dominio(con, datos_factura)
+                revision = auditar(factura, _contexto_dominio(con, tenant_id), setup=Setup())
+                decisiones_previas: list[dict] = []
+                if anterior:
+                    filas_decision = con.execute(
+                        "SELECT btrim(gate) AS gate, codigo, mensaje, esperado, encontrado, "
+                        "estado, nota, actualizado_por, actualizado_en FROM hallazgos "
+                        "WHERE tenant_id = %s AND auditoria_id = %s "
+                        "AND (estado <> 'abierto' OR (nota IS NOT NULL AND btrim(nota) <> ''))",
+                        (str(tenant_id), str(anterior["id"])),
+                    ).fetchall()
+                    decisiones_previas = [dict(d) for d in filas_decision]
+                guardados, auditoria_id, arrastrados = _guardar_revision(
+                    con, tenant_id, fila["id"], revision, decisiones_previas
+                )
+                bloqueos = [
+                    {
+                        "gate": gate.codigo,
+                        "codigo": h.codigo,
+                        "gravedad": h.gravedad,
+                        "mensaje": h.mensaje,
+                        "esperado": h.esperado,
+                        "encontrado": h.encontrado,
+                    }
+                    for gate in revision.gates
+                    for h in gate.hallazgos
+                    if h.gravedad == "BLOQUEO"
+                ]
+                bloqueos = hallazgos_con_vigencia({"hallazgos": bloqueos}, datos_factura.get("estatus_sat"))
+                regreso_id = registrar_regreso_tras_auditoria(
+                    con,
+                    tenant_id,
+                    datos_factura,
+                    auditoria_id,
+                    bloqueos,
+                    previa_estado,
+                )
+                registrar_evento(
+                    con,
+                    tenant_id,
+                    usuario_id,
+                    "panel_factura_reauditada_complemento",
+                    {
+                        "uuid_cfdi": datos_factura["uuid_cfdi"],
+                        "auditoria_id": auditoria_id,
+                        "estado": revision.estado,
+                        "hallazgos_guardados": guardados,
+                        "decisiones_arrastradas": arrastrados,
+                        "regreso_revision_id": regreso_id,
+                    },
+                )
+                resultados.append({
+                    "uuid_cfdi": datos_factura["uuid_cfdi"],
+                    "auditoria_id": auditoria_id,
+                    "estado": revision.estado,
+                    "regreso_revision_id": regreso_id,
+                })
+    return resultados
 
 
 # ---------------------------------------------------------------------------
@@ -554,54 +730,107 @@ def _impuesto_dominio(fila: dict) -> ImpuestoConcepto:
 _CLASES_PROCEDENCIA = {"xml": "xml", "excel": "excel", "csv": "csv", "pdf": "pdf", "imagen": "ocr"}
 
 
-def _clasificar_archivo_guardado(ruta, xml_hash: str, uuid_cfdi: str) -> str | None:
-    """Deduce el origen real del documento guardado (XML, Excel, CSV, PDF u OCR)."""
+def _es_excel(datos: bytes) -> bool:
+    if datos[:2] != b"PK":
+        return False
     try:
-        if zipfile.is_zipfile(ruta):
-            with zipfile.ZipFile(ruta) as paquete:
-                for info in sorted(paquete.infolist(), key=lambda i: i.file_size):
+        with zipfile.ZipFile(io.BytesIO(datos)) as paquete:
+            return "xl/workbook.xml" in paquete.namelist()
+    except zipfile.BadZipFile:
+        return False
+
+
+def _uuid_en_documento(clase: str, nombre: str, datos: bytes, uuid_cfdi: str) -> bool:
+    objetivo = uuid_cfdi.strip().lower()
+    if not objetivo:
+        return False
+    if clase == "excel":
+        try:
+            from tabular import leer_xlsx
+
+            for hoja in leer_xlsx(datos):
+                for fila in hoja.filas:
+                    for valor in fila.values():
+                        if objetivo in str(valor or "").lower():
+                            return True
+        except Exception:  # noqa: BLE001 - si no se puede leer, no se afirma que coincide
+            return False
+        return False
+    if clase == "csv":
+        try:
+            from tabular import leer_csv
+
+            hoja = leer_csv(datos)
+            for fila in hoja.filas:
+                for valor in fila.values():
+                    if objetivo in str(valor or "").lower():
+                        return True
+            return objetivo in datos.decode("utf-8", "ignore").lower()
+        except Exception:  # noqa: BLE001
+            return False
+    return objetivo.encode("ascii", "ignore") in datos.lower()
+
+
+def _entradas_documento(nombre: str, datos: bytes) -> list[tuple[str, bytes, str]]:
+    """Devuelve documentos hoja/XML/PDF dentro de un archivo guardado.
+
+    Un .xlsx es un ZIP por dentro, pero es un solo documento: se reconoce antes
+    de abrirlo como paquete. Un ZIP de lote sí se recorre entrada por entrada.
+    """
+    if _es_excel(datos):
+        return [(nombre, datos, "excel")]
+    if datos[:2] == b"PK":
+        try:
+            with zipfile.ZipFile(io.BytesIO(datos)) as paquete:
+                salida: list[tuple[str, bytes, str]] = []
+                for info in paquete.infolist():
                     if info.is_dir() or info.file_size > 60 * 1024 * 1024:
                         continue
                     with paquete.open(info) as manejador:
-                        datos = manejador.read(60 * 1024 * 1024 + 1)
-                    coincide_hash = bool(xml_hash) and hashlib.sha256(datos).hexdigest() == xml_hash
-                    coincide_uuid = uuid_cfdi.encode("ascii", "ignore").lower() in datos[:2048].lower()
-                    if not (coincide_hash or coincide_uuid):
+                        contenido = manejador.read(60 * 1024 * 1024 + 1)
+                    if _es_excel(contenido):
+                        salida.append((info.filename, contenido, "excel"))
                         continue
-                    clase = cargador.clasificar(info.filename, datos)
+                    clase = cargador.clasificar(info.filename, contenido)
                     if clase in _CLASES_PROCEDENCIA:
-                        return _CLASES_PROCEDENCIA[clase]
-            return None
-        if ruta.stat().st_size > 60 * 1024 * 1024:
-            return None
-        datos = ruta.read_bytes()
-        clase = cargador.clasificar(ruta.name, datos)
-        return _CLASES_PROCEDENCIA.get(clase)
-    except (OSError, zipfile.BadZipFile, ValueError):
-        return None
+                        salida.append((info.filename, contenido, clase))
+                return salida
+        except zipfile.BadZipFile:
+            pass
+    clase = cargador.clasificar(nombre, datos)
+    if clase in _CLASES_PROCEDENCIA:
+        return [(nombre, datos, clase)]
+    return []
 
 
-def _recuperar_procedencia_guardada(con, tenant_id: str, fila: dict) -> str | None:
-    xml_hash = str(fila.get("xml_hash") or "").strip()
-    uuid_cfdi = str(fila.get("uuid_cfdi") or "")
-    candidatos = con.execute(
+def _candidatos_guardados(con, tenant_id: str, fila: dict) -> list[dict]:
+    xml_hash = str(fila.get("xml_hash") or "").strip().lower()
+    uuid_cfdi = str(fila.get("uuid_cfdi") or "").strip()
+    trabajos = con.execute(
         """
-        SELECT id, parametros FROM trabajos
-         WHERE tenant_id = %s AND tipo = 'importacion'
+        SELECT t.id, t.parametros, t.estado
+          FROM trabajos t
+         WHERE t.tenant_id = %s AND t.tipo = 'importacion'
+           AND t.estado <> 'fallido'
            AND (
-             (%s <> '' AND sha256 = %s)
-             OR resultado->>'importacion_id' IN (
+             (%s <> '' AND lower(COALESCE(t.sha256, '')) = %s)
+             OR t.resultado->>'importacion_id' IN (
                 SELECT ia.importacion_id::text FROM importacion_archivos ia
-                 WHERE ia.tenant_id = %s AND ia.uuid_cfdi = %s
+                 WHERE ia.tenant_id = %s AND lower(COALESCE(ia.uuid_cfdi, '')) = lower(%s)
+                   AND COALESCE(ia.estado, '') NOT IN ('ERROR_BD', 'DESCARTADO', 'FALLIDO')
+                   AND COALESCE(ia.motivo, '') NOT ILIKE 'duplicado exacto%%'
+                   AND COALESCE(ia.motivo, '') NOT ILIKE 'superado por %%'
+                   AND COALESCE(ia.motivo, '') NOT ILIKE 'mismo CFDI que %%'
              )
            )
-         ORDER BY creado_en DESC
+         ORDER BY t.creado_en DESC
          LIMIT 50
         """,
         (str(tenant_id), xml_hash, xml_hash, str(tenant_id), uuid_cfdi),
     ).fetchall()
-    for candidato in candidatos:
-        parametros = candidato.get("parametros") or {}
+    candidatos: list[dict] = []
+    for trabajo in trabajos:
+        parametros = trabajo.get("parametros") or {}
         if isinstance(parametros, str):
             try:
                 parametros = json.loads(parametros)
@@ -612,11 +841,41 @@ def _recuperar_procedencia_guardada(con, tenant_id: str, fila: dict) -> str | No
             continue
         try:
             ruta = almacen.resolver(str(ruta_relativa))
-        except (FileNotFoundError, ValueError):
+            datos_archivo = ruta.read_bytes()
+        except (FileNotFoundError, ValueError, OSError):
             continue
-        recuperada = _clasificar_archivo_guardado(ruta, xml_hash, uuid_cfdi)
-        if recuperada:
-            return recuperada
+        for nombre, datos, clase in _entradas_documento(ruta.name, datos_archivo):
+            digest = hashlib.sha256(datos).hexdigest()
+            candidatos.append({
+                "clase": clase,
+                "clase_final": _CLASES_PROCEDENCIA.get(clase),
+                "coincide_hash": bool(xml_hash) and digest == xml_hash,
+                "uuid_presente": _uuid_en_documento(clase, nombre, datos, uuid_cfdi),
+                "sospechoso": clase == "xml" and not (bool(xml_hash) and digest == xml_hash),
+            })
+    return candidatos
+
+
+def _recuperar_procedencia_guardada(con, tenant_id: str, fila: dict) -> str | None:
+    """Recupera el origen real del archivo original sin adivinar.
+
+    Orden: primero el documento cuyo sha256 coincide con xml_hash (el XML
+    original); si no hay, hojas/CSV/PDF cuyo folio aparezca en sus filas, solo
+    si no hay ambigüedad ni un XML sustituido. Ante duda devuelve None (409).
+    """
+    candidatos = _candidatos_guardados(con, tenant_id, fila)
+    for candidato in candidatos:
+        if candidato["coincide_hash"] and candidato["clase_final"]:
+            return candidato["clase_final"]
+    if any(c.get("sospechoso") for c in candidatos):
+        return None
+    validos = {
+        c["clase_final"]
+        for c in candidatos
+        if c.get("clase_final") in ("excel", "csv", "pdf", "ocr") and c.get("uuid_presente")
+    }
+    if len(validos) == 1:
+        return next(iter(validos))
     return None
 
 
@@ -949,22 +1208,24 @@ def ejecutar_reproceso_trabajo(dsn: str, trabajo: dict) -> dict:
             con.commit()
             with con.transaction():
                 fila = con.execute(
-                    "SELECT * FROM facturas WHERE tenant_id = %s AND uuid_cfdi = %s FOR UPDATE",
+                    "SELECT * FROM facturas WHERE tenant_id = %s AND lower(uuid_cfdi) = lower(%s) FOR UPDATE",
                     (tenant_id, uuid_cfdi),
                 ).fetchone()
                 if not fila:
                     raise ErrorPanel("Factura no encontrada en esta empresa.", 404, "factura_no_encontrada")
-                exigir_periodo_abierto(con, tenant_id, fila.get("fecha"))
                 datos_factura = dict(fila)
+                uuid_cfdi = datos_factura["uuid_cfdi"]
+                exigir_periodo_abierto(con, tenant_id, fila.get("fecha"))
                 datos_factura["procedencia"] = _procedencia_para_reproceso(con, tenant_id, datos_factura)
                 factura = _factura_dominio(con, datos_factura)
                 contexto = _contexto_dominio(con, tenant_id)
                 revision = auditar(factura, contexto, setup=Setup())
                 anterior = con.execute(
-                    "SELECT id FROM auditorias WHERE tenant_id = %s AND factura_id = %s "
+                    "SELECT id, estado FROM auditorias WHERE tenant_id = %s AND factura_id = %s "
                     "ORDER BY ejecutada_en DESC, id DESC LIMIT 1",
                     (tenant_id, str(fila["id"])),
                 ).fetchone()
+                previa_estado = anterior["estado"] if anterior else None
                 decisiones_previas: list[dict] = []
                 if anterior:
                     filas_decision = con.execute(
@@ -977,6 +1238,32 @@ def ejecutar_reproceso_trabajo(dsn: str, trabajo: dict) -> dict:
                     decisiones_previas = [dict(d) for d in filas_decision]
                 guardados, auditoria_id, decisiones_arrastradas = _guardar_revision(
                     con, tenant_id, fila["id"], revision, decisiones_previas
+                )
+                bloqueos_nuevos = [
+                    {
+                        "gate": gate.codigo,
+                        "codigo": h.codigo,
+                        "gravedad": h.gravedad,
+                        "mensaje": h.mensaje,
+                        "esperado": h.esperado,
+                        "encontrado": h.encontrado,
+                    }
+                    for gate in revision.gates
+                    for h in gate.hallazgos
+                    if h.gravedad == "BLOQUEO"
+                ]
+                bloqueos_nuevos = [
+                    h for h in hallazgos_con_vigencia(
+                        {"hallazgos": bloqueos_nuevos}, datos_factura.get("estatus_sat")
+                    )
+                ]
+                regreso_id = registrar_regreso_tras_auditoria(
+                    con,
+                    tenant_id,
+                    datos_factura,
+                    auditoria_id,
+                    bloqueos_nuevos,
+                    previa_estado,
                 )
                 ajustes_antes = con.execute(
                     "SELECT count(*) AS n FROM flujo_ajustes_manuales "
@@ -999,6 +1286,7 @@ def ejecutar_reproceso_trabajo(dsn: str, trabajo: dict) -> dict:
                         "hallazgos_guardados": guardados,
                         "decisiones_arrastradas": decisiones_arrastradas,
                         "ajustes_manuales_preservados": int(ajustes_antes or 0),
+                        "regreso_revision_id": regreso_id,
                     },
                 )
             _eventos_reproceso(observador, uuid_cfdi, factura, revision, desde_etapa)

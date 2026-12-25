@@ -96,11 +96,56 @@ def clave_hallazgo(h: dict) -> tuple[str, str, str, str, str]:
     )
 
 
-def evaluar_cambio_despues_ajuste(automatico: dict | None, ajustes: list[dict]) -> dict:
-    """Compara los bloqueos automáticos actuales con los que había al ajustar a LISTO.
+def _estatus_vigente(valor: Any) -> bool:
+    return str(valor or "vigente").strip().lower() == "vigente"
+
+
+def bloqueo_vigencia_sintetico(estatus_sat: Any) -> dict | None:
+    """Bloqueo VIG_ESTATUS cuando el estatus local ya no es vigente.
+
+    Sirve para detectar una cancelación sobrevenida aunque todavía no se haya
+    reprocesado la factura. No sustituye a la auditoría guardada.
+    """
+    if _estatus_vigente(estatus_sat):
+        return None
+    estatus = str(estatus_sat or "cancelada").strip()
+    return {
+        "gate": "G2",
+        "codigo": "VIG_ESTATUS",
+        "gravedad": "BLOQUEO",
+        "mensaje": f"La factura está {estatus} en el SAT.",
+        "esperado": "vigente",
+        "encontrado": estatus,
+        "causante": "proveedor",
+    }
+
+
+def hallazgos_con_vigencia(automatico: dict | None, estatus_sat: Any = None) -> list[dict]:
+    """Hallazgos automáticos más el bloqueo de vigencia actual si aplica."""
+    hallazgos = [dict(h) for h in ((automatico or {}).get("hallazgos") or [])]
+    sintetico = bloqueo_vigencia_sintetico(estatus_sat)
+    if sintetico is None:
+        return hallazgos
+    ya_esta = any(
+        str(h.get("codigo") or "").strip() == "VIG_ESTATUS" and h.get("gravedad") == "BLOQUEO"
+        for h in hallazgos
+    )
+    if not ya_esta:
+        hallazgos.append(sintetico)
+    return hallazgos
+
+
+def evaluar_cambio_despues_ajuste(
+    automatico: dict | None,
+    ajustes: list[dict],
+    *,
+    estatus_sat: Any = None,
+) -> dict:
+    """Compara los bloqueos actuales con los que había al ajustar a LISTO.
 
     Un LISTO manual no debe tapar bloqueos nuevos o distintos aparecidos después.
-    Los bloqueos ya existentes al ajustar no se cuentan como nuevos.
+    Los bloqueos ya existentes al ajustar no se cuentan como nuevos; se compara
+    por cantidad para no perder bloqueos idénticos repetidos (B19).
     """
     vacio = {
         "cambio_despues_ajuste": False,
@@ -125,15 +170,29 @@ def evaluar_cambio_despues_ajuste(automatico: dict | None, ajustes: list[dict]) 
             snapshot = {}
     if not isinstance(snapshot, dict):
         snapshot = {}
-    actuales = [h for h in (automatico.get("hallazgos") or []) if h.get("gravedad") == "BLOQUEO"]
+    actuales = [
+        h for h in hallazgos_con_vigencia(automatico, estatus_sat)
+        if h.get("gravedad") == "BLOQUEO"
+    ]
     if "bloqueos_detalle" in snapshot:
-        referencias = {clave_hallazgo(h) for h in (snapshot.get("bloqueos_detalle") or [])}
-        nuevos = [h for h in actuales if clave_hallazgo(h) not in referencias]
+        from collections import Counter
+
+        disponibles = Counter(clave_hallazgo(h) for h in (snapshot.get("bloqueos_detalle") or []))
+        nuevos: list[dict] = []
+        for h in actuales:
+            clave = clave_hallazgo(h)
+            if disponibles[clave] > 0:
+                disponibles[clave] -= 1
+            else:
+                nuevos.append(h)
     else:
         # Ajustes anteriores sin detalle: solo podemos comparar auditoría y conteo.
         misma_auditoria = str(snapshot.get("auditoria_id") or "") == str(automatico.get("auditoria_id") or "")
         anteriores = int(snapshot.get("bloqueos") or 0)
-        nuevos = [] if misma_auditoria else (actuales if len(actuales) > anteriores else [])
+        if misma_auditoria:
+            nuevos = actuales[anteriores:] if len(actuales) > anteriores else []
+        else:
+            nuevos = actuales[anteriores:] if len(actuales) > anteriores else []
     if not nuevos:
         return vacio
     detalle = [
@@ -154,9 +213,149 @@ def evaluar_cambio_despues_ajuste(automatico: dict | None, ajustes: list[dict]) 
         "aviso_cambio_ajuste": (
             f"Cambio después del ajuste: aparecieron {len(nuevos)} bloqueo(s) nuevo(s) o distinto(s)"
             + (f" ({codigos})" if codigos else "")
-            + " desde que se puso LISTO manual. Revísalos; el ajuste manual no los borra."
+            + " desde que se puso LISTO manual. La factura regresa a revisión (EXCEPCION)."
         ),
     }
+
+
+
+
+def regreso_vigente(con, tenant_id: str, factura_id: Any) -> dict | None:
+    fila = con.execute(
+        "SELECT * FROM flujo_regresos_revision "
+        "WHERE tenant_id = %s AND factura_id = %s AND estado = 'vigente' "
+        "ORDER BY desde DESC, id DESC LIMIT 1",
+        (str(tenant_id), str(factura_id)),
+    ).fetchone()
+    return dict(fila) if fila else None
+
+
+def regresos_factura(con, tenant_id: str, factura_id: Any) -> list[dict]:
+    filas = con.execute(
+        "SELECT * FROM flujo_regresos_revision "
+        "WHERE tenant_id = %s AND factura_id = %s "
+        "ORDER BY desde DESC, id DESC LIMIT 50",
+        (str(tenant_id), str(factura_id)),
+    ).fetchall()
+    return [dict(f) for f in filas]
+
+
+
+
+def _val(row, clave: str, indice: int = 0):
+    if row is None:
+        return None
+    if isinstance(row, dict):
+        return row.get(clave)
+    return row[indice]
+
+
+def registrar_regreso_tras_auditoria(
+    cursor,
+    tenant_id: str,
+    factura: dict,
+    nueva_auditoria_id: Any,
+    bloqueos_actuales: list[dict],
+    previa_estado: str | None,
+    *,
+    origen_forzado: str | None = None,
+) -> str | None:
+    """Registra el regreso a revisión cuando un LISTO recibe un bloqueo posterior.
+
+    Se llama después de guardar una auditoría nueva (reproceso o reimportación)
+    o de actualizar el estatus SAT. No duplica regresos vigentes. En el LISTO
+    manual solo cuentan los bloqueos que no estaban en la foto del ajuste.
+    Devuelve el id del regreso creado o None.
+    """
+    factura_id = factura["id"]
+    tenant = str(tenant_id)
+    existente = cursor.execute(
+        "SELECT id FROM flujo_regresos_revision "
+        "WHERE tenant_id = %s AND factura_id = %s AND estado = 'vigente' LIMIT 1",
+        (tenant, str(factura_id)),
+    ).fetchone()
+    if existente is not None:
+        return None
+    ajuste = cursor.execute(
+        "SELECT id, valor_nuevo, resultado_automatico FROM flujo_ajustes_manuales "
+        "WHERE tenant_id = %s AND factura_id = %s AND tipo = 'resultado' AND estado = 'vigente' "
+        "ORDER BY creado_en DESC, id DESC LIMIT 1",
+        (tenant, str(factura_id)),
+    ).fetchone()
+    actuales = []
+    for h in bloqueos_actuales or []:
+        if h.get("gravedad") not in (None, "BLOQUEO"):
+            continue
+        actuales.append({
+            "gate": h.get("gate"),
+            "codigo": h.get("codigo"),
+            "gravedad": "BLOQUEO",
+            "mensaje": h.get("mensaje"),
+            "esperado": h.get("esperado"),
+            "encontrado": h.get("encontrado"),
+        })
+    creado: str | None = None
+    if ajuste is not None:
+        ajuste_id = _val(ajuste, "id", 0)
+        valor_nuevo = _val(ajuste, "valor_nuevo", 1)
+        if valor_nuevo == "LISTO":
+            cambio = evaluar_cambio_despues_ajuste(
+                {"auditoria_id": str(nueva_auditoria_id), "hallazgos": actuales},
+                [{
+                    "id": ajuste_id,
+                    "tipo": "resultado",
+                    "estado": "vigente",
+                    "valor_nuevo": "LISTO",
+                    "resultado_automatico": _val(ajuste, "resultado_automatico", 2),
+                }],
+            )
+            if cambio.get("cambio_despues_ajuste"):
+                fila = cursor.execute(
+                    """
+                    INSERT INTO flujo_regresos_revision (
+                        tenant_id, factura_id, factura_uuid, origen, ajuste_id, auditoria_id,
+                        estado_anterior, bloqueos_detalle, desde, estado
+                    ) VALUES (%s, %s, %s, 'manual', %s, %s, 'LISTO', %s::jsonb, now(), 'vigente')
+                    RETURNING id
+                    """,
+                    (
+                        tenant,
+                        str(factura_id),
+                        str(factura["uuid_cfdi"]),
+                        str(ajuste_id),
+                        str(nueva_auditoria_id) if nueva_auditoria_id else None,
+                        json.dumps(cambio.get("bloqueos_nuevos_detalle") or [], ensure_ascii=False),
+                    ),
+                ).fetchone()
+                creado = str(_val(fila, "id", 0))
+    elif previa_estado == "LISTO" and actuales:
+        fila = cursor.execute(
+            """
+            INSERT INTO flujo_regresos_revision (
+                tenant_id, factura_id, factura_uuid, origen, auditoria_id,
+                estado_anterior, bloqueos_detalle, desde, estado
+            ) VALUES (%s, %s, %s, 'automatico', %s, 'LISTO', %s::jsonb, now(), 'vigente')
+            RETURNING id
+            """,
+            (
+                tenant,
+                str(factura_id),
+                str(factura["uuid_cfdi"]),
+                str(nueva_auditoria_id) if nueva_auditoria_id else None,
+                json.dumps([
+                    {
+                        "gate": h.get("gate"),
+                        "codigo": h.get("codigo"),
+                        "mensaje": h.get("mensaje"),
+                        "esperado": h.get("esperado"),
+                        "encontrado": h.get("encontrado"),
+                    }
+                    for h in actuales
+                ], ensure_ascii=False),
+            ),
+        ).fetchone()
+        creado = str(_val(fila, "id", 0))
+    return creado
 
 
 def iso(valor: Any) -> str | None:
@@ -435,11 +634,52 @@ def _valor_automatico(automatico: dict | None, campo: str) -> str | None:
     return None
 
 
-def resultado_efectivo(automatico: dict | None, ajustes: list[dict]) -> dict:
+def regreso_publico(regreso: dict | None) -> dict | None:
+    if not regreso:
+        return None
+    detalle = regreso.get("bloqueos_detalle") or []
+    if isinstance(detalle, str):
+        try:
+            detalle = json.loads(detalle)
+        except json.JSONDecodeError:
+            detalle = []
+    if not isinstance(detalle, list):
+        detalle = []
+    codigos = ", ".join(sorted({str(h.get("codigo") or "") for h in detalle if isinstance(h, dict) and h.get("codigo")}))
+    desde = iso(regreso.get("desde"))
+    origen = regreso.get("origen") or "automatico"
+    aviso = (
+        f"Regresó a revisión (EXCEPCION) el {desde or 'momento'} por "
+        f"{len(detalle)} bloqueo(s)"
+        + (f": {codigos}" if codigos else "")
+        + ". Un rol autorizado puede volver a marcarla LISTO con motivo."
+    )
+    return {
+        "id": str(regreso["id"]) if regreso.get("id") else None,
+        "origen": origen,
+        "desde": desde,
+        "estado_anterior": regreso.get("estado_anterior") or "LISTO",
+        "bloqueos_detalle": detalle,
+        "auditoria_id": str(regreso["auditoria_id"]) if regreso.get("auditoria_id") else None,
+        "ajuste_id": str(regreso["ajuste_id"]) if regreso.get("ajuste_id") else None,
+        "aviso": aviso,
+    }
+
+
+def resultado_efectivo(
+    automatico: dict | None,
+    ajustes: list[dict],
+    *,
+    estatus_sat: Any = None,
+    regreso: dict | None = None,
+    sat_desde: Any = None,
+) -> dict:
     """Mezcla el resultado automático con los ajustes vigentes por campo.
 
     El resultado automático nunca se borra ni se modifica: cada campo declara
     su fuente (automático o manual) para que la pantalla muestre cuál manda.
+    Todo LISTO que después tenga un bloqueo regresa a EXCEPCION hasta que un
+    rol autorizado lo revise y lo vuelva a marcar LISTO con motivo.
     """
     vigentes = {a["tipo"]: a for a in ajustes if a.get("estado") == "vigente"}
     estado = _valor_automatico(automatico, "estado")
@@ -454,7 +694,40 @@ def resultado_efectivo(automatico: dict | None, ajustes: list[dict]) -> dict:
     if ajuste_cuenta:
         cuenta = ajuste_cuenta["valor_nuevo"]
         fuente_cuenta = "manual"
-    cambio = evaluar_cambio_despues_ajuste(automatico, ajustes)
+    cambio = evaluar_cambio_despues_ajuste(automatico, ajustes, estatus_sat=estatus_sat)
+    regreso_activo = regreso if regreso and regreso.get("estado", "vigente") == "vigente" else None
+    regreso_obj = regreso_publico(regreso_activo) if regreso_activo else None
+    if regreso_activo:
+        estado = "EXCEPCION"
+        fuente_estado = "revision"
+    elif cambio.get("cambio_despues_ajuste") and ajuste_estado and ajuste_estado.get("valor_nuevo") == "LISTO":
+        # LISTO manual con bloqueo nuevo detectado al vuelo (p. ej. estatus SAT
+        # cambiado directamente en la base antes de materializar el regreso).
+        estado = "EXCEPCION"
+        fuente_estado = "revision"
+        regreso_obj = regreso_publico({
+            "origen": "manual",
+            "desde": sat_desde or (automatico or {}).get("ejecutada_en") or ahora().isoformat(),
+            "estado_anterior": "LISTO",
+            "bloqueos_detalle": cambio.get("bloqueos_nuevos_detalle") or [],
+            "auditoria_id": (automatico or {}).get("auditoria_id"),
+            "ajuste_id": ajuste_estado.get("id"),
+        })
+    elif (
+        not ajuste_estado
+        and estado == "LISTO"
+        and not _estatus_vigente(estatus_sat)
+    ):
+        sintetico = bloqueo_vigencia_sintetico(estatus_sat)
+        estado = "EXCEPCION"
+        fuente_estado = "revision"
+        regreso_obj = regreso_publico({
+            "origen": "automatico",
+            "desde": sat_desde or (automatico or {}).get("ejecutada_en") or ahora().isoformat(),
+            "estado_anterior": "LISTO",
+            "bloqueos_detalle": [sintetico] if sintetico else [],
+            "auditoria_id": (automatico or {}).get("auditoria_id"),
+        })
     return {
         "estado": estado if estado is not None else "SIN_AUDITORIA",
         "cuenta": cuenta,
@@ -463,6 +736,7 @@ def resultado_efectivo(automatico: dict | None, ajustes: list[dict]) -> dict:
         "vigente": "manual" if (ajuste_estado or ajuste_cuenta) else ("automatico" if automatico else "sin_auditoria"),
         "ajuste_resultado_id": str(ajuste_estado["id"]) if ajuste_estado else None,
         "ajuste_clasificacion_id": str(ajuste_cuenta["id"]) if ajuste_cuenta else None,
+        "regreso_revision": regreso_obj,
         **cambio,
     }
 

@@ -1520,7 +1520,21 @@ function DetalleDrawer({
             <div><span>Cuenta</span><strong>{f.cuenta || "Sin asignar"}{f.ajuste_clasificacion ? " · manual" : ""}</strong></div>
           </div>
 
-          {f.cambio_despues_ajuste && (
+          {f.regreso_revision && (
+            <div className="aviso aviso-error" role="alert">
+              <strong>Regresó a revisión (EXCEPCIÓN).</strong>{" "}
+              {f.regreso_revision.aviso || `Desde ${fechaHora(f.regreso_revision.desde)} por un bloqueo posterior al LISTO.`}
+              {(f.regreso_revision.bloqueos_detalle || []).length > 0 && (
+                <ul>
+                  {(f.regreso_revision.bloqueos_detalle || []).map((h, i) => (
+                    <li key={`${h.codigo}-${i}`}>{h.gate} · {h.codigo}: {h.mensaje}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+
+          {f.cambio_despues_ajuste && !f.regreso_revision && (
             <div className="aviso aviso-error" role="alert">
               <strong>Cambio después del ajuste.</strong>{" "}
               {f.aviso_cambio_ajuste || `Hay ${f.bloqueos_nuevos_despues_ajuste || 0} bloqueo(s) nuevo(s) después del LISTO manual.`}
@@ -2235,7 +2249,10 @@ export default function App() {
                         {f.fuente_estado === "manual" && (
                           <> <span className="chip chip-warn" title={f.ajuste_manual ? `Manual: ${f.ajuste_manual.motivo} · ${f.ajuste_manual.creado_por?.email || "usuario"} · ${fechaHora(f.ajuste_manual.creado_en)}` : "Resultado manual"}>manual</span></>
                         )}
-                        {f.cambio_despues_ajuste && (
+                        {f.regreso_revision && (
+                          <> <span className="chip chip-bad" title={f.regreso_revision.aviso || "Regresó a revisión por un bloqueo posterior"}>revisión</span></>
+                        )}
+                        {f.cambio_despues_ajuste && !f.regreso_revision && (
                           <> <span className="chip chip-bad" title={f.aviso_cambio_ajuste || "Cambio después del ajuste manual"}>cambio tras ajuste</span></>
                         )}
                       </td>

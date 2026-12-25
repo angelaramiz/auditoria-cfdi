@@ -73,6 +73,19 @@ type DetalleFactura = {
       encontrado: string | null;
     }>;
     aviso_cambio_ajuste?: string | null;
+    regreso_revision?: {
+      origen: string;
+      desde: string | null;
+      estado_anterior: string;
+      bloqueos_detalle: Array<{
+        gate?: string | null;
+        codigo?: string | null;
+        mensaje?: string | null;
+        esperado?: string | null;
+        encontrado?: string | null;
+      }>;
+      aviso?: string;
+    } | null;
   };
   periodo_cerrado: null | { anio: number; mes: number; version: number };
   periodo_cierre?: { estado: string; verificable: boolean; anio: number | null; mes: number | null; mensaje: string | null };
@@ -326,7 +339,20 @@ export default function ControlManualVista({ servidor, token, recarga }: Props) 
                 <strong>LISTO manual:</strong> cuenta como listo en la bandeja y en los paneles, con quién, cuándo y motivo. El resultado automático se conserva como EXCEPCIÓN, el XML no se modifica y, al deshacer el ajuste, el CFDI vuelve a su estado anterior y los conteos se corrigen.
               </div>
             )}
-            {detalle.resultado_efectivo.cambio_despues_ajuste && (
+            {detalle.resultado_efectivo.regreso_revision && (
+              <div className="aviso aviso-error" role="alert">
+                <strong>Regresó a revisión (EXCEPCIÓN).</strong>{" "}
+                {detalle.resultado_efectivo.regreso_revision.aviso || "Un bloqueo posterior al LISTO requiere revisión."}
+                {(detalle.resultado_efectivo.regreso_revision.bloqueos_detalle || []).length > 0 && (
+                  <ul>
+                    {(detalle.resultado_efectivo.regreso_revision.bloqueos_detalle || []).map((h, i) => (
+                      <li key={`${h.codigo}-${i}`}>{h.gate} · {h.codigo}: {h.mensaje}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+            {detalle.resultado_efectivo.cambio_despues_ajuste && !detalle.resultado_efectivo.regreso_revision && (
               <div className="aviso aviso-error" role="alert">
                 <strong>Cambio después del ajuste.</strong>{" "}
                 {detalle.resultado_efectivo.aviso_cambio_ajuste || `Hay ${detalle.resultado_efectivo.bloqueos_nuevos_despues_ajuste || 0} bloqueo(s) nuevo(s) después del LISTO manual.`}

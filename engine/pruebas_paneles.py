@@ -910,7 +910,7 @@ def main() -> int:
         )
         revisar(r_m5.status_code == 201, "se crea el LISTO manual para la prueba de M5")
         def fila_m5():
-            r = cliente.get("/api/v1/facturas?estado=LISTO", headers=cabecera(token_c))
+            r = cliente.get("/api/v1/facturas", headers=cabecera(token_c))
             if r.status_code != 200:
                 return {}
             return next((f for f in r.json()["facturas"] if f["uuid_cfdi"] == UUID_13), {})
@@ -935,15 +935,280 @@ def main() -> int:
         salida_m5 = worker.procesar_siguiente(tenant_id=empresa_c)
         revisar(salida_m5 is not None and salida_m5["estado"] == "terminado", "se reprocesa la factura con un bloqueo nuevo posterior al ajuste")
         f_m5_2 = fila_m5()
-        revisar(f_m5_2.get("estado_auditoria") == "LISTO" and f_m5_2.get("fuente_estado") == "manual", "de momento el LISTO manual se conserva como vigente (decisión de Angel pendiente)")
+        revisar(f_m5_2.get("estado_auditoria") == "EXCEPCION", "con bloqueo nuevo posterior, el LISTO manual regresa a EXCEPCION (regla de Angel)")
         revisar(f_m5_2.get("cambio_despues_ajuste") is True and f_m5_2.get("bloqueos_nuevos_despues_ajuste", 0) >= 1 and f_m5_2.get("bloqueos_abiertos", 0) >= 1, "con bloqueo nuevo se marca el cambio y se cuentan los bloqueos en la bandeja (M5)")
         revisar("Cambio después del ajuste" in (f_m5_2.get("aviso_cambio_ajuste") or ""), "la bandeja muestra el aviso de cambio después del ajuste (M5)")
+        reg_m5 = f_m5_2.get("regreso_revision") or {}
+        revisar(reg_m5.get("origen") == "manual" and reg_m5.get("desde") and any(h.get("codigo") == "VIG_ESTATUS" for h in (reg_m5.get("bloqueos_detalle") or [])), "la bandeja muestra qué bloqueo la regresó y desde cuándo, conservando el ajuste manual")
+        revisar((f_m5_2.get("ajuste_manual") or {}).get("motivo") == "LISTO manual para probar cambio posterior" and (f_m5_2.get("ajuste_manual") or {}).get("creado_por", {}).get("email") == "admin.gamma@prueba.mx", "el LISTO manual anterior sigue en el historial con quién, cuándo y motivo")
         det_m5 = cliente.get(f"/api/v1/paneles/control/facturas/{UUID_13}", headers=cabecera(token_c)).json()
         re_m5 = det_m5.get("resultado_efectivo") or {}
-        revisar(re_m5.get("cambio_despues_ajuste") is True and re_m5.get("bloqueos_nuevos_despues_ajuste", 0) >= 1 and "Cambio después del ajuste" in (re_m5.get("aviso_cambio_ajuste") or ""), "el panel de control también avisa y cuenta el bloqueo nuevo (M5)")
+        revisar(re_m5.get("estado") == "EXCEPCION" and re_m5.get("cambio_despues_ajuste") is True and (re_m5.get("regreso_revision") or {}).get("desde"), "el panel de control también muestra el regreso a revisión con su bloqueo y fecha (M5)")
         r_exc_m5 = cliente.get("/api/v1/excepciones?estado=abierto", headers=cabecera(token_c))
         exc_m5 = [e for e in r_exc_m5.json().get("excepciones", []) if e["factura"]["uuid_cfdi"] == UUID_13 and e["codigo"] == "VIG_ESTATUS"]
-        revisar(r_exc_m5.status_code == 200 and bool(exc_m5) and exc_m5[0].get("factura_listo_manual") is True and exc_m5[0].get("factura_estado_efectivo") == "LISTO", "las excepciones marcan los hallazgos abiertos de una factura con LISTO manual (B14)")
+        revisar(r_exc_m5.status_code == 200 and bool(exc_m5) and exc_m5[0].get("factura_listo_manual") is True and exc_m5[0].get("factura_estado_efectivo") == "EXCEPCION", "las excepciones muestran la factura regresada a EXCEPCION y conservan que hubo LISTO manual (B14)")
+
+        print("A1: folios en mayúsculas se abren, reprocesan y ajustan sin cambiar el folio guardado")
+        with psycopg.connect(DSN, autocommit=True) as con:
+            con.execute("UPDATE facturas SET estatus_sat = 'vigente' WHERE tenant_id = %s AND uuid_cfdi = %s", (empresa_c, UUID_13))
+        xml_upper = (FIX / "01_pue_correcta.xml").read_text(encoding="utf-8")
+        UUID_UPPER = "FEDCBA98-7654-3210-FEDC-BA9876543210"
+        UUID_LOWER = UUID_UPPER.lower()
+        xml_upper = xml_upper.replace("11111111-1111-1111-1111-111111111111", UUID_UPPER).replace('Folio="1001"', 'Folio="7001"')
+        subir_bytes(token_c, "mayusculas.xml", xml_upper.encode("utf-8"))
+        proc_upper = worker.procesar_siguiente(tenant_id=empresa_c)
+        revisar(proc_upper is not None and proc_upper["estado"] == "terminado", "se importa XML con folio en mayúsculas")
+        with psycopg.connect(DSN) as con:
+            con.execute("SET ROLE rol_app")
+            con.execute("SELECT set_config('app.tenant_id', %s, true)", (empresa_c,))
+            guardado = con.execute("SELECT uuid_cfdi FROM facturas WHERE tenant_id = %s AND lower(uuid_cfdi) = lower(%s)", (empresa_c, UUID_UPPER)).fetchone()
+        revisar(guardado is not None and guardado[0] == UUID_UPPER, "el folio se conserva tal como llegó, en mayúsculas")
+        r_ctrl_up = cliente.get(f"/api/v1/paneles/control/facturas/{UUID_UPPER}", headers=cabecera(token_c))
+        revisar(r_ctrl_up.status_code == 200 and r_ctrl_up.json()["factura"]["uuid_cfdi"] == UUID_UPPER, "control abre una factura con folio en mayúsculas sin cambiar el guardado")
+        r_mon_up = cliente.get(f"/api/v1/paneles/monitoreo/facturas/{UUID_UPPER}", headers=cabecera(token_c))
+        revisar(r_mon_up.status_code == 200, "monitoreo abre una factura con folio en mayúsculas")
+        r_repro_up = cliente.post(f"/api/v1/paneles/control/facturas/{UUID_LOWER}/reprocesar", headers=cabecera(token_c), json={"desde_etapa": "recepcion", "motivo": "reproceso con folio en minúsculas"})
+        revisar(r_repro_up.status_code == 202, "reprocesar una factura con folio en mayúsculas usando minúsculas responde 202")
+        proc_up2 = worker.procesar_siguiente(tenant_id=empresa_c)
+        revisar(proc_up2 is not None and proc_up2["estado"] == "terminado", "el reproceso de folio en mayúsculas termina bien")
+        r_aj_up = cliente.post(f"/api/v1/paneles/control/facturas/{UUID_UPPER}/ajustes", headers=cabecera(token_c), json={"tipo": "resultado", "valor": "LISTO", "motivo": "ajuste con folio en mayúsculas"})
+        revisar(r_aj_up.status_code == 201, "ajustar una factura con folio en mayúsculas responde 201")
+        r_aj_up_filtro = cliente.get(f"/api/v1/paneles/control/ajustes?uuid_cfdi={UUID_LOWER}", headers=cabecera(token_c))
+        revisar(r_aj_up_filtro.status_code == 200 and any(a["factura_uuid"] == UUID_UPPER for a in r_aj_up_filtro.json()["ajustes"]), "el ajuste con folio en mayúsculas aparece en el filtro aunque se consulte en minúsculas")
+        r_band_up = cliente.get("/api/v1/facturas?estado=LISTO", headers=cabecera(token_c))
+        revisar(r_band_up.status_code == 200 and any(f["uuid_cfdi"] == UUID_UPPER for f in r_band_up.json()["facturas"]), "la bandeja muestra el folio en mayúsculas y su ajuste")
+        r_det_up = cliente.get(f"/api/v1/facturas/{UUID_LOWER}", headers=cabecera(token_c))
+        revisar(r_det_up.status_code == 200 and r_det_up.json()["factura"]["uuid_cfdi"] == UUID_UPPER, "el detalle de bandeja abre por minúsculas y devuelve el folio guardado en mayúsculas")
+
+        csv_upper = (
+            "UUID,RFC emisor,Nombre emisor,RFC receptor,Fecha,Subtotal,IVA,Total,Moneda,Forma pago,Metodo pago,Tipo\n"
+            f"{UUID_UPPER},NDI150203K21,Proveedor CSV,{RFC_C},2026-11-21,100.00,16.00,116.00,MXN,03,PUE,I\n"
+        )
+        subir_bytes(token_c, "folio_mayusculas.csv", csv_upper.encode("utf-8"))
+        proc_csv = worker.procesar_siguiente(tenant_id=empresa_c)
+        revisar(proc_csv is not None and proc_csv["estado"] == "terminado", "se importa CSV con folio en mayúsculas")
+        r_aj_csv = cliente.post(f"/api/v1/paneles/control/facturas/{UUID_UPPER}/ajustes", headers=cabecera(token_c), json={"tipo": "clasificacion", "valor": "610.01 CSV", "motivo": "clasificación de factura CSV en mayúsculas"})
+        revisar(r_aj_csv.status_code == 201, "ajustar una factura de CSV con folio en mayúsculas responde 201")
+        r_aj_csv_filtro = cliente.get(f"/api/v1/paneles/control/ajustes?uuid_cfdi={UUID_UPPER}", headers=cabecera(token_c))
+        revisar(r_aj_csv_filtro.status_code == 200 and any(a["factura_uuid"] == UUID_UPPER and a["valor_nuevo"] == "610.01 CSV" for a in r_aj_csv_filtro.json()["ajustes"]), "el ajuste de la factura CSV aparece en el filtro")
+
+        print("M1: prioridad de huella, Excel/CSV y archivos fallidos al recuperar procedencia")
+        import zipfile as _zipfile
+        import tempfile as _tempfile
+        import muestras as _muestras
+        from pathlib import Path as _Path
+        import almacen as _almacen
+
+        def _ruta_original(tenant_id: str, uuid_cfdi: str) -> tuple[str, str]:
+            with psycopg.connect(DSN) as con:
+                con.execute("SET ROLE rol_app")
+                con.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
+                fila = con.execute(
+                    "SELECT t.id, t.parametros->>'ruta_relativa' FROM trabajos t "
+                    "WHERE t.tenant_id = %s AND t.tipo = 'importacion' "
+                    "AND t.resultado->>'importacion_id' IN ("
+                    "  SELECT ia.importacion_id::text FROM importacion_archivos ia "
+                    "  WHERE ia.tenant_id = %s AND lower(ia.uuid_cfdi) = lower(%s)) "
+                    "ORDER BY t.creado_en DESC LIMIT 1",
+                    (tenant_id, tenant_id, uuid_cfdi),
+                ).fetchone()
+            return (str(fila[0]), str(fila[1])) if fila else ("", "")
+
+        # a) ZIP con XML y CSV de la misma factura: debe ganar el XML por huella exacta.
+        with psycopg.connect(DSN, autocommit=True) as con:
+            con.execute(
+                "UPDATE facturas SET procedencia = NULL, desglose_impuestos = false "
+                "WHERE tenant_id = %s AND uuid_cfdi = %s", (empresa_c, UUID_13),
+            )
+        job_13, ruta_13 = _ruta_original(empresa_c, UUID_13)
+        ruta_13_abs = _almacen.resolver(ruta_13)
+        xml_13_orig = ruta_13_abs.read_bytes()
+        csv_13 = ("UUID,RFC emisor,Nombre emisor,RFC receptor,Fecha,Subtotal,IVA,Total,Moneda,Forma pago,Metodo pago,Tipo\n"
+                  f"{UUID_13},NDI150203K21,Proveedor CSV,{RFC_C},2026-11-21,100.00,16.00,116.00,MXN,03,PUE,I\n").encode()
+        with _zipfile.ZipFile(ruta_13_abs, "w", _zipfile.ZIP_DEFLATED) as z:
+            z.writestr("factura.xml", xml_13_orig)
+            z.writestr("factura.csv", csv_13)
+        r_repro_zip = cliente.post(f"/api/v1/paneles/control/facturas/{UUID_13}/reprocesar", headers=cabecera(token_c), json={"desde_etapa": "recepcion", "motivo": "reproceso con ZIP mixto XML y CSV"})
+        revisar(r_repro_zip.status_code == 202, "se encola el reproceso del histórico con ZIP mixto")
+        salida_zip = worker.procesar_siguiente(tenant_id=empresa_c)
+        revisar(salida_zip is not None and salida_zip["estado"] == "terminado", f"el ZIP mixto se reprocesa eligiendo el XML ({salida_zip and salida_zip.get('error')})")
+        with psycopg.connect(DSN, autocommit=True) as con:
+            proc_zip = con.execute("SELECT procedencia FROM facturas WHERE tenant_id = %s AND uuid_cfdi = %s", (empresa_c, UUID_13)).fetchone()[0]
+        repro_zip = ultima_auditoria(empresa_c, UUID_13)
+        revisar(proc_zip == "xml", "con ZIP de XML y CSV de la misma factura gana el XML por huella exacta")
+        revisar(repro_zip["estado"] == auto_13["estado"] and sorted(repro_zip["codigos"]) == sorted(auto_13["codigos"]), "el ZIP mixto no quita bloqueos ni cambia el estado de la factura (M1a)")
+
+        # b) Excel suelto (es un ZIP por dentro) con folio en mayúsculas dentro de sus filas.
+        UUID_XLSX = "ABCDEF01-2345-6789-ABCD-EF0123456789"
+        filas_xlsx = [
+            ["UUID", "RFC emisor", "Nombre emisor", "RFC receptor", "Fecha", "Subtotal", "IVA", "Total", "Moneda", "Forma pago", "Metodo pago", "Tipo"],
+            [UUID_XLSX, "NDI150203K21", "Proveedor Excel", RFC_C, "2026-11-22", "200.00", "32.00", "232.00", "MXN", "03", "PUE", "I"],
+        ]
+        with _tempfile.TemporaryDirectory() as td:
+            ruta_xlsx = _muestras.crear_xlsx(_Path(td) / "facturas.xlsx", filas_xlsx)
+            xlsx_bytes = ruta_xlsx.read_bytes()
+        subir_bytes(token_c, "facturas_excel.xlsx", xlsx_bytes)
+        proc_xlsx = worker.procesar_siguiente(tenant_id=empresa_c)
+        revisar(proc_xlsx is not None and proc_xlsx["estado"] == "terminado", "se importa un Excel suelto con folio en mayúsculas")
+        auto_xlsx = ultima_auditoria(empresa_c, UUID_XLSX)
+        with psycopg.connect(DSN, autocommit=True) as con:
+            con.execute("UPDATE facturas SET procedencia = NULL, desglose_impuestos = false WHERE tenant_id = %s AND uuid_cfdi = %s", (empresa_c, UUID_XLSX))
+        r_repro_xlsx = cliente.post(f"/api/v1/paneles/control/facturas/{UUID_XLSX}/reprocesar", headers=cabecera(token_c), json={"desde_etapa": "recepcion", "motivo": "reproceso de Excel suelto"})
+        revisar(r_repro_xlsx.status_code == 202, "se encola el reproceso del Excel suelto")
+        salida_xlsx = worker.procesar_siguiente(tenant_id=empresa_c)
+        revisar(salida_xlsx is not None and salida_xlsx["estado"] == "terminado", f"el Excel suelto se reprocesa sin confundirlo con XML ({salida_xlsx and salida_xlsx.get('error')})")
+        with psycopg.connect(DSN, autocommit=True) as con:
+            proc_xlsx = con.execute("SELECT procedencia FROM facturas WHERE tenant_id = %s AND uuid_cfdi = %s", (empresa_c, UUID_XLSX)).fetchone()[0]
+        repro_xlsx = ultima_auditoria(empresa_c, UUID_XLSX)
+        revisar(proc_xlsx == "excel", "un Excel suelto se recupera como excel y no como xml (M1b)")
+        revisar(repro_xlsx["estado"] == auto_xlsx["estado"] and sorted(repro_xlsx["codigos"]) == sorted(auto_xlsx["codigos"]), "el Excel suelto conserva su estado y códigos, sin bloqueos falsos (M1b)")
+
+        # c) Un CSV fallido (ERROR_BD) más reciente no gana al XML válido; contenido sustituido da 409.
+        with psycopg.connect(DSN, autocommit=True) as con:
+            con.execute("UPDATE facturas SET procedencia = NULL, desglose_impuestos = false WHERE tenant_id = %s AND uuid_cfdi = %s", (empresa_c, UUID_13))
+            importacion_fallida = con.execute(
+                "INSERT INTO importaciones (tenant_id, origen, archivos, aceptados, observados, bloqueados, rechazados) "
+                "VALUES (%s, 'prueba_error_bd', 1, 0, 0, 0, 1) RETURNING id", (empresa_c,)
+            ).fetchone()[0]
+            con.execute(
+                "INSERT INTO importacion_archivos (tenant_id, importacion_id, nombre, sha256, estado, uuid_cfdi, motivo) "
+                "VALUES (%s, %s, 'fallido.csv', %s, 'ERROR_BD', %s, 'error simulado de base')",
+                (empresa_c, importacion_fallida, hashlib.sha256(csv_13).hexdigest(), UUID_13),
+            )
+            ruta_fallida = _almacen.guardar(empresa_c, str(importacion_fallida), "fallido.csv", csv_13)["ruta_relativa"]
+            con.execute(
+                "INSERT INTO trabajos (tenant_id, tipo, estado, parametros, sha256, resultado, creado_en) "
+                "VALUES (%s, 'importacion', 'terminado', %s::jsonb, %s, %s::jsonb, now() + interval '1 hour')",
+                (empresa_c, json.dumps({"ruta_relativa": ruta_fallida}), hashlib.sha256(csv_13).hexdigest(),
+                 json.dumps({"importacion_id": str(importacion_fallida)})),
+            )
+        r_repro_err = cliente.post(f"/api/v1/paneles/control/facturas/{UUID_13}/reprocesar", headers=cabecera(token_c), json={"desde_etapa": "recepcion", "motivo": "reproceso con CSV fallido más reciente"})
+        revisar(r_repro_err.status_code == 202, "se encola el reproceso con un CSV fallido más reciente")
+        salida_err = worker.procesar_siguiente(tenant_id=empresa_c)
+        revisar(salida_err is not None and salida_err["estado"] == "terminado", f"el reproceso ignora el CSV ERROR_BD y usa el XML válido ({salida_err and salida_err.get('error')})")
+        with psycopg.connect(DSN, autocommit=True) as con:
+            proc_err = con.execute("SELECT procedencia FROM facturas WHERE tenant_id = %s AND uuid_cfdi = %s", (empresa_c, UUID_13)).fetchone()[0]
+        repro_err = ultima_auditoria(empresa_c, UUID_13)
+        revisar(proc_err == "xml" and sorted(repro_err["codigos"]) == sorted(auto_13["codigos"]), "un CSV ERROR_BD más reciente no gana al XML válido ni quita bloqueos (M1c)")
+        with psycopg.connect(DSN, autocommit=True) as con:
+            con.execute("UPDATE facturas SET procedencia = NULL, desglose_impuestos = false WHERE tenant_id = %s AND uuid_cfdi = %s", (empresa_c, UUID_13))
+            ruta_13_abs.write_bytes(xml_13_orig + b"<!-- sustituido -->")
+        r_repro_sust = cliente.post(f"/api/v1/paneles/control/facturas/{UUID_13}/reprocesar", headers=cabecera(token_c), json={"desde_etapa": "recepcion", "motivo": "reproceso con archivo sustituido"})
+        revisar(r_repro_sust.status_code == 409, f"contenido sustituido sin huella original responde 409 sin adivinar ({r_repro_sust.status_code})")
+        tras_sust = ultima_auditoria(empresa_c, UUID_13)
+        revisar(tras_sust["id"] == repro_err["id"], "el rechazo por archivo sustituido no crea auditoría nueva")
+        ruta_13_abs.write_bytes(xml_13_orig)
+
+        print("Regla de Angel: todo LISTO con bloqueo posterior regresa a revisión (EXCEPCION)")
+        # Factura automática LISTO; cancelación sobrevenida y reproceso -> EXCEPCION con causa y fecha.
+        xml_auto_listo = (FIX / "01_pue_correcta.xml").read_text(encoding="utf-8")
+        UUID_AUTO = "a1a1a1a1-a1a1-a1a1-a1a1-a1a1a1a1a1a1"
+        xml_auto_listo = xml_auto_listo.replace("11111111-1111-1111-1111-111111111111", UUID_AUTO).replace('Folio="1001"', 'Folio="8001"')
+        with psycopg.connect(DSN, autocommit=True) as con:
+            con.execute(
+                "INSERT INTO cotizaciones (tenant_id, uuid_factura, folio, rfc_proveedor, monto, aprobada) "
+                "VALUES (%s, %s, 'OC-AUTO', 'NDI150203K21', 1160.00, true)", (empresa_c, UUID_AUTO),
+            )
+            con.execute(
+                "INSERT INTO pagos (tenant_id, uuid_factura, monto, fecha, referencia) "
+                "VALUES (%s, %s, 1160.00, '2026-11-20', 'PAGO-AUTO')", (empresa_c, UUID_AUTO),
+            )
+        subir_bytes(token_c, "auto_listo.xml", xml_auto_listo.encode("utf-8"))
+        proc_auto = worker.procesar_siguiente(tenant_id=empresa_c)
+        revisar(proc_auto is not None and proc_auto["estado"] == "terminado", "se importa una factura con contexto de OC y pago")
+        r_listo_auto = cliente.post(f"/api/v1/paneles/control/facturas/{UUID_AUTO}/reprocesar", headers=cabecera(token_c), json={"desde_etapa": "recepcion", "motivo": "reprocesar con contexto para quedar LISTO"})
+        revisar(r_listo_auto.status_code == 202, "se encola el reproceso que evalúa el contexto de OC y pago")
+        proc_auto2 = worker.procesar_siguiente(tenant_id=empresa_c)
+        revisar(proc_auto2 is not None and proc_auto2["estado"] == "terminado", "el reproceso con contexto termina bien")
+        auto_auto = ultima_auditoria(empresa_c, UUID_AUTO)
+        revisar(auto_auto["estado"] == "LISTO", f"la factura queda LISTO en su auditoría automática ({auto_auto['estado']} {auto_auto['codigos']})")
+        with psycopg.connect(DSN, autocommit=True) as con:
+            con.execute("UPDATE facturas SET estatus_sat = 'cancelada' WHERE tenant_id = %s AND uuid_cfdi = %s", (empresa_c, UUID_AUTO))
+        r_band_auto = cliente.get("/api/v1/facturas?estado=EXCEPCION", headers=cabecera(token_c)).json()
+        fila_auto_exc = next((f for f in r_band_auto["facturas"] if f["uuid_cfdi"] == UUID_AUTO), {})
+        revisar(fila_auto_exc.get("estado_auditoria") == "EXCEPCION" and (fila_auto_exc.get("regreso_revision") or {}).get("desde"), "una cancelación sobrevenida saca de LISTO a la factura automática y muestra desde cuándo")
+        revisar(all(f["uuid_cfdi"] != UUID_AUTO for f in cliente.get("/api/v1/facturas?estado=LISTO", headers=cabecera(token_c)).json()["facturas"]), "la factura automática con bloqueo posterior sale del filtro y conteo de LISTO")
+        cliente.post(f"/api/v1/paneles/control/facturas/{UUID_AUTO}/reprocesar", headers=cabecera(token_c), json={"desde_etapa": "recepcion", "motivo": "reproceso tras cancelación automática"})
+        salida_auto = worker.procesar_siguiente(tenant_id=empresa_c)
+        revisar(salida_auto is not None and salida_auto["estado"] == "terminado", "se reprocesa la factura automática cancelada")
+        repro_auto = ultima_auditoria(empresa_c, UUID_AUTO)
+        revisar(repro_auto["estado"] == "EXCEPCION" and "VIG_ESTATUS" in repro_auto["codigos"], "la auditoría nueva de la factura cancelada queda EXCEPCION con VIG_ESTATUS")
+        with psycopg.connect(DSN, autocommit=True) as con:
+            con.execute("UPDATE facturas SET estatus_sat = 'vigente' WHERE tenant_id = %s AND uuid_cfdi = %s", (empresa_c, UUID_AUTO))
+        cliente.post(f"/api/v1/paneles/control/facturas/{UUID_AUTO}/reprocesar", headers=cabecera(token_c), json={"desde_etapa": "recepcion", "motivo": "reproceso tras volver a vigente sin revisión"})
+        salida_auto2 = worker.procesar_siguiente(tenant_id=empresa_c)
+        revisar(salida_auto2 is not None and salida_auto2["estado"] == "terminado", "se reprocesa la factura automática ya vigente")
+        fila_auto = next((f for f in cliente.get("/api/v1/facturas?estado=EXCEPCION", headers=cabecera(token_c)).json()["facturas"] if f["uuid_cfdi"] == UUID_AUTO), {})
+        revisar(fila_auto.get("estado_auditoria") == "EXCEPCION" and (fila_auto.get("regreso_revision") or {}).get("origen") == "automatico", "aunque vuelva a vigente, sigue en revisión hasta que alguien la revise")
+        r_rev_auto = cliente.post(f"/api/v1/paneles/control/facturas/{UUID_AUTO}/ajustes", headers=cabecera(token_c), json={"tipo": "resultado", "valor": "LISTO", "motivo": "revisada por fiscalista tras cancelación"})
+        revisar(r_rev_auto.status_code == 201, "un rol autorizado vuelve a marcar LISTO con motivo tras revisar")
+        fila_auto_ok = next((f for f in cliente.get("/api/v1/facturas?estado=LISTO", headers=cabecera(token_c)).json()["facturas"] if f["uuid_cfdi"] == UUID_AUTO), {})
+        revisar(fila_auto_ok.get("estado_auditoria") == "LISTO" and fila_auto_ok.get("fuente_estado") == "manual" and not fila_auto_ok.get("regreso_revision"), "tras revisarla, el LISTO con motivo se respeta y sale de revisión")
+        cliente.post(f"/api/v1/paneles/control/facturas/{UUID_AUTO}/reprocesar", headers=cabecera(token_c), json={"desde_etapa": "recepcion", "motivo": "reproceso sin bloqueos nuevos tras revisión"})
+        salida_auto3 = worker.procesar_siguiente(tenant_id=empresa_c)
+        revisar(salida_auto3 is not None and salida_auto3["estado"] == "terminado", "se reprocesa sin bloqueos nuevos tras revisar")
+        fila_auto_ok2 = next((f for f in cliente.get("/api/v1/facturas?estado=LISTO", headers=cabecera(token_c)).json()["facturas"] if f["uuid_cfdi"] == UUID_AUTO), {})
+        revisar(fila_auto_ok2.get("estado_auditoria") == "LISTO", "reprocesar sin bloqueos nuevos mantiene LISTO tras la revisión")
+
+        # LISTO manual con bloqueos previos: cancelación sobrevenida regresa a EXCEPCION conservando ajuste.
+        with psycopg.connect(DSN, autocommit=True) as con:
+            con.execute("UPDATE facturas SET estatus_sat = 'vigente' WHERE tenant_id = %s AND uuid_cfdi = %s", (empresa_c, UUID_13))
+        r_aj_manual = cliente.post(f"/api/v1/paneles/control/facturas/{UUID_13}/ajustes", headers=cabecera(token_c), json={"tipo": "resultado", "valor": "LISTO", "motivo": "LISTO manual antes de cancelación"})
+        revisar(r_aj_manual.status_code == 201, "se crea LISTO manual con bloqueos previos para probar la regla ampliada")
+        with psycopg.connect(DSN, autocommit=True) as con:
+            con.execute("UPDATE facturas SET estatus_sat = 'cancelada' WHERE tenant_id = %s AND uuid_cfdi = %s", (empresa_c, UUID_13))
+        r_band_manual = cliente.get("/api/v1/facturas?estado=EXCEPCION", headers=cabecera(token_c)).json()
+        fila_manual_exc = next((f for f in r_band_manual["facturas"] if f["uuid_cfdi"] == UUID_13), {})
+        revisar(fila_manual_exc.get("estado_auditoria") == "EXCEPCION" and (fila_manual_exc.get("ajuste_manual") or {}).get("motivo") == "LISTO manual antes de cancelación", "con bloqueo posterior, el LISTO manual vuelve a EXCEPCION conservando el ajuste en el historial")
+        revisar((fila_manual_exc.get("regreso_revision") or {}).get("origen") == "manual" and any(h.get("codigo") == "VIG_ESTATUS" for h in ((fila_manual_exc.get("regreso_revision") or {}).get("bloqueos_detalle") or [])), "el regreso manual indica el bloqueo que la regresó")
+        r_rev_manual = cliente.post(f"/api/v1/paneles/control/facturas/{UUID_13}/ajustes", headers=cabecera(token_c), json={"tipo": "resultado", "valor": "LISTO", "motivo": "revisada la cancelación y aceptada"})
+        revisar(r_rev_manual.status_code == 201, "tras revisar el bloqueo, el fiscalista vuelve a marcar LISTO con motivo")
+        det_rev = cliente.get(f"/api/v1/paneles/control/facturas/{UUID_13}", headers=cabecera(token_c)).json()
+        revisar(det_rev["resultado_efectivo"]["estado"] == "LISTO" and det_rev["resultado_efectivo"]["fuente_estado"] == "manual", "el LISTO posterior a la revisión se respeta en el panel de control")
+        historial_aj = cliente.get(f"/api/v1/paneles/control/ajustes?uuid_cfdi={UUID_13}", headers=cabecera(token_c)).json()["ajustes"]
+        revisar(any(a["valor_nuevo"] == "LISTO" and a["motivo"] == "LISTO manual antes de cancelación" and a["estado"] != "vigente" for a in historial_aj), "el ajuste LISTO anterior queda en el historial como reemplazado, con motivo y autor")
+        # Mismo bloqueo revisado no regresa; un bloqueo distinto sí.
+        cliente.post(f"/api/v1/paneles/control/facturas/{UUID_13}/reprocesar", headers=cabecera(token_c), json={"desde_etapa": "recepcion", "motivo": "reproceso con el mismo bloqueo ya revisado"})
+        salida_rev = worker.procesar_siguiente(tenant_id=empresa_c)
+        revisar(salida_rev is not None and salida_rev["estado"] == "terminado", "se reprocesa con el mismo bloqueo ya revisado")
+        fila_rev = next((f for f in cliente.get("/api/v1/facturas?estado=LISTO", headers=cabecera(token_c)).json()["facturas"] if f["uuid_cfdi"] == UUID_13), {})
+        revisar(fila_rev.get("estado_auditoria") == "LISTO", "el mismo bloqueo ya revisado no regresa otra vez a EXCEPCION")
+        with psycopg.connect(DSN, autocommit=True) as con:
+            con.execute("UPDATE facturas SET estatus_sat = 'no encontrada' WHERE tenant_id = %s AND uuid_cfdi = %s", (empresa_c, UUID_13))
+        cliente.post(f"/api/v1/paneles/control/facturas/{UUID_13}/reprocesar", headers=cabecera(token_c), json={"desde_etapa": "recepcion", "motivo": "reproceso con bloqueo distinto"})
+        salida_dist = worker.procesar_siguiente(tenant_id=empresa_c)
+        revisar(salida_dist is not None and salida_dist["estado"] == "terminado", "se reprocesa con un bloqueo distinto")
+        fila_dist = next((f for f in cliente.get("/api/v1/facturas?estado=EXCEPCION", headers=cabecera(token_c)).json()["facturas"] if f["uuid_cfdi"] == UUID_13), {})
+        revisar(fila_dist.get("estado_auditoria") == "EXCEPCION" and (fila_dist.get("regreso_revision") or {}).get("desde"), "un bloqueo distinto sí la regresa a revisión")
+        # Deshacer tras volver a EXCEPCION: sin estado falso ni conteos descuadrados.
+        ajuste_rev_id = (r_rev_manual.json().get("ajuste") or {}).get("id")
+        r_desh_rev = cliente.post(f"/api/v1/paneles/control/ajustes/{ajuste_rev_id}/deshacer", headers=cabecera(token_c), json={"motivo": "deshacer tras regresar a revisión"})
+        revisar(r_desh_rev.status_code == 200, "se deshace el LISTO tras volver a EXCEPCION")
+        b_exc_desh = cliente.get("/api/v1/facturas?estado=EXCEPCION", headers=cabecera(token_c)).json()
+        b_listo_desh = cliente.get("/api/v1/facturas?estado=LISTO", headers=cabecera(token_c)).json()
+        revisar(any(f["uuid_cfdi"] == UUID_13 and f["estado_auditoria"] == "EXCEPCION" for f in b_exc_desh["facturas"]) and all(f["uuid_cfdi"] != UUID_13 for f in b_listo_desh["facturas"]), "al deshacer después del regreso, no queda estado LISTO falso")
+        an_desh = cliente.get("/api/v1/paneles/analisis?anio=2026&mes=11", headers=cabecera(token_c)).json()
+        fig_desh = {f["clave"]: f["total"] for f in an_desh["figuras"]}
+        revisar(fig_desh["aprobados"] == len(b_listo_desh["facturas"]) and fig_desh["bloqueos"] == len(b_exc_desh["facturas"]), "tras deshacer, el análisis cuadra con la bandeja: aprobados y bloqueos")
+        with psycopg.connect(DSN, autocommit=True) as con:
+            con.execute("UPDATE facturas SET estatus_sat = 'vigente' WHERE tenant_id = %s AND uuid_cfdi = %s", (empresa_c, UUID_13))
+
+        # Mes cerrado: el bloqueo sobrevenido señala revisión sin tocar la foto del cierre.
+        with psycopg.connect(DSN, autocommit=True) as con:
+            con.execute("DELETE FROM flujo_regresos_revision WHERE tenant_id = %s AND factura_id = (SELECT id FROM facturas WHERE tenant_id = %s AND uuid_cfdi = %s)", (empresa_c, empresa_c, UUID_AUTO))
+        cerrar_periodo(empresa_c, 2026, 11)
+        with psycopg.connect(DSN) as con:
+            foto_cierre = con.execute("SELECT foto, hash FROM cierres_contables WHERE tenant_id = %s AND periodo_anio = 2026 AND periodo_mes = 11 ORDER BY version DESC LIMIT 1", (empresa_c,)).fetchone()
+        with psycopg.connect(DSN, autocommit=True) as con:
+            con.execute("UPDATE facturas SET estatus_sat = 'cancelada' WHERE tenant_id = %s AND uuid_cfdi = %s", (empresa_c, UUID_AUTO))
+        fila_cierre = next((f for f in cliente.get("/api/v1/facturas?estado=EXCEPCION", headers=cabecera(token_c)).json()["facturas"] if f["uuid_cfdi"] == UUID_AUTO), {})
+        revisar(fila_cierre.get("estado_auditoria") == "EXCEPCION" and (fila_cierre.get("regreso_revision") or {}).get("desde"), "en mes cerrado el bloqueo sobrevenido también queda señalado para revisión")
+        with psycopg.connect(DSN) as con:
+            foto_despues = con.execute("SELECT foto, hash FROM cierres_contables WHERE tenant_id = %s AND periodo_anio = 2026 AND periodo_mes = 11 ORDER BY version DESC LIMIT 1", (empresa_c,)).fetchone()
+        revisar(foto_despues[0] == foto_cierre[0] and foto_despues[1] == foto_cierre[1], "la cifra y huella del cierre no cambian solas al señalar la factura para revisión")
+        with psycopg.connect(DSN, autocommit=True) as con:
+            con.execute("UPDATE facturas SET estatus_sat = 'vigente' WHERE tenant_id = %s AND uuid_cfdi = %s", (empresa_c, UUID_AUTO))
+        abrir_periodo(empresa_c, 2026, 11)
 
         print("Latido del worker no escribible por rol_app (B13)")
         try:

@@ -21,7 +21,14 @@ from pydantic import BaseModel, Field
 
 import almacen
 import verdad
-from paneles import evaluar_cambio_despues_ajuste
+from paneles import (
+    ErrorPanel,
+    bloqueo_vigencia_sintetico,
+    evaluar_cambio_despues_ajuste,
+    hallazgos_con_vigencia,
+    rechazar_nulo,
+    validar_uuid,
+)
 
 NOMBRES_GATE = {
     "G1": "Integridad",
@@ -246,13 +253,40 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
             ORDER BY am.creado_en DESC, am.id DESC
             LIMIT 1
         ) ac ON TRUE
+        LEFT JOIN LATERAL (
+            SELECT id, origen, ajuste_id, auditoria_id, estado_anterior, bloqueos_detalle, desde
+            FROM flujo_regresos_revision rr
+            WHERE rr.tenant_id = f.tenant_id AND rr.factura_id = f.id AND rr.estado = 'vigente'
+            ORDER BY rr.desde DESC, rr.id DESC
+            LIMIT 1
+        ) r ON TRUE
+        LEFT JOIN LATERAL (
+            SELECT consultado_en
+            FROM sat_estatus_cfdi sc
+            WHERE sc.tenant_id = f.tenant_id AND lower(sc.uuid_cfdi) = lower(f.uuid_cfdi)
+              AND sc.consultado_en IS NOT NULL
+            ORDER BY sc.consultado_en DESC, sc.id DESC
+            LIMIT 1
+        ) sc ON TRUE
         LEFT JOIN usuarios u ON u.id = aj.creado_por
     """
+    _ESTADO_EFECTIVO_SQL = """(
+        CASE
+            WHEN r.id IS NOT NULL THEN 'EXCEPCION'
+            WHEN aj.valor_nuevo = 'LISTO' AND lower(COALESCE(f.estatus_sat, 'vigente')) <> 'vigente'
+                 AND NOT COALESCE((aj.resultado_automatico->'bloqueos_detalle') @> '[{"codigo":"VIG_ESTATUS"}]'::jsonb, false)
+                THEN 'EXCEPCION'
+            WHEN aj.valor_nuevo IS NULL AND a.estado = 'LISTO'
+                 AND lower(COALESCE(f.estatus_sat, 'vigente')) <> 'vigente'
+                THEN 'EXCEPCION'
+            ELSE COALESCE(aj.valor_nuevo, a.estado)
+        END
+    )"""
     _SQL_FACTURA = """
         SELECT f.*,
                a.id AS auditoria_id, a.estado AS estado_automatico, a.cuenta AS cuenta_automatica,
                a.ejecutada_en,
-               COALESCE(aj.valor_nuevo, a.estado) AS estado_auditoria,
+               """ + _ESTADO_EFECTIVO_SQL + """ AS estado_auditoria,
                COALESCE(ac.valor_nuevo, a.cuenta) AS cuenta,
                aj.id AS ajuste_resultado_id,
                aj.valor_anterior AS ajuste_resultado_anterior,
@@ -264,6 +298,10 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
                u.nombre AS ajuste_resultado_nombre,
                ac.valor_nuevo AS ajuste_clasificacion_valor,
                aj.resultado_automatico AS ajuste_resultado_automatico,
+               r.id AS regreso_id, r.origen AS regreso_origen, r.ajuste_id AS regreso_ajuste_id,
+               r.auditoria_id AS regreso_auditoria_id, r.estado_anterior AS regreso_estado_anterior,
+               r.bloqueos_detalle AS regreso_bloqueos_detalle, r.desde AS regreso_desde,
+               sc.consultado_en AS sat_consultado_en,
                (SELECT count(*) FROM hallazgos h WHERE h.auditoria_id = a.id) AS total_hallazgos,
                (SELECT count(*) FROM hallazgos h WHERE h.auditoria_id = a.id AND h.gravedad = 'BLOQUEO') AS bloqueos,
                (SELECT count(*) FROM hallazgos h WHERE h.auditoria_id = a.id AND h.gravedad = 'ALERTA') AS alertas,
@@ -290,7 +328,65 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
                 "valor_nuevo": f.get("ajuste_resultado_valor"),
                 "resultado_automatico": f.get("ajuste_resultado_automatico"),
             }]
-        return evaluar_cambio_despues_ajuste(automatico, ajustes)
+        return evaluar_cambio_despues_ajuste(automatico, ajustes, estatus_sat=f.get("estatus_sat"))
+
+    def _regreso_fila(f: dict, estado_efectivo: str) -> dict | None:
+        if f.get("regreso_id"):
+            detalle = f.get("regreso_bloqueos_detalle") or []
+            if isinstance(detalle, str):
+                try:
+                    detalle = json.loads(detalle)
+                except json.JSONDecodeError:
+                    detalle = []
+            codigos = ", ".join(sorted({str(h.get("codigo") or "") for h in detalle if isinstance(h, dict) and h.get("codigo")}))
+            desde = _iso(f.get("regreso_desde"))
+            origen = f.get("regreso_origen") or "automatico"
+            return {
+                "id": str(f["regreso_id"]),
+                "origen": origen,
+                "desde": desde,
+                "estado_anterior": f.get("regreso_estado_anterior") or "LISTO",
+                "bloqueos_detalle": detalle,
+                "auditoria_id": str(f["regreso_auditoria_id"]) if f.get("regreso_auditoria_id") else None,
+                "ajuste_id": str(f["regreso_ajuste_id"]) if f.get("regreso_ajuste_id") else None,
+                "aviso": (
+                    f"Regresó a revisión (EXCEPCION) el {desde or 'momento'} por {len(detalle)} bloqueo(s)"
+                    + (f": {codigos}" if codigos else "")
+                    + ". Un rol autorizado puede volver a marcarla LISTO con motivo."
+                ),
+            }
+        if estado_efectivo != "EXCEPCION":
+            return None
+        # Regreso detectado al vuelo cuando el estatus SAT cambió directamente
+        # en la base antes de materializar el registro de regreso.
+        base = f.get("ajuste_resultado_valor") if f.get("ajuste_resultado_id") else (f.get("estado_automatico") or "SIN_AUDITORIA")
+        if base != "LISTO":
+            return None
+        sintetico = bloqueo_vigencia_sintetico(f.get("estatus_sat"))
+        if not sintetico:
+            return None
+        origen = "manual" if f.get("ajuste_resultado_id") else "automatico"
+        detalle = [{
+            "gate": sintetico["gate"],
+            "codigo": sintetico["codigo"],
+            "mensaje": sintetico["mensaje"],
+            "esperado": sintetico["esperado"],
+            "encontrado": sintetico["encontrado"],
+        }]
+        desde = _iso(f.get("sat_consultado_en") or f.get("ejecutada_en"))
+        return {
+            "id": None,
+            "origen": origen,
+            "desde": desde,
+            "estado_anterior": "LISTO",
+            "bloqueos_detalle": detalle,
+            "auditoria_id": str(f["auditoria_id"]) if f.get("auditoria_id") else None,
+            "ajuste_id": str(f["ajuste_resultado_id"]) if f.get("ajuste_resultado_id") else None,
+            "aviso": (
+                f"Regresó a revisión (EXCEPCION) el {desde or 'momento'} por 1 bloqueo: VIG_ESTATUS. "
+                "Un rol autorizado puede volver a marcarla LISTO con motivo."
+            ),
+        }
 
     def _factura_lista(f: dict) -> dict:
         ajuste_manual = None
@@ -309,13 +405,24 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
             }
         estado_manual = f.get("ajuste_resultado_valor")
         estado_auto = f.get("estado_automatico") or "SIN_AUDITORIA"
-        fuente_estado = "manual" if estado_manual else ("automatico" if f.get("estado_automatico") else "sin_auditoria")
-        cambio = _cambio_ajuste_fila(f)
-        bloqueos_abiertos = (
-            int(cambio["bloqueos_nuevos_despues_ajuste"])
-            if estado_manual == "LISTO"
-            else int(f["bloqueos_abiertos_automaticos"] or 0)
+        estado_efectivo = f.get("estado_auditoria") or "SIN_AUDITORIA"
+        regreso = _regreso_fila(f, estado_efectivo)
+        fuente_estado = (
+            "revision"
+            if regreso
+            else ("manual" if estado_manual else ("automatico" if f.get("estado_automatico") else "sin_auditoria"))
         )
+        cambio = _cambio_ajuste_fila(f)
+        if estado_efectivo == "LISTO":
+            bloqueos_abiertos = 0 if estado_manual == "LISTO" else int(f["bloqueos_abiertos_automaticos"] or 0)
+        elif regreso:
+            bloqueos_abiertos = max(
+                int(cambio["bloqueos_nuevos_despues_ajuste"] or 0),
+                int(f["bloqueos_abiertos_automaticos"] or 0),
+                len(regreso.get("bloqueos_detalle") or []),
+            )
+        else:
+            bloqueos_abiertos = int(f["bloqueos_abiertos_automaticos"] or 0)
         return {
             "id": str(f["id"]),
             "uuid_cfdi": f["uuid_cfdi"],
@@ -336,7 +443,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
             "isr_retenido": _texto(f["isr_retenido"]),
             "ieps": _texto(f["ieps"]),
             "estatus_sat": f["estatus_sat"],
-            "estado_auditoria": f["estado_auditoria"] or "SIN_AUDITORIA",
+            "estado_auditoria": estado_efectivo,
             "estado_automatico": estado_auto,
             "cuenta_automatica": f.get("cuenta_automatica"),
             "fuente_estado": fuente_estado,
@@ -349,6 +456,9 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
             "bloqueos_abiertos": bloqueos_abiertos,
             "bloqueos_abiertos_automaticos": int(f["bloqueos_abiertos_automaticos"] or 0),
             **cambio,
+            "regreso_revision": regreso,
+            "en_revision_por_bloqueo": bool(regreso),
+            "regresada_en": regreso.get("desde") if regreso else None,
             "ajuste_clasificacion": f.get("ajuste_clasificacion_valor"),
             "desglose_impuestos": bool(f.get("desglose_impuestos")),
         }
@@ -365,9 +475,13 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
         offset = max(0, offset)
         condiciones: list[str] = []
         valores: list[Any] = []
-        if estado:
-            condiciones.append("COALESCE(aj.valor_nuevo, a.estado, 'SIN_AUDITORIA') = %s")
-            valores.append(estado.strip().upper())
+        if estado is not None:
+            rechazar_nulo(estado, "El estado")
+            if estado:
+                condiciones.append(_ESTADO_EFECTIVO_SQL + " = %s")
+                valores.append(estado.strip().upper())
+        if texto is not None:
+            rechazar_nulo(texto, "El texto")
         if texto and texto.strip():
             patron = f"%{texto.strip()}%"
             condiciones.append(
@@ -392,8 +506,15 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
 
     @router.get("/api/v1/facturas/{uuid_cfdi}")
     def detalle_factura(uuid_cfdi: str, sesion: dict = Depends(sesion_actual)) -> dict:
+        try:
+            uuid_buscado = validar_uuid(uuid_cfdi, "la factura")
+        except ErrorPanel as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
         with conexion(sesion["tenant_id"]) as con:
-            f = con.execute(_SQL_FACTURA + " WHERE f.uuid_cfdi = %s LIMIT 1", (uuid_cfdi,)).fetchone()
+            f = con.execute(
+                _SQL_FACTURA + " WHERE f.tenant_id = %s AND lower(f.uuid_cfdi) = %s LIMIT 1",
+                (sesion["tenant_id"], uuid_buscado.lower()),
+            ).fetchone()
             if not f:
                 raise HTTPException(status_code=404, detail="Factura no encontrada.")
             conceptos = con.execute(
@@ -484,11 +605,11 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
                     SELECT estado, consultado_en,
                            GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (now() - consultado_en)) / 86400))::int AS edad_dias
                       FROM sat_estatus_cfdi
-                     WHERE uuid_cfdi = %s AND consultado_en IS NOT NULL
+                     WHERE tenant_id = %s AND lower(uuid_cfdi) = lower(%s) AND consultado_en IS NOT NULL
                      ORDER BY consultado_en DESC, id DESC
                      LIMIT 1
                     """,
-                    (f["uuid_cfdi"],),
+                    (sesion["tenant_id"], f["uuid_cfdi"]),
                 ).fetchone()
                 limite_estatus = verdad.dias_vigencia_estatus()
                 consulta_reciente = bool(
@@ -532,11 +653,11 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
                 SELECT i.id AS importacion_id, i.origen, i.creado_en, ia.nombre, ia.estado, ia.motivo
                 FROM importacion_archivos ia
                 JOIN importaciones i ON i.id = ia.importacion_id
-                WHERE ia.uuid_cfdi = %s
+                WHERE ia.tenant_id = %s AND lower(ia.uuid_cfdi) = lower(%s)
                 ORDER BY ia.creado_en DESC, ia.id DESC
                 LIMIT 10
                 """,
-                (uuid_cfdi,),
+                (sesion["tenant_id"], f["uuid_cfdi"]),
             ).fetchall()
         return {
             "factura": _factura_lista(f),
@@ -561,11 +682,12 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
             "desglose_impuestos": bool(f["desglose_impuestos"]),
             "retenciones": retenciones_resumen,
             "resultado_efectivo": {
-                "estado": f["estado_auditoria"] or "SIN_AUDITORIA",
+                "estado": _factura_lista(f)["estado_auditoria"],
                 "cuenta": f["cuenta"],
-                "fuente_estado": "manual" if f.get("ajuste_resultado_valor") else ("automatico" if f.get("estado_automatico") else "sin_auditoria"),
+                "fuente_estado": _factura_lista(f)["fuente_estado"],
                 "fuente_cuenta": "manual" if f.get("ajuste_clasificacion_valor") else ("automatico" if f.get("cuenta_automatica") else "sin_auditoria"),
                 "ajuste_manual": _factura_lista(f).get("ajuste_manual"),
+                "regreso_revision": _factura_lista(f).get("regreso_revision"),
                 **_cambio_ajuste_fila(f),
             },
             "auditoria": auditoria,
@@ -588,19 +710,28 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
                h.causante, h.accion, h.estado, h.nota, h.actualizado_en,
                a.id AS auditoria_id, a.estado AS estado_automatico,
                aj.valor_nuevo AS resultado_manual,
+               r.id AS regreso_id,
+               """ + _ESTADO_EFECTIVO_SQL + """ AS estado_efectivo,
                f.id AS factura_id, f.uuid_cfdi, f.rfc_emisor,
                f.nombre_emisor, f.fecha, f.total, f.moneda
         FROM hallazgos h
         JOIN auditorias a ON a.id = h.auditoria_id
         JOIN facturas f ON f.id = a.factura_id
         LEFT JOIN LATERAL (
-            SELECT am.valor_nuevo
+            SELECT am.valor_nuevo, am.resultado_automatico
               FROM flujo_ajustes_manuales am
              WHERE am.tenant_id = f.tenant_id AND am.factura_id = f.id
                AND am.tipo = 'resultado' AND am.estado = 'vigente'
              ORDER BY am.creado_en DESC, am.id DESC
              LIMIT 1
         ) aj ON TRUE
+        LEFT JOIN LATERAL (
+            SELECT rr.id
+              FROM flujo_regresos_revision rr
+             WHERE rr.tenant_id = f.tenant_id AND rr.factura_id = f.id AND rr.estado = 'vigente'
+             ORDER BY rr.desde DESC, rr.id DESC
+             LIMIT 1
+        ) r ON TRUE
         WHERE a.id = (
             SELECT au.id FROM auditorias au
             WHERE au.factura_id = f.id
@@ -624,10 +755,11 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
             "nota": h["nota"],
             "actualizado_en": _iso(h["actualizado_en"]),
             "auditoria_id": str(h["auditoria_id"]),
-            "factura_estado_efectivo": h.get("resultado_manual") or h.get("estado_automatico") or "SIN_AUDITORIA",
+            "factura_estado_efectivo": h.get("estado_efectivo") or h.get("resultado_manual") or h.get("estado_automatico") or "SIN_AUDITORIA",
             "factura_estado_automatico": h.get("estado_automatico") or "SIN_AUDITORIA",
-            "factura_fuente_estado": "manual" if h.get("resultado_manual") else ("automatico" if h.get("estado_automatico") else "sin_auditoria"),
+            "factura_fuente_estado": "revision" if h.get("regreso_id") else ("manual" if h.get("resultado_manual") else ("automatico" if h.get("estado_automatico") else "sin_auditoria")),
             "factura_listo_manual": h.get("resultado_manual") == "LISTO",
+            "factura_en_revision_por_bloqueo": bool(h.get("regreso_id")),
             "factura": {
                 "uuid_cfdi": h["uuid_cfdi"],
                 "rfc_emisor": h["rfc_emisor"],

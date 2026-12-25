@@ -12,7 +12,24 @@ export type Recordado = {
   expira_en?: string;
 };
 
-export type Factura = {
+export type RegresoRevision = {
+  id?: string | null;
+  origen: "automatico" | "manual" | string;
+  desde: string | null;
+  estado_anterior: string;
+  bloqueos_detalle: Array<{
+    gate?: string | null;
+    codigo?: string | null;
+    mensaje?: string | null;
+    esperado?: string | null;
+    encontrado?: string | null;
+  }>;
+  auditoria_id?: string | null;
+  ajuste_id?: string | null;
+  aviso?: string;
+}
+
+export interface Factura {
   id: string;
   uuid_cfdi: string;
   tipo: string;
@@ -52,6 +69,9 @@ export type Factura = {
     encontrado: string | null;
   }>;
   aviso_cambio_ajuste?: string | null;
+  regreso_revision?: RegresoRevision | null;
+  en_revision_por_bloqueo?: boolean;
+  regresada_en?: string | null;
   estatus_sat: string;
   desglose_impuestos?: boolean;
 };
@@ -117,6 +137,7 @@ export type DetalleFactura = {
     bloqueos_nuevos_despues_ajuste?: number;
     bloqueos_nuevos_detalle?: Factura["bloqueos_nuevos_detalle"];
     aviso_cambio_ajuste?: string | null;
+    regreso_revision?: RegresoRevision | null;
   };
   auditoria: null | {
     id: string;

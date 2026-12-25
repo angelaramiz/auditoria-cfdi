@@ -44,6 +44,24 @@ Campos de M5 (bloqueos nuevos después de un LISTO manual):
 (`/api/v1/agente/facturas` y `/api/v1/agente/facturas/{uuid}`) devuelven `estado_auditoria` efectivo,
 `estado_automatico` y `fuente_estado`.
 
+## Regreso a revisión por bloqueo posterior
+
+Todo LISTO (automático o manual) que después reciba un bloqueo regresa a `EXCEPCION`. Campos de
+`GET /api/v1/facturas` y del detalle:
+
+| Campo | Significado |
+|---|---|
+| `regreso_revision` | Objeto con `origen` (`automatico` o `manual`), `desde`, `estado_anterior`, `bloqueos_detalle` y `aviso`; `null` si no está en revisión |
+| `en_revision_por_bloqueo` | `true` cuando el estado efectivo es `EXCEPCION` por un bloqueo posterior a un LISTO |
+| `regresada_en` | Fecha y hora en que regresó a revisión |
+| `fuente_estado` | `manual`, `automatico`, `revision` o `sin_auditoria` |
+
+Tras revisar, `POST /api/v1/paneles/control/facturas/{uuid}/ajustes` con `tipo=resultado`,
+`valor=LISTO` y motivo cierra el regreso y respeta el LISTO con motivo. `GET /api/v1/facturas/{uuid}`
+y los endpoints de control, monitoreo y agente aceptan el UUID con cualquier combinación de
+mayúsculas/minúsculas y `urn:uuid:` sin cambiar el folio guardado. La lista de ajustes expone el
+historial con `estado` (`reemplazado`/`anulado`) y el detalle de control incluye `regresos`.
+
 ## Flujo de carga y cola
 
 ```text

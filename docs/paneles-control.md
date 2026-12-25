@@ -146,3 +146,34 @@ Migraciones aditivas `046_paneles_control.sql` y `047_paneles_procedencia_latido
   `estado_auditoria` y además `estado_automatico` y `fuente_estado`, igual que la bandeja.
 - El detalle de la bandeja marca la cuenta manual (`cuenta · manual`) y el panel de control muestra el
   chip manual en la cuenta.
+
+
+## Regla de Angel (25-dic-2026): todo LISTO con bloqueo posterior regresa a revisión
+
+- Aplica al LISTO automático y al LISTO manual. Si después de estar LISTO aparece un bloqueo
+  (cancelación SAT, reproceso, reimportación, complemento o nota posterior, duplicado o cambio de
+  criterio), la factura pasa a `EXCEPCION` como estado de revisión hasta que un rol autorizado
+  (`administrador` o `fiscalista`) la revise y la vuelva a marcar LISTO con motivo.
+- La migración `048_regresos_revision_uuid.sql` crea `flujo_regresos_revision`: guarda el regreso
+  vigente por factura, su origen (`automatico` o `manual`), el `ajuste_id` anterior si lo hubo, los
+  bloqueos que lo causaron, el estado anterior (`LISTO`) y `desde`. Al volver a marcar LISTO con
+  motivo el regreso queda `revisado`; al deshacer el ajuste relacionado queda `anulado`. No se borra
+  historial: los ajustes anteriores quedan como `reemplazado` o `anulado` con quién, cuándo y motivo.
+- En el LISTO manual solo cuentan los bloqueos nuevos o distintos respecto a la foto del ajuste; los
+  que ya existían al ajustar no la regresan y el mismo bloqueo ya revisado no vuelve a regresarla.
+  La comparación es por cantidad (B19) para no perder bloqueos idénticos repetidos.
+- Bandeja, detalle, control, filtros `estado=LISTO|EXCEPCION` y análisis usan el estado efectivo:
+  sale de listos y entra a excepciones. La respuesta incluye `regreso_revision` (origen, desde,
+  `estado_anterior`, `bloqueos_detalle`, aviso), `en_revision_por_bloqueo` y `regresada_en`.
+- Mes cerrado: el bloqueo sobrevenido se señala en revisión sin tocar la foto ni las cifras del
+  cierre; el ajuste manual en mes cerrado sigue requiriendo reabrirlo (regla previa).
+- A1: el folio guardado no se modifica. Las búsquedas de factura comparan `lower(uuid_cfdi)` y el
+  índice funcional `facturas_tenant_uuid_lower_idx`; control, monitoreo, reproceso, ajustes, filtro
+  de ajustes, bandeja, detalle y agente aceptan mayúsculas, minúsculas o `urn:uuid:`.
+- M1: al recuperar la procedencia de históricos se elige primero el documento cuyo `sha256` coincide
+  exactamente con `xml_hash` entre todos los archivos guardados (incluido ZIP); se ignoran trabajos
+  fallidos y archivos `ERROR_BD`/descartados; un Excel suelto se reconoce antes de abrirlo como ZIP;
+  en Excel/CSV se comprueba que el folio aparezca en sus filas; ante ambigüedad o contenido
+  sustituido se responde 409 `procedencia_desconocida` sin crear auditoría.
+
+- Al ingerir un complemento de pago posterior, el worker reaudita las facturas LISTO referidas por sus documentos para detectar bloqueos nuevos y registrarlos como regreso a revisión; un fallo de esa reauditoría no tumba la importación ya guardada.

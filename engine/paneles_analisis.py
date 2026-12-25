@@ -51,7 +51,11 @@ def _cargar(con, tenant_id: str, anio: int | None, mes: int | None) -> dict:
                u.id AS auditoria_id, u.estado AS estado_auto, u.cuenta AS cuenta_auto,
                u.ejecutada_en, COALESCE(c.bloqueos, 0) AS bloqueos,
                COALESCE(c.alertas, 0) AS alertas,
-               COALESCE(c.total_hallazgos, 0) AS total_hallazgos
+               COALESCE(c.total_hallazgos, 0) AS total_hallazgos,
+               (SELECT sc.consultado_en FROM sat_estatus_cfdi sc
+                 WHERE sc.tenant_id = f.tenant_id AND lower(sc.uuid_cfdi) = lower(f.uuid_cfdi)
+                   AND sc.consultado_en IS NOT NULL
+                 ORDER BY sc.consultado_en DESC, sc.id DESC LIMIT 1) AS sat_consultado_en
           FROM facturas f
           LEFT JOIN ultima u ON u.factura_id = f.id
           LEFT JOIN conteos c ON c.auditoria_id = u.id
@@ -82,6 +86,11 @@ def _cargar(con, tenant_id: str, anio: int | None, mes: int | None) -> dict:
     ajustes_por_factura: dict[Any, dict[str, dict]] = defaultdict(dict)
     for a in ajustes_filas:
         ajustes_por_factura[a["factura_id"]][a["tipo"]] = dict(a)
+    regresos_filas = con.execute(
+        "SELECT * FROM flujo_regresos_revision WHERE tenant_id = %s AND estado = 'vigente'",
+        (str(tenant_id),),
+    ).fetchall()
+    regreso_por_factura = {r["factura_id"]: dict(r) for r in regresos_filas}
 
     for factura in facturas:
         acc = ajustes_por_factura.get(factura["id"], {})
@@ -93,7 +102,13 @@ def _cargar(con, tenant_id: str, anio: int | None, mes: int | None) -> dict:
                 "cuenta": factura.get("cuenta_auto"),
                 "ejecutada_en": factura.get("ejecutada_en"),
             }
-        efectivo = resultado_efectivo(automatico, list(acc.values()))
+        efectivo = resultado_efectivo(
+            automatico,
+            list(acc.values()),
+            estatus_sat=factura.get("estatus_sat"),
+            regreso=regreso_por_factura.get(factura["id"]),
+            sat_desde=factura.get("sat_consultado_en"),
+        )
         estado = efectivo["estado"]
         if not factura.get("auditoria_id") and not acc.get("resultado"):
             categoria = "sin_auditoria"
@@ -108,7 +123,7 @@ def _cargar(con, tenant_id: str, anio: int | None, mes: int | None) -> dict:
         else:
             categoria = "sin_auditoria"
         tiene_ajuste = bool(acc)
-        if acc.get("resultado") or (acc.get("clasificacion") and categoria == "aprobados"):
+        if (acc.get("resultado") and estado == "LISTO") or (acc.get("clasificacion") and categoria == "aprobados"):
             resolucion = "a_mano"
         elif categoria == "aprobados":
             resolucion = "solo"
@@ -121,6 +136,7 @@ def _cargar(con, tenant_id: str, anio: int | None, mes: int | None) -> dict:
         factura["cuenta_efectiva"] = efectivo["cuenta"]
         factura["fuente_estado"] = efectivo["fuente_estado"]
         factura["fuente_cuenta"] = efectivo["fuente_cuenta"]
+        factura["regreso_revision"] = efectivo.get("regreso_revision")
         factura["hallazgos"] = hallazgos_por_auditoria.get(factura.get("auditoria_id"), [])
         factura["ajustes"] = {
             tipo: {
