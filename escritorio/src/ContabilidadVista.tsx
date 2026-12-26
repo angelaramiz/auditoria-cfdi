@@ -354,6 +354,7 @@ export default function ContabilidadVista({
   const preparandoRef = useRef(false);
   const cerrandoRef = useRef(false);
   const reabriendoRef = useRef(false);
+  const periodoRef = useRef({ anio, mes });
   const [clasif, setClasif] = useState<Record<string, RespuestaClasif>>({});
   const [contexto, setContexto] = useState<Record<string, RespuestaContexto>>({});
   const [guardandoId, setGuardandoId] = useState("");
@@ -391,6 +392,7 @@ export default function ContabilidadVista({
   function cambiarPeriodo(nuevoAnio: number, nuevoMes: number) {
     if (!Number.isFinite(nuevoAnio) || !Number.isFinite(nuevoMes)) return;
     if (nuevoAnio === anio && nuevoMes === mes) return;
+    periodoRef.current = { anio: nuevoAnio, mes: nuevoMes };
     setAnio(nuevoAnio);
     setMes(nuevoMes);
     // Limpia los datos y acciones del mes anterior de inmediato: nada de lo que
@@ -486,6 +488,9 @@ export default function ContabilidadVista({
 
   async function cerrarMes() {
     if (cerrandoRef.current || cargando || !coincidePeriodo(estado, anio, mes)) return;
+    const anioPeticion = anio;
+    const mesPeticion = mes;
+    const periodoVigente = () => periodoRef.current.anio === anioPeticion && periodoRef.current.mes === mesPeticion;
     cerrandoRef.current = true;
     setCerrando(true);
     setMensaje("");
@@ -498,16 +503,18 @@ export default function ContabilidadVista({
         ? { sin_iva: true, motivo_sin_iva: motivo.trim() || "Cierre sin IVA confirmado desde la pantalla." }
         : {};
       const datos = await pedir<{ version: number }>(
-        servidor, token, `/api/v1/contabilidad/periodos/${anio}/${mes}/cerrar`, {
+        servidor, token, `/api/v1/contabilidad/periodos/${anioPeticion}/${mesPeticion}/cerrar`, {
           method: "POST",
           body: JSON.stringify(cuerpo),
         },
       );
+      if (!periodoVigente()) return;
       informar(`Mes cerrado: versión ${datos.version} guardada con su foto inmutable.`);
       setEstado(null);
       setCargando(true);
       setVersion((v) => v + 1);
     } catch (e) {
+      if (!periodoVigente()) return;
       if (
         e instanceof ErrorApi && e.status === 409
         && (e.codigo === "iva_no_disponible" || e.codigo === "iva_no_vigente"

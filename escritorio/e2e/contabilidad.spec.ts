@@ -230,6 +230,77 @@ test.afterEach(async ({}, testInfo) => {
   appAdmin = null;
 });
 
+test("O-2: respuesta tardía de cierre de otro periodo no pinta faltantes, avisos ni opción sin IVA", async () => {
+  const erroresPagina: string[] = [];
+  const { app, page } = await abrirApp("admin-o2");
+  appAdmin = app;
+  paginaActual = page;
+  page.on("pageerror", (error) => erroresPagina.push(String(error)));
+  const anio = datos.fixture.anio;
+  const mesCierre = 12;
+  const mesOtro = 11;
+  const uuidAjeno = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+  let respuestaCerrar: { status: number; body: Record<string, unknown> } | null = null;
+  let retrasoCerrar = 0;
+  let postsCerrar = 0;
+  await page.route("**/api/v1/contabilidad/periodos/*/*/cerrar", async (route) => {
+    postsCerrar += 1;
+    const simulada = respuestaCerrar;
+    await new Promise((resolve) => setTimeout(resolve, retrasoCerrar));
+    if (simulada) {
+      await route.fulfill({
+        status: simulada.status,
+        contentType: "application/json",
+        body: JSON.stringify(simulada.body),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  try {
+    await entrar(page, datos.usuarios.administrador, datos.password);
+    await fijarPeriodo(page, anio, mesCierre);
+    const cerrar = page.getByRole("button", { name: "Cerrar mes", exact: true });
+    await expect(cerrar).toBeVisible({ timeout: 20_000 });
+
+    respuestaCerrar = {
+      status: 409,
+      body: {
+        detail: "No se puede cerrar el mes: faltan revisiones por completar.",
+        motivo: "No se puede cerrar el mes: faltan revisiones por completar.",
+        codigo: "iva_no_disponible",
+        faltantes: [{ uuid_cfdi: uuidAjeno, motivo: "sin_confirmacion" }],
+      },
+    };
+    retrasoCerrar = 2500;
+    await cerrar.click();
+    await page.locator(".filtro-periodo select").first().selectOption(String(mesOtro));
+    await expect(page.locator(".nota").filter({ hasText: `${String(mesOtro).padStart(2, "0")}/${anio} (` }).first()).toBeVisible({ timeout: 20_000 });
+    await page.waitForTimeout(2800);
+    await expect(page.getByText(uuidAjeno)).toHaveCount(0);
+    await expect(page.locator(".aviso-error")).toHaveCount(0);
+    await expect(page.locator(".aviso-info").filter({ hasText: "Mes cerrado" })).toHaveCount(0);
+    await expect(page.getByText("Estas facturas impiden cerrar el mes por su segunda revisión")).toHaveCount(0);
+    await expect(page.getByLabel("Confirmar cierre sin IVA si falta el Libro")).toHaveCount(0);
+    expect(postsCerrar).toBe(1);
+
+    respuestaCerrar = { status: 200, body: { version: 99 } };
+    await cerrar.click();
+    await page.locator(".filtro-periodo select").first().selectOption(String(mesCierre));
+    await expect(page.locator(".nota").filter({ hasText: `${String(mesCierre).padStart(2, "0")}/${anio} (` }).first()).toBeVisible({ timeout: 20_000 });
+    await page.waitForTimeout(2800);
+    await expect(page.locator(".aviso-info").filter({ hasText: "Mes cerrado" })).toHaveCount(0);
+    await expect(page.locator(".chip").filter({ hasText: /^Borrador$/ })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Cerrar mes", exact: true })).toBeEnabled();
+    expect(postsCerrar).toBe(2);
+    expect(erroresPagina, "sin errores no capturados en la interfaz").toEqual([]);
+  } finally {
+    await app.close().catch(() => undefined);
+    appAdmin = null;
+    paginaActual = null;
+  }
+});
+
 test("contabilidad: login, carga con e.firma/XML, cola de dudas, clasificación, puente y tarjeta de empresa", async () => {
   const erroresPagina: string[] = [];
   const { app, page } = await abrirApp("admin");
