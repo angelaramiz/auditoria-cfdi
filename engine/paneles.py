@@ -678,12 +678,24 @@ def regreso_publico(regreso: dict | None) -> dict | None:
     codigos = ", ".join(sorted({str(h.get("codigo") or "") for h in detalle if isinstance(h, dict) and h.get("codigo")}))
     desde = iso(regreso.get("desde"))
     origen = regreso.get("origen") or "automatico"
-    aviso = (
-        f"Regresó a revisión (EXCEPCION) el {desde or 'momento'} por "
-        f"{len(detalle)} bloqueo(s)"
-        + (f": {codigos}" if codigos else "")
-        + ". Un rol autorizado puede volver a marcarla LISTO con motivo."
-    )
+    if detalle:
+        aviso = (
+            f"Regresó a revisión (EXCEPCION) el {desde or 'momento'} por "
+            f"{len(detalle)} bloqueo(s)"
+            + (f": {codigos}" if codigos else "")
+            + ". Un rol autorizado puede volver a marcarla LISTO con motivo."
+        )
+    elif origen == "manual":
+        aviso = (
+            f"La factura cambió de versión del XML después del ajuste manual y regresó a revisión "
+            f"(EXCEPCION) el {desde or 'momento'}. La aceptación valía para la versión anterior; "
+            "un rol autorizado puede revisarla y volver a marcarla LISTO con motivo."
+        )
+    else:
+        aviso = (
+            f"Regresó a revisión (EXCEPCION) el {desde or 'momento'}. "
+            "Un rol autorizado puede volver a marcarla LISTO con motivo."
+        )
     return {
         "id": str(regreso["id"]) if regreso.get("id") else None,
         "origen": origen,

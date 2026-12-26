@@ -1,4 +1,4 @@
-import { CSSProperties, FocusEvent, Fragment, KeyboardEvent, ReactNode, useEffect, useRef, useState } from "react";
+import { CSSProperties, FocusEvent, Fragment, KeyboardEvent, ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import "./hoja.css";
 
 export type FilaHoja = Record<string, any>;
@@ -279,6 +279,51 @@ export default function HojaCalculo({
   const sel = seleccion && seleccion.f < visibles.length && seleccion.c < columnas.length ? seleccion : null;
   const filaSel = sel ? visibles[sel.f] : null;
   const pieResuelto = typeof pie === "function" ? pie(visibles.map((v) => v.fila)) : pie;
+
+  // F-2: al mover la celda activa con teclado o clic, mantenerla completa a la
+  // vista contando encabezado fijo, pie fijo y columnas congeladas.
+  useLayoutEffect(() => {
+    if (!sel) return;
+    const envoltura = envolturaRef.current;
+    if (!envoltura) return;
+    const celda = envoltura.querySelector<HTMLElement>(
+      `td[data-celda="${letras[sel.c]}${sel.f + 1}"]`,
+    );
+    if (!celda) return;
+    const disposicion = envoltura.getBoundingClientRect();
+    const rect = celda.getBoundingClientRect();
+    const fila = celda.closest("tr");
+    let izquierda = disposicion.left;
+    const numero = fila?.querySelector<HTMLElement>("th.hoja-num");
+    if (numero) izquierda = Math.max(izquierda, numero.getBoundingClientRect().right);
+    const fija = fila?.querySelector<HTMLElement>("td.hoja-col-fija");
+    if (
+      fija && fija !== celda
+      && typeof window !== "undefined"
+      && window.getComputedStyle(fija).position === "sticky"
+    ) {
+      izquierda = Math.max(izquierda, fija.getBoundingClientRect().right);
+    }
+    const esquina = envoltura.querySelector<HTMLElement>(
+      "thead tr.hoja-filtros th.hoja-esquina, thead tr.hoja-etiquetas th.hoja-esquina",
+    );
+    const arriba = Math.max(disposicion.top, esquina ? esquina.getBoundingClientRect().bottom : disposicion.top);
+    const celdaPie = envoltura.querySelector<HTMLElement>("tfoot td, tfoot th");
+    const abajo = Math.min(disposicion.bottom, celdaPie ? celdaPie.getBoundingClientRect().top : disposicion.bottom);
+    const derecha = disposicion.right;
+    const margen = 3;
+    if (rect.left < izquierda + margen) {
+      envoltura.scrollLeft -= izquierda + margen - rect.left;
+    } else if (rect.right > derecha - margen) {
+      envoltura.scrollLeft += rect.right - (derecha - margen);
+    }
+    if (rect.top < arriba + margen) {
+      envoltura.scrollTop -= arriba + margen - rect.top;
+    } else if (rect.bottom > abajo - margen) {
+      envoltura.scrollTop += rect.bottom - (abajo - margen);
+    }
+  }, [sel, esMovil, anchoVisible, visibles.length]);
+
   const hayFiltrosLocales =
     !busquedaExternaActiva &&
     !filtroExternoActivo &&
@@ -336,7 +381,12 @@ export default function HojaCalculo({
 
   function alTeclado(evento: KeyboardEvent<HTMLDivElement>) {
     const objetivo = evento.target as HTMLElement | null;
-    if (objetivo && objetivo.closest("input, select, textarea")) return;
+    if (
+      objetivo && objetivo !== envolturaRef.current
+      && objetivo.closest("button, summary, a, input, select, textarea, [contenteditable='true']")
+    ) {
+      return;
+    }
     if ((evento.ctrlKey || evento.metaKey) && evento.key.toLowerCase() === "c") {
       if (!sel || !filaSel) return;
       evento.preventDefault();

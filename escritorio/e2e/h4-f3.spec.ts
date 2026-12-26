@@ -255,16 +255,82 @@ test("H4-F3: Por qué quedó así, teclado, colores, cajón y columnas de celula
       await expect(page.locator(".drawer")).toHaveCount(0);
     });
 
+
+    await test.step("F-2: flechas mantienen la celda activa completa a la vista y Enter respeta botones", async () => {
+      const buscar = page.locator("section.facturas-panel .buscador input");
+      await buscar.fill("");
+      await page.locator("section.facturas-panel .buscador").getByRole("button", { name: "Buscar", exact: true }).click();
+      const filas = page.locator("section.facturas-panel tbody tr.fila-click");
+      await expect(filas).toHaveCount(19, { timeout: 20_000 });
+      const envoltura = page.locator("section.facturas-panel .hoja-envoltura");
+      await envoltura.focus();
+      await page.keyboard.press("Home");
+      await expect(page.locator("section.facturas-panel .hoja-celda-sel")).toHaveAttribute("data-celda", "A1");
+
+      const celdaVisible = async () => page.evaluate(() => {
+        const contenedor = document.querySelector("section.facturas-panel .hoja-envoltura") as HTMLElement | null;
+        const celda = document.querySelector("section.facturas-panel .hoja-celda-sel") as HTMLElement | null;
+        if (!contenedor || !celda) return { ok: false, motivo: "sin celda o contenedor" };
+        const cont = contenedor.getBoundingClientRect();
+        const r = celda.getBoundingClientRect();
+        const esquina = contenedor.querySelector("thead tr.hoja-filtros th.hoja-esquina, thead tr.hoja-etiquetas th.hoja-esquina") as HTMLElement | null;
+        const pie = contenedor.querySelector("tfoot td, tfoot th") as HTMLElement | null;
+        const fila = celda.closest("tr");
+        const num = fila?.querySelector("th.hoja-num") as HTMLElement | null;
+        const fija = fila?.querySelector("td.hoja-col-fija") as HTMLElement | null;
+        const leftClip = Math.max(
+          cont.left,
+          num ? num.getBoundingClientRect().right : cont.left,
+          fija && fija !== celda && getComputedStyle(fija).position === "sticky" ? fija.getBoundingClientRect().right : cont.left,
+        );
+        const topClip = esquina ? esquina.getBoundingClientRect().bottom : cont.top;
+        const bottomClip = pie ? pie.getBoundingClientRect().top : cont.bottom;
+        return {
+          ok: r.left >= leftClip - 1 && r.right <= cont.right + 1 && r.top >= topClip - 1 && r.bottom <= bottomClip + 1,
+          celda: celda.getAttribute("data-celda"),
+          rect: { left: Math.round(r.left), right: Math.round(r.right), top: Math.round(r.top), bottom: Math.round(r.bottom) },
+          clip: { left: Math.round(leftClip), right: Math.round(cont.right), top: Math.round(topClip), bottom: Math.round(bottomClip) },
+          scrollLeft: contenedor.scrollLeft,
+          scrollTop: contenedor.scrollTop,
+        };
+      });
+
+      for (let paso = 1; paso <= 20; paso += 1) {
+        await page.keyboard.press("ArrowRight");
+        const estado = await celdaVisible();
+        expect(estado.ok, `derecha ${paso}: ${JSON.stringify(estado)}`).toBe(true);
+      }
+      await expect(page.locator("section.facturas-panel .hoja-celda-sel")).toHaveAttribute("data-celda", "U1");
+      expect((await celdaVisible()).scrollLeft).toBeGreaterThan(0);
+      for (let paso = 1; paso <= 15; paso += 1) {
+        await page.keyboard.press("ArrowDown");
+        const estado = await celdaVisible();
+        expect(estado.ok, `abajo ${paso}: ${JSON.stringify(estado)}`).toBe(true);
+      }
+      await expect(page.locator("section.facturas-panel .hoja-celda-sel")).toHaveAttribute("data-celda", "U16");
+      expect((await celdaVisible()).scrollTop).toBeGreaterThan(0);
+
+      const ordenarTotal = page.locator("section.facturas-panel").getByRole("button", { name: "Ordenar por Total", exact: true });
+      await ordenarTotal.focus();
+      await page.keyboard.press("Enter");
+      await expect(page.locator(".drawer")).toHaveCount(0);
+      await expect(page.locator("section.facturas-panel thead th[aria-sort='ascending']")).toContainText("Total");
+      await expect(page.locator("section.facturas-panel .hoja-cargando")).toHaveCount(0, { timeout: 20_000 });
+    });
+
     await test.step("Monitoreo: el refresco de 8 s conserva filtro, orden, scroll, foco y no repite el anuncio si no cambia", async () => {
       await page.locator("nav.nav button.nav-item", { hasText: "Monitoreo por etapa" }).click();
       await expect(page.locator(".principal header h1")).toHaveText("Monitoreo por etapa");
       await page.locator(".monitoreo-vista").getByRole("tab", { name: "CFDI en etapa", exact: true }).click();
       const hojaCfdi = page.locator(".monitoreo-vista table.hoja-calculo");
       await expect(hojaCfdi.locator("tbody tr.fila-click")).toHaveCount(19, { timeout: 20_000 });
+      await expect(page.locator(".monitoreo-vista .hoja-cargando")).toHaveCount(0, { timeout: 20_000 });
       await page.getByLabel("Filtrar por Moneda").fill("MXN");
       await expect(hojaCfdi.locator("tbody tr.fila-click")).toHaveCount(15, { timeout: 20_000 });
+      await expect(page.locator(".monitoreo-vista .hoja-cargando")).toHaveCount(0, { timeout: 20_000 });
       await page.getByRole("button", { name: "Ordenar por Total", exact: true }).click();
       await expect(page.locator(".monitoreo-vista thead th[aria-sort='ascending']")).toContainText("Total");
+      await expect(page.locator(".monitoreo-vista .hoja-cargando")).toHaveCount(0, { timeout: 20_000 });
       await page.locator(".monitoreo-vista .hoja-envoltura").focus();
       await page.keyboard.press("ArrowRight");
       await page.keyboard.press("ArrowDown");
@@ -345,7 +411,9 @@ test("H4-F3: Por qué quedó así, teclado, colores, cajón y columnas de celula
       const resumenPanel = primerPanel.locator("summary");
       await expect(resumenPanel).toBeVisible();
       expect((await resumenPanel.boundingBox())!.height).toBeGreaterThanOrEqual(44);
-      await resumenPanel.click();
+      await resumenPanel.focus();
+      await page.keyboard.press("Enter");
+      await expect(page.locator(".drawer")).toHaveCount(0);
       await expect(primerPanel).toHaveText(/Cliente/);
       await expect(primerPanel).toHaveText(/Subtotal/);
       await expect(primerPanel).toHaveText(/IVA/);

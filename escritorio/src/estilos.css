@@ -3827,7 +3827,7 @@ select:focus {
 .porque-item.porque-bloqueo strong,
 .porque-item.porque-regreso strong,
 .porque-item.porque-sat_no_vigente strong,
-.porque-item.porque-ajuste_manual strong {
+.porque-caso.porque-estado-peligro .porque-item.porque-ajuste_manual strong {
   color: var(--rojo);
 }
 

@@ -79,6 +79,28 @@ def _bloqueos_abiertos(auditoria: dict[str, Any] | None) -> list[dict[str, Any]]
     return abiertos
 
 
+def _etiqueta_gate(estado: Any) -> str:
+    codigo = str(estado or "").strip().upper()
+    return {
+        "PASA": "Pasa",
+        "FALLA": "Falla",
+        "SIN_VERIFICAR": "Sin verificar",
+        "NO_APLICA": "No aplica",
+    }.get(codigo, codigo.title() if codigo else "Sin verificar")
+
+
+def _puertas_no_pasadas(auditoria: dict[str, Any] | None) -> list[str]:
+    resultado: list[str] = []
+    for gate in (auditoria or {}).get("gates") or []:
+        if str(gate.get("estado") or "").strip().upper() != "PASA":
+            codigo = str(gate.get("codigo") or "").strip() or "puerta"
+            nombre = str(gate.get("nombre") or "").strip()
+            etiqueta = _etiqueta_gate(gate.get("estado"))
+            base = f"{codigo} {nombre}".strip()
+            resultado.append(f"{base} ({etiqueta})")
+    return resultado
+
+
 def construir_explicacion(
     factura: dict[str, Any],
     auditoria: dict[str, Any] | None,
@@ -95,77 +117,154 @@ def construir_explicacion(
     ajuste = factura.get("ajuste_manual") if isinstance(factura.get("ajuste_manual"), dict) else None
     items: list[dict[str, Any]] = []
     sat_explicado = False
+    sat_visible = str(factura.get("estatus_sat_visible") or "").strip().lower()
+    sat_consultado_en = factura.get("sat_consultado_en")
+
+    def agregar_cambio_version(desde: Any = None) -> None:
+        fecha_regreso = _fecha_hora(desde, zona) if desde else "fecha no registrada"
+        items.append({
+            "tipo": "cambio_version",
+            "titulo": "Cambió la versión de la factura",
+            "texto": (
+                f"La factura cambió de versión del XML después del ajuste manual; regresó a revisión "
+                f"el {fecha_regreso}. La aceptación valía para la versión anterior; por eso su estado "
+                "efectivo es Excepción. Un rol autorizado puede revisarla y volver a marcarla Listo con motivo."
+            ),
+            "desde": desde,
+        })
 
     if estado == ESTADO_EXCEPCION and regreso:
         bloques = _bloqueos_regreso(regreso)
         bloques_sat = [b for b in bloques if _es_bloqueo_sat(b)]
         otros = [b for b in bloques if not _es_bloqueo_sat(b)]
+        estado_anterior = _etiqueta_estado(regreso.get("estado_anterior") or factura.get("estado_automatico") or "LISTO")
 
-        # Si el regreso viene de un cambio de estatus SAT sin nueva auditoría,
-        # se explica como SAT no vigente y no se atribuye a las puertas ni a
-        # un ajuste manual. También se cubre el caso equivalente sin regreso
-        # materializado, cuando la factura automática estaba Lista y el SAT la
-        # reporta cancelada o no encontrada.
-        estatus_sat = str(factura.get("estatus_sat_visible") or "").strip().lower()
-        sat_por_consulta = (
-            estatus_sat in ("cancelada", "no_encontrada")
-            and str(factura.get("estado_automatico") or "").strip().upper() == ESTADO_LISTO
-        )
-        if bloques_sat or sat_por_consulta or (regreso.get("origen") == "automatico" and not bloques and not ajuste and estatus_sat in ("cancelada", "no_encontrada")):
-            etiqueta_sat = _ETIQUETAS_SAT.get(estatus_sat, "no vigente")
-            consultado_en = regreso.get("desde") or factura.get("sat_consultado_en")
-            fecha_consulta = _fecha_hora(consultado_en, zona)
-            estado_anterior = _etiqueta_estado(regreso.get("estado_anterior") or factura.get("estado_automatico") or "LISTO")
-            items.append({
-                "tipo": "sat_no_vigente",
-                "titulo": "El SAT ya no la reporta vigente",
-                "texto": (
-                    f"El SAT ya no la reporta vigente: su última consulta, del {fecha_consulta}, "
-                    f"la reporta {etiqueta_sat}. La factura había quedado {estado_anterior}; "
-                    f"por eso su estado efectivo es Excepción."
-                ),
-                "fecha_consulta": consultado_en,
-                "estatus_sat": estatus_sat,
-                "estado_anterior": estado_anterior,
-            })
-            sat_explicado = True
-
-        if otros or not bloques_sat:
-            if not (sat_explicado and not otros):
-                desde = _fecha_hora(regreso.get("desde"), zona)
-                estado_anterior = _etiqueta_estado(regreso.get("estado_anterior") or "LISTO")
-                detalle = [
-                    {
-                        "gate": b.get("gate"),
-                        "codigo": b.get("codigo"),
-                        "mensaje": b.get("mensaje"),
-                    }
-                    for b in (otros if bloques_sat else bloques)
-                ]
-                if detalle:
-                    lista = "; ".join(
-                        f"{b['gate'] or 'puerta'} · {b['codigo'] or 'bloqueo'}: {b['mensaje'] or 'bloqueo abierto'}"
-                        for b in detalle
-                    )
-                    texto = (
-                        f"Regresó a revisión el {desde}: la factura había quedado {estado_anterior} "
-                        f"y ahora está en Excepción por {len(detalle)} bloqueo(s): {lista}. "
-                        "Un rol autorizado (administrador o fiscalista) puede volver a marcarla Listo con motivo."
-                    )
+        if bloques_sat:
+            if sat_visible in ("cancelada", "no_encontrada") and sat_consultado_en:
+                etiqueta_sat = _ETIQUETAS_SAT.get(sat_visible, sat_visible)
+                fecha_consulta = _fecha_hora(sat_consultado_en, zona)
+                items.append({
+                    "tipo": "sat_no_vigente",
+                    "titulo": "El SAT ya no la reporta vigente",
+                    "texto": (
+                        f"El SAT ya no la reporta vigente: su última consulta, del {fecha_consulta}, "
+                        f"la reporta {etiqueta_sat}. La factura había quedado {estado_anterior}; "
+                        "por eso su estado efectivo es Excepción."
+                    ),
+                    "fecha_consulta": sat_consultado_en,
+                    "estatus_sat": sat_visible,
+                    "estado_anterior": estado_anterior,
+                })
+                sat_explicado = True
+            elif sat_visible == "vigente" and sat_consultado_en:
+                fecha_consulta = _fecha_hora(sat_consultado_en, zona)
+                fecha_regreso = _fecha_hora(regreso.get("desde"), zona)
+                items.append({
+                    "tipo": "regreso",
+                    "titulo": "Regresó a revisión; la última consulta la reporta vigente",
+                    "texto": (
+                        f"Regresó a revisión el {fecha_regreso} porque el estatus SAT de entonces no estaba vigente. "
+                        f"La última consulta al SAT, del {fecha_consulta}, la reporta Vigente; falta revisarla "
+                        "para confirmar si puede volver a quedar Lista. La factura había quedado "
+                        f"{estado_anterior} y su estado efectivo sigue siendo Excepción."
+                    ),
+                    "fecha_consulta": sat_consultado_en,
+                    "fecha_regreso": regreso.get("desde"),
+                    "estatus_sat": sat_visible,
+                    "estado_anterior": estado_anterior,
+                })
+                sat_explicado = True
+            else:
+                # Sin consulta real al SAT: la marca viene de la copia local
+                # (CSV) o de un dato sin fecha de consulta. No se inventa una
+                # consulta ni una fecha.
+                local_raw = ""
+                for bloque in bloques_sat:
+                    if bloque.get("encontrado"):
+                        local_raw = str(bloque.get("encontrado")).strip().lower()
+                        break
+                if not local_raw:
+                    local_raw = str(factura.get("sat_estado") or "cancelada").strip().lower()
+                local_txt = {
+                    "cancelada": "cancelada",
+                    "cancelado": "cancelada",
+                    "no_encontrada": "no encontrada",
+                    "no_encontrado": "no encontrada",
+                }.get(local_raw, "no vigente")
+                if sat_consultado_en:
+                    # Hay fecha de consulta pero el estatus visible no es
+                    # concluyente; se dice lo que sí se sabe, sin afirmar que
+                    # la última consulta la reporta no vigente.
+                    items.append({
+                        "tipo": "sat_sin_consultar",
+                        "titulo": "Falta confirmar el estatus en el SAT",
+                        "texto": (
+                            f"La factura está marcada como {local_txt} en la copia local; la última consulta "
+                            "al SAT no permite confirmar el estatus. Falta revisar el estatus con el SAT; "
+                            "mientras tanto su estado efectivo es Excepción."
+                        ),
+                        "estado_anterior": estado_anterior,
+                    })
                 else:
-                    texto = (
-                        f"Regresó a revisión el {desde}: la factura había quedado {estado_anterior} "
-                        "y ahora está en Excepción por un bloqueo posterior. Un rol autorizado "
-                        "(administrador o fiscalista) puede volver a marcarla Listo con motivo."
-                    )
+                    items.append({
+                        "tipo": "sat_sin_consultar",
+                        "titulo": f"La copia local la marca {local_txt}; falta consultar al SAT",
+                        "texto": (
+                            f"La copia local marca la factura como {local_txt}, pero no hay ninguna consulta "
+                            "al SAT registrada. Falta consultar al SAT para confirmar el estatus; mientras "
+                            "tanto su estado efectivo es Excepción."
+                        ),
+                        "estado_anterior": estado_anterior,
+                    })
+                sat_explicado = True
+
+        if otros:
+            desde = _fecha_hora(regreso.get("desde"), zona)
+            detalle = [
+                {
+                    "gate": b.get("gate"),
+                    "codigo": b.get("codigo"),
+                    "mensaje": b.get("mensaje"),
+                }
+                for b in otros
+            ]
+            lista = "; ".join(
+                f"{b['gate'] or 'puerta'} · {b['codigo'] or 'bloqueo'}: {b['mensaje'] or 'bloqueo abierto'}"
+                for b in detalle
+            )
+            texto = (
+                f"Regresó a revisión el {desde}: la factura había quedado {estado_anterior} "
+                f"y ahora está en Excepción por {len(detalle)} bloqueo(s): {lista}. "
+                "Un rol autorizado (administrador o fiscalista) puede volver a marcarla Listo con motivo."
+            )
+            items.append({
+                "tipo": "regreso",
+                "titulo": "Regresó a revisión",
+                "texto": texto,
+                "desde": regreso.get("desde"),
+                "estado_anterior": estado_anterior,
+                "bloqueos": detalle,
+            })
+        elif not bloques_sat:
+            if factura.get("cambio_version_factura"):
+                agregar_cambio_version(regreso.get("desde"))
+            else:
+                desde = _fecha_hora(regreso.get("desde"), zona)
                 items.append({
                     "tipo": "regreso",
                     "titulo": "Regresó a revisión",
-                    "texto": texto,
+                    "texto": (
+                        f"Regresó a revisión el {desde}: la factura había quedado {estado_anterior} "
+                        "y ahora está en Excepción. Falta el detalle de los cambios que lo motivaron; "
+                        "no se inventa una causa. Un rol autorizado puede volver a marcarla Listo con motivo."
+                    ),
                     "desde": regreso.get("desde"),
                     "estado_anterior": estado_anterior,
-                    "bloqueos": detalle,
+                    "bloqueos": [],
                 })
+
+    if estado == ESTADO_EXCEPCION and not regreso and factura.get("cambio_version_factura") and ajuste:
+        agregar_cambio_version(None)
 
     if ajuste:
         quien = (
@@ -198,8 +297,8 @@ def construir_explicacion(
         abiertos = _bloqueos_abiertos(auditoria)
         for bloqueo in abiertos:
             if sat_explicado and str(bloqueo.get("codigo") or "").strip().upper() == "VIG_ESTATUS":
-                # La causa SAT ya se explicó como «SAT ya no vigente»; no se
-                # duplica como si fuera una puerta distinta.
+                # La causa SAT ya se explicó; no se duplica como si fuera una
+                # puerta distinta.
                 continue
             detalles = {
                 clave: bloqueo.get(campo)
@@ -231,10 +330,25 @@ def construir_explicacion(
             })
     elif estado == ESTADO_LISTO:
         if not ajuste:
+            gates = (auditoria or {}).get("gates") or []
+            no_pasadas = _puertas_no_pasadas(auditoria)
+            if not gates:
+                texto_listo = (
+                    "La factura quedó Lista sin ajuste manual, pero no hay detalle de las puertas "
+                    "automáticas G1–G6; falta esa verificación y no se afirma que todas hayan pasado."
+                )
+            elif no_pasadas:
+                texto_listo = (
+                    "La factura quedó Lista sin ajuste manual. Falta verificar: "
+                    f"{', '.join(no_pasadas)}. El resultado Listo no equivale a que todas las puertas "
+                    "G1–G6 estén verificadas."
+                )
+            else:
+                texto_listo = "Las puertas automáticas G1–G6 pasaron y la factura quedó Lista sin ajuste manual."
             items.append({
                 "tipo": "listo_automatico",
                 "titulo": "Listo automático",
-                "texto": "Las puertas automáticas G1–G6 pasaron y la factura quedó Lista sin ajuste manual.",
+                "texto": texto_listo,
             })
     elif estado == ESTADO_SIN_AUDITORIA:
         items.append({

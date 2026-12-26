@@ -9,10 +9,13 @@ GET /api/v1/facturas/{uuid} con explicacion_estado.
 
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import subprocess
 import sys
+import tempfile
+import time
 from zoneinfo import ZoneInfo
 
 sys.stdout.reconfigure(encoding="utf-8")
@@ -283,9 +286,195 @@ def pruebas_api() -> None:
             con.execute("DELETE FROM tenants WHERE rfc = %s", (RFC_X,))
 
 
+def pruebas_api_casos_reales() -> None:
+    """F-1: los cinco casos por la API, desde la carga o la consulta real."""
+    print("F-1: cinco casos reales por API (carga, consulta SAT y reimportación)")
+    rfc = "H4F3261226AC1"
+    with psycopg.connect(DSN, autocommit=True) as con:
+        con.execute("DELETE FROM tenants WHERE rfc = %s", (rfc,))
+    empresa = str(api_cli.crear_empresa("H4-F3 Casos Reales", rfc))
+    api_cli.crear_usuario(rfc, "admin.h4f3c@prueba.mx", "Admin H4F3C", "administrador", PWD)
+    api_cli.crear_usuario(rfc, "fiscal.h4f3c@prueba.mx", "Fiscal H4F3C", "fiscalista", PWD)
+    pac_anterior = (os.environ.get("AUDITORIA_PAC_MODO"), os.environ.get("AUDITORIA_PAC_SIMULADO_DIR"))
+    temporal = tempfile.TemporaryDirectory(prefix="h4f3-pac-")
+    pacdir = pathlib.Path(temporal.name)
+    (pacdir / "estatus.json").write_text("{}", encoding="utf-8")
+    os.environ["AUDITORIA_PAC_MODO"] = "simulado"
+    os.environ["AUDITORIA_PAC_SIMULADO_DIR"] = str(pacdir)
+
+    def cabecera_token(token: str) -> dict:
+        return {"Authorization": f"Bearer {token}"}
+
+    def subir(token: str, uuid_cfdi: str, nombre: str = "01_pue_correcta.xml", folio: str = "9001") -> None:
+        texto = (FIX / nombre).read_text(encoding="utf-8")
+        original = {
+            "01_pue_correcta.xml": UUID_01,
+            "02_iva_tasa_invalida.xml": "22222222-2222-2222-2222-222222222222",
+        }[nombre]
+        texto = texto.replace(original, uuid_cfdi)
+        texto = texto.replace('Folio="1001"', f'Folio="{folio}"').replace('Folio="1002"', f'Folio="{folio}"')
+        respuesta = cliente.post(
+            "/api/v1/archivos",
+            headers=cabecera_token(token),
+            files={"archivo": (f"{uuid_cfdi}.xml", texto.encode("utf-8"), "application/xml")},
+        )
+        revisar(respuesta.status_code == 202, f"se sube el XML sintético {nombre} ({respuesta.status_code})")
+
+    def procesar() -> None:
+        salida = worker.procesar_siguiente(tenant_id=empresa)
+        revisar(bool(salida and salida.get("estado") == "terminado"), "el worker procesa el XML sintético")
+
+    def agregar_oc(uuid_cfdi: str, monto: str = "1160.00") -> None:
+        with psycopg.connect(DSN, autocommit=True) as con:
+            con.execute(
+                "DELETE FROM cotizaciones WHERE tenant_id = %s AND lower(uuid_factura) = lower(%s)",
+                (empresa, uuid_cfdi),
+            )
+            con.execute(
+                "INSERT INTO cotizaciones (tenant_id, uuid_factura, folio, rfc_proveedor, monto, aprobada) "
+                "VALUES (%s, %s, 'OC-F1', 'NDI150203K21', %s, true)",
+                (empresa, uuid_cfdi, monto),
+            )
+
+    def detalle(uuid_cfdi: str, token: str) -> dict:
+        respuesta = cliente.get(f"/api/v1/facturas/{uuid_cfdi}", headers=cabecera_token(token))
+        revisar(respuesta.status_code == 200, f"GET detalle de {uuid_cfdi[:8]} responde 200")
+        return respuesta.json()
+
+    try:
+        sesion_admin = cliente.post(
+            "/api/v1/sesiones", json={"empresa": rfc, "email": "admin.h4f3c@prueba.mx", "password": PWD}
+        )
+        sesion_fiscal = cliente.post(
+            "/api/v1/sesiones", json={"empresa": rfc, "email": "fiscal.h4f3c@prueba.mx", "password": PWD}
+        )
+        token_admin = sesion_admin.json()["token"]
+        token_fiscal = sesion_fiscal.json()["token"]
+
+        # Caso e: Lista automática con SAT sin consultar; G2 queda Sin verificar.
+        uuid_e = "a0000001-0000-4000-8000-000000000001"
+        agregar_oc(uuid_e)
+        subir(token_admin, uuid_e)
+        procesar()
+        datos_e = detalle(uuid_e, token_admin)
+        gates_e = {g["codigo"]: g["estado"] for g in (datos_e.get("auditoria") or {}).get("gates", [])}
+        texto_e = datos_e["explicacion_estado"]["texto"]
+        revisar(
+            datos_e["factura"]["estado_auditoria"] == "LISTO"
+            and gates_e.get("G2") == "SIN_VERIFICAR"
+            and "Falta verificar" in texto_e
+            and "G2 Vigencia (Sin verificar)" in texto_e
+            and "Las puertas automáticas G1–G6 pasaron" not in texto_e,
+            "e) Lista automática sin consulta SAT nombra G2 Vigencia (Sin verificar) y no afirma que todas las puertas pasaron",
+        )
+
+        # Casos a y b: primero no encontrada, luego consulta posterior vigente.
+        uuid_sat = "a0000002-0000-4000-8000-000000000001"
+        agregar_oc(uuid_sat)
+        subir(token_admin, uuid_sat)
+        procesar()
+        (pacdir / "estatus.json").write_text(json.dumps({uuid_sat: "no_encontrado"}), encoding="utf-8")
+        consulta_1 = cliente.post(f"/api/v1/sat/estatus/{uuid_sat}", headers=cabecera_token(token_fiscal))
+        revisar(consulta_1.status_code == 200, "la primera consulta SAT simulada responde 200")
+        datos_1 = detalle(uuid_sat, token_admin)
+        revisar(
+            datos_1["factura"]["estado_auditoria"] == "EXCEPCION"
+            and "El SAT ya no la reporta vigente" in datos_1["explicacion_estado"]["texto"]
+            and "No encontrada" in datos_1["explicacion_estado"]["texto"],
+            "a) tras la consulta SAT no encontrada la explicación dice que el SAT ya no la reporta vigente",
+        )
+        with psycopg.connect(DSN, autocommit=True) as con:
+            con.execute(
+                "UPDATE flujo_regresos_revision SET desde = now() - interval '2 days' "
+                "WHERE tenant_id = %s AND lower(factura_uuid) = lower(%s)",
+                (empresa, uuid_sat),
+            )
+        time.sleep(1.1)
+        (pacdir / "estatus.json").write_text(json.dumps({uuid_sat: "vigente"}), encoding="utf-8")
+        consulta_2 = cliente.post(f"/api/v1/sat/estatus/{uuid_sat}", headers=cabecera_token(token_fiscal))
+        revisar(consulta_2.status_code == 200, "la consulta SAT posterior vigente responde 200")
+        datos_2 = detalle(uuid_sat, token_admin)
+        texto_2 = datos_2["explicacion_estado"]["texto"]
+        from datetime import datetime
+        fecha_2 = datetime.fromisoformat(consulta_2.json()["consultado_en"]).astimezone(MEXICO).strftime("%d/%m/%Y %H:%M")
+        fecha_regreso_vieja = (datetime.now(MEXICO).replace(microsecond=0))
+        revisar(
+            datos_2["factura"]["estado_auditoria"] == "EXCEPCION"
+            and "El SAT ya no la reporta vigente" not in texto_2
+            and f"La última consulta al SAT, del {fecha_2}, la reporta Vigente" in texto_2
+            and "falta revisarla" in texto_2
+            and fecha_regreso_vieja.strftime("%d/%m/%Y") not in texto_2.split("Regresó a revisión el ")[1][:10]
+            if "Regresó a revisión el " in texto_2 else False,
+            "a/b) si la última consulta la da vigente, dice que regresó por el estatus de entonces, cita la fecha real de la última consulta y no la del regreso",
+        )
+
+        # Caso c: copia local cancelada sin ninguna consulta al SAT.
+        uuid_c = "a0000003-0000-4000-8000-000000000001"
+        agregar_oc(uuid_c)
+        subir(token_admin, uuid_c)
+        procesar()
+        with psycopg.connect(DSN, autocommit=True) as con:
+            con.execute(
+                "UPDATE facturas SET estatus_sat = 'cancelada' WHERE tenant_id = %s AND lower(uuid_cfdi) = lower(%s)",
+                (empresa, uuid_c),
+            )
+        datos_c = detalle(uuid_c, token_admin)
+        texto_c = datos_c["explicacion_estado"]["texto"]
+        revisar(
+            datos_c["factura"]["estado_auditoria"] == "EXCEPCION"
+            and datos_c["factura"]["estatus_sat_visible"] == "sin_consultar"
+            and datos_c["factura"]["sat_consultado_en"] is None
+            and "copia local" in texto_c
+            and "cancelada" in texto_c
+            and "no hay ninguna consulta al SAT registrada" in texto_c
+            and "Falta consultar al SAT" in texto_c
+            and "su última consulta" not in texto_c,
+            "c) copia local cancelada sin consulta SAT: dice que la copia local la marca cancelada y que falta consultar al SAT, sin inventar fecha",
+        )
+
+        # Caso d: Lista por ajuste y luego nueva versión del XML, sin bloqueo nuevo.
+        uuid_d = "a0000004-0000-4000-8000-000000000001"
+        subir(token_admin, uuid_d, "02_iva_tasa_invalida.xml", "9101")
+        procesar()
+        ajuste = cliente.post(
+            f"/api/v1/paneles/control/facturas/{uuid_d}/ajustes",
+            headers=cabecera_token(token_fiscal),
+            json={"tipo": "resultado", "valor": "LISTO", "motivo": "revisión sintética para caso de versión"},
+        )
+        revisar(ajuste.status_code == 201, "se marca LISTO manual por API antes de cambiar la versión del XML")
+        subir(token_admin, uuid_d, "02_iva_tasa_invalida.xml", "9102")
+        procesar()
+        datos_d = detalle(uuid_d, token_admin)
+        texto_d = datos_d["explicacion_estado"]["texto"]
+        aviso_d = str((datos_d["factura"].get("regreso_revision") or {}).get("aviso") or "")
+        revisar(
+            datos_d["factura"]["estado_auditoria"] == "EXCEPCION"
+            and bool(datos_d["factura"].get("regreso_revision"))
+            and "cambió de versión del XML" in texto_d
+            and "por un bloqueo posterior" not in texto_d
+            and "por 0 bloqueo" not in texto_d
+            and "cambió de versión del XML" in aviso_d
+            and "0 bloqueo" not in aviso_d,
+            "d) nueva versión del XML tras ajuste LISTO: la explicación y el aviso hablan del cambio de versión, no de «bloqueo posterior» ni «0 bloqueo(s)»",
+        )
+    finally:
+        if pac_anterior[0] is None:
+            os.environ.pop("AUDITORIA_PAC_MODO", None)
+        else:
+            os.environ["AUDITORIA_PAC_MODO"] = pac_anterior[0]
+        if pac_anterior[1] is None:
+            os.environ.pop("AUDITORIA_PAC_SIMULADO_DIR", None)
+        else:
+            os.environ["AUDITORIA_PAC_SIMULADO_DIR"] = pac_anterior[1]
+        temporal.cleanup()
+        with psycopg.connect(DSN, autocommit=True) as con:
+            con.execute("DELETE FROM tenants WHERE rfc = %s", (rfc,))
+
+
 def main() -> int:
     pruebas_unitarias()
     pruebas_api()
+    pruebas_api_casos_reales()
     if FALLOS:
         print(f"\nH4-F3: {len(FALLOS)} comprobación(es) fallaron.")
         return 1

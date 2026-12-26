@@ -697,9 +697,11 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
                 "valor_nuevo": f.get("ajuste_resultado_valor"),
                 "resultado_automatico": f.get("ajuste_resultado_automatico"),
             }]
-        return evaluar_cambio_despues_ajuste(automatico, ajustes, estatus_sat=f.get("estatus_sat"))
+        return evaluar_cambio_despues_ajuste(
+            automatico, ajustes, estatus_sat=f.get("estatus_sat"), version_factura=f.get("xml_hash")
+        )
 
-    def _regreso_fila(f: dict, estado_efectivo: str) -> dict | None:
+    def _regreso_fila(f: dict, estado_efectivo: str, cambio: dict | None = None) -> dict | None:
         if f.get("regreso_id"):
             detalle = f.get("regreso_bloqueos_detalle") or []
             if isinstance(detalle, str):
@@ -710,6 +712,24 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
             codigos = ", ".join(sorted({str(h.get("codigo") or "") for h in detalle if isinstance(h, dict) and h.get("codigo")}))
             desde = _iso(f.get("regreso_desde"))
             origen = f.get("regreso_origen") or "automatico"
+            cambio = cambio if cambio is not None else _cambio_ajuste_fila(f)
+            if detalle:
+                aviso = (
+                    f"Regresó a revisión (EXCEPCION) el {desde or 'momento'} por {len(detalle)} bloqueo(s)"
+                    + (f": {codigos}" if codigos else "")
+                    + ". Un rol autorizado puede volver a marcarla LISTO con motivo."
+                )
+            elif cambio.get("cambio_version_factura") or origen == "manual":
+                aviso = (
+                    f"La factura cambió de versión del XML después del ajuste manual y regresó a revisión "
+                    f"(EXCEPCION) el {desde or 'momento'}. La aceptación valía para la versión anterior; "
+                    "un rol autorizado puede revisarla y volver a marcarla LISTO con motivo."
+                )
+            else:
+                aviso = (
+                    f"Regresó a revisión (EXCEPCION) el {desde or 'momento'}. "
+                    "Un rol autorizado puede volver a marcarla LISTO con motivo."
+                )
             return {
                 "id": str(f["regreso_id"]),
                 "origen": origen,
@@ -718,11 +738,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
                 "bloqueos_detalle": detalle,
                 "auditoria_id": str(f["regreso_auditoria_id"]) if f.get("regreso_auditoria_id") else None,
                 "ajuste_id": str(f["regreso_ajuste_id"]) if f.get("regreso_ajuste_id") else None,
-                "aviso": (
-                    f"Regresó a revisión (EXCEPCION) el {desde or 'momento'} por {len(detalle)} bloqueo(s)"
-                    + (f": {codigos}" if codigos else "")
-                    + ". Un rol autorizado puede volver a marcarla LISTO con motivo."
-                ),
+                "aviso": aviso,
             }
         if estado_efectivo != "EXCEPCION":
             return None
@@ -775,13 +791,13 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
         estado_manual = f.get("ajuste_resultado_valor")
         estado_auto = f.get("estado_automatico") or "SIN_AUDITORIA"
         estado_efectivo = f.get("estado_auditoria") or "SIN_AUDITORIA"
-        regreso = _regreso_fila(f, estado_efectivo)
+        cambio = _cambio_ajuste_fila(f)
+        regreso = _regreso_fila(f, estado_efectivo, cambio)
         fuente_estado = (
             "revision"
             if regreso
             else ("manual" if estado_manual else ("automatico" if f.get("estado_automatico") else "sin_auditoria"))
         )
-        cambio = _cambio_ajuste_fila(f)
         if estado_efectivo == "LISTO":
             bloqueos_abiertos = 0 if estado_manual == "LISTO" else int(f["bloqueos_abiertos_automaticos"] or 0)
         elif regreso:
