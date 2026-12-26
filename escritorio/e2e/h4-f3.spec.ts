@@ -505,6 +505,21 @@ test("H4-F3 R-1: el primer clic real en una hoja recorrida marca esa celda y abr
     // Simular que el foco está fuera de la hoja (llegar a la pantalla): el clic
     // sobre una celda debe enfocar y seleccionar esa celda sin saltar a A1.
     await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+    const esperarScrollQuieto = async () => page.evaluate(() => new Promise<void>((resolve) => {
+      let ultimo = "";
+      let estable = 0;
+      let vueltas = 0;
+      const revisar = () => {
+        const principal = document.querySelector(".principal") as HTMLElement | null;
+        const actual = `${principal?.scrollTop ?? 0}:${window.scrollY}`;
+        estable = actual === ultimo ? estable + 1 : 0;
+        ultimo = actual;
+        vueltas += 1;
+        if (estable >= 4 || vueltas > 90) resolve();
+        else requestAnimationFrame(revisar);
+      };
+      requestAnimationFrame(revisar);
+    }));
 
     const prepararCeldaVisible = async () => page.evaluate(() => {
       const w = document.querySelector("section.facturas-panel .hoja-envoltura") as HTMLElement;
@@ -544,6 +559,7 @@ test("H4-F3 R-1: el primer clic real en una hoja recorrida marca esa celda y abr
       return { top: w.scrollTop, left: w.scrollLeft };
     });
 
+    await esperarScrollQuieto();
     const objetivo = await prepararCeldaVisible();
     expect(objetivo, "debe haber una celda visible tras recorrer la hoja").not.toBeNull();
     const antes = await scrollActual();
@@ -565,6 +581,7 @@ test("H4-F3 R-1: el primer clic real en una hoja recorrida marca esa celda y abr
     await expect(page.locator("section.facturas-panel .hoja-cargando")).toHaveCount(0, { timeout: 20_000 });
     await expect(seleccion).toHaveCount(0);
     await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+    await esperarScrollQuieto();
     const objetivo2 = await prepararCeldaVisible();
     expect(objetivo2, "debe haber una celda visible tras ordenar").not.toBeNull();
     const antes2 = await scrollActual();
