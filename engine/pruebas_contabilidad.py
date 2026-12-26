@@ -1124,8 +1124,10 @@ def probar_con_base() -> None:
             sin_segunda.status_code == 409
             and detalles_sin_seg.get("codigo") == "segunda_revision_faltante"
             and bool(detalles_sin_seg.get("faltantes"))
-            and all("uuid_cfdi" in f and "motivo" in f for f in detalles_sin_seg.get("faltantes", [])),
-            "el servidor rechaza cerrar el mes si falta la segunda revisión e indica cuáles y por qué",
+            and all("uuid_cfdi" in f and "motivo" in f for f in detalles_sin_seg.get("faltantes", []))
+            and "_" not in str(detalles_sin_seg.get("detail", ""))
+            and "_" not in str(detalles_sin_seg.get("motivo", "")),
+            "el servidor rechaza cerrar el mes si falta la segunda revisión e indica cuáles y por qué, sin claves internas en el texto",
         )
         revisar(
             marcar_segunda_revision_prueba(rec_id, 2026, 11) >= 11,

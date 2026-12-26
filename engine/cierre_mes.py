@@ -65,6 +65,21 @@ def validar_periodo(anio: Any, mes: Any) -> tuple[int, int]:
     )
 
 
+MOTIVOS_SEGUNDA_REVISION_LEGIBLES = {
+    "sin_segunda_revision": "falta su segunda revisión completa",
+    "sin_auditoria_sistema": "falta la nueva auditoría del sistema",
+    "sin_confirmacion": "falta la confirmación de otra persona",
+    "excepcion": "está en excepción",
+    "en_revision": "está en revisión por un bloqueo posterior",
+    "sin_auditoria": "sin auditoría o sin terminar",
+}
+
+
+def _motivo_segunda_revision_legible(motivo: Any) -> str:
+    """Traduce el motivo interno a una frase de usuario, sin claves con guion bajo."""
+    return MOTIVOS_SEGUNDA_REVISION_LEGIBLES.get(str(motivo or "").strip(), "requiere revisión")
+
+
 def _normalizar_json(valor: Any) -> Any:
     """Convierte a tipos JSON estables para el hash canónico."""
     if isinstance(valor, Decimal):
@@ -158,7 +173,10 @@ def _constancia_fresca(constancia: dict | None, ahora: datetime | None = None) -
         )
     faltantes = resumen.get("faltantes") or []
     if faltantes:
-        listado = ", ".join(f"{f.get('uuid_cfdi')} ({f.get('motivo')})" for f in faltantes[:20])
+        listado = ", ".join(
+            f"{f.get('uuid_cfdi')} ({_motivo_segunda_revision_legible(f.get('motivo'))})"
+            for f in faltantes[:20]
+        )
         if len(faltantes) > 20:
             listado += f", ... y {len(faltantes) - 20} más"
         raise ConflictoCierre(
@@ -1036,7 +1054,10 @@ def revisar_segunda_revision(
         "faltantes": faltantes,
     }
     if faltantes:
-        listado = ", ".join(f"{f['uuid_cfdi']} ({f['motivo']})" for f in faltantes[:20])
+        listado = ", ".join(
+            f"{f.get('uuid_cfdi')} ({_motivo_segunda_revision_legible(f.get('motivo'))})"
+            for f in faltantes[:20]
+        )
         if len(faltantes) > 20:
             listado += f", ... y {len(faltantes) - 20} más"
         raise ConflictoCierre(

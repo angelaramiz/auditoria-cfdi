@@ -1024,11 +1024,18 @@ def probar_con_base() -> None:
         with psycopg.connect(dsn) as con:
             jobs_cb_antes = con.execute("SELECT count(*) FROM trabajos WHERE tenant_id = %s AND tipo = 'importacion' AND origen = 'correo'", (str(tenant_a),)).fetchone()[0]
             cq_cb_antes = con.execute("SELECT count(*) FROM cuarentena_canal WHERE tenant_id = %s AND motivo = 'remitente_no_autenticado'", (str(tenant_a),)).fetchone()[0]
+            ids_trabajos_antes = {str(fila[0]) for fila in con.execute("SELECT id FROM trabajos WHERE tenant_id = %s", (str(tenant_a),)).fetchall()}
+            # T1: simula un reloj atrasado; los trabajos nuevos deben encontrarse por id, no por creado_en.
+            con.execute("UPDATE trabajos SET creado_en = creado_en + interval '1 hour' WHERE tenant_id = %s", (str(tenant_a),))
         res_cuerpo = revisar_directo(buzon_cuerpo)
         with psycopg.connect(dsn) as con:
             jobs_cb_despues = con.execute("SELECT count(*) FROM trabajos WHERE tenant_id = %s AND tipo = 'importacion' AND origen = 'correo'", (str(tenant_a),)).fetchone()[0]
             cq_cb_despues = con.execute("SELECT count(*) FROM cuarentena_canal WHERE tenant_id = %s AND motivo = 'remitente_no_autenticado'", (str(tenant_a),)).fetchone()[0]
-            params_cuerpo = [fila[0] for fila in con.execute("SELECT parametros FROM trabajos WHERE tenant_id = %s AND tipo = 'importacion' AND origen = 'correo' ORDER BY creado_en DESC LIMIT 2", (str(tenant_a),)).fetchall()]
+            params_cuerpo = [
+                fila[1]
+                for fila in con.execute("SELECT id, parametros FROM trabajos WHERE tenant_id = %s AND tipo = 'importacion' AND origen = 'correo'", (str(tenant_a),)).fetchall()
+                if str(fila[0]) not in ids_trabajos_antes
+            ]
         revisar(
             res_cuerpo["mensajes"] == 2 and res_cuerpo["cuerpo"] == 2 and res_cuerpo["encolados"] == 2
             and res_cuerpo["adjuntos"] == 0 and res_cuerpo["cuarentena"] == 1,

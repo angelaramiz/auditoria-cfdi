@@ -181,6 +181,57 @@ def probar_unidad_notas_ppd() -> None:
         "N5 límite: nota de 0.07 al 0% contra PPD de 16% con un concepto se rechaza con aviso",
     )
 
+    def nota_limite_100(total: str):
+        factura = {
+            "uuid_cfdi": f"n5-limite-100-ppd-{total}",
+            "estatus_sat": "vigente",
+            "moneda": "MXN",
+            "total": Decimal("116.00"),
+            "subtotal": Decimal("100.00"),
+            "descuento": CERO,
+            "iva_trasladado": Decimal("16.00"),
+            "rfc_emisor": "N5A240101AA1",
+            "fecha": date(2026, 11, 10),
+        }
+        nota = {
+            "uuid_cfdi": f"n5-limite-100-nota-{total}",
+            "estatus_sat": "vigente",
+            "moneda": "MXN",
+            "total": Decimal(total),
+            "subtotal": Decimal(total),
+            "descuento": CERO,
+            "iva_trasladado": CERO,
+            "rfc_emisor": "N5A240101AA1",
+            "fecha": date(2026, 11, 15),
+        }
+        pagos = [{
+            "fecha_pago": date(2026, 11, 25),
+            "uuid_rep": f"n5-limite-100-rep-{total}",
+            "docto_id": f"n5-limite-100-docto-{total}",
+            "imp_pagado": q(Decimal("116.00") - Decimal(total)),
+        }]
+        return iva._notas_ppd_aplicables(
+            factura, pagos, [nota], 1, {nota["uuid_cfdi"]: 100},
+        )
+
+    elegibles_312, rechazos_312 = nota_limite_100("3.12")
+    elegibles_313, rechazos_313 = nota_limite_100("3.13")
+    revisar(
+        len(elegibles_312) == 1 and not rechazos_312,
+        "O7: nota de 0% de 100 renglones por 3.12 contra PPD de 16% entra sin aviso",
+    )
+    revisar(
+        not elegibles_313 and bool(rechazos_313),
+        "O7: nota de 0% de 100 renglones por 3.13 contra PPD de 16% se rechaza con aviso",
+    )
+    libro_iva_doc = (RAIZ / "docs" / "libro-iva.md").read_text(encoding="utf-8")
+    revisar(
+        "alrededor de medio centavo de IVA por renglón de la nota, con mínimo un centavo, y se acumula"
+        in libro_iva_doc
+        and "el efecto máximo de un centavo es por nota" not in libro_iva_doc,
+        "O7: docs/libro-iva.md describe el límite por renglón acumulable y no el viejo límite por nota",
+    )
+
 
 # --- Helpers de datos sintéticos -------------------------------------------
 

@@ -301,6 +301,21 @@ function importeConMiles(centavos: number): string {
   return `${negativo ? "-" : ""}${entero}.${decimales}`;
 }
 
+const ETIQUETAS_TIPO_ALERTA: Record<string, string> = {
+  no_deducible_sin_justificar: "No deducible sin justificar",
+  presupuesto_excedido: "Presupuesto excedido",
+  fuera_de_horario: "Fuera de horario",
+  consumo_atipico: "Consumo atípico",
+  proveedor_en_vigilancia: "Proveedor en vigilancia",
+  proveedor_rfc_generico: "Proveedor con RFC genérico",
+  combustible_sin_contexto: "Combustible sin contexto",
+  posible_duplicado: "Posible duplicado",
+};
+
+function etiquetaTipoAlerta(tipo: string): string {
+  return ETIQUETAS_TIPO_ALERTA[tipo] || "Alerta fiscal";
+}
+
 export default function ContabilidadVista({
   servidor,
   token,
@@ -391,6 +406,7 @@ export default function ContabilidadVista({
     setPuedeCerrarSinIva(false);
     setMotivoSinIva("");
     setMotivoReapertura("");
+    setFaltantesSegunda([]);
     setMensaje("");
     setMensajeTipo("info");
     setCargando(true);
@@ -1533,8 +1549,8 @@ export default function ContabilidadVista({
               <div className="trabajo-fila">
                 <div className="acciones-fila">
                   <span className={claseEstado(a.gravedad)}>{a.gravedad}</span>
-                  <strong>{a.titulo || a.tipo}</strong>
-                  <span className="chip chip-muted">{a.tipo}</span>
+                  <strong>{a.titulo || etiquetaTipoAlerta(a.tipo)}</strong>
+                  <span className="chip chip-muted">{etiquetaTipoAlerta(a.tipo)}</span>
                 </div>
                 {a.importe && <strong className="importe">{a.importe}</strong>}
               </div>

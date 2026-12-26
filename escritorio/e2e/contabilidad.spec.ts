@@ -735,6 +735,10 @@ test("contexto de vehículo por factura y posible duplicado: captura, motivo, al
       await expect(panel).toContainText("900.00");
       await expect(panel).toContainText("600.00");
       await expect(page.locator("section.panel").filter({ hasText: "Alertas fiscales del mes" })).toContainText("Gastos de combustible sin contexto del vehículo");
+      const panelAlertas = page.locator("section.panel").filter({ hasText: "Alertas fiscales del mes" });
+      await expect(panelAlertas.locator(".chip").filter({ hasText: /^Combustible sin contexto$/ })).toBeVisible();
+      await expect(panelAlertas.locator(".chip").filter({ hasText: /^Posible duplicado$/ })).toBeVisible();
+      expect((await panelAlertas.locator(".chip").allInnerTexts()).join(" | ")).not.toContain("_");
 
       const guardar = async (uuid: string, unidad: string, placas: string, uso: string) => {
         const forma = panel.locator("form.contexto-factura").filter({ hasText: uuid });

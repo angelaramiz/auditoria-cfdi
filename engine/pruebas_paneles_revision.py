@@ -600,7 +600,12 @@ def main() -> int:
                 revisar(False, "el cierre sin todas las segundas revisiones debe rechazarse")
             except cierre_mes.ConflictoCierre as error:
                 faltantes = error.detalles.get("faltantes") or []
-                revisar(error.codigo == "segunda_revision_faltante" and bool(faltantes) and any(f.get("uuid_cfdi") == u_r3 for f in faltantes), "el cierre rechaza con código segunda_revision_faltante y lista las facturas que impiden cerrar")
+                revisar(
+                    error.codigo == "segunda_revision_faltante" and bool(faltantes)
+                    and any(f.get("uuid_cfdi") == u_r3 for f in faltantes)
+                    and "_" not in str(error),
+                    "el cierre rechaza con código segunda_revision_faltante, lista las facturas que impiden cerrar y traduce los motivos sin claves internas",
+                )
             except Exception as error:  # noqa: BLE001
                 revisar(False, f"el cierre lanzó un error inesperado: {type(error).__name__}: {error}")
 
@@ -634,7 +639,12 @@ def main() -> int:
                 revisar(False, "una factura cargada tarde debe impedir cerrar")
             except cierre_mes.ConflictoCierre as error:
                 faltan = error.detalles.get("faltantes") or []
-                revisar(error.codigo == "segunda_revision_faltante" and any(f["uuid_cfdi"] == u_h2 and f["motivo"] == "sin_auditoria_sistema" for f in faltan), "la factura cargada tarde impide cerrar hasta tener su segunda revisión")
+                revisar(
+                    error.codigo == "segunda_revision_faltante"
+                    and any(f["uuid_cfdi"] == u_h2 and f["motivo"] == "sin_auditoria_sistema" for f in faltan)
+                    and "_" not in str(error),
+                    "la factura cargada tarde impide cerrar hasta tener su segunda revisión y el texto no muestra claves internas",
+                )
         paneles_control.ejecutar_ciclo_segunda_revision(DSN, tenant_id=tenant_h)
         r_h2 = cliente.post(
             f"/api/v1/paneles/control/facturas/{u_h2}/segunda-revision",
