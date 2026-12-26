@@ -70,6 +70,12 @@ ALTER TABLE cuentas_contables
     ADD COLUMN IF NOT EXISTS codigo_agrupador_sat text,
     ADD COLUMN IF NOT EXISTS es_agrupacion boolean NOT NULL DEFAULT false;
 
+-- El dueño de las tablas en producción no es superusuario ni tiene BYPASSRLS
+-- y cuentas_contables tiene FORCE ROW LEVEL SECURITY. Sin empresa fijada el
+-- dueño no ve filas; se apaga FORCE sólo mientras se llenan las columnas y se
+-- restaura en la misma transacción antes de terminar la migración.
+ALTER TABLE cuentas_contables NO FORCE ROW LEVEL SECURITY;
+
 UPDATE cuentas_contables
    SET naturaleza = CASE
            WHEN tipo IN ('ingreso', 'pasivo', 'capital') THEN 'acreedora'
@@ -80,6 +86,8 @@ UPDATE cuentas_contables
 UPDATE cuentas_contables
    SET nivel = 1
  WHERE nivel IS NULL OR nivel < 1;
+
+ALTER TABLE cuentas_contables FORCE ROW LEVEL SECURITY;
 
 ALTER TABLE cuentas_contables ALTER COLUMN naturaleza SET NOT NULL;
 
@@ -127,6 +135,10 @@ DECLARE
     hay_ciclo boolean := false;
     hay_hijos boolean := false;
 BEGIN
+    -- Serializa los cambios de jerarquía de una misma empresa para que dos
+    -- transacciones cruzadas no puedan dejar un ciclo entre cuentas.
+    PERFORM pg_advisory_xact_lock(742028, hashtext(NEW.tenant_id::text));
+
     -- La naturaleza por omisión depende del tipo; si llega vacía se completa.
     IF NEW.naturaleza IS NULL OR btrim(NEW.naturaleza) = '' THEN
         NEW.naturaleza := CASE
@@ -135,6 +147,19 @@ BEGIN
         END;
     ELSE
         NEW.naturaleza := lower(btrim(NEW.naturaleza));
+    END IF;
+
+    -- Cualquier cambio de padre (incluso quitarlo) revisa que no haya hijas,
+    -- porque de otro modo las subcuentas conservarían un nivel viejo.
+    IF TG_OP = 'UPDATE' AND OLD.padre_id IS DISTINCT FROM NEW.padre_id THEN
+        SELECT EXISTS (
+            SELECT 1 FROM cuentas_contables
+             WHERE tenant_id = NEW.tenant_id AND padre_id = OLD.id
+        ) INTO hay_hijos;
+        IF hay_hijos THEN
+            RAISE EXCEPTION 'La cuenta tiene subcuentas; no se puede cambiar de padre'
+                USING ERRCODE = 'check_violation';
+        END IF;
     END IF;
 
     IF NEW.padre_id IS NULL THEN
@@ -150,16 +175,6 @@ BEGIN
         IF NOT FOUND THEN
             RAISE EXCEPTION 'La cuenta padre no existe en la empresa'
                 USING ERRCODE = 'foreign_key_violation';
-        END IF;
-        IF TG_OP = 'UPDATE' AND OLD.padre_id IS DISTINCT FROM NEW.padre_id THEN
-            SELECT EXISTS (
-                SELECT 1 FROM cuentas_contables
-                 WHERE tenant_id = NEW.tenant_id AND padre_id = NEW.id
-            ) INTO hay_hijos;
-            IF hay_hijos THEN
-                RAISE EXCEPTION 'La cuenta tiene subcuentas; no se puede cambiar de padre'
-                    USING ERRCODE = 'check_violation';
-            END IF;
         END IF;
         IF NEW.id IS NOT NULL THEN
             WITH RECURSIVE ancestros AS (
@@ -199,21 +214,38 @@ CREATE OR REPLACE FUNCTION cuentas_contables_protege_uso_fn() RETURNS trigger
 LANGUAGE plpgsql AS $$
 DECLARE
     usada boolean := false;
+    es_transito boolean := false;
 BEGIN
-    IF TG_OP = 'UPDATE' AND (
-        OLD.tipo IS DISTINCT FROM NEW.tipo
-        OR OLD.naturaleza IS DISTINCT FROM NEW.naturaleza
-        OR OLD.padre_id IS DISTINCT FROM NEW.padre_id
-        OR OLD.es_agrupacion IS DISTINCT FROM NEW.es_agrupacion
-    ) THEN
+    IF TG_OP = 'UPDATE' THEN
         SELECT EXISTS (
-            SELECT 1 FROM reglas_contables WHERE tenant_id = OLD.tenant_id AND cuenta_id = OLD.id
-            UNION ALL
-            SELECT 1 FROM clasificaciones_manuales WHERE tenant_id = OLD.tenant_id AND cuenta_id = OLD.id
-        ) INTO usada;
-        IF usada THEN
-            RAISE EXCEPTION 'La cuenta ya tiene reglas o clasificaciones; no se puede cambiar su tipo, naturaleza, padre ni marca de agrupación'
+            SELECT 1 FROM configuracion_contable
+             WHERE tenant_id = OLD.tenant_id AND cuenta_transito_id = OLD.id
+        ) INTO es_transito;
+        IF es_transito AND (
+            OLD.tipo IS DISTINCT FROM NEW.tipo
+            OR OLD.naturaleza IS DISTINCT FROM NEW.naturaleza
+            OR OLD.es_agrupacion IS DISTINCT FROM NEW.es_agrupacion
+            OR (OLD.activa AND NOT NEW.activa)
+        ) THEN
+            RAISE EXCEPTION 'La cuenta es la cuenta de tránsito configurada; no se puede desactivar, agrupar ni cambiar de tipo o naturaleza'
                 USING ERRCODE = 'check_violation';
+        END IF;
+
+        IF (
+            OLD.tipo IS DISTINCT FROM NEW.tipo
+            OR OLD.naturaleza IS DISTINCT FROM NEW.naturaleza
+            OR OLD.padre_id IS DISTINCT FROM NEW.padre_id
+            OR OLD.es_agrupacion IS DISTINCT FROM NEW.es_agrupacion
+        ) THEN
+            SELECT EXISTS (
+                SELECT 1 FROM reglas_contables WHERE tenant_id = OLD.tenant_id AND cuenta_id = OLD.id
+                UNION ALL
+                SELECT 1 FROM clasificaciones_manuales WHERE tenant_id = OLD.tenant_id AND cuenta_id = OLD.id
+            ) INTO usada;
+            IF usada THEN
+                RAISE EXCEPTION 'La cuenta ya tiene reglas o clasificaciones; no se puede cambiar su tipo, naturaleza, padre ni marca de agrupación'
+                    USING ERRCODE = 'check_violation';
+            END IF;
         END IF;
     END IF;
     RETURN NEW;
@@ -234,7 +266,8 @@ DECLARE
 BEGIN
     SELECT * INTO cuenta
       FROM cuentas_contables
-     WHERE tenant_id = NEW.tenant_id AND id = NEW.cuenta_id;
+     WHERE tenant_id = NEW.tenant_id AND id = NEW.cuenta_id
+     FOR SHARE;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'La cuenta contable no existe en la empresa'
             USING ERRCODE = 'foreign_key_violation';

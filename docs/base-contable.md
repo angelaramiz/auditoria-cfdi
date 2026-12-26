@@ -8,7 +8,7 @@ saldos, IVA, pagos ni bancos nuevos, y no toca el cálculo actual de resultados.
 
 | Migración | Qué agrega |
 |---|---|
-| `051_catalogo_cuentas_ampliado.sql` | `cuentas_contables` admite tipos `activo`, `pasivo` y `capital` además de `ingreso`, `costo` y `gasto`; agrega `naturaleza` (`deudora`/`acreedora`), `padre_id`, `nivel`, `codigo_agrupador_sat` y `es_agrupacion`; crea `configuracion_contable` con `fecha_arranque` (primer día de mes), motivo, cuenta de tránsito nullable y actores. |
+| `051_catalogo_cuentas_ampliado.sql` | `cuentas_contables` admite tipos `activo`, `pasivo` y `capital` además de `ingreso`, `costo` y `gasto`; agrega `naturaleza` (`deudora`/`acreedora`), `padre_id`, `nivel`, `codigo_agrupador_sat` y `es_agrupacion`; crea `configuracion_contable` con `fecha_arranque` (primer día de mes), motivo, cuenta de tránsito nullable y actores. Al llenar columnas existentes apaga `FORCE ROW LEVEL SECURITY` de forma temporal y lo restaura en la misma transacción, para que el dueño sin `BYPASSRLS` de producción pueda migrar catálogos con cuentas previas. |
 | `052_terceros_contables.sql` | Crea `contabilidad_terceros` por empresa: RFC normalizado único, nombre, régimen opcional, marcas `es_cliente`, `es_proveedor`, `es_otro`, `es_generico` y `activo`. |
 | `053_bitacora_append_only.sql` | Quita UPDATE/DELETE a `rol_app` en `bitacora` y agrega trigger append-only; sólo permite la cascada de borrado de una empresa completa. |
 
@@ -27,7 +27,8 @@ reaplicar sin error; las pruebas lo comprueban dentro de una transacción.
   cuentas de contrapartida.
 - `padre_id` apunta a una cuenta de la misma empresa; `nivel` se calcula en la
   base (raíz = 1, hija = padre + 1, máximo 32) y no se aceptan ciclos. Una
-  cuenta con subcuentas no se puede reparentar.
+  cuenta con subcuentas no se puede reparentar ni quedar sin padre; los
+  cambios de jerarquía de una empresa se serializan con un candado en la base.
 - `codigo_agrupador_sat` queda nullable hasta que David/fiscalista defina el
   catálogo y D31; el contenido no se supone. H7-F7 detendrá la generación si
   falta.
@@ -53,6 +54,15 @@ de la empresa. Sólo fiscalista o administrador pueden fijarla, tanto en la API
 como por `app.rol` en la base. El actor se toma de `app.usuario_id` de la
 sesión.
 
+La cuenta de tránsito configurada queda protegida: mientras sea la cuenta de
+tránsito de la empresa no se puede desactivar, marcar como agrupación ni
+cambiar de tipo o naturaleza; la API responde 409 y el trigger de la base
+rechaza el cambio directo. Para reutilizarla primero se cambia la
+configuración a otra cuenta o se quita la cuenta de tránsito. Un `null`
+explícito en las marcas booleanas (`activo`, `es_cliente`, `es_proveedor`,
+`es_otro`, `es_agrupacion`, `activa`, `deducible`) se trata como campo no
+enviado y no borra marcas ni desactiva en silencio.
+
 ## Terceros
 
 - El RFC se normaliza a mayúsculas y sin espacios; si falta o no tiene formato
@@ -61,9 +71,12 @@ sesión.
 - Un tercero puede ser cliente y proveedor a la vez. `XAXX010101000` y
   `XEXX010101000` se marcan automáticamente `es_generico`; no se consolidan
   con terceros reales.
-- Los errores no muestran el RFC ni el nombre; la bitácora guarda sólo el ID
-  interno, los nombres de campos cambiados y las marcas booleanas/presentación,
-  nunca los valores de RFC o nombre.
+- Los errores de negocio no muestran el RFC ni el nombre en la respuesta ni en
+  la bitácora; la bitácora guarda sólo el ID interno, los nombres de campos
+  cambiados y las marcas booleanas/presentación, nunca los valores de RFC o
+  nombre. Los errores de validación del esquema (por ejemplo, un RFC de más de
+  20 caracteres) pueden incluir en el detalle de FastAPI el valor enviado por
+  quien hizo la petición; ese detalle no se registra en bitácora.
 - La lista pagina desde el inicio (`pagina`, `limite` de 1 a 500, `total`,
   `paginas` y rango `desde`/`hasta`), ordenada por nombre y RFC normalizado.
 
@@ -96,6 +109,13 @@ bitácora es append-only: `rol_app` ya no tiene UPDATE/DELETE y un trigger
 rechaza cualquier edición o borrado, incluido el dueño, salvo la cascada
 administrativa al eliminar una empresa completa. La cadena firmada existente
 se conserva y se verifica en `GET /api/v1/bitacora/verificar`.
+
+Los usuarios que ya tienen eventos en la bitácora no se borran: intentar
+eliminarlos choca con la llave `ON DELETE SET NULL` de la bitácora, porque ese
+UPDATE también queda prohibido por el trigger append-only. Para retirar un
+acceso se desactiva la cuenta o se elimina la empresa completa, que conserva
+la excepción de cascada documentada en la 053. Borrar una empresa completa sí
+funciona con jerarquía, configuración y eventos.
 
 ## Pruebas
 

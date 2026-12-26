@@ -51,6 +51,108 @@ def _dsn() -> str | None:
     return None
 
 
+def probar_migracion_dueno_sin_bypass(dsn: str) -> None:
+    """A-1: 051–053 aplican con un dueño sin BYPASSRLS y cuentas previas."""
+    import uuid as _uuid
+    from urllib.parse import urlsplit, urlunsplit
+
+    import psycopg
+    from psycopg import sql
+
+    partes = urlsplit(dsn)
+    admin_dsn = urlunsplit((partes.scheme, partes.netloc, "/postgres", "", ""))
+    sufijo = _uuid.uuid4().hex[:8]
+    rol = f"h7dueno_{sufijo}"
+    clave = f"Clave-{sufijo}"
+    base = f"h7mig_{sufijo}"
+    netloc = f"{rol}:{clave}@{partes.hostname}:{partes.port or 5432}"
+    owner_dsn = urlunsplit((partes.scheme, netloc, "/" + base, "", ""))
+    migraciones = sorted((RAIZ / "db" / "migraciones").glob("*.sql"))
+    previas = [m for m in migraciones if m.name < "051_"]
+    nuevas = [m for m in migraciones if m.name >= "051_"]
+    admin = None
+    owner = None
+    try:
+        admin = psycopg.connect(admin_dsn, autocommit=True)
+        admin.execute(
+            sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE PASSWORD {}").format(
+                sql.Identifier(rol), sql.Literal(clave)
+            )
+        )
+        admin.execute(sql.SQL("GRANT rol_app TO {} WITH ADMIN OPTION").format(sql.Identifier(rol)))
+        admin.execute(sql.SQL("CREATE DATABASE {} OWNER {}").format(sql.Identifier(base), sql.Identifier(rol)))
+        owner = psycopg.connect(owner_dsn)
+        with owner.transaction():
+            owner.execute(
+                "CREATE TABLE IF NOT EXISTS migraciones_aplicadas ("
+                "nombre text PRIMARY KEY, aplicada_en timestamptz NOT NULL DEFAULT now())"
+            )
+            for archivo in previas:
+                owner.execute(archivo.read_text(encoding="utf-8"))
+                owner.execute("INSERT INTO migraciones_aplicadas (nombre) VALUES (%s)", (archivo.name,))
+        t1, t2 = str(_uuid.uuid4()), str(_uuid.uuid4())
+        with owner.transaction():
+            owner.execute("INSERT INTO tenants (id, nombre, rfc) VALUES (%s, 'Dueño 1', 'DUO010101AB1')", (t1,))
+            owner.execute("INSERT INTO tenants (id, nombre, rfc) VALUES (%s, 'Dueño 2', 'DUO010101AB2')", (t2,))
+        with owner.transaction():
+            owner.execute("SELECT set_config('app.tenant_id', %s, true)", (t1,))
+            owner.execute(
+                "INSERT INTO cuentas_contables (tenant_id, codigo, nombre, tipo) VALUES "
+                "(%s, '601-001', 'Gasto de prueba', 'gasto'), (%s, '501-001', 'Costo de prueba', 'costo')",
+                (t1, t1),
+            )
+            owner.execute("SELECT set_config('app.tenant_id', %s, true)", (t2,))
+            owner.execute(
+                "INSERT INTO cuentas_contables (tenant_id, codigo, nombre, tipo) VALUES (%s, '401-001', 'Ingreso de prueba', 'ingreso')",
+                (t2,),
+            )
+        for archivo in nuevas:
+            try:
+                with owner.transaction():
+                    owner.execute(archivo.read_text(encoding="utf-8"))
+                    owner.execute("INSERT INTO migraciones_aplicadas (nombre) VALUES (%s)", (archivo.name,))
+            except Exception as error:  # noqa: BLE001
+                revisar(False, f"A-1: {archivo.name} aplica con dueño sin BYPASSRLS y cuentas previas ({type(error).__name__}: {error})")
+                return
+        filas = []
+        with owner.transaction():
+            for tenant in (t1, t2):
+                owner.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant,))
+                filas.extend(owner.execute("SELECT codigo, tipo, naturaleza, nivel FROM cuentas_contables ORDER BY codigo").fetchall())
+        with owner.transaction():
+            rls = owner.execute(
+                "SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = 'cuentas_contables'"
+            ).fetchone()
+            roles = owner.execute(
+                "SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user"
+            ).fetchone()
+        revisar(
+            roles == (False, False) and len(filas) == 3
+            and {f[0]: (f[2], f[3]) for f in filas} == {
+                "601-001": ("deudora", 1), "501-001": ("deudora", 1), "401-001": ("acreedora", 1)
+            }
+            and rls == (True, True),
+            "A-1: 051–053 aplican con dueño sin BYPASSRLS y cuentas previas; naturaleza/nivel y RLS forzado quedan correctos",
+        )
+        sql_051 = next(m for m in nuevas if m.name.startswith("051_")).read_text(encoding="utf-8")
+        try:
+            owner.execute(sql_051)
+            owner.rollback()
+            revisar(True, "A-1: la 051 corregida se puede reaplicar en transacción y revertir con el mismo dueño")
+        except Exception as error:  # noqa: BLE001
+            owner.rollback()
+            revisar(False, f"A-1: reaplicar la 051 corregida con el mismo dueño ({type(error).__name__}: {error})")
+    finally:
+        if owner is not None:
+            owner.close()
+        if admin is not None:
+            try:
+                admin.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(base)))
+                admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(rol)))
+            finally:
+                admin.close()
+
+
 def main() -> int:
     dsn = _dsn()
     if not dsn:
@@ -247,6 +349,22 @@ def main() -> int:
         revisar(post_json("/api/v1/contabilidad/cuentas", tok_admin, {"codigo": "199-003", "nombre": "Mala", "tipo": "activo", "codigo_agrupador_sat": "10 2"}).status_code == 400, "código agrupador con espacio da 400")
         revisar(post_json("/api/v1/contabilidad/cuentas", tok_admin, {"codigo": "199-004", "nombre": "Mala", "tipo": "activo", "padre_id": str(uuid.uuid4())}).status_code == 400, "cuenta padre inexistente da 400")
         revisar(put_json(f"/api/v1/contabilidad/cuentas/{activos['id']}", tok_admin, {"padre_id": bancos["id"]}).status_code == 409, "no se puede reparentar una cuenta con subcuentas")
+        with psycopg.connect(dsn) as con:
+            con.execute("SET ROLE rol_app")
+            con.execute("SELECT set_config('app.tenant_id', %s, true)", (str(tenant_a),))
+            con.execute(
+                """
+                INSERT INTO cuentas_contables (tenant_id, codigo, nombre, tipo, padre_id)
+                VALUES (%s, '199-123', 'Subcuenta de prueba', 'activo', %s)
+                """,
+                (str(tenant_a), bancos["id"]),
+            )
+            try:
+                con.execute("UPDATE cuentas_contables SET padre_id = NULL WHERE id = %s", (bancos["id"],))
+                revisar(False, "la base rechaza quitar el padre a una cuenta con subcuentas")
+            except psycopg.errors.CheckViolation:
+                revisar(True, "la base rechaza quitar el padre a una cuenta con subcuentas")
+            con.rollback()
 
         # Agrupación: no recibe reglas ni clasificaciones; tampoco las cuentas de balance.
         agrupadora = json_ok(
@@ -311,6 +429,62 @@ def main() -> int:
         )
         json_ok(put_json("/api/v1/contabilidad/configuracion", tok_admin, {**base_config, "fecha_arranque": "2027-01-01", "motivo": "Fecha definitiva de arranque"}))
 
+        print("Cuenta de tránsito protegida y marcas nulas")
+        transito = json_ok(
+            post_json(
+                "/api/v1/contabilidad/cuentas", tok_admin,
+                {"codigo": "199-120", "nombre": "Cuenta de tránsito de prueba", "tipo": "activo"},
+            ),
+            201,
+        )["cuenta"]
+        json_ok(put_json("/api/v1/contabilidad/configuracion", tok_fiscal, {**base_config, "cuenta_transito_id": transito["id"]}))
+        for cambios, etiqueta in (
+            ({"activa": False}, "desactivar"),
+            ({"es_agrupacion": True}, "marcar como agrupación"),
+            ({"tipo": "gasto"}, "cambiar de tipo"),
+        ):
+            revisar(
+                put_json(f"/api/v1/contabilidad/cuentas/{transito['id']}", tok_admin, cambios).status_code == 409,
+                f"una cuenta de tránsito configurada no se puede {etiqueta}",
+            )
+        with psycopg.connect(dsn) as con:
+            con.execute("SET ROLE rol_app")
+            con.execute("SELECT set_config('app.tenant_id', %s, true)", (str(tenant_a),))
+            try:
+                con.execute("UPDATE cuentas_contables SET activa = false WHERE id = %s", (transito["id"],))
+                revisar(False, "la base rechaza desactivar directamente la cuenta de tránsito")
+            except psycopg.errors.CheckViolation:
+                revisar(True, "la base rechaza desactivar directamente la cuenta de tránsito")
+            con.rollback()
+        json_ok(put_json("/api/v1/contabilidad/configuracion", tok_fiscal, base_config))
+        for cambios, etiqueta in (
+            ({"activa": False}, "desactivar"),
+            ({"es_agrupacion": True}, "marcar como agrupación"),
+            ({"tipo": "gasto"}, "cambiar de tipo"),
+        ):
+            revisar(
+                put_json(f"/api/v1/contabilidad/cuentas/{transito['id']}", tok_admin, cambios).status_code == 200,
+                f"fuera de la configuración de tránsito se puede {etiqueta} la cuenta",
+            )
+
+        cuenta_b3 = json_ok(
+            post_json(
+                "/api/v1/contabilidad/cuentas", tok_admin,
+                {"codigo": "199-121", "nombre": "Cuenta marcas nulas", "tipo": "activo"},
+            ),
+            201,
+        )["cuenta"]
+        tras_nulos = json_ok(
+            put_json(
+                f"/api/v1/contabilidad/cuentas/{cuenta_b3['id']}", tok_admin,
+                {"es_agrupacion": None, "activa": None, "deducible": None},
+            )
+        )["cuenta"]
+        revisar(
+            tras_nulos["es_agrupacion"] is False and tras_nulos["activa"] is True and tras_nulos["deducible"] is True,
+            "un null explícito en marcas booleanas de cuenta se ignora y no desactiva ni borra marcas",
+        )
+
         # Rol en base: un capturista no puede fijar configuración directamente.
         with psycopg.connect(dsn, autocommit=True) as con:
             con.execute("SET ROLE rol_app")
@@ -365,6 +539,16 @@ def main() -> int:
         revisar(post_json("/api/v1/contabilidad/terceros", tok_admin, {"rfc": "XYZ010101AB1"}).status_code == 422, "tercero sin nombre da 422")
         editado = json_ok(put_json(f"/api/v1/contabilidad/terceros/{proveedor['id']}", tok_fiscal, {"es_cliente": False, "es_proveedor": True, "regimen_fiscal": "603"}))["tercero"]
         revisar(editado["es_cliente"] is False and editado["es_proveedor"] is True and editado["regimen_fiscal"] == "603", "fiscalista edita marcas y régimen del tercero")
+        sin_cambio = json_ok(
+            put_json(
+                f"/api/v1/contabilidad/terceros/{proveedor['id']}", tok_admin,
+                {"es_cliente": None, "es_proveedor": None, "activo": None},
+            )
+        )["tercero"]
+        revisar(
+            sin_cambio["es_cliente"] is False and sin_cambio["es_proveedor"] is True and sin_cambio["activo"] is True,
+            "un null explícito en marcas de tercero se ignora y conserva los valores",
+        )
         revisar(put_json(f"/api/v1/contabilidad/terceros/{proveedor['id']}", tok_admin, {"rfc": "XAXX010101000"}).status_code == 409, "cambiar el RFC a uno existente da 409")
         revisar(put_json("/api/v1/contabilidad/terceros/00000000-0000-0000-0000-000000000000", tok_admin, {"activo": False}).status_code == 404, "editar un tercero inexistente da 404")
         b_tercero = json_ok(post_json("/api/v1/contabilidad/terceros", tok_b, {"rfc": "ABC010101AB1", "nombre": "Cliente de la otra empresa", "es_cliente": True}), 201)["tercero"]
@@ -435,6 +619,13 @@ def main() -> int:
                 revisar(True, "ni el dueño puede borrar un evento de la bitácora por el trigger append-only")
         verificacion_despues = json_ok(get_json("/api/v1/bitacora/verificar", tok_admin))
         revisar(verificacion_despues["valida"] is True and verificacion_despues["verificadas"] == verificacion["verificadas"], "la cadena firmada sigue válida y con el mismo número de eventos tras los intentos")
+        with psycopg.connect(dsn) as con:
+            try:
+                con.execute("DELETE FROM usuarios WHERE id = %s", (usuarios["fiscal@base.mx"],))
+                revisar(False, "un usuario con eventos en la bitácora no se puede borrar")
+            except psycopg.Error:
+                revisar(True, "un usuario con eventos en la bitácora no se puede borrar")
+            con.rollback()
 
         # Matriz de permisos de pólizas manuales preparada para H7-F2.
         import contabilidad_base
@@ -467,6 +658,8 @@ def main() -> int:
                 con.execute(sql)
             con.rollback()
         revisar(True, "las migraciones 051–053 se pueden reaplicar sin error y la transacción se revierte")
+        print("Migración con dueño sin BYPASSRLS y cuentas previas (A-1)")
+        probar_migracion_dueno_sin_bypass(dsn)
     finally:
         limpiar()
 

@@ -272,6 +272,12 @@ def obtener_cuenta(con, cuenta_id) -> dict:
 
 def actualizar_cuenta(con, cuenta_id, cambios: dict) -> dict:
     actual = obtener_cuenta(con, cuenta_id)
+    cambios = dict(cambios)
+    # Un null explícito en una marca booleana no debe desactivar ni borrar
+    # marcas en silencio; se trata como campo no enviado.
+    for clave in ("es_agrupacion", "activa", "deducible"):
+        if clave in cambios and cambios[clave] is None:
+            cambios.pop(clave)
     fusion = {
         "codigo": actual["codigo"], "nombre": actual["nombre"], "tipo": actual["tipo"],
         "naturaleza": actual.get("naturaleza"), "deducible": actual["deducible"],
@@ -291,6 +297,20 @@ def actualizar_cuenta(con, cuenta_id, cambios: dict) -> dict:
         or normalizado["padre_id"] != (str(actual["padre_id"]) if actual.get("padre_id") else None)
         or normalizado["es_agrupacion"] != bool(actual.get("es_agrupacion", False))
     )
+    es_transito = con.execute(
+        "SELECT 1 FROM configuracion_contable WHERE tenant_id = %s AND cuenta_transito_id = %s LIMIT 1",
+        (str(actual["tenant_id"]), str(actual["id"])),
+    ).fetchone()
+    if es_transito and (
+        normalizado["tipo"] != actual["tipo"]
+        or normalizado["naturaleza"] != actual.get("naturaleza")
+        or normalizado["es_agrupacion"] != bool(actual.get("es_agrupacion", False))
+        or (bool(actual["activa"]) and not normalizado["activa"])
+    ):
+        raise ConflictoContable(
+            "La cuenta es la cuenta de tránsito configurada; no se puede desactivar, agrupar ni cambiar de tipo o "
+            "naturaleza. Cambia primero la configuración contable o usa otra cuenta."
+        )
     if cambio_estructural:
         usada = con.execute(
             """
@@ -335,7 +355,10 @@ def actualizar_cuenta(con, cuenta_id, cambios: dict) -> dict:
     except psycopg.errors.UniqueViolation as error:
         raise ConflictoContable(f"Ya existe otra cuenta con el código {normalizado['codigo']}.") from error
     except psycopg.errors.CheckViolation as error:
-        raise ErrorContabilidad(getattr(error.diag, "message_primary", None) or "La cuenta no cumple las reglas del catálogo.") from error
+        mensaje = getattr(error.diag, "message_primary", None) or "La cuenta no cumple las reglas del catálogo."
+        if any(fragmento in mensaje.lower() for fragmento in ("ciclo", "subcuenta", "cambiar de padre", "cuenta de tránsito")):
+            raise ConflictoContable(mensaje) from error
+        raise ErrorContabilidad(mensaje) from error
     except psycopg.errors.ForeignKeyViolation as error:
         raise ErrorContabilidad("La cuenta padre no existe en la empresa.") from error
     return _cuenta_publica(fila)

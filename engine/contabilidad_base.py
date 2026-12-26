@@ -77,9 +77,14 @@ def _normalizar_tercero(datos: dict, actual: dict | None = None) -> dict:
         regimen = base.get("regimen_fiscal")
 
     def marca(clave: str) -> bool:
-        if clave in datos:
-            return bool(datos.get(clave))
+        if clave in datos and datos[clave] is not None:
+            return bool(datos[clave])
         return bool(base.get(clave, False))
+
+    if "activo" in datos and datos["activo"] is not None:
+        activo = bool(datos["activo"])
+    else:
+        activo = bool(base.get("activo", True))
 
     return {
         "rfc_normalizado": rfc,
@@ -89,7 +94,7 @@ def _normalizar_tercero(datos: dict, actual: dict | None = None) -> dict:
         "es_proveedor": marca("es_proveedor"),
         "es_otro": marca("es_otro"),
         "es_generico": rfc in RFC_GENERICOS_SAT,
-        "activo": bool(datos["activo"]) if "activo" in datos else bool(base.get("activo", True)),
+        "activo": activo,
     }
 
 
