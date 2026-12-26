@@ -77,6 +77,8 @@ type CfdiMonitoreo = {
   nombre_emisor: string;
   rfc_emisor: string;
   rfc_receptor: string;
+  lado: "emitidas" | "recibidas" | "sin_lado";
+  lado_etiqueta?: string;
   total: string;
   moneda: string;
   estatus_sat_visible: "sin_consultar" | "vigente" | "cancelada" | "no_encontrada";
@@ -178,6 +180,13 @@ function etiquetaEstatusSat(visible: string | null | undefined): string {
   if (visible === "cancelada") return "Cancelada";
   if (visible === "no_encontrada") return "No encontrada";
   return "Sin consultar";
+}
+
+function etiquetaLado(f: { lado?: string; lado_etiqueta?: string }): string {
+  if (f.lado_etiqueta) return f.lado_etiqueta;
+  if (f.lado === "emitidas") return "Emitida";
+  if (f.lado === "recibidas") return "Recibida";
+  return "Sin lado";
 }
 
 function tonoEstatusSat(visible: string | null | undefined): "ok" | "peligro" | "neutro" {
@@ -531,6 +540,16 @@ export default function MonitoreoVista({ servidor, token, rol, recarga }: Props)
       render: (f) => <strong>{f.nombre_emisor || "—"}</strong>,
     },
     { clave: "rfc_emisor", etiqueta: "RFC emisor", ancho: 124, ordenarValor: (f) => f.rfc_emisor || "", valor: (f) => f.rfc_emisor || "" },
+    {
+      clave: "lado",
+      etiqueta: "Lado",
+      ancho: 96,
+      opcionesFiltro: ["Emitida", "Recibida", "Sin lado"],
+      ordenarValor: (f) => etiquetaLado(f),
+      filtrarValor: (f) => etiquetaLado(f),
+      valor: (f) => etiquetaLado(f),
+      render: (f) => <span>{etiquetaLado(f)}</span>,
+    },
     {
       clave: "uuid",
       etiqueta: "UUID",

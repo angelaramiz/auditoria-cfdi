@@ -214,6 +214,11 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
     const totalesResumen = page.locator("section.facturas-panel .hoja-resumen-totales");
 
     await test.step("encabezado, filtros y totales quedan fijos al hacer scroll", async () => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.waitForTimeout(200);
+      await expect(page.locator("section.facturas-panel thead tr.hoja-etiquetas")).toContainText("Lado");
+      await expect(page.locator("section.facturas-panel thead tr.hoja-etiquetas")).toContainText("Segunda revisión");
+      await expect(totalesResumen).toContainText("Segunda revisión: Sí");
       await expect(totalesResumen).toContainText("Recibidas por la empresa");
       await expect(totalesResumen).toContainText(`Ingresos (I): ${montoMxnCategoria("I")}`);
       await expect(totalesResumen).toContainText(`Notas de crédito (E): ${montoMxnCategoria("E")}`);
@@ -226,6 +231,7 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
         const filtro = envoltura.querySelector("thead tr.hoja-filtros input") as HTMLElement;
         const pie = envoltura.querySelector("tfoot td") as HTMLElement;
         const fija = envoltura.querySelector("tbody td.hoja-col-fija") as HTMLElement;
+        const numero = envoltura.querySelector("thead tr.hoja-etiquetas th.hoja-esquina") as HTMLElement;
         envoltura.scrollTop = envoltura.scrollHeight;
         const marco = envoltura.getBoundingClientRect();
         const cabecera = etiqueta.getBoundingClientRect();
@@ -234,8 +240,12 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
         const posicionFija = getComputedStyle(fija).position;
         envoltura.scrollLeft = envoltura.scrollWidth;
         const fijaDespues = fija.getBoundingClientRect();
+        const numeroDespues = numero.getBoundingClientRect();
+        const etiquetaDespues = etiqueta.getBoundingClientRect();
         const marcoHorizontal = envoltura.getBoundingClientRect();
         const desplazamientoHorizontal = envoltura.scrollLeft;
+        const textoFecha = etiqueta.textContent || "";
+        const anchoFecha = etiquetaDespues.width;
         envoltura.scrollLeft = 0;
         return {
           desplazado: envoltura.scrollTop,
@@ -253,6 +263,10 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
           posicionTotales: getComputedStyle(pie).position,
           posicionFija,
           fijaIzquierda: fijaDespues.left - marcoHorizontal.left,
+          numeroDerecha: numeroDespues.right - marcoHorizontal.left,
+          fechaIzquierda: etiquetaDespues.left - marcoHorizontal.left,
+          fechaAncho: anchoFecha,
+          textoFecha,
           desplazamientoHorizontal,
         };
       });
@@ -269,8 +283,12 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
       expect(pegado.totalesArriba).toBeGreaterThanOrEqual(pegado.marcoArriba - 1);
       expect(pegado.totalesAbajo).toBeLessThanOrEqual(pegado.marcoAbajo + 1);
       expect(pegado.desplazamientoHorizontal).toBeGreaterThan(0);
-      expect(pegado.fijaIzquierda).toBeLessThanOrEqual(60);
-      expect(pegado.fijaIzquierda).toBeGreaterThanOrEqual(30);
+      expect(pegado.numeroDerecha).toBeGreaterThan(30);
+      expect(pegado.fechaIzquierda).toBeGreaterThanOrEqual(pegado.numeroDerecha - 1);
+      expect(pegado.fijaIzquierda).toBeGreaterThanOrEqual(pegado.numeroDerecha - 1);
+      expect(pegado.fechaAncho).toBeGreaterThanOrEqual(80);
+      expect(pegado.fechaAncho).toBeLessThanOrEqual(150);
+      expect(pegado.textoFecha).toContain("Fecha");
       await page.evaluate(() => {
         const envoltura = document.querySelector("section.facturas-panel .hoja-envoltura") as HTMLElement;
         envoltura.scrollTop = 0;
@@ -278,26 +296,72 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
       });
     });
 
+    await test.step("el pie fijo mantiene todos los totales dentro del ancho visible al inicio y al final del recorrido", async () => {
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await page.waitForTimeout(200);
+      const revisarPie = async () => page.evaluate(() => {
+        const envoltura = document.querySelector("section.facturas-panel .hoja-envoltura") as HTMLElement;
+        const marco = envoltura.getBoundingClientRect();
+        const pie = envoltura.querySelector("tfoot .hoja-pie-contenido") as HTMLElement;
+        const pieMarco = pie.getBoundingClientRect();
+        const categorias = Array.from(pie.querySelectorAll(".totales-categoria")).map((el) => {
+          const r = el.getBoundingClientRect();
+          return { texto: (el.textContent || "").trim(), izquierda: r.left, derecha: r.right };
+        });
+        return {
+          marcoIzquierda: marco.left,
+          marcoDerecha: marco.right,
+          pieIzquierdo: pieMarco.left,
+          pieDerecho: pieMarco.right,
+          categorias,
+        };
+      });
+      await page.evaluate(() => {
+        const envoltura = document.querySelector("section.facturas-panel .hoja-envoltura") as HTMLElement;
+        envoltura.scrollLeft = 0;
+      });
+      const pieInicio = await revisarPie();
+      await page.evaluate(() => {
+        const envoltura = document.querySelector("section.facturas-panel .hoja-envoltura") as HTMLElement;
+        envoltura.scrollLeft = envoltura.scrollWidth;
+      });
+      await page.waitForTimeout(100);
+      const pieFinal = await revisarPie();
+      await page.evaluate(() => {
+        const envoltura = document.querySelector("section.facturas-panel .hoja-envoltura") as HTMLElement;
+        envoltura.scrollLeft = 0;
+      });
+      for (const medicion of [pieInicio, pieFinal]) {
+        expect(medicion.pieIzquierdo).toBeGreaterThanOrEqual(medicion.marcoIzquierda - 1);
+        expect(medicion.pieDerecho).toBeLessThanOrEqual(medicion.marcoDerecha + 1);
+        expect(medicion.categorias.length).toBeGreaterThanOrEqual(2);
+        for (const categoria of medicion.categorias) {
+          expect(categoria.izquierda, categoria.texto).toBeGreaterThanOrEqual(medicion.marcoIzquierda - 1);
+          expect(categoria.derecha, categoria.texto).toBeLessThanOrEqual(medicion.marcoDerecha + 1);
+        }
+      }
+    });
+
     await test.step("los estados llevan símbolo y palabra y el estatus SAT no inventa vigencia", async () => {
       const filaBase = filasFacturas.filter({ hasText: "NUBE DIGITAL SA DE CV" }).first();
-      const chipBase = filaBase.locator("td").nth(8).locator(".chip");
+      const chipBase = filaBase.locator("td").nth(9).locator(".chip");
       await expect(chipBase).toHaveAttribute("data-tono", "peligro");
       await expect(chipBase.locator(".chip-simbolo")).toHaveText("×");
       await expect(chipBase).toContainText("Excepción");
-      const chipSatBase = filaBase.locator("td").nth(7).locator(".chip");
+      const chipSatBase = filaBase.locator("td").nth(8).locator(".chip");
       await expect(chipSatBase).toHaveAttribute("data-tono", "neutro");
       await expect(chipSatBase.locator(".chip-simbolo")).toHaveText("–");
       await expect(chipSatBase).toContainText("Sin consultar");
-      await expect(filaBase.locator("td").nth(7)).toContainText("Sin consulta al SAT");
+      await expect(filaBase.locator("td").nth(8)).toContainText("Sin consulta al SAT");
 
       const filaLista = filasFacturas.filter({ hasText: "EMISOR HOJA 01 SA DE CV" });
-      const chipLista = filaLista.locator("td").nth(8).locator(".chip");
+      const chipLista = filaLista.locator("td").nth(9).locator(".chip");
       await expect(chipLista).toHaveAttribute("data-tono", "ok");
       await expect(chipLista.locator(".chip-simbolo")).toHaveText("✓");
       await expect(chipLista).toContainText("Listo");
 
       const filaSin = filasFacturas.filter({ hasText: "EMISOR HOJA 03 SA DE CV" });
-      const chipSin = filaSin.locator("td").nth(8).locator(".chip");
+      const chipSin = filaSin.locator("td").nth(9).locator(".chip");
       await expect(chipSin).toHaveAttribute("data-tono", "neutro");
       await expect(chipSin.locator(".chip-simbolo")).toHaveText("–");
       await expect(chipSin).toContainText("Sin auditoría");
@@ -308,7 +372,7 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
       await expect(filasFacturas).toHaveCount(6, { timeout: 20_000 });
       await expect(totalesResumen).toContainText(`Ingresos (I): ${montoMxnCategoria("I", "LISTO")}`);
       await expect(totalesResumen).toContainText(`Notas de crédito (E): ${montoMxnCategoria("E", "LISTO")}`);
-      await expect(filasFacturas.first().locator("td").nth(8).locator(".chip")).toContainText("Listo");
+      await expect(filasFacturas.first().locator("td").nth(9).locator(".chip")).toContainText("Listo");
       await page.getByLabel("Filtrar por Estatus SAT").selectOption("Sin consultar");
       await expect(filasFacturas).toHaveCount(6, { timeout: 20_000 });
 
@@ -321,8 +385,20 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
       await expect(totalesResumen).toContainText("Notas de crédito (E): 0.00");
       await expect(totalesResumen).toContainText("4 factura(s) en otra moneda se cuentan aparte");
       await expect(totalesResumen).not.toContainText("Total MXN:");
-      await expect(filasFacturas.first().locator("td").nth(6)).toHaveText("USD");
+      await expect(filasFacturas.first().locator("td").nth(7)).toHaveText("USD");
 
+      await page.getByRole("button", { name: "Limpiar filtros", exact: true }).click();
+      await expect(filasFacturas).toHaveCount(19, { timeout: 20_000 });
+
+      await page.getByLabel("Filtrar por Lado").selectOption("Recibida");
+      await expect(filasFacturas).toHaveCount(19, { timeout: 20_000 });
+      await expect(filasFacturas.first().locator("td").nth(4)).toHaveText("Recibida");
+      await page.getByLabel("Filtrar por Segunda revisión").selectOption("Pendiente");
+      await expect(filasFacturas.first().locator("td").nth(13)).toContainText("Pendiente", { timeout: 20_000 });
+      const textosSegunda = await filasFacturas.locator("td:nth-child(15)").allTextContents();
+      expect(textosSegunda.length).toBeGreaterThan(0);
+      expect(textosSegunda.length).toBeLessThan(19);
+      expect(textosSegunda.every((texto) => texto.includes("Pendiente"))).toBe(true);
       await page.getByRole("button", { name: "Limpiar filtros", exact: true }).click();
       await expect(filasFacturas).toHaveCount(19, { timeout: 20_000 });
 
@@ -387,14 +463,14 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
 
     await test.step("ordenar por cualquier encabezado cambia el orden en servidor", async () => {
       await page.getByRole("button", { name: "Ordenar por Total", exact: true }).click();
-      await expect(filasFacturas.first().locator("td").nth(5)).toHaveText("10.00", { timeout: 20_000 });
-      const importesAsc = await filasFacturas.locator("td:nth-child(7)").allTextContents();
+      await expect(filasFacturas.first().locator("td").nth(6)).toHaveText("10.00", { timeout: 20_000 });
+      const importesAsc = await filasFacturas.locator("td:nth-child(8)").allTextContents();
       const numerosAsc = importesAsc.map((valor) => Number(valor.replace(/,/g, "")));
       expect([...numerosAsc].sort((a, b) => a - b)).toEqual(numerosAsc);
 
       await page.getByRole("button", { name: "Ordenar por Total", exact: true }).click();
-      await expect(filasFacturas.first().locator("td").nth(5)).toHaveText("1800.00", { timeout: 20_000 });
-      const importesDesc = await filasFacturas.locator("td:nth-child(7)").allTextContents();
+      await expect(filasFacturas.first().locator("td").nth(6)).toHaveText("1800.00", { timeout: 20_000 });
+      const importesDesc = await filasFacturas.locator("td:nth-child(8)").allTextContents();
       const numerosDesc = importesDesc.map((valor) => Number(valor.replace(/,/g, "")));
       expect([...numerosDesc].sort((a, b) => b - a)).toEqual(numerosDesc);
 
@@ -415,24 +491,37 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
       await expect(page.locator(".drawer")).toHaveCount(0);
     });
 
-    await test.step("responsive 1280 y 430 px sin desbordar la página", async () => {
+    await test.step("responsive 1280 y 430/390 px sin desbordar y con al menos la mitad de la hoja libre", async () => {
       await page.setViewportSize({ width: 1280, height: 900 });
       await page.waitForTimeout(150);
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true);
-      await page.setViewportSize({ width: 430, height: 900 });
-      await page.waitForTimeout(200);
-      const medidas = await page.evaluate(() => {
-        const envoltura = document.querySelector("section.facturas-panel .hoja-envoltura") as HTMLElement;
-        return {
-          documento: document.documentElement.scrollWidth,
-          vista: window.innerWidth,
-          tablaScroll: envoltura.scrollWidth,
-          tablaVisible: envoltura.clientWidth,
-        };
-      });
-      expect(medidas.documento).toBeLessThanOrEqual(medidas.vista + 1);
-      expect(medidas.tablaScroll).toBeGreaterThan(medidas.tablaVisible);
-      await expect(page.locator("section.facturas-panel .hoja-filtros input").first()).toBeVisible();
+      for (const ancho of [430, 390]) {
+        await page.setViewportSize({ width: ancho, height: 900 });
+        await page.waitForTimeout(250);
+        const medidas = await page.evaluate(() => {
+          const envoltura = document.querySelector("section.facturas-panel .hoja-envoltura") as HTMLElement;
+          const numero = envoltura.querySelector("thead tr.hoja-etiquetas th.hoja-esquina") as HTMLElement;
+          const fija = envoltura.querySelector("tbody td.hoja-col-fija") as HTMLElement;
+          const encabezadoFecha = envoltura.querySelector("thead tr.hoja-etiquetas th.hoja-col-fija") as HTMLElement;
+          const marco = envoltura.getBoundingClientRect();
+          const numeroMarco = numero.getBoundingClientRect();
+          return {
+            documento: document.documentElement.scrollWidth,
+            vista: window.innerWidth,
+            tablaScroll: envoltura.scrollWidth,
+            tablaVisible: envoltura.clientWidth,
+            numeroAncho: numeroMarco.right - marco.left,
+            posicionFija: getComputedStyle(fija).position,
+            leftCabeceraFecha: getComputedStyle(encabezadoFecha).left,
+          };
+        });
+        expect(medidas.documento).toBeLessThanOrEqual(medidas.vista + 1);
+        expect(medidas.tablaScroll).toBeGreaterThan(medidas.tablaVisible);
+        expect(medidas.tablaVisible - medidas.numeroAncho).toBeGreaterThanOrEqual(medidas.tablaVisible / 2);
+        expect(medidas.posicionFija).toBe("static");
+        expect(medidas.leftCabeceraFecha).toBe("auto");
+        await expect(page.locator("section.facturas-panel .hoja-filtros input").first()).toBeVisible();
+      }
       await page.setViewportSize({ width: 1280, height: 900 });
     });
 
@@ -450,6 +539,7 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
       await vista.getByRole("tab", { name: "CFDI en etapa", exact: true }).click();
       const hojaCfdi = vista.locator("table.hoja-calculo");
       await expect(hojaCfdi.locator("tbody tr")).toHaveCount(19, { timeout: 20_000 });
+      await expect(hojaCfdi.locator("thead tr.hoja-etiquetas")).toContainText("Lado");
       await expect(vista.locator(".hoja-resumen-totales")).toContainText("Total filtrado: 19 CFDI");
       await expect(vista.locator(".hoja-resumen-totales")).toContainText("Recibidas por la empresa");
       await expect(vista.locator(".hoja-resumen-totales")).toContainText("no hay una cifra neta única");
@@ -462,11 +552,11 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
       await vista.getByRole("button", { name: "Limpiar filtros", exact: true }).click();
       await expect(hojaCfdi.locator("tbody tr")).toHaveCount(19, { timeout: 20_000 });
 
-      await expect(hojaCfdi.locator("tbody tr").filter({ hasText: "NUBE DIGITAL SA DE CV" }).first().locator("td").nth(6).locator(".chip")).toContainText("Sin consultar");
+      await expect(hojaCfdi.locator("tbody tr").filter({ hasText: "NUBE DIGITAL SA DE CV" }).first().locator("td").nth(7).locator(".chip")).toContainText("Sin consultar");
 
       await vista.getByLabel("Filtrar por Emisor").fill("EMISOR HOJA 03");
       await expect(hojaCfdi.locator("tbody tr")).toHaveCount(1, { timeout: 20_000 });
-      const chipTerminada = hojaCfdi.locator("tbody tr").first().locator("td").nth(8).locator(".chip");
+      const chipTerminada = hojaCfdi.locator("tbody tr").first().locator("td").nth(9).locator(".chip");
       await expect(chipTerminada).toContainText("Terminada");
       await expect(chipTerminada.locator(".chip-simbolo")).toHaveText("✓");
       await expect(chipTerminada).toHaveAttribute("data-tono", "ok");
@@ -474,7 +564,7 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
       await expect(hojaCfdi.locator("tbody tr")).toHaveCount(19, { timeout: 20_000 });
 
       await vista.getByRole("button", { name: "Ordenar por Total", exact: true }).click();
-      await expect(hojaCfdi.locator("tbody tr").first().locator("td").nth(4)).toHaveText("10.00", { timeout: 20_000 });
+      await expect(hojaCfdi.locator("tbody tr").first().locator("td").nth(5)).toHaveText("10.00", { timeout: 20_000 });
       await hojaCfdi.locator("tbody tr").filter({ hasText: "EMISOR HOJA 02 SA DE CV" }).click();
       await expect(vista.locator(".panel-recorrido")).toBeVisible({ timeout: 20_000 });
       await expect(vista.locator(".panel-recorrido")).toContainText(sembradas.find((fila) => fila.emisor === "EMISOR HOJA 02 SA DE CV")!.uuid);
@@ -492,19 +582,29 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
       await vista.getByRole("button", { name: "Limpiar filtros", exact: true }).click();
       await expect(hojaCfdi.locator("tbody tr")).toHaveCount(19, { timeout: 20_000 });
 
-      await page.setViewportSize({ width: 430, height: 900 });
-      await page.waitForTimeout(200);
-      const movil = await page.evaluate(() => {
-        const envoltura = document.querySelector(".monitoreo-vista .hoja-envoltura") as HTMLElement;
-        return {
-          documento: document.documentElement.scrollWidth,
-          vista: window.innerWidth,
-          tablaScroll: envoltura.scrollWidth,
-          tablaVisible: envoltura.clientWidth,
-        };
-      });
-      expect(movil.documento).toBeLessThanOrEqual(movil.vista + 1);
-      expect(movil.tablaScroll).toBeGreaterThan(movil.tablaVisible);
+      for (const ancho of [430, 390]) {
+        await page.setViewportSize({ width: ancho, height: 900 });
+        await page.waitForTimeout(250);
+        const movil = await page.evaluate(() => {
+          const envoltura = document.querySelector(".monitoreo-vista .hoja-envoltura") as HTMLElement;
+          const numero = envoltura.querySelector("thead tr.hoja-etiquetas th.hoja-esquina") as HTMLElement;
+          const fija = envoltura.querySelector("tbody td.hoja-col-fija") as HTMLElement;
+          const marco = envoltura.getBoundingClientRect();
+          const numeroMarco = numero.getBoundingClientRect();
+          return {
+            documento: document.documentElement.scrollWidth,
+            vista: window.innerWidth,
+            tablaScroll: envoltura.scrollWidth,
+            tablaVisible: envoltura.clientWidth,
+            numeroAncho: numeroMarco.right - marco.left,
+            posicionFija: getComputedStyle(fija).position,
+          };
+        });
+        expect(movil.documento).toBeLessThanOrEqual(movil.vista + 1);
+        expect(movil.tablaScroll).toBeGreaterThan(movil.tablaVisible);
+        expect(movil.tablaVisible - movil.numeroAncho).toBeGreaterThanOrEqual(movil.tablaVisible / 2);
+        expect(movil.posicionFija).toBe("static");
+      }
       await page.setViewportSize({ width: 1280, height: 900 });
     });
 

@@ -239,6 +239,32 @@ def main() -> int:
             and totales["grupos"]["emitidas"]["categorias"]["ingresos"]["facturas"] == 1,
             "canceladas y no encontradas van en su propia categoría; no se suman como ingresos",
         )
+        revisar(
+            all(f.get("lado") in ("emitidas", "recibidas", "sin_lado") and f.get("lado_etiqueta") for f in base["facturas"])
+            and totales["por_lado"] == {"emitidas": 1, "recibidas": 7, "sin_lado": 0}
+            and sum(grupo["facturas"] for grupo in totales["grupos"].values()) == totales["facturas"] == 8,
+            "la bandeja trae Lado visible y la suma de grupos por lado iguala las facturas filtradas",
+        )
+        segunda = totales["por_segunda_revision"]
+        revisar(
+            set(segunda) == {"si", "no", "pendiente", "excluida"}
+            and sum(segunda.values()) == totales["facturas"] == 8
+            and all(
+                f.get("segunda_revision_estado") in segunda
+                and f.get("segunda_revision_etiqueta")
+                for f in base["facturas"]
+            ),
+            "Segunda revisión trae estado y etiqueta en cada factura y sus cuatro conteos suman lo filtrado",
+        )
+        from api_negocio import _clasificar_segunda_revision  # noqa: E402
+
+        revisar(
+            _clasificar_segunda_revision({"revision": {"id": "r"}})["segunda_revision_estado"] == "si"
+            and _clasificar_segunda_revision({"efectivo": {"estado": "LISTO"}, "motivo": "sin_confirmacion"})["segunda_revision_estado"] == "pendiente"
+            and _clasificar_segunda_revision({"efectivo": {"estado": "EXCEPCION"}, "motivo": "excepcion"})["segunda_revision_estado"] == "no"
+            and _clasificar_segunda_revision({"exclusion": "cancelada"})["segunda_revision_estado"] == "excluida",
+            "la clasificación distingue Sí, No, Pendiente y Excluida con su motivo",
+        )
         revisar(base["paginas"] == 1 and base["pagina"] == 1 and base["orden"] == {"clave": "fecha", "direccion": "desc"}, "la respuesta trae paginación y orden por omisión")
         bloqueos_esperados = sum(1 for f in base["facturas"] if f["bloqueos_abiertos"] > 0)
         hallazgos_esperados = sum(1 for f in base["facturas"] if f["hallazgos"] > 0)
@@ -312,6 +338,23 @@ def main() -> int:
             and con_hallazgos["totales"]["hallazgos"] == totales["hallazgos"],
             "sólo con hallazgos devuelve las facturas con hallazgos",
         )
+        lado_emitidas = leer(token_admin, {"lado": "emitidas", "limite": 100})
+        revisar(
+            lado_emitidas["total"] == 1
+            and lado_emitidas["facturas"][0]["uuid_cfdi"] == UUID_03
+            and lado_emitidas["totales"]["por_lado"] == {"emitidas": 1, "recibidas": 0, "sin_lado": 0},
+            "el filtro de Lado emitidas devuelve la factura emitida y sus totales se recalculan",
+        )
+        for codigo, etiqueta in (("si", "Sí"), ("no", "No"), ("pendiente", "Pendiente"), ("excluida", "Excluida")):
+            por_param = leer(token_admin, {"segunda_revision": codigo, "limite": 100})
+            por_columna = leer(token_admin, {"col_segunda_revision": etiqueta, "limite": 100})
+            revisar(
+                por_param["total"] == totales["por_segunda_revision"][codigo]
+                and por_columna["total"] == por_param["total"]
+                and all(f["segunda_revision_estado"] == codigo for f in por_param["facturas"])
+                and all(f["segunda_revision_estado"] == codigo for f in por_columna["facturas"]),
+                f"Segunda revisión «{etiqueta}» filtra por parámetro y por columna con el mismo conteo",
+            )
         excepcion = leer(token_admin, {"col_estado": "Excepción"})
         excepcion_esperada = [f for f in base["facturas"] if f["estado_auditoria"] == "EXCEPCION"]
         revisar(
@@ -400,7 +443,7 @@ def main() -> int:
         filtrado_paginado = leer(token_admin, {"col_estado": "Excepción", "limite": 1})
         filtrado_completo = leer(token_admin, {"col_estado": "Excepción", "limite": 100})
         revisar(len(filtrado_paginado["facturas"]) == 1 and filtrado_paginado["totales"] == filtrado_completo["totales"], "los totales del filtro se calculan sobre todo el resultado y no sobre la página")
-        for clave in ("fecha", "tipo", "emisor", "rfc_emisor", "uuid", "total", "moneda", "estatus_sat", "estado", "fuente", "bloqueos", "hallazgos", "aviso"):
+        for clave in ("fecha", "tipo", "emisor", "rfc_emisor", "lado", "uuid", "total", "moneda", "estatus_sat", "estado", "fuente", "bloqueos", "hallazgos", "segunda_revision", "aviso"):
             respuesta = cliente.get("/api/v1/facturas", headers=cabecera(token_admin), params={"orden": clave, "direccion": "asc", "limite": 2})
             revisar(respuesta.status_code == 200, f"la bandeja acepta ordenar por {clave}")
         for clave in ("estado_auditoria", "nombre_emisor", "uuid_cfdi", "fuente_estado", "bloqueos_abiertos", "tipo_cfdi"):
@@ -414,6 +457,9 @@ def main() -> int:
             ({"tipo": "XX"}, "tipo"),
             ({"moneda": "US"}, "moneda"),
             ({"fuente": "inventada"}, "fuente"),
+            ({"lado": "lateral"}, "lado"),
+            ({"segunda_revision": "quizas"}, "segunda revisión"),
+            ({"huso": "No/Existe"}, "huso horario"),
             ({"col_estado": "x\x00y"}, "NUL en filtro de columna"),
             ({"texto": "x\x00y"}, "NUL en texto"),
         ):
@@ -439,6 +485,15 @@ def main() -> int:
             mon_base["totales"]["facturas_otra_moneda"] == 1
             and mon_base["totales"]["por_moneda"] == {"MXN": 7, "USD": 1},
             "la lista plana cuenta aparte la moneda extranjera",
+        )
+        mon_emitidas = leer_monitoreo(token_auditor, {"col_lado": "Emitida", "limite": 500})
+        revisar(
+            all(f.get("lado") in ("emitidas", "recibidas", "sin_lado") and f.get("lado_etiqueta") for f in mon_base["cfdi"])
+            and sum(mon_base["totales"]["grupos"][g]["facturas"] for g in ("emitidas", "recibidas", "sin_lado")) == mon_base["total"]
+            and mon_emitidas["total"] == 1
+            and mon_emitidas["cfdi"][0]["uuid_cfdi"] == UUID_03
+            and mon_emitidas["cfdi"][0]["lado_etiqueta"] == "Emitida",
+            "la hoja CFDI de Monitoreo muestra y filtra Lado y sus bloques suman todas las facturas filtradas",
         )
         mon_usd = leer_monitoreo(token_auditor, {"moneda": "USD"})
         revisar(
@@ -531,6 +586,70 @@ def main() -> int:
         revisar(
             con_coma["total"] == sin_coma["total"] and con_coma["total"] >= 1,
             "el filtro de Total en Monitoreo reconoce 1,160 igual que 1160",
+        )
+
+        print("Observaciones H4-F1 v2: error en G3, sin lado, segunda revisión y fecha local SAT")
+        with psycopg.connect(DSN) as con:
+            con.execute("SET ROLE rol_app")
+            con.execute("SELECT set_config('app.tenant_id', %s, true)", (empresa_a,))
+            con.execute(
+                "INSERT INTO flujo_eventos (tenant_id, uuid_cfdi, etapa, estado, etiqueta, detalle, datos, creado_en) "
+                "VALUES (%s, %s, 'g3', 'error', 'Error', 'Prueba de error en G3 sin dictamen', '{}'::jsonb, now() + interval '1 minute')",
+                (empresa_a, UUID_04),
+            )
+            con.commit()
+        metricas = cliente.get("/api/v1/paneles/monitoreo", headers=cabecera(token_auditor)).json()
+        revisar(
+            metricas["resumen"]["con_error"] >= 1
+            and any(e["etapa"] == "g3" and e["con_error"] >= 1 for e in metricas["etapas"])
+            and next(e for e in metricas["etapas"] if e["etapa"] == "g3")["en_proceso"] >= 1,
+            "una factura con error en G3 y sin dictamen cuenta en el pie de Monitoreo y no lo deja en cero",
+        )
+
+        with psycopg.connect(DSN) as con:
+            con.execute("SET ROLE rol_app")
+            con.execute("SELECT set_config('app.tenant_id', %s, true)", (empresa_a,))
+            con.execute(
+                "UPDATE facturas SET rfc_emisor = 'OTRO010101AB1', rfc_receptor = 'OTRO010101AB2' "
+                "WHERE tenant_id = %s AND uuid_cfdi = %s",
+                (empresa_a, UUID_04),
+            )
+            con.execute(
+                "INSERT INTO sat_estatus_cfdi "
+                "(tenant_id, factura_id, uuid_cfdi, rfc_emisor, rfc_receptor, total, estado, estado_anterior, codigo, mensaje, consultado_por, consultado_en) "
+                "SELECT tenant_id, id, uuid_cfdi, rfc_emisor, rfc_receptor, total, 'vigente', estatus_sat, 'PRUEBA', 'Consulta local 20/12 20:00 México', NULL, "
+                "TIMESTAMPTZ '2026-12-21 02:00:00+00' FROM facturas WHERE tenant_id = %s AND uuid_cfdi = %s",
+                (empresa_a, UUID_04),
+            )
+            con.commit()
+        sin_lado = leer(token_admin, {"lado": "sin_lado", "limite": 100})
+        revisar(
+            sin_lado["total"] == 1 and sin_lado["facturas"][0]["uuid_cfdi"] == UUID_04
+            and sin_lado["facturas"][0]["lado_etiqueta"] == "Sin lado"
+            and sin_lado["totales"]["grupos"]["sin_lado"]["facturas"] == 1
+            and sum(g["facturas"] for g in sin_lado["totales"]["grupos"].values()) == sin_lado["total"]
+            and leer(token_admin, {"col_lado": "Sin lado", "limite": 100})["total"] == 1,
+            "una factura sin lado se muestra en Sin lado, se filtra y entra en la suma de bloques",
+        )
+        consulta_local = leer(
+            token_admin,
+            {"col_estatus_sat": "20/12/2026", "huso": "America/Mexico_City", "limite": 100},
+        )
+        consulta_utc = leer(
+            token_admin,
+            {"col_estatus_sat": "21/12/2026", "huso": "America/Mexico_City", "limite": 100},
+        )
+        mon_consulta_local = leer_monitoreo(
+            token_auditor,
+            {"col_estatus_sat": "20/12/2026", "huso": "America/Mexico_City", "limite": 500},
+        )
+        revisar(
+            consulta_local["total"] == 1
+            and consulta_local["facturas"][0]["uuid_cfdi"] == UUID_04
+            and consulta_utc["total"] == 0
+            and mon_consulta_local["total"] == 1
+            and mon_consulta_local["cfdi"][0]["uuid_cfdi"] == UUID_04,
+            "la consulta SAT del 20/12 20:00 en México se filtra como 20/12/2026 en Facturas y Monitoreo, no como 21/12",
         )
     finally:
         limpiar()

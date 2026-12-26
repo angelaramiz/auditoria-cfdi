@@ -45,6 +45,7 @@ COLUMNAS_CFDI_MONITOREO = (
     "fecha",
     "emisor",
     "rfc_emisor",
+    "lado",
     "uuid",
     "total",
     "moneda",
@@ -313,11 +314,11 @@ def monitoreo(con, tenant_id: str, servicio: str = "auditoria", momento: datetim
 
     terminadas = sum(1 for f in ultimos if f["etapa"] == "dictamen")
     en_proceso = sum(1 for f in ultimos if f["etapa"] != "dictamen")
-    con_alerta = sum(
-        1 for f in ultimos
-        if f["etapa"] == "dictamen" and f["estado"] in ESTADOS_ALERTA
-    )
-    con_error = sum(1 for f in ultimos if f["etapa"] == "dictamen" and f["estado"] == "error")
+    # El pie de Monitoreo muestra el último estado de cada CFDI aunque no haya
+    # llegado a Dictamen (p. ej. un error en G3); si se contara sólo Dictamen,
+    # el total podría decir 0 con error teniendo una factura detenida en G3.
+    con_alerta = sum(1 for f in ultimos if f["estado"] in ESTADOS_ALERTA)
+    con_error = sum(1 for f in ultimos if f["estado"] == "error")
 
     return {
         "servidor_ahora": iso(referencia),
@@ -599,6 +600,10 @@ def listar_cfdi_monitoreo(
         )
         estatus_label = facturas_totales.ETIQUETAS_ESTATUS_SAT.get(estatus_visible, estatus_visible)
         consulta_local = fecha_hora_local(fila.get("sat_consultado_en"))
+        lado = facturas_totales.lado_factura(
+            empresa_rfc, fila.get("rfc_emisor"), fila.get("rfc_receptor")
+        )
+        lado_etiqueta = facturas_totales.ETIQUETAS_LADO.get(lado, lado)
 
         evento_paso = eventos_paso.get(fila["uuid_cfdi"]) if etapa_paso else None
         paso_creado = _normalizar(evento_paso["creado_en"]) if evento_paso else None
@@ -633,6 +638,8 @@ def listar_cfdi_monitoreo(
             "nombre_emisor": fila.get("nombre_emisor") or "",
             "rfc_emisor": fila.get("rfc_emisor") or "",
             "rfc_receptor": fila.get("rfc_receptor") or "",
+            "lado": lado,
+            "lado_etiqueta": lado_etiqueta,
             "total": total_texto,
             "moneda": moneda_texto,
             "estatus_sat": fila.get("estatus_sat") or "sin_consultar",
@@ -662,6 +669,7 @@ def listar_cfdi_monitoreo(
             "fecha": f"{fecha_ddmmaaaa(fecha_factura)} {fecha_factura}".strip(),
             "emisor": datos["nombre_emisor"],
             "rfc_emisor": datos["rfc_emisor"],
+            "lado": lado_etiqueta,
             "uuid": datos["uuid_cfdi"],
             "total": total_texto or "0.00",
             "moneda": moneda_texto,
@@ -718,6 +726,8 @@ def listar_cfdi_monitoreo(
             return norm(pres["emisor"]) or None
         if orden == "rfc_emisor":
             return pres["rfc_emisor"].upper() or None
+        if orden == "lado":
+            return facturas_totales.GRUPOS.index(fila.get("lado")) if fila.get("lado") in facturas_totales.GRUPOS else None
         if orden == "uuid":
             return pres["uuid"].lower() or None
         if orden == "total":

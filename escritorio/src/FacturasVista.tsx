@@ -13,6 +13,7 @@ const LIMITE = 100;
 type TotalesFacturas = TotalesBase & {
   por_estado: Record<string, number>;
   por_fuente: Record<string, number>;
+  por_segunda_revision?: Record<string, number>;
   con_bloqueos: number;
   bloqueos_abiertos: number;
   hallazgos: number;
@@ -99,6 +100,28 @@ function textoAviso(f: FilaHoja): string {
   return "Sin aviso";
 }
 
+function etiquetaLado(f: FilaHoja): string {
+  if (f.lado_etiqueta) return String(f.lado_etiqueta);
+  if (f.lado === "emitidas") return "Emitida";
+  if (f.lado === "recibidas") return "Recibida";
+  return "Sin lado";
+}
+
+function etiquetaSegundaRevision(f: FilaHoja): string {
+  if (f.segunda_revision_etiqueta) return String(f.segunda_revision_etiqueta);
+  if (f.segunda_revision_estado === "si") return "Sí";
+  if (f.segunda_revision_estado === "pendiente") return "Pendiente";
+  if (f.segunda_revision_estado === "excluida") return "Excluida";
+  return "No";
+}
+
+function tonoSegundaRevision(f: FilaHoja): "ok" | "alerta" | "peligro" | "neutro" {
+  if (f.segunda_revision_estado === "si") return "ok";
+  if (f.segunda_revision_estado === "pendiente") return "alerta";
+  if (f.segunda_revision_estado === "no") return "peligro";
+  return "neutro";
+}
+
 function tituloManual(f: FilaHoja): string | undefined {
   if (f.fuente_estado !== "manual") return undefined;
   if (!f.ajuste_manual) return "Resultado manual vigente";
@@ -157,6 +180,7 @@ export default function FacturasVista({ servidor, token, recarga, alAbrirDetalle
     params.set("offset", String(offset));
     params.set("orden", orden.clave);
     params.set("direccion", orden.direccion);
+    params.set("huso", Intl.DateTimeFormat().resolvedOptions().timeZone || "America/Mexico_City");
     if (estado) params.set("estado", estado);
     if (textoAplicado.trim()) params.set("texto", textoAplicado.trim());
     if (anioLimpio) params.set("anio", anioLimpio);
@@ -263,6 +287,16 @@ export default function FacturasVista({ servidor, token, recarga, alAbrirDetalle
     },
     { clave: "rfc_emisor", etiqueta: "RFC emisor", ancho: 124, valor: (f) => f.rfc_emisor || "" },
     {
+      clave: "lado",
+      etiqueta: "Lado",
+      ancho: 96,
+      opcionesFiltro: ["Emitida", "Recibida", "Sin lado"],
+      ordenarValor: (f) => etiquetaLado(f),
+      filtrarValor: (f) => etiquetaLado(f),
+      valor: (f) => etiquetaLado(f),
+      render: (f) => <span>{etiquetaLado(f)}</span>,
+    },
+    {
       clave: "uuid",
       etiqueta: "UUID",
       ancho: 142,
@@ -364,6 +398,30 @@ export default function FacturasVista({ servidor, token, recarga, alAbrirDetalle
         ) : (
           "0"
         ),
+    },
+    {
+      clave: "segunda_revision",
+      etiqueta: "Segunda revisión",
+      ancho: 176,
+      envolver: true,
+      opcionesFiltro: ["Sí", "No", "Pendiente", "Excluida"],
+      ordenarValor: (f) => etiquetaSegundaRevision(f),
+      filtrarValor: (f) =>
+        `${etiquetaSegundaRevision(f)} ${f.segunda_revision_motivo || ""}`.trim(),
+      valor: (f) => etiquetaSegundaRevision(f),
+      render: (f) => (
+        <div className="segunda-revision-celda">
+          <EtiquetaEstado
+            valor={`SEGUNDA_${f.segunda_revision_estado || "no"}`}
+            tono={tonoSegundaRevision(f)}
+            etiqueta={etiquetaSegundaRevision(f)}
+            titulo={f.segunda_revision_motivo || undefined}
+          />
+          {f.segunda_revision_motivo && (
+            <span className="subtexto">{f.segunda_revision_motivo}</span>
+          )}
+        </div>
+      ),
     },
     {
       clave: "aviso",
@@ -500,6 +558,11 @@ export default function FacturasVista({ servidor, token, recarga, alAbrirDetalle
             <EtiquetaEstado valor="BLOQUEO" etiqueta={`Bloqueos abiertos ${totales?.bloqueos_abiertos}`} />
           )}
           <span><strong>Hallazgos:</strong> {totales?.hallazgos ?? 0}</span>
+          <span>
+            <strong>Segunda revisión:</strong> Sí {totales?.por_segunda_revision?.si ?? 0} · No{" "}
+            {totales?.por_segunda_revision?.no ?? 0} · Pendiente {totales?.por_segunda_revision?.pendiente ?? 0} · Excluida{" "}
+            {totales?.por_segunda_revision?.excluida ?? 0}
+          </span>
           {cargando && <span className="hoja-cargando">Actualizando…</span>}
         </div>
         <TotalesGrupos totales={totales} />

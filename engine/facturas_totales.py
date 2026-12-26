@@ -36,6 +36,12 @@ ETIQUETAS_ESTATUS_SAT = {
     "no_encontrada": "No encontrada",
 }
 
+ETIQUETAS_LADO = {
+    "emitidas": "Emitida",
+    "recibidas": "Recibida",
+    "sin_lado": "Sin lado",
+}
+
 
 def estatus_sat_visible(sat_consultado_en: Any, sat_estado: Any) -> str:
     """Estatus mostrado según la última consulta al SAT, nunca según el default local."""

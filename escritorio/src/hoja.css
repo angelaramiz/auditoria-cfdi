@@ -514,7 +514,7 @@ select.hoja-filtro-control {
 .hoja-calculo.hoja-congela-primera thead tr.hoja-etiquetas th.hoja-col-fija,
 .hoja-calculo.hoja-congela-primera thead tr.hoja-filtros th.hoja-col-fija {
   position: sticky;
-  left: 40px;
+  left: var(--hoja-num-ancho, 40px);
   z-index: 4;
 }
 
@@ -532,7 +532,7 @@ select.hoja-filtro-control {
 
 .hoja-calculo.hoja-congela-primera tbody td.hoja-col-fija {
   position: sticky;
-  left: 40px;
+  left: var(--hoja-num-ancho, 40px);
   z-index: 1;
   background: #fff;
   box-shadow: 2px 0 0 #e3dccf;
@@ -552,6 +552,28 @@ select.hoja-filtro-control {
 
 .hoja-calculo tfoot td {
   white-space: normal;
+}
+
+.hoja-pie-contenido {
+  position: sticky;
+  left: calc(var(--hoja-num-ancho, 40px) + 8px);
+  width: calc(var(--hoja-ancho-visible, 720px) - var(--hoja-num-ancho, 40px) - 24px);
+  max-width: calc(var(--hoja-ancho-visible, 720px) - var(--hoja-num-ancho, 40px) - 24px);
+  box-sizing: border-box;
+}
+
+@media (max-width: 720px) {
+  .hoja-calculo.hoja-congela-primera thead tr.hoja-letras th.hoja-col-fija,
+  .hoja-calculo.hoja-congela-primera thead tr.hoja-etiquetas th.hoja-col-fija,
+  .hoja-calculo.hoja-congela-primera thead tr.hoja-filtros th.hoja-col-fija {
+    left: auto;
+  }
+
+  .hoja-calculo.hoja-congela-primera tbody td.hoja-col-fija {
+    position: static;
+    left: auto;
+    box-shadow: none;
+  }
 }
 
 /* Filtros de la bandeja y totales siempre visibles de la hoja. */

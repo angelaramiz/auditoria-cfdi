@@ -357,23 +357,40 @@ function ResumenTotalesResultados({
   estado,
   subtotales,
   facturasUnicas,
+  esParcial = false,
+  renglones,
+  manuales,
+  reglas,
 }: {
   estado: EstadoResultados;
   subtotales: ReturnType<typeof subtotalesPorSeccion>;
   facturasUnicas?: number | null;
+  esParcial?: boolean;
+  renglones?: number;
+  manuales?: number;
+  reglas?: number;
 }) {
   const resultadoFiltrado = subtotales.resultado;
+  const etiquetaResultado = esParcial
+    ? "Resultado parcial de lo filtrado (ingresos − costos − gastos)"
+    : "Resultado de lo filtrado (ingresos − costos − gastos)";
+  const pendientesMes = `${estado.pendientes.importe} (${estado.pendientes.filas?.length ?? 0} renglón(es))`;
+  const cuadreMes = estado.cuadre.cuadra
+    ? "cuadra al centavo"
+    : `no cuadra (diferencia ${estado.cuadre.diferencia_vs_facturas})`;
   return (
     <div className="resultados-totales">
       <div>
         <strong>Del mes completo (no cambia con filtros):</strong> Ingresos {estado.ingresos.total} · Costos {estado.costos.total} · Gastos{" "}
-        {estado.gastos.total} · Resultado {estado.resultado}
+        {estado.gastos.total} · Utilidad bruta {estado.utilidad_bruta} · Resultado {estado.resultado} · Pendientes {pendientesMes} ·
+        Cuadre: {cuadreMes}
       </div>
       <div>
         <strong>Subtotales de lo filtrado:</strong> Ingresos {textoImportePlano(subtotales.ingresos)} · Costos{" "}
-        {textoImportePlano(subtotales.costos)} · Gastos {textoImportePlano(subtotales.gastos)} · Resultado de lo filtrado (ingresos −
-        costos − gastos): {textoImportePlano(resultadoFiltrado)}
-        {resultadoFiltrado < 0 ? " (pérdida)" : ""}
+        {textoImportePlano(subtotales.costos)} · Gastos {textoImportePlano(subtotales.gastos)} · {etiquetaResultado}:{" "}
+        {textoImportePlano(resultadoFiltrado)}
+        {!esParcial && resultadoFiltrado < 0 ? " (pérdida)" : ""}
+        {esParcial ? " (parcial: el filtro oculta renglones; no es el resultado del mes)" : ""}
         {subtotales.pendientes > 0
           ? ` · Pendientes fuera de la suma: ${subtotales.pendientes} (${textoImportePlano(subtotales.pendientesImporte)})`
           : ""}
@@ -381,6 +398,11 @@ function ResumenTotalesResultados({
           ? ` · Facturas únicas visibles: ${facturasUnicas}`
           : ` · Facturas únicas del mes: ${estado.cuadre.facturas_incluidas}`}
       </div>
+      {renglones !== undefined && (
+        <div>
+          <strong>Renglones clasificados visibles:</strong> {renglones} · Manual {manuales ?? 0} · Regla {reglas ?? 0}
+        </div>
+      )}
     </div>
   );
 }
@@ -1351,6 +1373,7 @@ export default function ContabilidadVista({
                           estado={estado}
                           subtotales={subtotales}
                           facturasUnicas={null}
+                          esParcial={visibles.length !== filasEstadoCuentas.length}
                         />
                       ),
                       colSpan: columnasEstadoCuentas.length,
@@ -1388,6 +1411,9 @@ export default function ContabilidadVista({
             congelarPrimeraColumna
             pie={(visibles) => {
               const subtotales = subtotalesPorSeccion(visibles, "seccion");
+              const clasificados = visibles.filter((fila) => fila.seccion !== "Pendiente");
+              const manuales = clasificados.filter((fila) => fila.origen === "Manual").length;
+              const reglas = clasificados.filter((fila) => fila.origen === "Regla").length;
               return [
                 {
                   contenido: (
@@ -1395,6 +1421,10 @@ export default function ContabilidadVista({
                       estado={estado}
                       subtotales={subtotales}
                       facturasUnicas={subtotales.facturasUnicas}
+                      esParcial={visibles.length !== filasDetalleEstado.length}
+                      renglones={clasificados.length}
+                      manuales={manuales}
+                      reglas={reglas}
                     />
                   ),
                   colSpan: columnasDetalleEstado.length,

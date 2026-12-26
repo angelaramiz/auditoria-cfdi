@@ -150,6 +150,8 @@ export interface Factura {
   rfc_emisor: string;
   nombre_emisor: string;
   rfc_receptor: string;
+  lado?: "emitidas" | "recibidas" | "sin_lado";
+  lado_etiqueta?: string;
   fecha: string;
   moneda: string;
   metodo_pago: string;
@@ -185,6 +187,9 @@ export interface Factura {
   aviso_cambio_ajuste?: string | null;
   regreso_revision?: RegresoRevision | null;
   segunda_revision?: SegundaRevision | null;
+  segunda_revision_estado?: "si" | "no" | "pendiente" | "excluida";
+  segunda_revision_etiqueta?: string;
+  segunda_revision_motivo?: string | null;
   en_revision_por_bloqueo?: boolean;
   regresada_en?: string | null;
   estatus_sat: string;

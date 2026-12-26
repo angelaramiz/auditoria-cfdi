@@ -13,11 +13,12 @@ import re
 import sys
 import time
 import unicodedata
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from functools import cmp_to_key
 from typing import Any
 from uuid import uuid4
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import psycopg
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
@@ -27,9 +28,13 @@ import almacen
 import verdad
 from facturas_totales import (
     ETIQUETAS_ESTATUS_SAT as ETIQUETAS_ESTATUS_SAT_COMPARTIDAS,
+    ETIQUETAS_LADO,
+    GRUPOS as GRUPOS_LADO,
     acumular_totales,
     estatus_sat_visible as estatus_sat_visible_fn,
+    lado_factura,
 )
+from segunda_revision import evaluar_facturas_lote
 from paneles import (
     ESTADO_EFECTIVO_SQL,
     ErrorPanel,
@@ -63,29 +68,6 @@ def _iso(v: Any) -> str | None:
 _RE_TIPO_CFDI = re.compile(r"^[A-Za-z]$")
 _RE_MONEDA = re.compile(r"^[A-Za-z]{3}$")
 _FUENTES_FACTURA = ("manual", "automatico", "revision", "sin_auditoria")
-_COLUMNAS_FILTRO_FACTURA = (
-    "fecha",
-    "tipo",
-    "emisor",
-    "rfc_emisor",
-    "uuid",
-    "total",
-    "moneda",
-    "estatus_sat",
-    "estado",
-    "fuente",
-    "bloqueos",
-    "hallazgos",
-    "aviso",
-)
-_ALIAS_ORDEN_FACTURA = {
-    "nombre_emisor": "emisor",
-    "uuid_cfdi": "uuid",
-    "estado_auditoria": "estado",
-    "fuente_estado": "fuente",
-    "bloqueos_abiertos": "bloqueos",
-    "tipo_cfdi": "tipo",
-}
 _ETIQUETAS_ESTADO_FACTURA = {
     "LISTO": "Listo",
     "EXCEPCION": "Excepción",
@@ -98,6 +80,126 @@ _ETIQUETAS_FUENTE_FACTURA = {
     "sin_auditoria": "Sin auditoría",
 }
 _ETIQUETAS_ESTATUS_SAT = ETIQUETAS_ESTATUS_SAT_COMPARTIDAS
+
+_COLUMNAS_FILTRO_FACTURA = (
+    "fecha",
+    "tipo",
+    "emisor",
+    "rfc_emisor",
+    "lado",
+    "uuid",
+    "total",
+    "moneda",
+    "estatus_sat",
+    "estado",
+    "fuente",
+    "bloqueos",
+    "hallazgos",
+    "segunda_revision",
+    "aviso",
+)
+_ALIAS_ORDEN_FACTURA = {
+    "nombre_emisor": "emisor",
+    "uuid_cfdi": "uuid",
+    "estado_auditoria": "estado",
+    "fuente_estado": "fuente",
+    "bloqueos_abiertos": "bloqueos",
+    "tipo_cfdi": "tipo",
+    "lado_etiqueta": "lado",
+    "segunda_revision_etiqueta": "segunda_revision",
+}
+_ETIQUETAS_SEGUNDA_REVISION = {
+    "si": "Sí",
+    "no": "No",
+    "pendiente": "Pendiente",
+    "excluida": "Excluida",
+}
+_ORDEN_SEGUNDA_REVISION = {clave: indice for indice, clave in enumerate(("si", "no", "pendiente", "excluida"))}
+_MOTIVOS_SEGUNDA_REVISION = {
+    "sin_segunda_revision": "Falta su segunda revisión completa",
+    "sin_auditoria_sistema": "Falta la nueva auditoría del sistema",
+    "sin_confirmacion": "Falta la confirmación de otra persona",
+    "excepcion": "Está en excepción",
+    "en_revision": "Está en revisión por un bloqueo posterior",
+    "sin_auditoria": "Sin auditoría o sin terminar",
+}
+_MOTIVOS_EXCLUSION_SEGUNDA = {
+    "cancelada": "Cancelada",
+    "traslado": "Traslado",
+}
+
+
+def _clasificar_segunda_revision(item: dict | None) -> dict[str, Any]:
+    """Traduce la evaluación de segunda revisión a lo visible en la bandeja.
+
+    Sí: auditoría del sistema y confirmación vigentes. No: el resultado no es
+    Listo (Excepción o Sin auditoría). Pendiente: está Listo pero falta uno de
+    los dos pasos. Excluida: no se exige por cancelación SAT confirmada o
+    traslado T con XML. Los cuatro estados suman todas las facturas filtradas.
+    """
+    if not item:
+        return {
+            "segunda_revision_estado": "no",
+            "segunda_revision_etiqueta": _ETIQUETAS_SEGUNDA_REVISION["no"],
+            "segunda_revision_motivo": "Sin revisión calculada",
+        }
+    exclusion = item.get("exclusion")
+    if exclusion:
+        motivo = _MOTIVOS_EXCLUSION_SEGUNDA.get(str(exclusion).strip().lower(), str(exclusion))
+        return {
+            "segunda_revision_estado": "excluida",
+            "segunda_revision_etiqueta": _ETIQUETAS_SEGUNDA_REVISION["excluida"],
+            "segunda_revision_motivo": motivo,
+        }
+    if item.get("revision"):
+        return {
+            "segunda_revision_estado": "si",
+            "segunda_revision_etiqueta": _ETIQUETAS_SEGUNDA_REVISION["si"],
+            "segunda_revision_motivo": None,
+        }
+    estado = str((item.get("efectivo") or {}).get("estado") or "SIN_AUDITORIA")
+    codigo = "pendiente" if estado == "LISTO" else "no"
+    motivo_codigo = str(item.get("motivo") or ("sin_segunda_revision" if codigo == "pendiente" else "sin_auditoria"))
+    motivo = _MOTIVOS_SEGUNDA_REVISION.get(motivo_codigo, "Requiere revisión")
+    return {
+        "segunda_revision_estado": codigo,
+        "segunda_revision_etiqueta": _ETIQUETAS_SEGUNDA_REVISION[codigo],
+        "segunda_revision_motivo": motivo,
+    }
+
+
+def _anotar_factura(factura: dict, item: dict | None, empresa_rfc: Any) -> None:
+    lado = lado_factura(empresa_rfc, factura.get("rfc_emisor"), factura.get("rfc_receptor"))
+    factura["lado"] = lado
+    factura["lado_etiqueta"] = ETIQUETAS_LADO.get(lado, lado)
+    factura.update(_clasificar_segunda_revision(item))
+
+
+def _normalizar_filtro_lado(valor: str | None) -> str | None:
+    if not valor or not valor.strip():
+        return None
+    normalizado = _normalizar_filtro(valor).replace(" ", "_")
+    mapa = {
+        "emitida": "emitidas",
+        "emitidas": "emitidas",
+        "recibida": "recibidas",
+        "recibidas": "recibidas",
+        "sin_lado": "sin_lado",
+        "sin_lado_identificado": "sin_lado",
+    }
+    if normalizado not in mapa:
+        raise HTTPException(status_code=422, detail="El lado debe ser emitida, recibida o sin lado identificado.")
+    return mapa[normalizado]
+
+
+def _normalizar_filtro_segunda(valor: str | None) -> str | None:
+    if not valor or not valor.strip():
+        return None
+    normalizado = _normalizar_filtro(valor)
+    mapa = {"si": "si", "no": "no", "pendiente": "pendiente", "excluida": "excluida"}
+    if normalizado not in mapa:
+        raise HTTPException(status_code=422, detail="La segunda revisión debe ser sí, no, pendiente o excluida.")
+    return mapa[normalizado]
 
 
 def _normalizar_filtro(valor: Any) -> str:
@@ -112,6 +214,29 @@ def _fecha_ddmmaaaa(valor: Any) -> str:
         return date.fromisoformat(str(valor)[:10]).strftime("%d/%m/%Y")
     except ValueError:
         return str(valor)
+
+
+def _fecha_hora_local(valor: Any, zona: ZoneInfo | None) -> str:
+    """Fecha dd/mm/aaaa de un timestamp en la zona local del navegador.
+
+    Las consultas SAT se guardan en UTC; sin convertir, una consulta del 20/12
+    a las 20:00 de México aparecía como 21/12. El huso que envía el navegador
+    define filtro y presentación, con America/Mexico_City por omisión.
+    """
+    if not valor:
+        return ""
+    texto = str(valor).strip()
+    if "T" in texto or " " in texto:
+        try:
+            fecha = datetime.fromisoformat(texto.replace("Z", "+00:00"))
+            if fecha.tzinfo is None:
+                fecha = fecha.replace(tzinfo=timezone.utc)
+            if zona is not None:
+                fecha = fecha.astimezone(zona)
+            return fecha.strftime("%d/%m/%Y")
+        except ValueError:
+            pass
+    return _fecha_ddmmaaaa(valor)
 
 
 def _importe_decimal(valor: Any) -> Decimal:
@@ -133,19 +258,23 @@ def _aviso_factura(fila: dict) -> str:
     return "Sin aviso"
 
 
-def _presentacion_factura(fila: dict) -> dict[str, str]:
+def _presentacion_factura(fila: dict, zona: ZoneInfo | None = None) -> dict[str, str]:
     estado = fila.get("estado_auditoria") or "SIN_AUDITORIA"
     fuente = fila.get("fuente_estado") or "sin_auditoria"
     estatus_code = fila.get("estatus_sat_visible") or estatus_sat_visible_fn(
         fila.get("sat_consultado_en"), fila.get("sat_estado")
     )
     estatus_label = _ETIQUETAS_ESTATUS_SAT.get(estatus_code, estatus_code)
-    consulta = _fecha_ddmmaaaa(fila.get("sat_consultado_en"))
+    consulta = _fecha_hora_local(fila.get("sat_consultado_en"), zona)
+    segunda_codigo = str(fila.get("segunda_revision_estado") or "no")
+    segunda_etiqueta = _ETIQUETAS_SEGUNDA_REVISION.get(segunda_codigo, segunda_codigo)
+    segunda_motivo = fila.get("segunda_revision_motivo")
     return {
         "fecha": f"{_fecha_ddmmaaaa(fila.get('fecha'))} {fila.get('fecha') or ''}".strip(),
         "tipo": str(fila.get("tipo") or ""),
         "emisor": str(fila.get("nombre_emisor") or ""),
         "rfc_emisor": str(fila.get("rfc_emisor") or ""),
+        "lado": str(fila.get("lado_etiqueta") or ""),
         "uuid": str(fila.get("uuid_cfdi") or ""),
         "total": str(fila.get("total") or "0.00"),
         "moneda": str(fila.get("moneda") or ""),
@@ -154,6 +283,7 @@ def _presentacion_factura(fila: dict) -> dict[str, str]:
         "fuente": _ETIQUETAS_FUENTE_FACTURA.get(fuente, fuente),
         "bloqueos": str(int(fila.get("bloqueos_abiertos") or 0)),
         "hallazgos": str(int(fila.get("hallazgos") or 0)),
+        "segunda_revision": f"{segunda_etiqueta} · {segunda_motivo}" if segunda_motivo else segunda_etiqueta,
         "aviso": _aviso_factura(fila),
     }
 
@@ -167,6 +297,8 @@ def _clave_orden_factura(fila: dict, presentacion: dict[str, str], clave: str) -
         return _normalizar_filtro(presentacion["emisor"])
     if clave == "rfc_emisor":
         return presentacion["rfc_emisor"].upper()
+    if clave == "lado":
+        return GRUPOS_LADO.index(fila.get("lado")) if fila.get("lado") in GRUPOS_LADO else None
     if clave == "uuid":
         return presentacion["uuid"].lower()
     if clave == "total":
@@ -183,6 +315,8 @@ def _clave_orden_factura(fila: dict, presentacion: dict[str, str], clave: str) -
         return int(fila.get("bloqueos_abiertos") or 0)
     if clave == "hallazgos":
         return int(fila.get("hallazgos") or 0)
+    if clave == "segunda_revision":
+        return _ORDEN_SEGUNDA_REVISION.get(str(fila.get("segunda_revision_estado") or "no"))
     if clave == "aviso":
         return _normalizar_filtro(presentacion["aviso"])
     return ""
@@ -629,6 +763,9 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
         tipo: str | None = None,
         moneda: str | None = None,
         fuente: str | None = None,
+        lado: str | None = None,
+        segunda_revision: str | None = None,
+        huso: str | None = None,
         con_bloqueos: bool = False,
         con_hallazgos: bool = False,
         orden: str = "fecha",
@@ -637,6 +774,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
         col_tipo: str | None = None,
         col_emisor: str | None = None,
         col_rfc_emisor: str | None = None,
+        col_lado: str | None = None,
         col_uuid: str | None = None,
         col_total: str | None = None,
         col_moneda: str | None = None,
@@ -645,6 +783,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
         col_fuente: str | None = None,
         col_bloqueos: str | None = None,
         col_hallazgos: str | None = None,
+        col_segunda_revision: str | None = None,
         col_aviso: str | None = None,
     ) -> dict:
         limite = max(1, min(limite, 500))
@@ -683,6 +822,15 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
             fuente = fuente.lower()
             if fuente not in _FUENTES_FACTURA:
                 raise HTTPException(status_code=422, detail="La fuente debe ser manual, automatico, revision o sin_auditoria.")
+        lado = _normalizar_filtro_lado(validar_texto(lado, "El lado", 32))
+        segunda_revision = _normalizar_filtro_segunda(
+            validar_texto(segunda_revision, "La segunda revisión", 24)
+        )
+        nombre_huso = validar_texto(huso, "El huso horario", 64) or "America/Mexico_City"
+        try:
+            zona = ZoneInfo(nombre_huso)
+        except (ZoneInfoNotFoundError, ValueError) as error:
+            raise HTTPException(status_code=422, detail=f"El huso horario no es válido: {nombre_huso}.") from error
         orden = (validar_texto(orden, "La columna de orden", 40) or "fecha").lower()
         orden = _ALIAS_ORDEN_FACTURA.get(orden, orden)
         if orden not in _COLUMNAS_FILTRO_FACTURA:
@@ -722,6 +870,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
                 ("tipo", col_tipo),
                 ("emisor", col_emisor),
                 ("rfc_emisor", col_rfc_emisor),
+                ("lado", col_lado),
                 ("uuid", col_uuid),
                 ("total", col_total),
                 ("moneda", col_moneda),
@@ -730,6 +879,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
                 ("fuente", col_fuente),
                 ("bloqueos", col_bloqueos),
                 ("hallazgos", col_hallazgos),
+                ("segunda_revision", col_segunda_revision),
                 ("aviso", col_aviso),
             )
             if valor and valor.strip()
@@ -740,15 +890,37 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
         inicio_log = time.perf_counter()
         with conexion(sesion["tenant_id"]) as con:
             filas = con.execute(sql, valores).fetchall()
+            evaluados = evaluar_facturas_lote(
+                con, sesion["tenant_id"], [dict(fila) for fila in filas]
+            )
+        evaluados_por_id = {str(item["factura"]["id"]): item for item in evaluados}
 
         # Se filtra, ordena y pagina en servidor sobre el mismo cálculo de
         # estado efectivo que usa la bandeja. Los filtros derivados (fuente,
-        # bloqueos abiertos, estatus SAT y columnas visibles) se aplican sobre
-        # la presentación, después de _factura_lista, para no duplicar reglas.
-        facturas = [_factura_lista(dict(fila)) for fila in filas]
-        presentaciones = [_presentacion_factura(fila) for fila in facturas]
+        # bloqueos abiertos, estatus SAT, lado, segunda revisión y columnas
+        # visibles) se aplican sobre la presentación, después de _factura_lista.
+        facturas: list[dict] = []
+        presentaciones: list[dict[str, str]] = []
+        for fila in filas:
+            factura = _factura_lista(dict(fila))
+            _anotar_factura(
+                factura, evaluados_por_id.get(str(fila["id"])), sesion.get("empresa_rfc")
+            )
+            facturas.append(factura)
+            presentaciones.append(_presentacion_factura(factura, zona))
         if fuente:
             conservar = [i for i, fila in enumerate(facturas) if fila.get("fuente_estado") == fuente]
+            facturas = [facturas[i] for i in conservar]
+            presentaciones = [presentaciones[i] for i in conservar]
+        if lado:
+            conservar = [i for i, fila in enumerate(facturas) if fila.get("lado") == lado]
+            facturas = [facturas[i] for i in conservar]
+            presentaciones = [presentaciones[i] for i in conservar]
+        if segunda_revision:
+            conservar = [
+                i for i, fila in enumerate(facturas)
+                if fila.get("segunda_revision_estado") == segunda_revision
+            ]
             facturas = [facturas[i] for i in conservar]
             presentaciones = [presentaciones[i] for i in conservar]
         if con_bloqueos:
@@ -783,6 +955,8 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
 
         por_estado = {"LISTO": 0, "EXCEPCION": 0, "SIN_AUDITORIA": 0}
         por_fuente = {clave: 0 for clave in _FUENTES_FACTURA}
+        por_lado = {clave: 0 for clave in GRUPOS_LADO}
+        por_segunda_revision = {clave: 0 for clave in _ETIQUETAS_SEGUNDA_REVISION}
         bloqueos_totales = 0
         hallazgos_totales = 0
         con_bloqueos_total = 0
@@ -791,6 +965,10 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
             por_estado[estado_fila] = por_estado.get(estado_fila, 0) + 1
             fuente_fila = fila.get("fuente_estado") or "sin_auditoria"
             por_fuente[fuente_fila] = por_fuente.get(fuente_fila, 0) + 1
+            lado_fila = fila.get("lado") or "sin_lado"
+            por_lado[lado_fila] = por_lado.get(lado_fila, 0) + 1
+            segunda_fila = fila.get("segunda_revision_estado") or "no"
+            por_segunda_revision[segunda_fila] = por_segunda_revision.get(segunda_fila, 0) + 1
             bloqueos_fila = int(fila.get("bloqueos_abiertos") or 0)
             bloqueos_totales += bloqueos_fila
             if bloqueos_fila > 0:
@@ -805,6 +983,8 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
         totales.update({
             "por_estado": por_estado,
             "por_fuente": por_fuente,
+            "por_lado": por_lado,
+            "por_segunda_revision": por_segunda_revision,
             "con_bloqueos": con_bloqueos_total,
             "bloqueos_abiertos": bloqueos_totales,
             "hallazgos": hallazgos_totales,
@@ -840,6 +1020,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
             ).fetchone()
             if not f:
                 raise HTTPException(status_code=404, detail="Factura no encontrada.")
+            evaluado_detalle = evaluar_facturas_lote(con, sesion["tenant_id"], [dict(f)])[0]
             conceptos = con.execute(
                 """
                 SELECT id, clave_prod_serv, clave_unidad, objeto_imp, descripcion,
@@ -982,8 +1163,10 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
                 """,
                 (sesion["tenant_id"], f["uuid_cfdi"]),
             ).fetchall()
+        factura_publica = _factura_lista(f)
+        _anotar_factura(factura_publica, evaluado_detalle, sesion.get("empresa_rfc"))
         return {
-            "factura": _factura_lista(f),
+            "factura": factura_publica,
             "conceptos": [
                 {
                     "id": str(c["id"]),
@@ -1005,12 +1188,12 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
             "desglose_impuestos": bool(f["desglose_impuestos"]),
             "retenciones": retenciones_resumen,
             "resultado_efectivo": {
-                "estado": _factura_lista(f)["estado_auditoria"],
+                "estado": factura_publica["estado_auditoria"],
                 "cuenta": f["cuenta"],
-                "fuente_estado": _factura_lista(f)["fuente_estado"],
+                "fuente_estado": factura_publica["fuente_estado"],
                 "fuente_cuenta": "manual" if f.get("ajuste_clasificacion_valor") else ("automatico" if f.get("cuenta_automatica") else "sin_auditoria"),
-                "ajuste_manual": _factura_lista(f).get("ajuste_manual"),
-                "regreso_revision": _factura_lista(f).get("regreso_revision"),
+                "ajuste_manual": factura_publica.get("ajuste_manual"),
+                "regreso_revision": factura_publica.get("regreso_revision"),
                 **_cambio_ajuste_fila(f),
             },
             "auditoria": auditoria,

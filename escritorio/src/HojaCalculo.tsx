@@ -1,4 +1,4 @@
-import { KeyboardEvent, ReactNode, useRef, useState } from "react";
+import { CSSProperties, KeyboardEvent, ReactNode, useEffect, useRef, useState } from "react";
 import "./hoja.css";
 
 export type FilaHoja = Record<string, any>;
@@ -185,6 +185,32 @@ export default function HojaCalculo({
   const [ordenInterno, setOrdenInterno] = useState<OrdenHoja | null>(ordenInicial);
   const [filtrosInternos, setFiltrosInternos] = useState<Record<string, string>>({});
   const envolturaRef = useRef<HTMLDivElement | null>(null);
+  const [anchoNumero, setAnchoNumero] = useState(40);
+  const [anchoVisible, setAnchoVisible] = useState(0);
+
+  useEffect(() => {
+    const envoltura = envolturaRef.current;
+    if (!envoltura) return;
+    const medir = () => {
+      const numero = envoltura.querySelector(
+        "tbody th.hoja-num, thead tr.hoja-etiquetas th.hoja-esquina, thead tr.hoja-letras th.hoja-esquina",
+      ) as HTMLElement | null;
+      const ancho = numero?.getBoundingClientRect().width || 40;
+      setAnchoNumero((actual) => (Math.abs(actual - ancho) > 0.5 ? ancho : actual));
+      const visible = envoltura.clientWidth || 0;
+      setAnchoVisible((actual) => (Math.abs(actual - visible) > 0.5 ? visible : actual));
+    };
+    medir();
+    const observador = typeof ResizeObserver !== "undefined" ? new ResizeObserver(medir) : null;
+    observador?.observe(envoltura);
+    const tabla = envoltura.querySelector("table");
+    if (tabla) observador?.observe(tabla);
+    window.addEventListener("resize", medir);
+    return () => {
+      observador?.disconnect();
+      window.removeEventListener("resize", medir);
+    };
+  }, [columnas.length, filas.length, congelarPrimeraColumna]);
 
   const ordenExternoActivo = Boolean(alCambiarOrden);
   const filtroExternoActivo = Boolean(alCambiarFiltroColumna);
@@ -315,6 +341,23 @@ export default function HojaCalculo({
     setAviso("");
   }
 
+  const variablesHoja = {
+    "--hoja-num-ancho": `${anchoNumero}px`,
+    "--hoja-ancho-visible": `${anchoVisible || 720}px`,
+  } as CSSProperties;
+
+  function estiloAncho(columna: ColumnaHoja, fija: boolean): CSSProperties | undefined {
+    if (!columna.ancho) return undefined;
+    if (fija) {
+      return {
+        width: `${columna.ancho}px`,
+        minWidth: `${columna.ancho}px`,
+        maxWidth: `${columna.ancho}px`,
+      };
+    }
+    return { minWidth: `${columna.ancho}px` };
+  }
+
   return (
     <div className="hoja-bloque">
       <div className="hoja-barra">
@@ -367,6 +410,7 @@ export default function HojaCalculo({
       >
         <table
           className={`hoja-calculo${congelarPrimeraColumna ? " hoja-congela-primera" : ""}${className ? ` ${className}` : ""}`}
+          style={variablesHoja}
           role="grid"
           aria-label={titulo || "Hoja de cálculo"}
         >
@@ -392,7 +436,7 @@ export default function HojaCalculo({
                       columna.alinear === "der" ? "der" : columna.alinear === "centro" ? "centro" : "",
                       congelarPrimeraColumna && indice === 0 ? "hoja-col-fija" : "",
                     ].filter(Boolean).join(" ") || undefined}
-                    style={columna.ancho ? { minWidth: `${columna.ancho}px` } : undefined}
+                    style={estiloAncho(columna, congelarPrimeraColumna && indice === 0)}
                     title={columna.etiqueta}
                     aria-sort={activo ? (direccion === "asc" ? "ascending" : "descending") : "none"}
                   >
@@ -503,7 +547,7 @@ export default function HojaCalculo({
                         <td
                           key={columna.clave}
                           className={clases || undefined}
-                          style={columna.ancho ? { minWidth: `${columna.ancho}px` } : undefined}
+                          style={estiloAncho(columna, congelarPrimeraColumna && ci === 0)}
                           data-celda={`${letras[ci]}${fv + 1}`}
                           onClick={() => seleccionar(fv, ci)}
                         >
@@ -527,7 +571,7 @@ export default function HojaCalculo({
                       colSpan={celda.colSpan || 1}
                       className={celda.alinear === "der" ? "der" : celda.alinear === "centro" ? "centro" : undefined}
                     >
-                      {celda.contenido}
+                      <div className="hoja-pie-contenido">{celda.contenido}</div>
                     </td>
                   ) : null,
                 )}

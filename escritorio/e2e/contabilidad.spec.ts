@@ -1777,6 +1777,53 @@ test("H4-F2: totales de Resultados separan subtotales por sección y no suman in
     await expect(pieDetalle).toContainText("Resultado de lo filtrado (ingresos − costos − gastos): 100.00");
     await expect(pieDetalle).not.toContainText("2900.00");
     await expect(pieDetalle).toContainText("Facturas únicas visibles: 2");
+    await expect(pieCuentas).toContainText("Utilidad bruta 1500.00");
+    await expect(pieCuentas).toContainText("Pendientes");
+    await expect(pieCuentas).toContainText("Cuadre:");
+    await expect(pieDetalle).toContainText("Renglones clasificados visibles: 2");
+    await expect(pieDetalle).toContainText("Manual 2 · Regla 0");
+
+    // N-2: al filtrar sólo Gastos, el resultado es parcial y no se llama pérdida.
+    await panelCuentas.getByLabel("Filtrar por Sección").fill("Gastos");
+    await expect(pieCuentas).toContainText("Resultado parcial de lo filtrado (ingresos − costos − gastos): -1400.00", { timeout: 20_000 });
+    await expect(pieCuentas).toContainText("parcial: el filtro oculta renglones");
+    await expect(pieCuentas).not.toContainText("pérdida");
+    await panelCuentas.getByRole("button", { name: "Quitar filtros", exact: true }).click();
+    await expect(pieCuentas).toContainText("Resultado de lo filtrado (ingresos − costos − gastos): 100.00", { timeout: 20_000 });
+
+    await panelDetalle.getByLabel("Filtrar por Sección").fill("Gastos");
+    await expect(pieDetalle).toContainText("Resultado parcial de lo filtrado (ingresos − costos − gastos): -1400.00", { timeout: 20_000 });
+    await expect(pieDetalle).not.toContainText("pérdida");
+    await panelDetalle.getByRole("button", { name: "Quitar filtros", exact: true }).click();
+    await expect(pieDetalle).toContainText("Resultado de lo filtrado (ingresos − costos − gastos): 100.00", { timeout: 20_000 });
+
+    // N-1: en celular no se congela la primera columna de datos y queda libre al menos la mitad de la hoja.
+    for (const ancho of [430, 390]) {
+      await page.setViewportSize({ width: ancho, height: 900 });
+      await page.waitForTimeout(250);
+      for (const panel of [panelCuentas, panelDetalle]) {
+        const medidas = await panel.evaluate((seccion) => {
+          const envoltura = seccion.querySelector(".hoja-envoltura") as HTMLElement;
+          const numero = envoltura.querySelector("thead tr.hoja-etiquetas th.hoja-esquina") as HTMLElement;
+          const fija = envoltura.querySelector("tbody td.hoja-col-fija") as HTMLElement;
+          const marco = envoltura.getBoundingClientRect();
+          const numeroMarco = numero.getBoundingClientRect();
+          return {
+            documento: document.documentElement.scrollWidth,
+            vista: window.innerWidth,
+            visible: envoltura.clientWidth,
+            scroll: envoltura.scrollWidth,
+            numeroAncho: numeroMarco.right - marco.left,
+            posicionFija: getComputedStyle(fija).position,
+          };
+        });
+        expect(medidas.documento).toBeLessThanOrEqual(medidas.vista + 1);
+        expect(medidas.scroll).toBeGreaterThan(medidas.visible);
+        expect(medidas.visible - medidas.numeroAncho).toBeGreaterThanOrEqual(medidas.visible / 2);
+        expect(medidas.posicionFija).toBe("static");
+      }
+    }
+    await page.setViewportSize({ width: 1280, height: 900 });
     expect(erroresPagina, "sin errores no capturados en la interfaz").toEqual([]);
   } finally {
     await page.unroute("**/api/v1/contabilidad/estado-resultados*").catch(() => undefined);
