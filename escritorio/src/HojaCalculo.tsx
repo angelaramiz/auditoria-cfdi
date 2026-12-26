@@ -189,6 +189,7 @@ export default function HojaCalculo({
   const [seleccion, setSeleccion] = useState<{ f: number; c: number } | null>(null);
   const [esMovil, setEsMovil] = useState(false);
   const seleccionRef = useRef<{ f: number; c: number } | null>(null);
+  const punteroEnGrillaRef = useRef(false);
   const [aviso, setAviso] = useState("");
   const [ordenInterno, setOrdenInterno] = useState<OrdenHoja | null>(ordenInicial);
   const [filtrosInternos, setFiltrosInternos] = useState<Record<string, string>>({});
@@ -281,7 +282,8 @@ export default function HojaCalculo({
   const pieResuelto = typeof pie === "function" ? pie(visibles.map((v) => v.fila)) : pie;
 
   // F-2: al mover la celda activa con teclado o clic, mantenerla completa a la
-  // vista contando encabezado fijo, pie fijo y columnas congeladas.
+  // vista dentro de la hoja (encabezado y pie fijos, columnas congeladas y
+  // scrollbar) y también dentro de la ventana o del panel desplazable.
   useLayoutEffect(() => {
     if (!sel) return;
     const envoltura = envolturaRef.current;
@@ -292,8 +294,12 @@ export default function HojaCalculo({
     if (!celda) return;
     const disposicion = envoltura.getBoundingClientRect();
     const rect = celda.getBoundingClientRect();
+    const bordeIzq = disposicion.left + envoltura.clientLeft;
+    const bordeDer = bordeIzq + envoltura.clientWidth;
+    const bordeSup = disposicion.top + envoltura.clientTop;
+    const bordeInf = bordeSup + envoltura.clientHeight;
     const fila = celda.closest("tr");
-    let izquierda = disposicion.left;
+    let izquierda = bordeIzq;
     const numero = fila?.querySelector<HTMLElement>("th.hoja-num");
     if (numero) izquierda = Math.max(izquierda, numero.getBoundingClientRect().right);
     const fija = fila?.querySelector<HTMLElement>("td.hoja-col-fija");
@@ -304,23 +310,67 @@ export default function HojaCalculo({
     ) {
       izquierda = Math.max(izquierda, fija.getBoundingClientRect().right);
     }
-    const esquina = envoltura.querySelector<HTMLElement>(
-      "thead tr.hoja-filtros th.hoja-esquina, thead tr.hoja-etiquetas th.hoja-esquina",
-    );
-    const arriba = Math.max(disposicion.top, esquina ? esquina.getBoundingClientRect().bottom : disposicion.top);
+    // La última fila fija del encabezado es la de filtros si existe; si no,
+    // la de etiquetas. Se toma el borde inferior máximo de las esquinas fijas.
+    let arriba = bordeSup;
+    envoltura
+      .querySelectorAll<HTMLElement>(
+        "thead tr.hoja-letras th.hoja-esquina, thead tr.hoja-etiquetas th.hoja-esquina, thead tr.hoja-filtros th.hoja-esquina",
+      )
+      .forEach((esquina) => {
+        arriba = Math.max(arriba, esquina.getBoundingClientRect().bottom);
+      });
     const celdaPie = envoltura.querySelector<HTMLElement>("tfoot td, tfoot th");
-    const abajo = Math.min(disposicion.bottom, celdaPie ? celdaPie.getBoundingClientRect().top : disposicion.bottom);
-    const derecha = disposicion.right;
+    const abajo = Math.min(bordeInf, celdaPie ? celdaPie.getBoundingClientRect().top : bordeInf);
     const margen = 3;
-    if (rect.left < izquierda + margen) {
-      envoltura.scrollLeft -= izquierda + margen - rect.left;
-    } else if (rect.right > derecha - margen) {
-      envoltura.scrollLeft += rect.right - (derecha - margen);
+    const esCeldaFija = celda.classList.contains("hoja-col-fija")
+      && typeof window !== "undefined"
+      && window.getComputedStyle(celda).position === "sticky";
+    const margenIzq = esCeldaFija ? 0 : margen;
+    if (rect.left < izquierda + margenIzq) {
+      envoltura.scrollLeft -= izquierda + margenIzq - rect.left;
+    } else if (rect.right > bordeDer - margen) {
+      envoltura.scrollLeft += rect.right - (bordeDer - margen);
     }
     if (rect.top < arriba + margen) {
       envoltura.scrollTop -= arriba + margen - rect.top;
     } else if (rect.bottom > abajo - margen) {
       envoltura.scrollTop += rect.bottom - (abajo - margen);
+    }
+    // En ventanas bajas o celular, además de la hoja se mueve el panel
+    // desplazable o la página para que la celda quede dentro de la ventana.
+    const acercarAlAncestro = (ancestro: HTMLElement) => {
+      const estilo = window.getComputedStyle(ancestro);
+      if (!/(auto|scroll)/.test(estilo.overflowY) || ancestro.scrollHeight <= ancestro.clientHeight + 1) return;
+      const caja = ancestro.getBoundingClientRect();
+      const arribaAncestro = caja.top + ancestro.clientTop;
+      const abajoAncestro = arribaAncestro + ancestro.clientHeight;
+      const r = celda.getBoundingClientRect();
+      let delta = 0;
+      if (r.top < arribaAncestro + margen) {
+        delta = -(arribaAncestro + margen - r.top);
+      } else if (r.bottom > abajoAncestro - margen) {
+        delta = r.bottom - (abajoAncestro - margen);
+      }
+      if (delta !== 0) {
+        // El panel usa scroll-behavior:smooth; para teclado hay que moverlo
+        // de inmediato, no dejar la celda fuera de vista durante la animación.
+        const previo = ancestro.style.scrollBehavior;
+        ancestro.style.scrollBehavior = "auto";
+        ancestro.scrollTop += delta;
+        ancestro.style.scrollBehavior = previo;
+      }
+    };
+    let ancestro = envoltura.parentElement;
+    while (ancestro && ancestro !== document.documentElement && ancestro !== document.body) {
+      acercarAlAncestro(ancestro);
+      ancestro = ancestro.parentElement;
+    }
+    const trasAncestros = celda.getBoundingClientRect();
+    if (trasAncestros.top < margen) {
+      window.scrollBy(0, trasAncestros.top - margen);
+    } else if (trasAncestros.bottom > window.innerHeight - margen) {
+      window.scrollBy(0, trasAncestros.bottom - (window.innerHeight - margen));
     }
   }, [sel, esMovil, anchoVisible, visibles.length]);
 
@@ -428,8 +478,10 @@ export default function HojaCalculo({
 
   function alEnfocarGrilla(evento: FocusEvent<HTMLDivElement>) {
     // Tab entra a la cuadrícula y deja activa la primera celda; si el foco
-    // viene de seleccionar una celda o de un control interno, no lo pisa.
+    // viene de un clic o toque (que seleccionará su propia celda) o de un
+    // control interno, no lo pisa ni desplaza la hoja antes del clic.
     if (evento.target !== evento.currentTarget) return;
+    if (punteroEnGrillaRef.current) return;
     if (seleccionRef.current) return;
     if (visibles.length === 0 || indicesNavegables.length === 0) return;
     aplicarSeleccion({ f: 0, c: indicesNavegables[0] });
@@ -498,6 +550,9 @@ export default function HojaCalculo({
         ref={envolturaRef}
         tabIndex={0}
         onFocus={alEnfocarGrilla}
+        onPointerDown={() => { punteroEnGrillaRef.current = true; }}
+        onPointerUp={() => { punteroEnGrillaRef.current = false; }}
+        onPointerCancel={() => { punteroEnGrillaRef.current = false; }}
         onKeyDown={alTeclado}
         role="region"
         aria-label={titulo || "Hoja de cálculo"}

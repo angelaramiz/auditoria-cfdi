@@ -93,8 +93,6 @@ async function entrar(page: Page): Promise<void> {
   await expect(page.locator("h1")).toHaveText("Bandeja de facturas", { timeout: 20_000 });
 }
 
-test.describe.configure({ mode: "serial" });
-
 test.beforeAll(async () => {
   const salud = await fetch(`${SERVIDOR}/salud`).catch(() => null);
   if (!salud || !salud.ok) throw new Error(`La API no responde en ${SERVIDOR}. Levanta los servicios locales antes de las E2E.`);
@@ -196,6 +194,7 @@ test("H4-F3: Por qué quedó así, teclado, colores, cajón y columnas de celula
     await test.step("Por qué quedó así va primero, Comprobaciones después y la Excepción es roja en lista y expediente", async () => {
       await page.locator("section.facturas-panel .buscador input").fill("NUBE");
       await page.locator("section.facturas-panel .buscador").getByRole("button", { name: "Buscar", exact: true }).click();
+      await expect(page.locator("section.facturas-panel .hoja-cargando")).toHaveCount(0, { timeout: 20_000 });
       const filaBase = page.locator("section.facturas-panel tbody tr.fila-click").filter({ hasText: "NUBE DIGITAL SA DE CV" });
       await expect(filaBase).toHaveCount(1, { timeout: 20_000 });
       const chipLista = filaBase.locator("td").nth(14).locator(".chip");
@@ -260,6 +259,7 @@ test("H4-F3: Por qué quedó así, teclado, colores, cajón y columnas de celula
       const buscar = page.locator("section.facturas-panel .buscador input");
       await buscar.fill("");
       await page.locator("section.facturas-panel .buscador").getByRole("button", { name: "Buscar", exact: true }).click();
+      await expect(page.locator("section.facturas-panel .hoja-cargando")).toHaveCount(0, { timeout: 20_000 });
       const filas = page.locator("section.facturas-panel tbody tr.fila-click");
       await expect(filas).toHaveCount(19, { timeout: 20_000 });
       const envoltura = page.locator("section.facturas-panel .hoja-envoltura");
@@ -477,5 +477,217 @@ test("H4-F3: Por qué quedó así, teclado, colores, cajón y columnas de celula
     expect(erroresPagina, "sin errores no capturados en la interfaz").toEqual([]);
   } finally {
     await app?.close().catch(() => undefined);
+  }
+});
+test("H4-F3 R-1: el primer clic real en una hoja recorrida marca esa celda y abre la factura", async () => {
+  const perfil = path.join(perfilTemporal, "r1");
+  fs.mkdirSync(perfil, { recursive: true });
+  const app = await electron.launch({
+    args: [`--user-data-dir=${perfil}`, "electron/main.cjs"],
+    cwd: ESCRITORIO,
+    env: { ...process.env, AUDITORIA_E2E: "1", AUDITORIA_PRODUCTO: "auditoria" },
+    timeout: 60_000,
+  });
+  const page = await app.firstWindow({ timeout: 30_000 });
+  try {
+    await entrar(page);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const filas = page.locator("section.facturas-panel table.hoja-calculo tbody tr.fila-click");
+    await expect(filas).toHaveCount(19, { timeout: 20_000 });
+    const envoltura = page.locator("section.facturas-panel .hoja-envoltura");
+    const seleccion = page.locator("section.facturas-panel .hoja-celda-sel");
+
+    // Tab/foco entra a la grilla y marca la primera celda; Escape limpia la selección.
+    await envoltura.focus();
+    await expect(seleccion).toHaveAttribute("data-celda", "A1");
+    await page.keyboard.press("Escape");
+    await expect(seleccion).toHaveCount(0);
+    // Simular que el foco está fuera de la hoja (llegar a la pantalla): el clic
+    // sobre una celda debe enfocar y seleccionar esa celda sin saltar a A1.
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+
+    const prepararCeldaVisible = async () => page.evaluate(() => {
+      const w = document.querySelector("section.facturas-panel .hoja-envoltura") as HTMLElement;
+      w.scrollTop = 260;
+      w.scrollLeft = 360;
+      const cont = w.getBoundingClientRect();
+      const left = cont.left + w.clientLeft;
+      const right = left + w.clientWidth;
+      const top = cont.top + w.clientTop;
+      const bottom = top + w.clientHeight;
+      const esquina = Array.from(w.querySelectorAll("thead th.hoja-esquina")).reduce(
+        (max, th) => Math.max(max, th.getBoundingClientRect().bottom), top,
+      );
+      const celdas = Array.from(w.querySelectorAll("tbody tr.fila-click td[data-celda]")) as HTMLElement[];
+      const visibles = celdas.filter((td) => {
+        if (td.classList.contains("hoja-col-secundaria")) return false;
+        const r = td.getBoundingClientRect();
+        return r.width > 24 && r.height > 10 && r.left >= left + 8 && r.right <= right - 8
+          && r.top >= esquina + 8 && r.bottom <= bottom - 8;
+      });
+      // Preferir una fila intermedia (no la base) y una columna de datos no fija.
+      const td = visibles.find((el) => !el.classList.contains("hoja-col-fija") && !String(el.getAttribute("data-celda")).match(/^[A-Z]1$/)) || visibles[0];
+      if (!td) return null;
+      const r = td.getBoundingClientRect();
+      const fila = td.closest("tr") as HTMLElement;
+      return {
+        dataCelda: td.getAttribute("data-celda") as string,
+        x: r.left + r.width / 2,
+        y: r.top + r.height / 2,
+        emisor: (fila.querySelector("td[data-celda$='1']")?.textContent || "").trim(),
+        scrollTop: w.scrollTop,
+        scrollLeft: w.scrollLeft,
+      };
+    });
+    const scrollActual = async () => page.evaluate(() => {
+      const w = document.querySelector("section.facturas-panel .hoja-envoltura") as HTMLElement;
+      return { top: w.scrollTop, left: w.scrollLeft };
+    });
+
+    const objetivo = await prepararCeldaVisible();
+    expect(objetivo, "debe haber una celda visible tras recorrer la hoja").not.toBeNull();
+    const antes = await scrollActual();
+    await page.mouse.click(objetivo!.x, objetivo!.y);
+    await expect(seleccion).toHaveAttribute("data-celda", objetivo!.dataCelda);
+    const despues = await scrollActual();
+    expect(Math.abs(despues.top - antes.top)).toBeLessThanOrEqual(1);
+    expect(Math.abs(despues.left - antes.left)).toBeLessThanOrEqual(1);
+    await expect(page.locator(".drawer")).toBeVisible({ timeout: 15_000 });
+    await expect(page.locator(".drawer h2")).toContainText("EMISOR HOJA");
+    await page.keyboard.press("Escape");
+    await expect(page.locator(".drawer")).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(seleccion).toHaveCount(0);
+
+    // Después de ordenar: sin celda activa, clic real en la hoja recorrida.
+    await page.locator("section.facturas-panel").getByRole("button", { name: "Ordenar por Total", exact: true }).click();
+    await expect(page.locator("section.facturas-panel thead th[aria-sort='ascending']")).toContainText("Total");
+    await expect(page.locator("section.facturas-panel .hoja-cargando")).toHaveCount(0, { timeout: 20_000 });
+    await expect(seleccion).toHaveCount(0);
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+    const objetivo2 = await prepararCeldaVisible();
+    expect(objetivo2, "debe haber una celda visible tras ordenar").not.toBeNull();
+    const antes2 = await scrollActual();
+    await page.mouse.click(objetivo2!.x, objetivo2!.y);
+    await expect(seleccion).toHaveAttribute("data-celda", objetivo2!.dataCelda);
+    const despues2 = await scrollActual();
+    expect(Math.abs(despues2.top - antes2.top)).toBeLessThanOrEqual(1);
+    expect(Math.abs(despues2.left - antes2.left)).toBeLessThanOrEqual(1);
+    await expect(page.locator(".drawer")).toBeVisible({ timeout: 15_000 });
+    await expect(page.locator(".drawer h2")).toContainText("EMISOR HOJA");
+    await page.keyboard.press("Escape");
+    await expect(page.locator(".drawer")).toHaveCount(0);
+  } finally {
+    await app.close().catch(() => undefined);
+  }
+});
+
+test("H4-F3 F-2: bajar y subir 18 filas mantiene la celda completa a la vista en tres ventanas", async () => {
+  const perfil = path.join(perfilTemporal, "f2");
+  fs.mkdirSync(perfil, { recursive: true });
+  const app = await electron.launch({
+    args: [`--user-data-dir=${perfil}`, "electron/main.cjs"],
+    cwd: ESCRITORIO,
+    env: { ...process.env, AUDITORIA_E2E: "1", AUDITORIA_PRODUCTO: "auditoria" },
+    timeout: 60_000,
+  });
+  const page = await app.firstWindow({ timeout: 30_000 });
+  try {
+    await entrar(page);
+    const irA = async (etiqueta: string, ancho: number) => {
+      if (ancho <= 720) {
+        await page.getByRole("button", { name: "Abrir menú" }).click();
+        await page.locator("aside.lateral").getByRole("button", { name: etiqueta, exact: true }).click();
+      } else {
+        await page.locator("nav.nav button.nav-item", { hasText: etiqueta }).click();
+      }
+    };
+    const medirCelda = async (vista: "facturas" | "monitoreo") => page.evaluate((cual) => {
+      const raiz = cual === "facturas" ? "section.facturas-panel" : ".monitoreo-vista";
+      const w = document.querySelector(`${raiz} .hoja-envoltura`) as HTMLElement | null;
+      const celda = document.querySelector(`${raiz} .hoja-celda-sel`) as HTMLElement | null;
+      if (!w || !celda) return { ok: false, motivo: "sin celda o contenedor" };
+      const cont = w.getBoundingClientRect();
+      const r = celda.getBoundingClientRect();
+      const interior = {
+        left: cont.left + w.clientLeft,
+        right: cont.left + w.clientLeft + w.clientWidth,
+        top: cont.top + w.clientTop,
+        bottom: cont.top + w.clientTop + w.clientHeight,
+      };
+      const puntos: Array<[number, number]> = [
+        [r.left + 1, r.top + 1],
+        [r.right - 1, r.top + 1],
+        [r.left + 1, r.bottom - 1],
+        [r.right - 1, r.bottom - 1],
+      ];
+      const esquinas = puntos.map(([x, y]) => {
+        const el = document.elementFromPoint(x, y) as HTMLElement | null;
+        return {
+          x: Math.round(x), y: Math.round(y),
+          visible: !!el && (el === celda || celda.contains(el)),
+          tag: el?.tagName || null,
+          cls: (el?.className || "").toString().slice(0, 60),
+        };
+      });
+      const ventana = r.left >= -0.5 && r.top >= -0.5
+        && r.right <= window.innerWidth + 0.5 && r.bottom <= window.innerHeight + 0.5;
+      const dentro = r.left >= interior.left - 0.5 && r.right <= interior.right + 0.5
+        && r.top >= interior.top - 0.5 && r.bottom <= interior.bottom + 0.5;
+      return {
+        ok: ventana && dentro && esquinas.every((e) => e.visible),
+        dataCelda: celda.getAttribute("data-celda"),
+        rect: { left: Math.round(r.left), right: Math.round(r.right), top: Math.round(r.top), bottom: Math.round(r.bottom) },
+        interior: { left: Math.round(interior.left), right: Math.round(interior.right), top: Math.round(interior.top), bottom: Math.round(interior.bottom) },
+        ventana, ventanaSize: { w: window.innerWidth, h: window.innerHeight },
+        dentro, esquinas,
+      };
+    }, vista);
+    const resetGrilla = async (vista: "facturas" | "monitoreo") => {
+      const raiz = vista === "facturas" ? "section.facturas-panel" : ".monitoreo-vista";
+      const w = page.locator(`${raiz} .hoja-envoltura`);
+      await w.focus();
+      await page.keyboard.press("Escape");
+      await page.evaluate((selector) => {
+        const el = document.querySelector(selector) as HTMLElement;
+        el.blur();
+        el.focus();
+      }, `${raiz} .hoja-envoltura`);
+      await expect(page.locator(`${raiz} .hoja-celda-sel`)).toHaveAttribute("data-celda", "A1");
+    };
+    const recorrer = async (vista: "facturas" | "monitoreo", viewport: string, fallos: any[]) => {
+      await resetGrilla(vista);
+      for (let paso = 1; paso <= 18; paso += 1) {
+        await page.keyboard.press("ArrowDown");
+        const estado = await medirCelda(vista);
+        if (!estado.ok) fallos.push({ vista, viewport, direccion: "abajo", paso, ...estado });
+      }
+      for (let paso = 1; paso <= 18; paso += 1) {
+        await page.keyboard.press("ArrowUp");
+        const estado = await medirCelda(vista);
+        if (!estado.ok) fallos.push({ vista, viewport, direccion: "arriba", paso, ...estado });
+      }
+    };
+
+    const fallos: any[] = [];
+    for (const [ancho, alto] of [[1440, 1100], [1280, 720], [430, 900]]) {
+      const viewport = `${ancho}x${alto}`;
+      await page.setViewportSize({ width: ancho, height: alto });
+      await page.waitForTimeout(350);
+      await irA("Facturas", ancho);
+      await expect(page.locator(".principal header h1")).toHaveText("Bandeja de facturas");
+      await expect(page.locator("section.facturas-panel tbody tr.fila-click")).toHaveCount(19, { timeout: 20_000 });
+      await recorrer("facturas", viewport, fallos);
+
+      await irA("Monitoreo por etapa", ancho);
+      await expect(page.locator(".principal header h1")).toHaveText("Monitoreo por etapa");
+      await page.locator(".monitoreo-vista").getByRole("tab", { name: "CFDI en etapa", exact: true }).click();
+      await expect(page.locator(".monitoreo-vista tbody tr.fila-click")).toHaveCount(19, { timeout: 20_000 });
+      await expect(page.locator(".monitoreo-vista .hoja-cargando")).toHaveCount(0, { timeout: 20_000 });
+      await recorrer("monitoreo", viewport, fallos);
+    }
+    expect(fallos.slice(0, 16), `${fallos.length} paso(s) con la celda activa fuera de vista: ${JSON.stringify(fallos.slice(0, 4))}`).toEqual([]);
+  } finally {
+    await app.close().catch(() => undefined);
   }
 });
