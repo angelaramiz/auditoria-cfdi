@@ -477,6 +477,17 @@ export async function pedir<T>(
   return datos as T;
 }
 
+export async function registrarCopiaHoja(
+  servidor: string,
+  token: string | null,
+  datos: { hoja: string; periodo: string; filas: number; columnas: number },
+): Promise<{ ok: boolean }> {
+  return pedir<{ ok: boolean }>(servidor, token, "/api/v1/exportaciones/copia-hoja", {
+    method: "POST",
+    body: JSON.stringify(datos),
+  });
+}
+
 export async function descargarArchivo(
   servidor: string,
   token: string | null,

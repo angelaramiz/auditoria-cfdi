@@ -33,6 +33,14 @@ export type PieHoja = CeldaPie[] | ((filasVisibles: FilaHoja[]) => CeldaPie[]);
 
 export type OrdenHoja = { clave: string; direccion: "asc" | "desc" };
 
+export type EstadoExportacionHoja = {
+  busqueda: string;
+  filtros: Record<string, string>;
+  orden: OrdenHoja | null;
+  filasVisibles: number;
+  columnas: number;
+};
+
 type Props = {
   columnas: ColumnaHoja[];
   filas: FilaHoja[];
@@ -69,6 +77,15 @@ type Props = {
    */
   clavesMovil?: string[];
   alAbrirFila?: (fila: FilaHoja, indice: number) => void;
+  /** Permiso para copiar la hoja; si es falso el botón queda deshabilitado. */
+  puedeCopiar?: boolean;
+  /** Registra la copia en el servidor antes de escribir al portapapeles. */
+  alCopiarHoja?: (filasVisibles: number, columnas: number) => Promise<void> | void;
+  /** Permiso para descargar la hoja en Excel. */
+  puedeExportar?: boolean;
+  exportando?: boolean;
+  /** Descarga el .xlsx con el estado visible de filtros, búsqueda y orden. */
+  alExportar?: (estado: EstadoExportacionHoja) => Promise<void> | void;
 };
 
 function letraColumna(indice: number): string {
@@ -184,8 +201,14 @@ export default function HojaCalculo({
   congelarPrimeraColumna = false,
   clavesMovil,
   alAbrirFila,
+  puedeCopiar = false,
+  alCopiarHoja,
+  puedeExportar = false,
+  exportando = false,
+  alExportar,
 }: Props) {
   const [busquedaInterna, setBusquedaInterna] = useState("");
+  const [copiando, setCopiando] = useState(false);
   const [seleccion, setSeleccion] = useState<{ f: number; c: number } | null>(null);
   const [esMovil, setEsMovil] = useState(false);
   const seleccionRef = useRef<{ f: number; c: number } | null>(null);
@@ -421,12 +444,38 @@ export default function HojaCalculo({
   }
 
   async function copiarHoja() {
-    const encabezado = columnas.map((c) => c.etiqueta.replace(/[\t\n]+/g, " ")).join("\t");
-    const lineas = visibles.map(({ fila, i }) =>
-      columnas.map((c) => valorCelda(c, fila, i).replace(/[\t\n]+/g, " ")).join("\t"),
-    );
-    const ok = await copiarTexto([encabezado, ...lineas].join("\n"));
-    setAviso(ok ? `Hoja copiada: ${visibles.length} fila(s) × ${columnas.length} columna(s) en TSV.` : "No se pudo copiar la hoja.");
+    if (!puedeCopiar || copiando) return;
+    setCopiando(true);
+    try {
+      if (alCopiarHoja) await alCopiarHoja(visibles.length, columnas.length);
+      const encabezado = columnas.map((c) => c.etiqueta.replace(/[\t\n]+/g, " ")).join("\t");
+      const lineas = visibles.map(({ fila, i }) =>
+        columnas.map((c) => valorCelda(c, fila, i).replace(/[\t\n]+/g, " ")).join("\t"),
+      );
+      const ok = await copiarTexto([encabezado, ...lineas].join("\n"));
+      setAviso(ok ? `Hoja copiada: ${visibles.length} fila(s) × ${columnas.length} columna(s) en TSV.` : "No se pudo copiar la hoja.");
+    } catch (error) {
+      const detalle = error instanceof Error && error.message ? `: ${error.message}` : "";
+      setAviso(`No se pudo registrar la copia en la bitácora${detalle}`);
+    } finally {
+      setCopiando(false);
+    }
+  }
+
+  async function exportarHoja() {
+    if (!puedeExportar || !alExportar || exportando) return;
+    try {
+      await alExportar({
+        busqueda,
+        filtros: { ...filtrosActuales },
+        orden: ordenActual,
+        filasVisibles: visibles.length,
+        columnas: columnas.length,
+      });
+    } catch (error) {
+      const detalle = error instanceof Error && error.message ? `: ${error.message}` : "";
+      setAviso(`No se pudo descargar el Excel${detalle}`);
+    }
   }
 
   function alTeclado(evento: KeyboardEvent<HTMLDivElement>) {
@@ -438,6 +487,11 @@ export default function HojaCalculo({
       return;
     }
     if ((evento.ctrlKey || evento.metaKey) && evento.key.toLowerCase() === "c") {
+      if (!puedeCopiar) {
+        evento.preventDefault();
+        setAviso("Tu rol no puede copiar datos de la hoja.");
+        return;
+      }
       if (!sel || !filaSel) return;
       evento.preventDefault();
       const valor = valorCelda(columnas[sel.c], filaSel.fila, filaSel.i);
@@ -533,12 +587,31 @@ export default function HojaCalculo({
                 ? `${filas.length} fila(s) × ${columnas.length} columna(s)`
                 : `${visibles.length} de ${filas.length} fila(s) × ${columnas.length} columna(s)`}
           </span>
+          {alExportar && (
+            <button
+              type="button"
+              className="boton boton-secundario boton-pequeno"
+              onClick={() => void exportarHoja()}
+              disabled={!puedeExportar || exportando || visibles.length === 0}
+              title={
+                puedeExportar
+                  ? "Descarga un archivo .xlsx con las filas visibles, el orden actual y los totales"
+                  : "Solo administrador, fiscalista o auditor pueden descargar hojas"
+              }
+            >
+              {exportando ? "Descargando…" : "Descargar Excel"}
+            </button>
+          )}
           <button
             type="button"
             className="boton boton-secundario boton-pequeno"
             onClick={() => void copiarHoja()}
-            disabled={visibles.length === 0}
-            title="Copia las celdas visibles en formato TSV para pegarlas en Excel o Google Sheets"
+            disabled={visibles.length === 0 || !puedeCopiar || copiando}
+            title={
+              puedeCopiar
+                ? "Copia las celdas visibles en formato TSV para pegarlas en Excel o Google Sheets"
+                : "Solo administrador, fiscalista o auditor pueden copiar hojas"
+            }
           >
             Copiar hoja
           </button>

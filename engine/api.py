@@ -177,6 +177,12 @@ if _origenes:
         allow_origins=_origenes,
         allow_methods=["*"],
         allow_headers=["Authorization", "Content-Type", "X-Autorizacion", "X-Solicitud"],
+        expose_headers=[
+            "Content-Disposition",
+            "X-Exportacion-Filas",
+            "X-Exportacion-Hoja",
+            "X-Exportacion-Periodo",
+        ],
     )
 
 

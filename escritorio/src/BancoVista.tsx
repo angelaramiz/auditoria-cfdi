@@ -1,5 +1,5 @@
 import { FormEvent, useEffect, useState } from "react";
-import { fechaCorta, fechaHora, pedir } from "./api";
+import { fechaCorta, fechaHora, pedir, registrarCopiaHoja } from "./api";
 import { claseEstado, dosDigitos, mensajeDe, periodoAnterior } from "./comun";
 import HojaCalculo, { type ColumnaHoja, type FilaHoja } from "./HojaCalculo";
 import ConciliacionManual from "./ConciliacionManual";
@@ -298,6 +298,7 @@ export default function BancoVista({
 }) {
   const inicial = periodoAnterior();
   const puedeEditar = rol === "administrador" || rol === "fiscalista";
+  const puedeCopiar = ["administrador", "fiscalista", "auditor"].includes(rol);
   const [anio, setAnio] = useState(inicial.anio);
   const [mes, setMes] = useState(inicial.mes);
   const [cuentaFiltro, setCuentaFiltro] = useState("");
@@ -823,6 +824,15 @@ export default function BancoVista({
                 filaClave={(_f, i) => `conciliacion-${i}`}
                 claseFila={(f) => (String(f.estado).startsWith("Conciliado") ? "" : "hoja-fila-sutil")}
                 alturaMaxima={440}
+                puedeCopiar={puedeCopiar}
+                alCopiarHoja={async (filas, columnas) => {
+                  await registrarCopiaHoja(servidor, token, {
+                    hoja: "banco_conciliacion",
+                    periodo: `${anio}-${dosDigitos(mes)}`,
+                    filas,
+                    columnas,
+                  });
+                }}
                 textoVacio="No hay movimientos bancarios en este periodo."
               />
             </div>

@@ -1,5 +1,5 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
-import { Factura, fechaHora, pedir } from "./api";
+import { descargarArchivo, Factura, fechaHora, pedir, registrarCopiaHoja } from "./api";
 import { EtiquetaEstado, mensajeDe } from "./comun";
 import HojaCalculo, { type CeldaPie, type ColumnaHoja, type FilaHoja, type OrdenHoja } from "./HojaCalculo";
 import TotalesGrupos, { type TotalesBase } from "./TotalesGrupos";
@@ -96,6 +96,15 @@ function etiquetaEstatusSat(estatusVisible: string | null | undefined): string {
   return "Sin consultar";
 }
 
+function periodoHoja(anio: string, mes: string): string {
+  const anioLimpio = anio.trim();
+  const mesLimpio = mes.trim();
+  if (anioLimpio && mesLimpio) return `${anioLimpio}-${mesLimpio.padStart(2, "0")}`;
+  if (anioLimpio) return anioLimpio;
+  if (mesLimpio) return `mes-${mesLimpio.padStart(2, "0")}`;
+  return "todos";
+}
+
 function tonoEstatusSat(estatusVisible: string | null | undefined): "ok" | "peligro" | "neutro" {
   const valor = (estatusVisible || "sin_consultar").toLowerCase();
   if (valor === "vigente") return "ok";
@@ -170,6 +179,10 @@ export default function FacturasVista({ servidor, token, rol, recarga, alAbrirDe
   const [cargando, setCargando] = useState(false);
   const [error, setError] = useState("");
   const [reintento, setReintento] = useState(0);
+  const [exportando, setExportando] = useState(false);
+  const [mensajeExportacion, setMensajeExportacion] = useState("");
+  const [mensajeExportacionTipo, setMensajeExportacionTipo] = useState<"info" | "error">("info");
+  const puedeExportar = ["administrador", "fiscalista", "auditor"].includes(rol);
   const alCambiarTotalRef = useRef(alCambiarTotal);
   alCambiarTotalRef.current = alCambiarTotal;
   const solicitudRef = useRef(0);
@@ -270,6 +283,46 @@ export default function FacturasVista({ servidor, token, rol, recarga, alAbrirDe
     setConHallazgos(false);
     setFiltrosColumna({});
     setFiltrosAplicados({});
+  }
+
+  async function exportarExcel() {
+    if (!puedeExportar || exportando) return;
+    setMensajeExportacion("");
+    const anioLimpio = anio.trim();
+    if (anioLimpio && !/^(19|20|21)\d{2}$/.test(anioLimpio)) {
+      setMensajeExportacionTipo("error");
+      setMensajeExportacion("El año debe tener cuatro dígitos, por ejemplo 2026.");
+      return;
+    }
+    if (cargando) {
+      setMensajeExportacionTipo("error");
+      setMensajeExportacion("Espera a que termine la consulta de la hoja para descargar el mismo filtro.");
+      return;
+    }
+    const params = new URLSearchParams();
+    params.set("orden", orden.clave);
+    params.set("direccion", orden.direccion);
+    params.set("huso", Intl.DateTimeFormat().resolvedOptions().timeZone || "America/Mexico_City");
+    if (estado) params.set("estado", estado);
+    if (textoAplicado.trim()) params.set("texto", textoAplicado.trim());
+    if (anioLimpio) params.set("anio", anioLimpio);
+    if (mes) params.set("mes", mes);
+    if (conBloqueos) params.set("con_bloqueos", "true");
+    if (conHallazgos) params.set("con_hallazgos", "true");
+    for (const [clave, valor] of Object.entries(filtrosAplicados)) {
+      if (valor.trim()) params.set(`col_${clave}`, valor.trim());
+    }
+    setExportando(true);
+    try {
+      const datos = await descargarArchivo(servidor, token, `/api/v1/facturas/exportacion?${params.toString()}`);
+      setMensajeExportacionTipo("info");
+      setMensajeExportacion(`Descarga lista: ${datos.nombre} (${datos.tamano} bytes).`);
+    } catch (errorDescarga) {
+      setMensajeExportacionTipo("error");
+      setMensajeExportacion(mensajeDe(errorDescarga));
+    } finally {
+      setExportando(false);
+    }
   }
 
   const hayFiltros =
@@ -659,6 +712,11 @@ export default function FacturasVista({ servidor, token, rol, recarga, alAbrirDe
           </button>
         </div>
       )}
+      {mensajeExportacion && (
+        <div className={`aviso ${mensajeExportacionTipo === "error" ? "aviso-error" : "aviso-info"} espacio-arriba`} role="status">
+          {mensajeExportacion}
+        </div>
+      )}
 
       <div className="hoja-resumen-totales" role="status" aria-live="polite">
         <div className="totales-resumen-linea">
@@ -731,6 +789,18 @@ export default function FacturasVista({ servidor, token, rol, recarga, alAbrirDe
         alturaMaxima={520}
         congelarPrimeraColumna
         clavesMovil={["fecha", "emisor", "total", "estado", "bloqueos", "aviso"]}
+        puedeCopiar={puedeExportar}
+        alCopiarHoja={async (filas, columnas) => {
+          await registrarCopiaHoja(servidor, token, {
+            hoja: "facturas",
+            periodo: periodoHoja(anio, mes),
+            filas,
+            columnas,
+          });
+        }}
+        puedeExportar={puedeExportar}
+        exportando={exportando}
+        alExportar={() => void exportarExcel()}
         textoVacio={
           (filtrosColumna.verdad || "").trim()
             ? `No hay facturas con Fuente de verdad «${filtrosColumna.verdad.trim()}» en este filtro.`

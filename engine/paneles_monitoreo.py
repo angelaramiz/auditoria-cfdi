@@ -424,11 +424,13 @@ def listar_cfdi_monitoreo(
     limite: int = 100,
     huso: str | None = None,
     momento: datetime | None = None,
+    sin_paginar: bool = False,
 ) -> dict:
     """Lista plana de CFDI monitoreados con filtros, orden y totales por grupo."""
     if pagina < 1:
         raise ErrorPanel("La página debe ser mayor o igual a 1.", 422, "pagina_invalida")
-    limite = max(1, min(int(limite), 500))
+    if not sin_paginar:
+        limite = max(1, min(int(limite), 500))
     alias_orden = {
         "etapa_actual": "etapa",
         "estado_etapa": "estado",
@@ -788,8 +790,17 @@ def listar_cfdi_monitoreo(
             atrasadas += 1
 
     total = len(filas)
-    paginas = max(1, (total + limite - 1) // limite)
-    inicio = (pagina - 1) * limite
+    if sin_paginar:
+        paginas = 1
+        pagina_salida = 1
+        limite_salida = total
+        cfdi_salida = filas
+    else:
+        paginas = max(1, (total + limite - 1) // limite)
+        inicio = (pagina - 1) * limite
+        pagina_salida = pagina
+        limite_salida = limite
+        cfdi_salida = filas[inicio : inicio + limite]
     totales = facturas_totales.acumular_totales(filas, empresa_rfc)
     totales.update({
         "cfdi": total,
@@ -800,10 +811,10 @@ def listar_cfdi_monitoreo(
     })
     return {
         "servidor_ahora": iso(referencia),
-        "cfdi": filas[inicio : inicio + limite],
+        "cfdi": cfdi_salida,
         "total": total,
-        "pagina": pagina,
-        "limite": limite,
+        "pagina": pagina_salida,
+        "limite": limite_salida,
         "paginas": paginas,
         "orden": {"clave": orden, "direccion": direccion},
         "huso": nombre_huso,

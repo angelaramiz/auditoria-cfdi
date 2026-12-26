@@ -5,7 +5,7 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
@@ -14,8 +14,10 @@ import banco_puente
 import cierre_mes
 import cola_contable
 import contabilidad
+import exportacion
 import iva_contabilidad
 import resultados
+import resultados_hoja
 
 
 class CuentaEntrada(BaseModel):
@@ -811,14 +813,106 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
         except cierre_mes.ErrorCierre as error:
             return _error_cierre(error)
 
+    def _xlsx_polizas_o_balanza(tipo: str, filas: list[dict], totales: dict, anio: int, mes: int) -> Response:
+        periodo = exportacion.periodo_exportacion(anio, mes)
+        if tipo == "polizas":
+            columnas = [
+                {"clave": "fecha", "etiqueta": "Fecha", "tipo": "fecha", "ancho": 12},
+                {"clave": "cuenta", "etiqueta": "Cuenta", "tipo": "texto", "ancho": 36},
+                {"clave": "tipo_cuenta", "etiqueta": "Tipo de cuenta", "tipo": "texto", "ancho": 14},
+                {"clave": "tipo_cfdi", "etiqueta": "Tipo CFDI", "tipo": "texto", "ancho": 9},
+                {"clave": "ambito", "etiqueta": "Ámbito", "tipo": "texto", "ancho": 10},
+                {"clave": "factura_uuid", "etiqueta": "Factura (UUID)", "tipo": "texto", "ancho": 38},
+                {"clave": "contraparte_rfc", "etiqueta": "RFC contraparte", "tipo": "texto", "ancho": 16},
+                {"clave": "contraparte_nombre", "etiqueta": "Contraparte", "tipo": "texto", "ancho": 34},
+                {"clave": "item_clave", "etiqueta": "Renglón", "tipo": "texto", "ancho": 14},
+                {"clave": "clave_prod_serv", "etiqueta": "Clave SAT", "tipo": "texto", "ancho": 12},
+                {"clave": "descripcion", "etiqueta": "Descripción", "tipo": "texto", "ancho": 40},
+                {"clave": "debe", "etiqueta": "Debe", "tipo": "numero", "ancho": 14},
+                {"clave": "haber", "etiqueta": "Haber", "tipo": "numero", "ancho": 14},
+                {"clave": "origen_clasificacion", "etiqueta": "Origen", "tipo": "texto", "ancho": 14},
+                {"clave": "regla", "etiqueta": "Regla", "tipo": "texto", "ancho": 32},
+                {"clave": "justificacion", "etiqueta": "Justificación", "tipo": "texto", "ancho": 40},
+                {"clave": "registrado_por", "etiqueta": "Clasificó", "tipo": "texto", "ancho": 26},
+                {"clave": "registrado_en", "etiqueta": "Cuándo", "tipo": "fecha_hora", "ancho": 18},
+            ]
+            rows_xlsx = [
+                [
+                    exportacion.fecha_de_iso(f.get("fecha")),
+                    f"{f.get('cuenta_codigo') or ''} {f.get('cuenta_nombre') or ''}".strip(),
+                    f.get("tipo_cuenta") or "",
+                    f.get("tipo_cfdi") or "",
+                    f.get("ambito") or "",
+                    f.get("factura_uuid") or "",
+                    f.get("contraparte_rfc") or "",
+                    f.get("contraparte_nombre") or "",
+                    f.get("item_clave") or "",
+                    f.get("clave_prod_serv") or "",
+                    f.get("descripcion") or "",
+                    exportacion.importe_decimal(f.get("debe")) or Decimal("0.00"),
+                    exportacion.importe_decimal(f.get("haber")) or Decimal("0.00"),
+                    f.get("origen_clasificacion") or "",
+                    f.get("regla") or "",
+                    f.get("justificacion") or "",
+                    f.get("registrado_por") or "",
+                    exportacion.fecha_hora_local(f.get("registrado_en"), None),
+                ]
+                for f in filas
+            ]
+            filas_totales = [
+                ["Renglones", int(totales.get("filas") or 0)],
+                ["Total Debe", exportacion.importe_decimal(totales.get("debe")) or Decimal("0.00")],
+                ["Total Haber", exportacion.importe_decimal(totales.get("haber")) or Decimal("0.00")],
+            ]
+            nombre_hoja = "Pólizas"
+        else:
+            columnas = [
+                {"clave": "cuenta", "etiqueta": "Cuenta", "tipo": "texto", "ancho": 36},
+                {"clave": "tipo_cuenta", "etiqueta": "Tipo de cuenta", "tipo": "texto", "ancho": 14},
+                {"clave": "debe", "etiqueta": "Debe", "tipo": "numero", "ancho": 14},
+                {"clave": "haber", "etiqueta": "Haber", "tipo": "numero", "ancho": 14},
+                {"clave": "saldo_deudor", "etiqueta": "Saldo deudor", "tipo": "numero", "ancho": 15},
+                {"clave": "saldo_acreedor", "etiqueta": "Saldo acreedor", "tipo": "numero", "ancho": 15},
+            ]
+            rows_xlsx = [
+                [
+                    f"{f.get('cuenta_codigo') or ''} {f.get('cuenta_nombre') or ''}".strip(),
+                    f.get("tipo_cuenta") or "",
+                    exportacion.importe_decimal(f.get("debe")) or Decimal("0.00"),
+                    exportacion.importe_decimal(f.get("haber")) or Decimal("0.00"),
+                    exportacion.importe_decimal(f.get("saldo_deudor")) or Decimal("0.00"),
+                    exportacion.importe_decimal(f.get("saldo_acreedor")) or Decimal("0.00"),
+                ]
+                for f in filas
+            ]
+            filas_totales = [
+                ["Cuentas", int(totales.get("cuentas") or 0)],
+                ["Total Debe", exportacion.importe_decimal(totales.get("debe")) or Decimal("0.00")],
+                ["Total Haber", exportacion.importe_decimal(totales.get("haber")) or Decimal("0.00")],
+                ["Total Saldo deudor", exportacion.importe_decimal(totales.get("saldo_deudor")) or Decimal("0.00")],
+                ["Total Saldo acreedor", exportacion.importe_decimal(totales.get("saldo_acreedor")) or Decimal("0.00")],
+            ]
+            nombre_hoja = "Balanza"
+        exportacion.verificar_limite(len(rows_xlsx))
+        return exportacion.respuesta_xlsx(
+            hoja=tipo,
+            periodo=periodo,
+            nombre_hoja=nombre_hoja,
+            columnas=columnas,
+            filas=rows_xlsx,
+            totales=filas_totales,
+        )
+
     @router.get("/exportacion")
     def exportar(
         anio: int = Query(..., ge=2000, le=2100),
         mes: int = Query(..., ge=1, le=12),
         tipo: Literal["polizas", "balanza"] = "polizas",
-        formato: Literal["csv", "json"] = "csv",
+        formato: Literal["csv", "json", "xlsx"] = "csv",
         sesion: dict = Depends(sesion_actual),
     ) -> Response:
+        if formato in ("csv", "xlsx"):
+            exportacion.exigir_exportacion(sesion)
         campos_cierre: dict = {
             "cerrado": False,
             "version": None,
@@ -887,13 +981,46 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             return _error_cierre(error)
         except contabilidad.ErrorContabilidad as error:
             raise _cortar(error) from error
+        periodo = exportacion.periodo_exportacion(anio, mes)
         if formato == "csv":
             texto = resultados.filas_a_csv(filas, columnas)
-            return Response(
+            respuesta = Response(
                 content=texto.encode("utf-8"),
                 media_type="text/csv; charset=utf-8",
                 headers={"Content-Disposition": f'attachment; filename="{tipo}_{anio}_{mes:02d}.csv"'},
             )
+            with conexion(sesion["tenant_id"]) as con:
+                bitacora(
+                    con,
+                    sesion["tenant_id"],
+                    sesion["usuario_id"],
+                    "exportacion_csv",
+                    {
+                        "hoja": tipo,
+                        "periodo": periodo,
+                        "filtros": {},
+                        "filas": len(filas),
+                        "formato": "csv",
+                    },
+                )
+            return respuesta
+        if formato == "xlsx":
+            respuesta = _xlsx_polizas_o_balanza(tipo, filas, totales, anio, mes)
+            with conexion(sesion["tenant_id"]) as con:
+                bitacora(
+                    con,
+                    sesion["tenant_id"],
+                    sesion["usuario_id"],
+                    "exportacion_excel",
+                    {
+                        "hoja": tipo,
+                        "periodo": periodo,
+                        "filtros": {},
+                        "filas": len(filas),
+                        "formato": "xlsx",
+                    },
+                )
+            return respuesta
         return JSONResponse(content={
             "tipo": tipo,
             "periodo": estado["periodo"],
@@ -910,6 +1037,104 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             },
             **campos_cierre,
         })
+
+    @router.get("/resultados/exportacion")
+    def exportar_resultados(
+        request: Request,
+        anio: int = Query(..., ge=2000, le=2100),
+        mes: int = Query(..., ge=1, le=12),
+        hoja: Literal["cuentas", "detalle"] = "cuentas",
+        q: str | None = Query(default=None, max_length=200),
+        orden_clave: str | None = Query(default=None, max_length=40),
+        orden_direccion: str = Query(default="asc", max_length=4),
+        sesion: dict = Depends(sesion_actual),
+    ):
+        exportacion.exigir_exportacion(sesion)
+        direccion = (orden_direccion or "asc").strip().lower()
+        if direccion not in ("asc", "desc"):
+            raise HTTPException(status_code=422, detail="La dirección debe ser asc o desc.")
+        specs = (
+            resultados_hoja.COLUMNAS_FILTRO_CUENTAS
+            if hoja == "cuentas"
+            else resultados_hoja.COLUMNAS_FILTRO_DETALLE
+        )
+        claves_validas = {col["clave"] for col in specs}
+        clave_orden = (orden_clave or "").strip() or None
+        if clave_orden is not None and clave_orden not in claves_validas:
+            raise HTTPException(status_code=422, detail="La columna de orden no es válida.")
+        filtros_entrada: dict[str, str] = {}
+        for clave, valor in request.query_params.items():
+            if not clave.startswith("col_"):
+                continue
+            columna = clave[4:]
+            if columna not in claves_validas or not str(valor).strip():
+                continue
+            if len(str(valor)) > 200:
+                raise HTTPException(status_code=422, detail="El filtro de la columna es demasiado largo.")
+            filtros_entrada[columna] = str(valor)
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                estado = cola_contable.estado_resultados(
+                    con, sesion["tenant_id"], anio, mes, conexion=conexion
+                )
+                filas_hoja = resultados_hoja.construir_filas(estado)
+                originales = filas_hoja[hoja]
+                visibles = exportacion.filtrar_y_ordenar_hoja(
+                    originales,
+                    specs,
+                    busqueda=q or "",
+                    filtros=filtros_entrada,
+                    orden=clave_orden,
+                    direccion=direccion,
+                )
+                exportacion.verificar_limite(len(visibles))
+                if hoja == "cuentas":
+                    columnas_xlsx = resultados_hoja.COLUMNAS_XLSX_CUENTAS
+                    filas_xlsx = resultados_hoja.filas_xlsx_cuentas(visibles)
+                    totales = resultados_hoja.totales_xlsx_cuentas(estado, originales, visibles)
+                    nombre_hoja = "Estado de resultados"
+                    hoja_log = "resultados_cuentas"
+                else:
+                    columnas_xlsx = resultados_hoja.COLUMNAS_XLSX_DETALLE
+                    filas_xlsx = resultados_hoja.filas_xlsx_detalle(visibles)
+                    totales = resultados_hoja.totales_xlsx_detalle(estado, originales, visibles)
+                    nombre_hoja = "Detalle de resultados"
+                    hoja_log = "resultados_detalle"
+                periodo = exportacion.periodo_exportacion(anio, mes)
+                respuesta = exportacion.respuesta_xlsx(
+                    hoja=hoja_log,
+                    periodo=periodo,
+                    nombre_hoja=nombre_hoja,
+                    columnas=columnas_xlsx,
+                    filas=filas_xlsx,
+                    totales=totales,
+                )
+                filtros_log: dict = {
+                    "hoja": hoja,
+                    "q": q,
+                    "orden_clave": clave_orden,
+                    "orden_direccion": direccion,
+                }
+                for columna, valor in filtros_entrada.items():
+                    filtros_log[f"col_{columna}"] = valor
+                bitacora(
+                    con,
+                    sesion["tenant_id"],
+                    sesion["usuario_id"],
+                    "exportacion_excel",
+                    {
+                        "hoja": hoja_log,
+                        "periodo": periodo,
+                        "filtros": exportacion.sanear_filtros(filtros_log),
+                        "filas": len(visibles),
+                        "formato": "xlsx",
+                    },
+                )
+                return respuesta
+        except cierre_mes.ErrorCierre as error:
+            return _error_cierre(error)
+        except contabilidad.ErrorContabilidad as error:
+            raise _cortar(error) from error
 
     # --- Libro de IVA: un solo cálculo en Auditoría y copia aislada ----------
     @router.get("/iva/libro")

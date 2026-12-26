@@ -979,6 +979,195 @@ def probar_con_base() -> None:
         resp_bal_csv = cliente.get("/api/v1/contabilidad/exportacion", params={"anio": 2026, "mes": 11, "tipo": "balanza", "formato": "csv"}, headers=cab(tok_fiscal))
         filas_bal_csv = list(csv.DictReader(io.StringIO(resp_bal_csv.content.decode("utf-8-sig"))))
         revisar(resp_bal_csv.status_code == 200 and len(filas_bal_csv) == 5 and filas_bal_csv[1]["saldo_deudor"] == "1000.00" and "balanza_2026_11.csv" in resp_bal_csv.headers.get("content-disposition", ""), "la balanza en CSV se descarga con 5 cuentas y saldos")
+
+        print("H4-F4 Contabilidad: Excel real, permisos de CSV/copia y bitácora sin datos sensibles")
+        import json as _json_h4f4
+        from xlsx_lector_prueba import leer_xlsx_crudo
+        for tipo_export in ("polizas", "balanza"):
+            r_capt_csv = cliente.get(
+                "/api/v1/contabilidad/exportacion",
+                params={"anio": 2026, "mes": 11, "tipo": tipo_export, "formato": "csv"},
+                headers=cab(tok_captura),
+            )
+            revisar(r_capt_csv.status_code == 403, f"el capturista no puede descargar CSV de {tipo_export} (403)")
+            r_capt_xlsx = cliente.get(
+                "/api/v1/contabilidad/exportacion",
+                params={"anio": 2026, "mes": 11, "tipo": tipo_export, "formato": "xlsx"},
+                headers=cab(tok_captura),
+            )
+            revisar(r_capt_xlsx.status_code == 403, f"el capturista no puede descargar Excel de {tipo_export} (403)")
+        revisar(
+            cliente.get("/api/v1/contabilidad/exportacion", params={"anio": 2026, "mes": 11, "tipo": "polizas", "formato": "json"}, headers=cab(tok_captura)).status_code == 200,
+            "el capturista conserva la lectura del JSON de pólizas para la pantalla de solo lectura",
+        )
+        r_csv_admin = cliente.get(
+            "/api/v1/contabilidad/exportacion",
+            params={"anio": 2026, "mes": 11, "tipo": "polizas", "formato": "csv"},
+            headers=cab(tok_admin),
+        )
+        revisar(r_csv_admin.status_code == 200 and "polizas_2026_11.csv" in r_csv_admin.headers.get("content-disposition", ""), "el administrador sí descarga el CSV de pólizas")
+        bit = json_ok(get_json("/api/v1/bitacora", tok_admin, {"limite": 500}))["eventos"]
+        ev_csv_pol = next((e for e in bit if e["evento"] == "exportacion_csv" and e["detalle"].get("hoja") == "polizas" and e.get("usuario") == "admin@gha.mx"), None)
+        ev_csv_bal = next((e for e in bit if e["evento"] == "exportacion_csv" and e["detalle"].get("hoja") == "balanza" and e.get("usuario") == "fiscal@gha.mx"), None)
+        revisar(
+            ev_csv_pol is not None and ev_csv_pol["detalle"].get("periodo") == "2026-11"
+            and ev_csv_pol["detalle"].get("filas") == 10 and ev_csv_pol["detalle"].get("filtros") == {}
+            and ev_csv_bal is not None and ev_csv_bal["detalle"].get("filas") == 5,
+            "cada descarga CSV de pólizas y balanza queda en bitácora con usuario, hoja, periodo y filas",
+        )
+        revisar(
+            not any(e["evento"] in ("exportacion_csv", "exportacion_excel") and e.get("usuario") == "captura@gha.mx" for e in bit),
+            "el capturista no tiene eventos de exportación contable en bitácora",
+        )
+        r_xlsx_pol = cliente.get(
+            "/api/v1/contabilidad/exportacion",
+            params={"anio": 2026, "mes": 11, "tipo": "polizas", "formato": "xlsx"},
+            headers=cab(tok_auditor),
+        )
+        libro_pol = leer_xlsx_crudo(r_xlsx_pol.content)
+        revisar(
+            r_xlsx_pol.status_code == 200
+            and "polizas_2026-11.xlsx" in r_xlsx_pol.headers.get("content-disposition", "")
+            and libro_pol["hoja"] == "Pólizas"
+            and int(r_xlsx_pol.headers.get("x-exportacion-filas", "0")) == 10
+            and libro_pol["congelada"],
+            "pólizas en .xlsx real con 10 renglones, primera fila fija y nombre hoja+periodo",
+        )
+        filas_pol_xlsx = libro_pol["filas"]
+        revisar(
+            [c["valor"] for c in filas_pol_xlsx[1].values()][:4] == ["Fecha", "Cuenta", "Tipo de cuenta", "Tipo CFDI"]
+            and filas_pol_xlsx[2][12]["tipo"] == "n" and filas_pol_xlsx[2][13]["tipo"] == "n"
+            and all(not c["formula"] for fila in filas_pol_xlsx.values() for c in fila.values()),
+            "las columnas Debe y Haber de pólizas son numéricas y no hay fórmulas",
+        )
+        totales_pol_xlsx = {
+            filas_pol_xlsx[n][1]["valor"]: filas_pol_xlsx[n][2]["valor"]
+            for n in filas_pol_xlsx
+            if n > 2 + 10 and 1 in filas_pol_xlsx[n] and 2 in filas_pol_xlsx[n]
+        }
+        revisar(
+            totales_pol_xlsx.get("Renglones") == Decimal("10")
+            and totales_pol_xlsx.get("Total Debe") == Decimal("40960.00")
+            and totales_pol_xlsx.get("Total Haber") == Decimal("1000.00"),
+            "los totales de pólizas en Excel coinciden al centavo (40,960.00 / 1,000.00)",
+        )
+        r_xlsx_bal = cliente.get(
+            "/api/v1/contabilidad/exportacion",
+            params={"anio": 2026, "mes": 11, "tipo": "balanza", "formato": "xlsx"},
+            headers=cab(tok_fiscal),
+        )
+        libro_bal = leer_xlsx_crudo(r_xlsx_bal.content)
+        revisar(
+            r_xlsx_bal.status_code == 200 and "balanza_2026-11.xlsx" in r_xlsx_bal.headers.get("content-disposition", "")
+            and int(r_xlsx_bal.headers.get("x-exportacion-filas", "0")) == 5 and libro_bal["hoja"] == "Balanza",
+            "balanza en .xlsx real con 5 cuentas",
+        )
+        estado_h4 = estado(tok_admin)
+        r_res_cuentas = cliente.get(
+            "/api/v1/contabilidad/resultados/exportacion",
+            params={"anio": 2026, "mes": 11, "hoja": "cuentas"},
+            headers=cab(tok_auditor),
+        )
+        libro_cuentas = leer_xlsx_crudo(r_res_cuentas.content)
+        filas_cuentas = libro_cuentas["filas"]
+        revisar(
+            r_res_cuentas.status_code == 200
+            and "resultados_cuentas_2026-11.xlsx" in r_res_cuentas.headers.get("content-disposition", "")
+            and libro_cuentas["hoja"] == "Estado de resultados"
+            and [c["valor"] for c in filas_cuentas[1].values()] == ["Sección", "Código", "Cuenta o concepto", "Importe", "Conceptos", "Facturas", "Atributos"],
+            "Estado de resultados descarga .xlsx real con encabezados legibles y periodo",
+        )
+        totales_cuentas = {
+            filas_cuentas[n][1]["valor"]: filas_cuentas[n][2]["valor"]
+            for n in filas_cuentas
+            if isinstance(filas_cuentas[n].get(1, {}).get("valor"), str)
+            and 2 in filas_cuentas[n] and isinstance(filas_cuentas[n][2].get("valor"), Decimal)
+        }
+        revisar(
+            totales_cuentas.get("Del mes completo · Gastos") == Decimal(estado_h4["gastos"]["total"])
+            and totales_cuentas.get("Del mes completo · Resultado") == Decimal(estado_h4["resultado"])
+            and totales_cuentas.get("Subtotales de lo filtrado · Gastos") == Decimal(estado_h4["gastos"]["total"])
+            and totales_cuentas.get("Resultado de lo filtrado (ingresos − costos − gastos)") == Decimal(estado_h4["resultado"]),
+            "los totales de Estado de resultados coinciden al centavo con la pantalla",
+        )
+        r_res_detalle = cliente.get(
+            "/api/v1/contabilidad/resultados/exportacion",
+            params={"anio": 2026, "mes": 11, "hoja": "detalle", "q": "GASOLINERA", "col_seccion": "Gastos"},
+            headers=cab(tok_admin),
+        )
+        libro_detalle = leer_xlsx_crudo(r_res_detalle.content)
+        filas_detalle = libro_detalle["filas"]
+        datos_det_xlsx = [
+            filas_detalle[n] for n in sorted(filas_detalle)
+            if 2 <= n <= 1 + int(r_res_detalle.headers.get("x-exportacion-filas", "0"))
+        ]
+        revisar(
+            r_res_detalle.status_code == 200
+            and libro_detalle["hoja"] == "Detalle de resultados"
+            and [c["valor"] for c in filas_detalle[1].values()] == ["Sección", "Cuenta", "Fecha", "Tipo", "Ámbito", "Factura (UUID)", "Contraparte", "Descripción", "Clave SAT", "Renglón", "Importe", "Origen", "Regla o justificación"],
+            "Detalle de resultados descarga .xlsx real con encabezados legibles",
+        )
+        revisar(
+            len(datos_det_xlsx) >= 1
+            and all(fila[4]["tipo"] == "s" for fila in datos_det_xlsx)
+            and all(fila[11]["tipo"] == "n" for fila in datos_det_xlsx)
+            and all("GASOLINERA DEL NORTE" in str(fila[7]["valor"]) and "GAS990101AB1" in str(fila[7]["valor"]) for fila in datos_det_xlsx)
+            and all(fila[3]["tipo"] == "n" for fila in datos_det_xlsx),
+            "el detalle filtrado conserva nombre y RFC en celdas, fecha e importe numéricos",
+        )
+        revisar(
+            cliente.get("/api/v1/contabilidad/resultados/exportacion", params={"anio": 2026, "mes": 11, "hoja": "cuentas"}, headers=cab(tok_captura)).status_code == 403
+            and cliente.get("/api/v1/contabilidad/resultados/exportacion", params={"anio": 2026, "mes": 11, "hoja": "cuentas"}).status_code == 401
+            and cliente.get("/api/v1/contabilidad/resultados/exportacion", params={"anio": 2026, "mes": 11, "hoja": "otra"}, headers=cab(tok_admin)).status_code == 422,
+            "Resultados aplica permisos (capturista 403), exige sesión y valida la hoja",
+        )
+        r_res_vacio = cliente.get(
+            "/api/v1/contabilidad/resultados/exportacion",
+            params={"anio": 2026, "mes": 11, "hoja": "detalle", "q": "no-existe-xyz"},
+            headers=cab(tok_auditor),
+        )
+        libro_vacio = leer_xlsx_crudo(r_res_vacio.content)
+        revisar(
+            r_res_vacio.status_code == 200 and r_res_vacio.headers.get("x-exportacion-filas") == "0"
+            and not libro_vacio["filas"].get(2),
+            "el filtro sin coincidencias exporta cero filas sin arrastrar datos anteriores",
+        )
+        bit2 = json_ok(get_json("/api/v1/bitacora", tok_admin, {"limite": 500}))["eventos"]
+        ev_res = next(
+            (
+                e for e in bit2
+                if e["evento"] == "exportacion_excel"
+                and e["detalle"].get("hoja") == "resultados_detalle"
+                and e["detalle"].get("filtros", {}).get("col_seccion") == "Gastos"
+            ),
+            None,
+        )
+        ev_res_txt = _json_h4f4.dumps(ev_res, ensure_ascii=False)
+        revisar(
+            ev_res is not None and ev_res["detalle"].get("periodo") == "2026-11"
+            and ev_res["detalle"].get("filtros", {}).get("q") == "<omitido>"
+            and "GASOLINERA" not in ev_res_txt and "GAS990101AB1" not in ev_res_txt,
+            "la bitácora de Resultados guarda filtros aplicados sin nombres ni RFC",
+        )
+        r_copia_capt = cliente.post(
+            "/api/v1/exportaciones/copia-hoja",
+            headers=cab(tok_captura),
+            json={"hoja": "resultados_cuentas", "periodo": "2026-11", "filas": 5, "columnas": 7},
+        )
+        r_copia_admin = cliente.post(
+            "/api/v1/exportaciones/copia-hoja",
+            headers=cab(tok_admin),
+            json={"hoja": "resultados_cuentas", "periodo": "2026-11", "filas": 5, "columnas": 7},
+        )
+        revisar(r_copia_capt.status_code == 403 and r_copia_admin.status_code == 201, "Copiar hoja queda bloqueado para capturista y permitido para administrador")
+        bit3 = json_ok(get_json("/api/v1/bitacora", tok_admin, {"limite": 100}))["eventos"]
+        ev_copia = next((e for e in bit3 if e["evento"] == "hoja_copiada" and e["detalle"].get("hoja") == "resultados_cuentas"), None)
+        revisar(
+            ev_copia is not None and ev_copia.get("usuario") == "admin@gha.mx"
+            and ev_copia["detalle"].get("periodo") == "2026-11" and ev_copia["detalle"].get("filas") == 5,
+            "la copia de hoja contable queda registrada con usuario, hoja, periodo y filas",
+        )
+
         avisos = alertas_de(tok_auditor)
         revisar(avisos["resumen"]["total"] == 5 and avisos["resumen"]["por_tipo"] == {"presupuesto_excedido": 1, "fuera_de_horario": 4} and avisos["resumen"]["por_gravedad"] == {"ALERTA": 1, "REVISAR": 4} and avisos["estado_clasificacion"]["cola_en_cero"] is True, "alertas finales de noviembre: 1 de presupuesto y 4 de horario; el auditor las lee y la cola está en cero")
 

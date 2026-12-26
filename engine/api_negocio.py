@@ -25,10 +25,14 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
 import almacen
+import exportacion
 import verdad
 from explicacion_estado import construir_explicacion
 from facturas_totales import (
+    CATEGORIAS as CATEGORIAS_LADO,
+    ETIQUETAS_CATEGORIA,
     ETIQUETAS_ESTATUS_SAT as ETIQUETAS_ESTATUS_SAT_COMPARTIDAS,
+    ETIQUETAS_GRUPO,
     ETIQUETAS_LADO,
     GRUPOS as GRUPOS_LADO,
     acumular_totales,
@@ -427,6 +431,13 @@ def _ordenar_facturas(filas: list[dict], presentacion: list[dict[str, str]], cla
     presentacion[:] = [presentacion[i] for i in ordenados]
 
 
+class CopiaHojaEntrada(BaseModel):
+    hoja: str = Field(min_length=1, max_length=80)
+    periodo: str = Field(min_length=1, max_length=24)
+    filas: int = Field(ge=0, le=500000)
+    columnas: int = Field(ge=0, le=500)
+
+
 class ExcepcionEntrada(BaseModel):
     estado: str = Field(pattern="^(abierto|en_revision|resuelto|aceptado)$")
     nota: str | None = Field(default=None, max_length=1000)
@@ -444,6 +455,30 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
     def _exigir_escritura(sesion: dict, roles: tuple[str, ...] = ("administrador", "fiscalista", "capturista")) -> None:
         if sesion["rol"] not in roles:
             raise HTTPException(status_code=403, detail="Tu rol es de solo lectura para esta operación.")
+
+    @router.post("/api/v1/exportaciones/copia-hoja", status_code=201)
+    def registrar_copia_hoja(entrada: CopiaHojaEntrada, sesion: dict = Depends(sesion_actual)) -> dict:
+        exportacion.exigir_exportacion(sesion)
+        hoja = entrada.hoja.strip()
+        periodo = entrada.periodo.strip()
+        if not re.fullmatch(r"[A-Za-z0-9ÁÉÍÓÚÜÑáéíóúüñ _.-]+", hoja):
+            raise HTTPException(status_code=422, detail="El nombre de la hoja copiada no es válido.")
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", periodo):
+            raise HTTPException(status_code=422, detail="El periodo de la hoja copiada no es válido.")
+        with conexion(sesion["tenant_id"]) as con:
+            bitacora(
+                con,
+                sesion["tenant_id"],
+                sesion["usuario_id"],
+                "hoja_copiada",
+                {
+                    "hoja": hoja,
+                    "periodo": periodo,
+                    "filas": int(entrada.filas),
+                    "columnas": int(entrada.columnas),
+                },
+            )
+        return {"ok": True, "hoja": hoja, "periodo": periodo, "filas": int(entrada.filas)}
 
     def _parametros_publicos(parametros: Any) -> dict:
         if isinstance(parametros, str):
@@ -854,13 +889,11 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
             "desglose_impuestos": bool(f.get("desglose_impuestos")),
         }
 
-    @router.get("/api/v1/facturas")
-    def listar_facturas(
-        sesion: dict = Depends(sesion_actual),
+    def _facturas_filtradas(
+        sesion: dict,
+        *,
         estado: str | None = None,
         texto: str | None = None,
-        limite: int = 100,
-        offset: int = 0,
         anio: int | None = None,
         mes: int | None = None,
         tipo: str | None = None,
@@ -874,31 +907,9 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
         con_hallazgos: bool = False,
         orden: str = "fecha",
         direccion: str = "desc",
-        col_fecha: str | None = None,
-        col_tipo: str | None = None,
-        col_emisor: str | None = None,
-        col_cliente: str | None = None,
-        col_rfc_emisor: str | None = None,
-        col_lado: str | None = None,
-        col_uuid: str | None = None,
-        col_subtotal: str | None = None,
-        col_iva: str | None = None,
-        col_total: str | None = None,
-        col_moneda: str | None = None,
-        col_metodo_pago: str | None = None,
-        col_cuenta: str | None = None,
-        col_estatus_sat: str | None = None,
-        col_estado: str | None = None,
-        col_fuente: str | None = None,
-        col_verdad: str | None = None,
-        col_bloqueos: str | None = None,
-        col_hallazgos: str | None = None,
-        col_segunda_revision: str | None = None,
-        col_aviso: str | None = None,
+        columnas_filtro: dict[str, str | None] | None = None,
     ) -> dict:
-        limite = max(1, min(limite, 500))
-        offset = max(0, offset)
-
+        """Mismo cálculo de filtros, orden y totales para pantalla y exportación."""
         def validar_texto(valor: str | None, nombre: str, max_largo: int = 200) -> str | None:
             if valor is None:
                 return None
@@ -977,39 +988,18 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
             condiciones.append("upper(f.moneda) = %s")
             valores.append(moneda)
 
-        filtros_columna = {
-            clave: validar_texto(valor, f"El filtro de la columna {clave}")
-            for clave, valor in (
-                ("fecha", col_fecha),
-                ("tipo", col_tipo),
-                ("emisor", col_emisor),
-                ("cliente", col_cliente),
-                ("rfc_emisor", col_rfc_emisor),
-                ("lado", col_lado),
-                ("uuid", col_uuid),
-                ("subtotal", col_subtotal),
-                ("iva", col_iva),
-                ("total", col_total),
-                ("moneda", col_moneda),
-                ("metodo_pago", col_metodo_pago),
-                ("cuenta", col_cuenta),
-                ("estatus_sat", col_estatus_sat),
-                ("estado", col_estado),
-                ("fuente", col_fuente),
-                ("verdad", col_verdad),
-                ("bloqueos", col_bloqueos),
-                ("hallazgos", col_hallazgos),
-                ("segunda_revision", col_segunda_revision),
-                ("aviso", col_aviso),
-            )
-            if valor and valor.strip()
-        }
+        filtros_columna: dict[str, str] = {}
+        for clave in _COLUMNAS_FILTRO_FACTURA:
+            valor = validar_texto((columnas_filtro or {}).get(clave), f"El filtro de la columna {clave}")
+            if valor:
+                filtros_columna[clave] = valor
 
+        parametros_sql: list[Any] = list(valores)
+        # El mismo pipeline de _SQL_FACTURA y evaluar_facturas_lote que la bandeja.
         donde = (" WHERE " + " AND ".join(condiciones)) if condiciones else ""
         sql = _SQL_FACTURA + donde + " ORDER BY f.fecha DESC, f.creado_en DESC, f.id DESC"
-        inicio_log = time.perf_counter()
         with conexion(sesion["tenant_id"]) as con:
-            filas = con.execute(sql, valores).fetchall()
+            filas = con.execute(sql, parametros_sql).fetchall()
             evaluados = evaluar_facturas_lote(
                 con, sesion["tenant_id"], [dict(fila) for fila in filas]
             )
@@ -1120,10 +1110,6 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
                 con_bloqueos_total += 1
             hallazgos_totales += int(fila.get("hallazgos") or 0)
 
-        total = len(facturas)
-        paginas = max(1, (total + limite - 1) // limite)
-        pagina = offset // limite + 1
-        visibles = facturas[offset : offset + limite]
         totales = acumular_totales(facturas, sesion.get("empresa_rfc"))
         totales.update({
             "por_estado": por_estado,
@@ -1134,9 +1120,103 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
             "bloqueos_abiertos": bloqueos_totales,
             "hallazgos": hallazgos_totales,
         })
+        return {
+            "facturas": facturas,
+            "presentaciones": presentaciones,
+            "totales": totales,
+            "orden": orden,
+            "direccion": direccion,
+            "zona": zona,
+            "nombre_huso": nombre_huso,
+            "filtros_columna": filtros_columna,
+        }
+
+    def _columnas_filtro_factura(
+        col_fecha=None, col_tipo=None, col_emisor=None, col_cliente=None,
+        col_rfc_emisor=None, col_lado=None, col_uuid=None, col_subtotal=None,
+        col_iva=None, col_total=None, col_moneda=None, col_metodo_pago=None,
+        col_cuenta=None, col_estatus_sat=None, col_estado=None, col_fuente=None,
+        col_verdad=None, col_bloqueos=None, col_hallazgos=None,
+        col_segunda_revision=None, col_aviso=None,
+    ) -> dict[str, str | None]:
+        return {
+            "fecha": col_fecha, "tipo": col_tipo, "emisor": col_emisor,
+            "cliente": col_cliente, "rfc_emisor": col_rfc_emisor, "lado": col_lado,
+            "uuid": col_uuid, "subtotal": col_subtotal, "iva": col_iva,
+            "total": col_total, "moneda": col_moneda, "metodo_pago": col_metodo_pago,
+            "cuenta": col_cuenta, "estatus_sat": col_estatus_sat, "estado": col_estado,
+            "fuente": col_fuente, "verdad": col_verdad, "bloqueos": col_bloqueos,
+            "hallazgos": col_hallazgos, "segunda_revision": col_segunda_revision,
+            "aviso": col_aviso,
+        }
+
+    @router.get("/api/v1/facturas")
+    def listar_facturas(
+        sesion: dict = Depends(sesion_actual),
+        estado: str | None = None,
+        texto: str | None = None,
+        limite: int = 100,
+        offset: int = 0,
+        anio: int | None = None,
+        mes: int | None = None,
+        tipo: str | None = None,
+        moneda: str | None = None,
+        fuente: str | None = None,
+        verdad: str | None = None,
+        lado: str | None = None,
+        segunda_revision: str | None = None,
+        huso: str | None = None,
+        con_bloqueos: bool = False,
+        con_hallazgos: bool = False,
+        orden: str = "fecha",
+        direccion: str = "desc",
+        col_fecha: str | None = None,
+        col_tipo: str | None = None,
+        col_emisor: str | None = None,
+        col_cliente: str | None = None,
+        col_rfc_emisor: str | None = None,
+        col_lado: str | None = None,
+        col_uuid: str | None = None,
+        col_subtotal: str | None = None,
+        col_iva: str | None = None,
+        col_total: str | None = None,
+        col_moneda: str | None = None,
+        col_metodo_pago: str | None = None,
+        col_cuenta: str | None = None,
+        col_estatus_sat: str | None = None,
+        col_estado: str | None = None,
+        col_fuente: str | None = None,
+        col_verdad: str | None = None,
+        col_bloqueos: str | None = None,
+        col_hallazgos: str | None = None,
+        col_segunda_revision: str | None = None,
+        col_aviso: str | None = None,
+    ) -> dict:
+        limite = max(1, min(limite, 500))
+        offset = max(0, offset)
+        inicio_log = time.perf_counter()
+        datos = _facturas_filtradas(
+            sesion,
+            estado=estado, texto=texto, anio=anio, mes=mes, tipo=tipo,
+            moneda=moneda, fuente=fuente, verdad=verdad, lado=lado,
+            segunda_revision=segunda_revision, huso=huso,
+            con_bloqueos=con_bloqueos, con_hallazgos=con_hallazgos,
+            orden=orden, direccion=direccion,
+            columnas_filtro=_columnas_filtro_factura(
+                col_fecha, col_tipo, col_emisor, col_cliente, col_rfc_emisor,
+                col_lado, col_uuid, col_subtotal, col_iva, col_total, col_moneda,
+                col_metodo_pago, col_cuenta, col_estatus_sat, col_estado, col_fuente,
+                col_verdad, col_bloqueos, col_hallazgos, col_segunda_revision, col_aviso,
+            ),
+        )
+        facturas = datos["facturas"]
+        total = len(facturas)
+        paginas = max(1, (total + limite - 1) // limite)
+        pagina = offset // limite + 1
+        visibles = facturas[offset : offset + limite]
         print(
             f"GET /api/v1/facturas estado={estado or 'TODAS'} filas={len(visibles)} total={total} "
-            f"limite={limite} offset={offset} orden={orden}/{direccion} "
+            f"limite={limite} offset={offset} orden={datos['orden']}/{datos['direccion']} "
             f"duracion_ms={(time.perf_counter() - inicio_log) * 1000:.1f}",
             file=sys.stderr,
             flush=True,
@@ -1148,9 +1228,224 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
             "offset": offset,
             "paginas": paginas,
             "pagina": pagina,
-            "totales": totales,
-            "orden": {"clave": orden, "direccion": direccion},
+            "totales": datos["totales"],
+            "orden": {"clave": datos["orden"], "direccion": datos["direccion"]},
         }
+
+    @router.get("/api/v1/facturas/exportacion")
+    def exportar_facturas(
+        sesion: dict = Depends(sesion_actual),
+        estado: str | None = None,
+        texto: str | None = None,
+        anio: int | None = None,
+        mes: int | None = None,
+        tipo: str | None = None,
+        moneda: str | None = None,
+        fuente: str | None = None,
+        verdad: str | None = None,
+        lado: str | None = None,
+        segunda_revision: str | None = None,
+        huso: str | None = None,
+        con_bloqueos: bool = False,
+        con_hallazgos: bool = False,
+        orden: str = "fecha",
+        direccion: str = "desc",
+        col_fecha: str | None = None,
+        col_tipo: str | None = None,
+        col_emisor: str | None = None,
+        col_cliente: str | None = None,
+        col_rfc_emisor: str | None = None,
+        col_lado: str | None = None,
+        col_uuid: str | None = None,
+        col_subtotal: str | None = None,
+        col_iva: str | None = None,
+        col_total: str | None = None,
+        col_moneda: str | None = None,
+        col_metodo_pago: str | None = None,
+        col_cuenta: str | None = None,
+        col_estatus_sat: str | None = None,
+        col_estado: str | None = None,
+        col_fuente: str | None = None,
+        col_verdad: str | None = None,
+        col_bloqueos: str | None = None,
+        col_hallazgos: str | None = None,
+        col_segunda_revision: str | None = None,
+        col_aviso: str | None = None,
+    ):
+        exportacion.exigir_exportacion(sesion)
+        columnas_filtro = _columnas_filtro_factura(
+            col_fecha, col_tipo, col_emisor, col_cliente, col_rfc_emisor,
+            col_lado, col_uuid, col_subtotal, col_iva, col_total, col_moneda,
+            col_metodo_pago, col_cuenta, col_estatus_sat, col_estado, col_fuente,
+            col_verdad, col_bloqueos, col_hallazgos, col_segunda_revision, col_aviso,
+        )
+        datos = _facturas_filtradas(
+            sesion,
+            estado=estado, texto=texto, anio=anio, mes=mes, tipo=tipo,
+            moneda=moneda, fuente=fuente, verdad=verdad, lado=lado,
+            segunda_revision=segunda_revision, huso=huso,
+            con_bloqueos=con_bloqueos, con_hallazgos=con_hallazgos,
+            orden=orden, direccion=direccion, columnas_filtro=columnas_filtro,
+        )
+        facturas = datos["facturas"]
+        zona = datos["zona"]
+        exportacion.verificar_limite(len(facturas))
+
+        def fecha_hora_texto(valor: Any) -> str:
+            fecha = exportacion.fecha_hora_local(valor, zona)
+            return fecha.strftime("%d/%m/%Y %H:%M") if fecha else ""
+
+        def numero(valor: Any) -> Decimal | None:
+            numero_decimal = exportacion.importe_decimal(valor)
+            return numero_decimal.quantize(Decimal("0.01")) if numero_decimal is not None else None
+
+        columnas = [
+            {"clave": "fecha", "etiqueta": "Fecha", "tipo": "fecha", "ancho": 12},
+            {"clave": "tipo", "etiqueta": "Tipo", "tipo": "texto", "ancho": 7},
+            {"clave": "emisor", "etiqueta": "Emisor / Proveedor", "tipo": "texto", "ancho": 32},
+            {"clave": "cliente", "etiqueta": "Cliente", "tipo": "texto", "ancho": 32},
+            {"clave": "rfc_emisor", "etiqueta": "RFC emisor", "tipo": "texto", "ancho": 16},
+            {"clave": "lado", "etiqueta": "Lado", "tipo": "texto", "ancho": 12},
+            {"clave": "uuid", "etiqueta": "UUID", "tipo": "texto", "ancho": 38},
+            {"clave": "subtotal", "etiqueta": "Subtotal", "tipo": "numero", "ancho": 14},
+            {"clave": "iva", "etiqueta": "IVA trasladado", "tipo": "numero", "ancho": 16},
+            {"clave": "total", "etiqueta": "Total", "tipo": "numero", "ancho": 15},
+            {"clave": "moneda", "etiqueta": "Moneda", "tipo": "texto", "ancho": 9},
+            {"clave": "metodo_pago", "etiqueta": "Método de pago", "tipo": "texto", "ancho": 15},
+            {"clave": "cuenta", "etiqueta": "Cuenta (auditoría)", "tipo": "texto", "ancho": 22},
+            {"clave": "estatus_sat", "etiqueta": "Estatus SAT", "tipo": "texto", "ancho": 34},
+            {"clave": "estado", "etiqueta": "Estado", "tipo": "texto", "ancho": 14},
+            {"clave": "fuente", "etiqueta": "Fuente", "tipo": "texto", "ancho": 14},
+            {"clave": "verdad", "etiqueta": "Fuente de verdad", "tipo": "texto", "ancho": 22},
+            {"clave": "bloqueos", "etiqueta": "Bloqueos", "tipo": "entero", "ancho": 10},
+            {"clave": "hallazgos", "etiqueta": "Hallazgos", "tipo": "entero", "ancho": 10},
+            {"clave": "segunda_revision", "etiqueta": "Segunda revisión", "tipo": "texto", "ancho": 28},
+            {"clave": "aviso", "etiqueta": "Aviso", "tipo": "texto", "ancho": 24},
+        ]
+
+        filas: list[list[Any]] = []
+        for f in facturas:
+            estado_fila = str(f.get("estado_auditoria") or "SIN_AUDITORIA")
+            fuente_fila = str(f.get("fuente_estado") or "sin_auditoria")
+            verdad_fila = str(f.get("verdad_veredicto") or "sin_verificar")
+            estatus_code = str(
+                f.get("estatus_sat_visible")
+                or estatus_sat_visible_fn(f.get("sat_consultado_en"), f.get("sat_estado"))
+            )
+            estatus_label = ETIQUETAS_ESTATUS_SAT_COMPARTIDAS.get(estatus_code, estatus_code)
+            consulta = fecha_hora_texto(f.get("sat_consultado_en"))
+            estatus_texto = f"{estatus_label} · Consulta {consulta}" if consulta else f"{estatus_label} · Sin consulta al SAT"
+            nombre_cliente = str(f.get("nombre_receptor") or "").strip()
+            rfc_cliente = str(f.get("rfc_receptor") or "").strip()
+            cliente_texto = " · ".join(parte for parte in (nombre_cliente, rfc_cliente) if parte)
+            segunda_base = str(
+                f.get("segunda_revision_etiqueta")
+                or _ETIQUETAS_SEGUNDA_REVISION.get(str(f.get("segunda_revision_estado") or "no"), "No")
+            )
+            motivo_segunda = f.get("segunda_revision_motivo")
+            segunda_texto = f"{segunda_base} · {motivo_segunda}" if motivo_segunda else segunda_base
+            filas.append([
+                exportacion.fecha_de_iso(f.get("fecha")),
+                str(f.get("tipo") or ""),
+                str(f.get("nombre_emisor") or ""),
+                cliente_texto,
+                str(f.get("rfc_emisor") or ""),
+                str(f.get("lado_etiqueta") or ETIQUETAS_LADO.get(str(f.get("lado") or ""), "")),
+                str(f.get("uuid_cfdi") or ""),
+                numero(f.get("subtotal")) or Decimal("0.00"),
+                numero(f.get("iva_trasladado")) or Decimal("0.00"),
+                numero(f.get("total")) or Decimal("0.00"),
+                str(f.get("moneda") or ""),
+                str(f.get("metodo_pago") or "").strip() or "—",
+                str(f.get("cuenta") or "Sin asignar"),
+                estatus_texto,
+                _ETIQUETAS_ESTADO_FACTURA.get(estado_fila, estado_fila),
+                _ETIQUETAS_FUENTE_FACTURA.get(fuente_fila, fuente_fila),
+                _ETIQUETAS_VERDAD.get(verdad_fila, verdad_fila),
+                int(f.get("bloqueos_abiertos") or 0),
+                int(f.get("hallazgos") or 0),
+                segunda_texto,
+                _aviso_factura(f),
+            ])
+
+        totales = datos["totales"]
+        filas_totales: list[list[Any]] = [
+            ["Facturas filtradas", int(totales["facturas"])],
+            ["Estado · Listas", int(totales["por_estado"].get("LISTO", 0))],
+            ["Estado · Excepción", int(totales["por_estado"].get("EXCEPCION", 0))],
+            ["Estado · Sin auditoría", int(totales["por_estado"].get("SIN_AUDITORIA", 0))],
+            ["Bloqueos abiertos", int(totales["bloqueos_abiertos"])],
+            ["Hallazgos", int(totales["hallazgos"])],
+        ]
+        for clave, etiqueta in (("si", "Sí"), ("no", "No"), ("pendiente", "Pendiente"), ("excluida", "Excluida")):
+            filas_totales.append([
+                f"Segunda revisión · {etiqueta}",
+                int(totales["por_segunda_revision"].get(clave, 0)),
+            ])
+        for grupo in GRUPOS_LADO:
+            datos_grupo = totales["grupos"].get(grupo) or {}
+            for categoria in CATEGORIAS_LADO:
+                datos_categoria = (datos_grupo.get("categorias") or {}).get(categoria) or {}
+                cantidad = int(datos_categoria.get("facturas") or 0)
+                if cantidad <= 0:
+                    continue
+                etiqueta = (
+                    f"MXN · {ETIQUETAS_GRUPO.get(grupo, grupo)} · {ETIQUETAS_CATEGORIA.get(categoria, categoria)}"
+                    f" ({cantidad} factura(s); MXN {datos_categoria.get('facturas_mxn', 0)}"
+                    f", otra moneda {datos_categoria.get('facturas_otra_moneda', 0)})"
+                )
+                filas_totales.append([
+                    etiqueta,
+                    numero(datos_categoria.get("importe_mxn")) or Decimal("0.00"),
+                ])
+        if int(totales.get("facturas_otra_moneda") or 0) > 0:
+            filas_totales.append([
+                "Facturas en otra moneda (no suman en MXN)",
+                int(totales.get("facturas_otra_moneda") or 0),
+            ])
+        for clave, etiqueta in ETIQUETAS_ESTATUS_SAT_COMPARTIDAS.items():
+            filas_totales.append([
+                f"Estatus SAT · {etiqueta}",
+                int((totales.get("por_estatus_sat") or {}).get(clave, 0)),
+            ])
+        for moneda, cantidad in (totales.get("por_moneda") or {}).items():
+            filas_totales.append([f"Moneda · {moneda}", int(cantidad)])
+
+        periodo = exportacion.periodo_exportacion(anio, mes)
+        respuesta = exportacion.respuesta_xlsx(
+            hoja="facturas",
+            periodo=periodo,
+            nombre_hoja="Facturas",
+            columnas=columnas,
+            filas=filas,
+            totales=filas_totales,
+        )
+        filtros_registro: dict[str, Any] = {
+            "estado": estado, "texto": texto, "anio": anio, "mes": mes,
+            "tipo": tipo, "moneda": moneda, "fuente": fuente, "verdad": verdad,
+            "lado": lado, "segunda_revision": segunda_revision,
+            "con_bloqueos": bool(con_bloqueos), "con_hallazgos": bool(con_hallazgos),
+            "orden": datos["orden"], "direccion": datos["direccion"],
+            "huso": datos["nombre_huso"],
+        }
+        for clave, valor in columnas_filtro.items():
+            if valor and str(valor).strip():
+                filtros_registro[f"col_{clave}"] = valor
+        with conexion(sesion["tenant_id"]) as con:
+            bitacora(
+                con,
+                sesion["tenant_id"],
+                sesion["usuario_id"],
+                "exportacion_excel",
+                {
+                    "hoja": "facturas",
+                    "periodo": periodo,
+                    "filtros": exportacion.sanear_filtros(filtros_registro),
+                    "filas": len(facturas),
+                    "formato": "xlsx",
+                },
+            )
+        return respuesta
 
     @router.get("/api/v1/facturas/{uuid_cfdi}")
     def detalle_factura(uuid_cfdi: str, huso: str | None = None, sesion: dict = Depends(sesion_actual)) -> dict:

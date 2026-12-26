@@ -505,6 +505,16 @@ test("contabilidad: login, carga con e.firma/XML, cola de dudas, clasificación,
     await expect(hojaDetalle.locator("tbody tr")).toHaveCount(1);
     await panelDetalle.getByRole("button", { name: "Ordenar por Importe", exact: true }).click();
     await expect(hojaDetalle.locator("thead th[aria-sort='ascending']")).toContainText("Importe");
+    // H4-F4: el botón Descargar Excel pide el .xlsx real con filtros/orden aplicados y muestra el nombre con hoja y periodo.
+    const botonExcelDetalle = panelDetalle.getByRole("button", { name: "Descargar Excel", exact: true });
+    await expect(botonExcelDetalle).toBeEnabled();
+    const [respuestaExcel] = await Promise.all([
+      page.waitForResponse((r) => r.url().includes("/api/v1/contabilidad/resultados/exportacion") && r.status() === 200, { timeout: 20_000 }),
+      botonExcelDetalle.click(),
+    ]);
+    const periodoExcel = `${datos.fixture.anio}-${String(datos.fixture.mes).padStart(2, "0")}`;
+    expect(respuestaExcel.headers()["content-disposition"]).toContain(`resultados_detalle_${periodoExcel}.xlsx`);
+    await expect(page.locator(".aviso-info").filter({ hasText: "Descarga lista:" })).toContainText(`resultados_detalle_${periodoExcel}.xlsx`);
     await expect(page.locator("section.panel").filter({ hasText: "Cola de dudas para el fiscalista" })).toContainText("No hay preguntas abiertas en este periodo.");
     await expect(page.locator(".chip").filter({ hasText: "0 pregunta(s) abierta(s)" })).toHaveCount(0);
   });
@@ -620,6 +630,13 @@ test("capturista: consulta Contabilidad en solo lectura", async () => {
     await expect(page.getByRole("button", { name: "Preparar periodo" })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Cerrar mes", exact: true })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Reabrir mes", exact: true })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Pólizas CSV", exact: true })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Balanza CSV", exact: true })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Descargar Excel", exact: true }).first()).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Copiar hoja", exact: true }).first()).toBeDisabled();
+    await page.getByRole("button", { name: "Pólizas del mes" }).click();
+    await expect(page.getByRole("button", { name: "Descargar pólizas CSV", exact: true })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Copiar hoja", exact: true }).first()).toBeDisabled();
 
     await irASeccion(page, "Puente", "Puente entre servicios");
     await expect(page.locator(".principal")).toContainText("Tu rol es de solo lectura");

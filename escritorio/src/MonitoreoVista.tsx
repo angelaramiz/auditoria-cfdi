@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { pedir } from "./api";
+import { descargarArchivo, pedir, registrarCopiaHoja } from "./api";
 import { EtiquetaEstado, mensajeDe } from "./comun";
 import { duracion, horaLocal, horasTexto, textoError } from "./panelesComun";
-import HojaCalculo, { type CeldaPie, type ColumnaHoja, type FilaHoja, type OrdenHoja } from "./HojaCalculo";
+import HojaCalculo, { type CeldaPie, type ColumnaHoja, type EstadoExportacionHoja, type FilaHoja, type OrdenHoja } from "./HojaCalculo";
 import TotalesGrupos, { type TotalesBase } from "./TotalesGrupos";
 import "./paneles.css";
 
@@ -206,6 +206,15 @@ function tonoEstadoEtapa(estado: string): "ok" | "info" | "alerta" | "peligro" |
 
 type Props = { servidor: string; token: string; rol: string; recarga: number };
 
+function periodoMonitoreo(anio: string, mes: string): string {
+  const anioLimpio = anio.trim();
+  const mesLimpio = mes.trim();
+  if (anioLimpio && mesLimpio) return `${anioLimpio}-${mesLimpio.padStart(2, "0")}`;
+  if (anioLimpio) return anioLimpio;
+  if (mesLimpio) return `mes-${mesLimpio.padStart(2, "0")}`;
+  return "todos";
+}
+
 export default function MonitoreoVista({ servidor, token, rol, recarga }: Props) {
   const [datos, setDatos] = useState<Monitoreo | null>(null);
   const [error, setError] = useState("");
@@ -235,6 +244,86 @@ export default function MonitoreoVista({ servidor, token, rol, recarga }: Props)
   const [filtrosAplicados, setFiltrosAplicados] = useState<Record<string, string>>({});
   const [ordenCfdi, setOrdenCfdi] = useState<OrdenHoja>({ clave: "ultimo_evento", direccion: "desc" });
   const solicitudCfdiRef = useRef(0);
+  const puedeExportar = ["administrador", "fiscalista", "auditor"].includes(rol);
+  const [exportandoHoja, setExportandoHoja] = useState<"" | "etapas" | "cfdi">("");
+  const [mensajeExportacion, setMensajeExportacion] = useState("");
+  const [mensajeExportacionTipo, setMensajeExportacionTipo] = useState<"info" | "error">("info");
+
+  async function exportarEtapas(estadoHoja: EstadoExportacionHoja) {
+    if (!puedeExportar || exportandoHoja !== "") return;
+    setMensajeExportacion("");
+    if (cargando) {
+      setMensajeExportacionTipo("error");
+      setMensajeExportacion("Espera a que termine la consulta de etapas para descargar el mismo estado.");
+      return;
+    }
+    const params = new URLSearchParams();
+    if (estadoHoja.busqueda.trim()) params.set("q", estadoHoja.busqueda.trim());
+    if (estadoHoja.orden) {
+      params.set("orden_clave", estadoHoja.orden.clave);
+      params.set("orden_direccion", estadoHoja.orden.direccion);
+    }
+    for (const [clave, valor] of Object.entries(estadoHoja.filtros)) {
+      if (valor.trim() && clave !== "abrir") params.set(`col_${clave}`, valor.trim());
+    }
+    setExportandoHoja("etapas");
+    try {
+      const datos = await descargarArchivo(
+        servidor, token, `/api/v1/paneles/monitoreo/etapas/exportacion?${params.toString()}`,
+      );
+      setMensajeExportacionTipo("info");
+      setMensajeExportacion(`Descarga lista: ${datos.nombre} (${datos.tamano} bytes).`);
+    } catch (errorDescarga) {
+      setMensajeExportacionTipo("error");
+      setMensajeExportacion(mensajeDe(errorDescarga));
+    } finally {
+      setExportandoHoja("");
+    }
+  }
+
+  async function exportarCfdi() {
+    if (!puedeExportar || exportandoHoja !== "") return;
+    setMensajeExportacion("");
+    const anioLimpio = anioC.trim();
+    if (anioLimpio && !/^(19|20|21)\d{2}$/.test(anioLimpio)) {
+      setMensajeExportacionTipo("error");
+      setMensajeExportacion("El año debe tener cuatro dígitos, por ejemplo 2026.");
+      return;
+    }
+    if (cargandoCfdi) {
+      setMensajeExportacionTipo("error");
+      setMensajeExportacion("Espera a que termine la consulta de CFDI para descargar el mismo filtro.");
+      return;
+    }
+    const params = new URLSearchParams();
+    params.set("orden", ordenCfdi.clave);
+    params.set("direccion", ordenCfdi.direccion);
+    const huso = Intl.DateTimeFormat().resolvedOptions().timeZone || "America/Mexico_City";
+    params.set("huso", huso);
+    if (filtroEtapa) params.set("etapa", filtroEtapa);
+    if (filtroEtapaPaso) params.set("etapa_paso", filtroEtapaPaso);
+    if (filtroEstado) params.set("estado", filtroEstado);
+    if (textoAplicado.trim()) params.set("texto", textoAplicado.trim());
+    if (anioLimpio) params.set("anio", anioLimpio);
+    if (mesC) params.set("mes", mesC);
+    if (soloAtrasadas) params.set("solo_atrasadas", "true");
+    for (const [clave, valor] of Object.entries(filtrosAplicados)) {
+      if (valor.trim() && clave !== "abrir") params.set(`col_${clave}`, valor.trim());
+    }
+    setExportandoHoja("cfdi");
+    try {
+      const datos = await descargarArchivo(
+        servidor, token, `/api/v1/paneles/monitoreo/cfdi/exportacion?${params.toString()}`,
+      );
+      setMensajeExportacionTipo("info");
+      setMensajeExportacion(`Descarga lista: ${datos.nombre} (${datos.tamano} bytes).`);
+    } catch (errorDescarga) {
+      setMensajeExportacionTipo("error");
+      setMensajeExportacion(mensajeDe(errorDescarga));
+    } finally {
+      setExportandoHoja("");
+    }
+  }
 
   useEffect(() => {
     const temporizador = window.setTimeout(() => setFiltrosAplicados(filtrosColumna), 300);
@@ -741,6 +830,12 @@ export default function MonitoreoVista({ servidor, token, rol, recarga }: Props)
         <div className="panel-kpi"><span>Trabajos en cola</span><strong>{datos.resumen.trabajos_pendientes + datos.resumen.trabajos_procesando}</strong></div>
       </div>
 
+      {mensajeExportacion && (
+        <div className={`aviso ${mensajeExportacionTipo === "error" ? "aviso-error" : "aviso-info"}`} role="status">
+          {mensajeExportacion}
+        </div>
+      )}
+
       <div className="grupo-chips espacio-abajo" role="tablist" aria-label="Hojas de monitoreo">
         <button
           type="button"
@@ -777,6 +872,15 @@ export default function MonitoreoVista({ servidor, token, rol, recarga }: Props)
             pie={pieEtapas}
             alturaMaxima={360}
             alAbrirFila={(fila) => abrirEtapa(String(fila.etapa))}
+            puedeCopiar={puedeExportar}
+            alCopiarHoja={async (filas, columnas) => {
+              await registrarCopiaHoja(servidor, token, {
+                hoja: "monitoreo_etapas", periodo: "todos", filas, columnas,
+              });
+            }}
+            puedeExportar={puedeExportar}
+            exportando={exportandoHoja === "etapas"}
+            alExportar={(estadoHoja) => void exportarEtapas(estadoHoja)}
             textoVacio="Sin etapas de flujo registradas."
           />
           <div className="monitoreo-etapas">
@@ -933,6 +1037,18 @@ export default function MonitoreoVista({ servidor, token, rol, recarga }: Props)
             alturaMaxima={520}
             congelarPrimeraColumna
             clavesMovil={["fecha", "emisor", "total", "etapa", "estado", "atraso"]}
+            puedeCopiar={puedeExportar}
+            alCopiarHoja={async (filas, columnas) => {
+              await registrarCopiaHoja(servidor, token, {
+                hoja: "monitoreo_cfdi",
+                periodo: periodoMonitoreo(anioC, mesC),
+                filas,
+                columnas,
+              });
+            }}
+            puedeExportar={puedeExportar}
+            exportando={exportandoHoja === "cfdi"}
+            alExportar={() => void exportarCfdi()}
             textoVacio="Sin CFDI con estos filtros."
             alAbrirFila={(fila) => void abrirFactura(String(fila.uuid_cfdi))}
           />

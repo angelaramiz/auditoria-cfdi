@@ -1,8 +1,8 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
-import { descargarArchivo, ErrorApi, pedir } from "./api";
+import { descargarArchivo, ErrorApi, pedir, registrarCopiaHoja } from "./api";
 import { claseEstado, dosDigitos, EtiquetaEstado, mensajeDe, periodoAnterior } from "./comun";
 import ContabilidadConfig from "./ContabilidadConfig";
-import HojaCalculo, { type ColumnaHoja, type FilaHoja } from "./HojaCalculo";
+import HojaCalculo, { type ColumnaHoja, type EstadoExportacionHoja, type FilaHoja } from "./HojaCalculo";
 
 type ReglaEstado = { id?: string; tipo?: string; patron?: string; prioridad?: number | null } | null;
 
@@ -435,6 +435,7 @@ export default function ContabilidadVista({
 }) {
   const inicial = periodoAnterior();
   const puedeEditar = rol === "administrador" || rol === "fiscalista";
+  const puedeExportar = ["administrador", "fiscalista", "auditor"].includes(rol);
   const [anio, setAnio] = useState(inicial.anio);
   const [mes, setMes] = useState(inicial.mes);
   const [estado, setEstado] = useState<EstadoResultados | null>(null);
@@ -472,11 +473,43 @@ export default function ContabilidadVista({
   const [origenPoliza, setOrigenPoliza] = useState("todos");
 
   async function exportarCsv(tipo: "polizas" | "balanza") {
+    if (!puedeExportar) {
+      informar("Solo administrador, fiscalista o auditor pueden descargar exportaciones.", "error");
+      return;
+    }
     setExportando(tipo);
     setMensaje("");
     try {
       const datos = await descargarArchivo(
         servidor, token, `/api/v1/contabilidad/exportacion?anio=${anio}&mes=${mes}&tipo=${tipo}&formato=csv`,
+      );
+      informar(`Descarga lista: ${datos.nombre} (${datos.tamano} bytes).`);
+    } catch (e) {
+      informar(mensajeDe(e), "error");
+    } finally {
+      setExportando("");
+    }
+  }
+
+  async function exportarResultados(hoja: "cuentas" | "detalle", estadoHoja?: EstadoExportacionHoja) {
+    if (!puedeExportar) {
+      informar("Solo administrador, fiscalista o auditor pueden descargar exportaciones.", "error");
+      return;
+    }
+    setExportando(hoja);
+    setMensaje("");
+    const params = new URLSearchParams({ anio: String(anio), mes: String(mes), hoja });
+    if (estadoHoja?.busqueda.trim()) params.set("q", estadoHoja.busqueda.trim());
+    if (estadoHoja?.orden) {
+      params.set("orden_clave", estadoHoja.orden.clave);
+      params.set("orden_direccion", estadoHoja.orden.direccion);
+    }
+    for (const [clave, valor] of Object.entries(estadoHoja?.filtros || {})) {
+      if (valor.trim()) params.set(`col_${clave}`, valor.trim());
+    }
+    try {
+      const datos = await descargarArchivo(
+        servidor, token, `/api/v1/contabilidad/resultados/exportacion?${params.toString()}`,
       );
       informar(`Descarga lista: ${datos.nombre} (${datos.tamano} bytes).`);
     } catch (e) {
@@ -1088,8 +1121,14 @@ export default function ContabilidadVista({
               <button
                 className="boton boton-secundario"
                 onClick={() => void exportarCsv("polizas")}
-                disabled={exportando !== "" || !polizas?.completo}
-                title={polizas && !polizas.completo ? "Pólizas incompletas, no contabilizar: responde las dudas pendientes." : undefined}
+                disabled={!puedeExportar || exportando !== "" || !polizas?.completo}
+                title={
+                  !puedeExportar
+                    ? "Solo administrador, fiscalista o auditor pueden descargar exportaciones."
+                    : polizas && !polizas.completo
+                      ? "Pólizas incompletas, no contabilizar: responde las dudas pendientes."
+                      : undefined
+                }
               >
                 {exportando === "polizas" ? "Descargando." : "Descargar pólizas CSV"}
               </button>
@@ -1119,6 +1158,15 @@ export default function ContabilidadVista({
                     ]}
                     buscador={false}
                     alturaMaxima={520}
+                    puedeCopiar={puedeExportar}
+                    alCopiarHoja={async (filas, columnas) => {
+                      await registrarCopiaHoja(servidor, token, {
+                        hoja: "polizas",
+                        periodo: `${anio}-${dosDigitos(mes)}`,
+                        filas,
+                        columnas,
+                      });
+                    }}
                   />
                 )}
                 {polizas.filas.length === 0 && (
@@ -1184,16 +1232,28 @@ export default function ContabilidadVista({
             <button
               className="boton boton-secundario"
               onClick={() => void exportarCsv("polizas")}
-              disabled={exportando !== "" || !estado?.completo}
-              title={estado && !estado.completo ? "Pólizas incompletas, no contabilizar: responde las dudas pendientes." : undefined}
+              disabled={!puedeExportar || exportando !== "" || !estado?.completo}
+              title={
+                !puedeExportar
+                  ? "Solo administrador, fiscalista o auditor pueden descargar exportaciones."
+                  : estado && !estado.completo
+                    ? "Pólizas incompletas, no contabilizar: responde las dudas pendientes."
+                    : undefined
+              }
             >
               {exportando === "polizas" ? "Descargando." : "Pólizas CSV"}
             </button>
             <button
               className="boton boton-secundario"
               onClick={() => void exportarCsv("balanza")}
-              disabled={exportando !== "" || !estado?.completo}
-              title={estado && !estado.completo ? "Pólizas incompletas, no contabilizar: responde las dudas pendientes." : undefined}
+              disabled={!puedeExportar || exportando !== "" || !estado?.completo}
+              title={
+                !puedeExportar
+                  ? "Solo administrador, fiscalista o auditor pueden descargar exportaciones."
+                  : estado && !estado.completo
+                    ? "Pólizas incompletas, no contabilizar: responde las dudas pendientes."
+                    : undefined
+              }
             >
               {exportando === "balanza" ? "Descargando." : "Balanza CSV"}
             </button>
@@ -1382,6 +1442,18 @@ export default function ContabilidadVista({
                   ];
                 }}
                 alturaMaxima={380}
+                puedeCopiar={puedeExportar}
+                alCopiarHoja={async (filas, columnas) => {
+                  await registrarCopiaHoja(servidor, token, {
+                    hoja: "resultados_cuentas",
+                    periodo: `${anio}-${dosDigitos(mes)}`,
+                    filas,
+                    columnas,
+                  });
+                }}
+                puedeExportar={puedeExportar}
+                exportando={exportando === "cuentas"}
+                alExportar={(estadoHoja) => void exportarResultados("cuentas", estadoHoja)}
                 textoVacio="Sin cuentas con movimiento en el mes."
               />
             </>
@@ -1434,6 +1506,18 @@ export default function ContabilidadVista({
               ];
             }}
             alturaMaxima={480}
+            puedeCopiar={puedeExportar}
+            alCopiarHoja={async (filas, columnas) => {
+              await registrarCopiaHoja(servidor, token, {
+                hoja: "resultados_detalle",
+                periodo: `${anio}-${dosDigitos(mes)}`,
+                filas,
+                columnas,
+              });
+            }}
+            puedeExportar={puedeExportar}
+            exportando={exportando === "detalle"}
+            alExportar={(estadoHoja) => void exportarResultados("detalle", estadoHoja)}
             textoVacio="Sin renglones clasificados en el periodo."
           />
         </section>
