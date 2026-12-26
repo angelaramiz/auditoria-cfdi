@@ -3593,3 +3593,162 @@ select:focus {
     width: 100%;
   }
 }
+
+/* ---------- Facturas: Excepciones y Fuente de verdad integradas ---------- */
+.facturas-integradas {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 10px;
+  margin: 10px 0 8px;
+  align-items: start;
+}
+
+.facturas-integradas > .panel {
+  margin: 0;
+  padding: 12px 14px;
+  min-width: 0;
+}
+
+.integrada-cabecera {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.integrada-cabecera h3 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.integrada-cabecera .subtexto {
+  margin: 2px 0 0;
+}
+
+.integrada-cuerpo {
+  margin-top: 12px;
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.fuente-verdad-periodo > summary {
+  cursor: pointer;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  list-style: none;
+}
+
+.fuente-verdad-periodo > summary::-webkit-details-marker {
+  display: none;
+}
+
+.fuente-verdad-periodo > summary::before {
+  content: "▸";
+  color: var(--acento);
+  font-size: 12px;
+}
+
+.fuente-verdad-periodo[open] > summary::before {
+  content: "▾";
+}
+
+.fuente-verdad-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.fuente-verdad-periodo .filtros {
+  margin-bottom: 8px;
+}
+
+.fuente-verdad-periodo .resumen-factura {
+  margin-top: 0;
+}
+
+.fuente-verdad-periodo .nota {
+  margin: 8px 0 0;
+}
+
+.fuentes-jerarquia summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--acento);
+}
+
+.comprobaciones-verdad {
+  border-top: 1px solid var(--linea);
+  border-bottom: 1px solid var(--linea);
+  padding: 14px 0;
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.comprobaciones-cabecera {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.comprobaciones-cabecera h3 {
+  margin: 0 0 4px;
+}
+
+.comprobaciones-cabecera .nota {
+  margin: 0;
+}
+
+.comprobaciones-resumen {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.comprobaciones-resumen .subtitulo {
+  overflow-wrap: anywhere;
+}
+
+.comprobaciones-veredicto {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-top: 4px;
+}
+
+.comprobaciones-verdad .hechos-verdad {
+  margin-top: 0;
+}
+
+@media (max-width: 900px) {
+  .facturas-integradas {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 720px) {
+  .excepciones-embebidas .integrada-cabecera,
+  .comprobaciones-cabecera {
+    align-items: stretch;
+  }
+
+  .integrada-cabecera .boton,
+  .comprobaciones-cabecera .boton,
+  .acciones-excepcion .boton,
+  .excepciones-embebidas .boton-fantasma,
+  .comprobaciones-verdad .chip-filtro {
+    min-height: 44px;
+  }
+
+  .excepciones-filtros .select {
+    width: 100%;
+    min-width: 0;
+  }
+}

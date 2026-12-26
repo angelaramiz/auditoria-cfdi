@@ -150,11 +150,14 @@ export interface Factura {
   rfc_emisor: string;
   nombre_emisor: string;
   rfc_receptor: string;
+  nombre_receptor?: string;
   lado?: "emitidas" | "recibidas" | "sin_lado";
   lado_etiqueta?: string;
   fecha: string;
   moneda: string;
   metodo_pago: string;
+  subtotal?: string;
+  iva_trasladado?: string;
   total: string;
   estado_auditoria: "LISTO" | "EXCEPCION" | "SIN_AUDITORIA";
   estado_automatico?: "LISTO" | "EXCEPCION" | "SIN_AUDITORIA";

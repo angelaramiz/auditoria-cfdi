@@ -8,6 +8,28 @@ import path from "node:path";
 
 const ESCRITORIO = path.resolve(__dirname, "..");
 const REPO = path.resolve(ESCRITORIO, "..");
+const COL = {
+  fecha: 0,
+  tipo: 1,
+  emisor: 2,
+  cliente: 3,
+  rfcEmisor: 4,
+  lado: 5,
+  uuid: 6,
+  subtotal: 7,
+  iva: 8,
+  total: 9,
+  moneda: 10,
+  metodoPago: 11,
+  cuenta: 12,
+  estatusSat: 13,
+  estado: 14,
+  fuente: 15,
+  bloqueos: 16,
+  hallazgos: 17,
+  segundaRevision: 18,
+  aviso: 19,
+} as const;
 const SERVIDOR = process.env.AUDITORIA_E2E_SERVIDOR || "http://127.0.0.1:8080";
 const PYTHON =
   process.env.AUDITORIA_PYTHON ||
@@ -229,6 +251,10 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
       const filas = page.locator("section.facturas-panel table.hoja-calculo tbody tr");
       await expect(filas.filter({ hasText: "NUBE DIGITAL SA DE CV" })).toBeVisible({ timeout: 20_000 });
       await expect(page.locator(".hoja-resumen-totales")).toContainText("Ingresos (I): 1160.00");
+      await expect(page.locator("nav.nav").getByRole("button", { name: "Excepciones", exact: true })).toHaveCount(0);
+      await expect(page.locator("nav.nav").getByRole("button", { name: "Fuente de verdad", exact: true })).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "Excepciones por atender" })).toBeVisible();
+      await expect(page.locator("details.fuente-verdad-periodo > summary")).toContainText("Fuente de verdad del periodo");
 
       const sembrar = python("sembrar-hoja", [
         "--rfc", datos.rfc,
@@ -264,6 +290,16 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
       await page.waitForTimeout(200);
       await expect(page.locator("section.facturas-panel thead tr.hoja-etiquetas")).toContainText("Lado");
       await expect(page.locator("section.facturas-panel thead tr.hoja-etiquetas")).toContainText("Segunda revisión");
+      for (const visible of ["Cliente", "Subtotal", "IVA", "Método de pago", "Cuenta"]) {
+        await expect(page.locator("section.facturas-panel thead tr.hoja-etiquetas")).toContainText(visible);
+      }
+      const filaBaseColumnas = filasFacturas.filter({ hasText: "NUBE DIGITAL SA DE CV" }).first();
+      await expect(filaBaseColumnas.locator("td").nth(COL.cliente)).toContainText("GRUPO HALCON SA DE CV");
+      await expect(filaBaseColumnas.locator("td").nth(COL.subtotal)).toHaveText("1000.00");
+      await expect(filaBaseColumnas.locator("td").nth(COL.iva)).toHaveText("160.00");
+      await expect(filaBaseColumnas.locator("td").nth(COL.total)).toHaveText("1160.00");
+      await expect(filaBaseColumnas.locator("td").nth(COL.metodoPago)).toHaveText("PUE");
+      await expect(filaBaseColumnas.locator("td").nth(COL.cuenta)).not.toBeEmpty();
       await expect(totalesResumen).toContainText("Segunda revisión: Sí");
       await expect(totalesResumen).toContainText("Recibidas por la empresa");
       await expect(totalesResumen).toContainText(`Ingresos (I): ${montoMxnCategoria("I")}`);
@@ -390,24 +426,24 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
 
     await test.step("los estados llevan símbolo y palabra y el estatus SAT no inventa vigencia", async () => {
       const filaBase = filasFacturas.filter({ hasText: "NUBE DIGITAL SA DE CV" }).first();
-      const chipBase = filaBase.locator("td").nth(9).locator(".chip");
+      const chipBase = filaBase.locator("td").nth(COL.estado).locator(".chip");
       await expect(chipBase).toHaveAttribute("data-tono", "peligro");
       await expect(chipBase.locator(".chip-simbolo")).toHaveText("×");
       await expect(chipBase).toContainText("Excepción");
-      const chipSatBase = filaBase.locator("td").nth(8).locator(".chip");
+      const chipSatBase = filaBase.locator("td").nth(COL.estatusSat).locator(".chip");
       await expect(chipSatBase).toHaveAttribute("data-tono", "neutro");
       await expect(chipSatBase.locator(".chip-simbolo")).toHaveText("–");
       await expect(chipSatBase).toContainText("Sin consultar");
-      await expect(filaBase.locator("td").nth(8)).toContainText("Sin consulta al SAT");
+      await expect(filaBase.locator("td").nth(COL.estatusSat)).toContainText("Sin consulta al SAT");
 
       const filaLista = filasFacturas.filter({ hasText: "EMISOR HOJA 01 SA DE CV" });
-      const chipLista = filaLista.locator("td").nth(9).locator(".chip");
+      const chipLista = filaLista.locator("td").nth(COL.estado).locator(".chip");
       await expect(chipLista).toHaveAttribute("data-tono", "ok");
       await expect(chipLista.locator(".chip-simbolo")).toHaveText("✓");
       await expect(chipLista).toContainText("Listo");
 
       const filaSin = filasFacturas.filter({ hasText: "EMISOR HOJA 03 SA DE CV" });
-      const chipSin = filaSin.locator("td").nth(9).locator(".chip");
+      const chipSin = filaSin.locator("td").nth(COL.estado).locator(".chip");
       await expect(chipSin).toHaveAttribute("data-tono", "neutro");
       await expect(chipSin.locator(".chip-simbolo")).toHaveText("–");
       await expect(chipSin).toContainText("Sin auditoría");
@@ -418,7 +454,7 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
       await expect(filasFacturas).toHaveCount(6, { timeout: 20_000 });
       await expect(totalesResumen).toContainText(`Ingresos (I): ${montoMxnCategoria("I", "LISTO")}`);
       await expect(totalesResumen).toContainText(`Notas de crédito (E): ${montoMxnCategoria("E", "LISTO")}`);
-      await expect(filasFacturas.first().locator("td").nth(9).locator(".chip")).toContainText("Listo");
+      await expect(filasFacturas.first().locator("td").nth(COL.estado).locator(".chip")).toContainText("Listo");
       await page.getByLabel("Filtrar por Estatus SAT").selectOption("Sin consultar");
       await expect(filasFacturas).toHaveCount(6, { timeout: 20_000 });
 
@@ -431,17 +467,41 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
       await expect(totalesResumen).toContainText("Notas de crédito (E): 0.00");
       await expect(totalesResumen).toContainText("4 factura(s) en otra moneda se cuentan aparte");
       await expect(totalesResumen).not.toContainText("Total MXN:");
-      await expect(filasFacturas.first().locator("td").nth(7)).toHaveText("USD");
+      await expect(filasFacturas.first().locator("td").nth(COL.moneda)).toHaveText("USD");
 
       await page.getByRole("button", { name: "Limpiar filtros", exact: true }).click();
       await expect(filasFacturas).toHaveCount(19, { timeout: 20_000 });
 
+      const respuestaPue = page.waitForResponse((respuesta) => respuesta.url().includes("/api/v1/facturas?") && respuesta.url().includes("col_metodo_pago=PUE"));
+      await page.getByLabel("Filtrar por Método de pago").selectOption("PUE");
+      await respuestaPue;
+      await expect(filasFacturas).toHaveCount(19, { timeout: 20_000 });
+      for (const texto of await filasFacturas.locator(`td:nth-child(${COL.metodoPago + 2})`).allTextContents()) {
+        expect(texto.trim()).toBe("PUE");
+      }
+      const respuestaPpd = page.waitForResponse((respuesta) => respuesta.url().includes("/api/v1/facturas?") && respuesta.url().includes("col_metodo_pago=PPD"));
+      await page.getByLabel("Filtrar por Método de pago").selectOption("PPD");
+      await respuestaPpd;
+      await expect(page.locator("section.facturas-panel tbody tr.hoja-vacia")).toContainText("No hay facturas con este filtro.", { timeout: 20_000 });
+      const respuestaTodosMetodos = page.waitForResponse((respuesta) => respuesta.url().includes("/api/v1/facturas?") && !respuesta.url().includes("col_metodo_pago="));
+      await page.getByLabel("Filtrar por Método de pago").selectOption("");
+      await respuestaTodosMetodos;
+      await expect(filasFacturas).toHaveCount(19, { timeout: 20_000 });
+      const respuestaCliente = page.waitForResponse((respuesta) => respuesta.url().includes("/api/v1/facturas?") && respuesta.url().includes("col_cliente=GRUPO"));
+      await page.getByLabel("Filtrar por Cliente").fill("GRUPO HALCON");
+      await respuestaCliente;
+      await expect(filasFacturas).toHaveCount(19, { timeout: 20_000 });
+      const respuestaClienteLimpio = page.waitForResponse((respuesta) => respuesta.url().includes("/api/v1/facturas?") && !respuesta.url().includes("col_cliente="));
+      await page.getByRole("button", { name: "Limpiar filtros", exact: true }).click();
+      await respuestaClienteLimpio;
+      await expect(filasFacturas).toHaveCount(19, { timeout: 20_000 });
+
       await page.getByLabel("Filtrar por Lado").selectOption("Recibida");
       await expect(filasFacturas).toHaveCount(19, { timeout: 20_000 });
-      await expect(filasFacturas.first().locator("td").nth(4)).toHaveText("Recibida");
+      await expect(filasFacturas.first().locator("td").nth(COL.lado)).toHaveText("Recibida");
       await page.getByLabel("Filtrar por Segunda revisión").selectOption("Pendiente");
-      await expect(filasFacturas.first().locator("td").nth(13)).toContainText("Pendiente", { timeout: 20_000 });
-      const textosSegunda = await filasFacturas.locator("td:nth-child(15)").allTextContents();
+      await expect(filasFacturas.first().locator("td").nth(COL.segundaRevision)).toContainText("Pendiente", { timeout: 20_000 });
+      const textosSegunda = await filasFacturas.locator(`td:nth-child(${COL.segundaRevision + 2})`).allTextContents();
       expect(textosSegunda.length).toBeGreaterThan(0);
       expect(textosSegunda.length).toBeLessThan(19);
       expect(textosSegunda.every((texto) => texto.includes("Pendiente"))).toBe(true);
@@ -509,14 +569,14 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
 
     await test.step("ordenar por cualquier encabezado cambia el orden en servidor", async () => {
       await page.getByRole("button", { name: "Ordenar por Total", exact: true }).click();
-      await expect(filasFacturas.first().locator("td").nth(6)).toHaveText("10.00", { timeout: 20_000 });
-      const importesAsc = await filasFacturas.locator("td:nth-child(8)").allTextContents();
+      await expect(filasFacturas.first().locator("td").nth(COL.total)).toHaveText("10.00", { timeout: 20_000 });
+      const importesAsc = await filasFacturas.locator(`td:nth-child(${COL.total + 2})`).allTextContents();
       const numerosAsc = importesAsc.map((valor) => Number(valor.replace(/,/g, "")));
       expect([...numerosAsc].sort((a, b) => a - b)).toEqual(numerosAsc);
 
       await page.getByRole("button", { name: "Ordenar por Total", exact: true }).click();
-      await expect(filasFacturas.first().locator("td").nth(6)).toHaveText("1800.00", { timeout: 20_000 });
-      const importesDesc = await filasFacturas.locator("td:nth-child(8)").allTextContents();
+      await expect(filasFacturas.first().locator("td").nth(COL.total)).toHaveText("1800.00", { timeout: 20_000 });
+      const importesDesc = await filasFacturas.locator(`td:nth-child(${COL.total + 2})`).allTextContents();
       const numerosDesc = importesDesc.map((valor) => Number(valor.replace(/,/g, "")));
       expect([...numerosDesc].sort((a, b) => b - a)).toEqual(numerosDesc);
 

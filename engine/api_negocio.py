@@ -85,11 +85,16 @@ _COLUMNAS_FILTRO_FACTURA = (
     "fecha",
     "tipo",
     "emisor",
+    "cliente",
     "rfc_emisor",
     "lado",
     "uuid",
+    "subtotal",
+    "iva",
     "total",
     "moneda",
+    "metodo_pago",
+    "cuenta",
     "estatus_sat",
     "estado",
     "fuente",
@@ -100,7 +105,10 @@ _COLUMNAS_FILTRO_FACTURA = (
 )
 _ALIAS_ORDEN_FACTURA = {
     "nombre_emisor": "emisor",
+    "nombre_receptor": "cliente",
+    "rfc_receptor": "cliente",
     "uuid_cfdi": "uuid",
+    "iva_trasladado": "iva",
     "estado_auditoria": "estado",
     "fuente_estado": "fuente",
     "bloqueos_abiertos": "bloqueos",
@@ -275,15 +283,24 @@ def _presentacion_factura(fila: dict, zona: ZoneInfo | None = None) -> dict[str,
     segunda_codigo = str(fila.get("segunda_revision_estado") or "no")
     segunda_etiqueta = _ETIQUETAS_SEGUNDA_REVISION.get(segunda_codigo, segunda_codigo)
     segunda_motivo = fila.get("segunda_revision_motivo")
+    cliente_nombre = str(fila.get("nombre_receptor") or "").strip()
+    if not cliente_nombre:
+        cliente_nombre = str(fila.get("rfc_receptor") or "")
+    cliente_rfc = str(fila.get("rfc_receptor") or "")
     return {
         "fecha": f"{_fecha_ddmmaaaa(fila.get('fecha'))} {fila.get('fecha') or ''}".strip(),
         "tipo": str(fila.get("tipo") or ""),
         "emisor": str(fila.get("nombre_emisor") or ""),
+        "cliente": f"{cliente_nombre} {cliente_rfc}".strip(),
         "rfc_emisor": str(fila.get("rfc_emisor") or ""),
         "lado": str(fila.get("lado_etiqueta") or ""),
         "uuid": str(fila.get("uuid_cfdi") or ""),
+        "subtotal": str(fila.get("subtotal") or "0.00"),
+        "iva": str(fila.get("iva_trasladado") or "0.00"),
         "total": str(fila.get("total") or "0.00"),
         "moneda": str(fila.get("moneda") or ""),
+        "metodo_pago": str(fila.get("metodo_pago") or ""),
+        "cuenta": str(fila.get("cuenta") or "Sin asignar"),
         "estatus_sat": f"{estatus_label} {consulta}".strip(),
         "estado": _ETIQUETAS_ESTADO_FACTURA.get(estado, estado),
         "fuente": _ETIQUETAS_FUENTE_FACTURA.get(fuente, fuente),
@@ -301,16 +318,27 @@ def _clave_orden_factura(fila: dict, presentacion: dict[str, str], clave: str) -
         return presentacion["tipo"].upper()
     if clave == "emisor":
         return _normalizar_filtro(presentacion["emisor"])
+    if clave == "cliente":
+        nombre_cliente = str(fila.get("nombre_receptor") or "").strip() or str(fila.get("rfc_receptor") or "")
+        return _normalizar_filtro(nombre_cliente)
     if clave == "rfc_emisor":
         return presentacion["rfc_emisor"].upper()
     if clave == "lado":
         return GRUPOS_LADO.index(fila.get("lado")) if fila.get("lado") in GRUPOS_LADO else None
     if clave == "uuid":
         return presentacion["uuid"].lower()
+    if clave == "subtotal":
+        return _importe_decimal(fila.get("subtotal"))
+    if clave == "iva":
+        return _importe_decimal(fila.get("iva_trasladado"))
     if clave == "total":
         return _importe_decimal(fila.get("total"))
     if clave == "moneda":
         return presentacion["moneda"].upper()
+    if clave == "metodo_pago":
+        return presentacion["metodo_pago"].upper()
+    if clave == "cuenta":
+        return _normalizar_filtro(presentacion["cuenta"])
     if clave == "estatus_sat":
         return _normalizar_filtro(presentacion["estatus_sat"])
     if clave == "estado":
@@ -721,6 +749,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
             "rfc_emisor": f["rfc_emisor"],
             "nombre_emisor": f["nombre_emisor"],
             "rfc_receptor": f["rfc_receptor"],
+            "nombre_receptor": f.get("nombre_receptor") or "",
             "fecha": f["fecha"].isoformat(),
             "moneda": f["moneda"],
             "tipo_cambio": _texto(f["tipo_cambio"]),
@@ -779,11 +808,16 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
         col_fecha: str | None = None,
         col_tipo: str | None = None,
         col_emisor: str | None = None,
+        col_cliente: str | None = None,
         col_rfc_emisor: str | None = None,
         col_lado: str | None = None,
         col_uuid: str | None = None,
+        col_subtotal: str | None = None,
+        col_iva: str | None = None,
         col_total: str | None = None,
         col_moneda: str | None = None,
+        col_metodo_pago: str | None = None,
+        col_cuenta: str | None = None,
         col_estatus_sat: str | None = None,
         col_estado: str | None = None,
         col_fuente: str | None = None,
@@ -853,9 +887,10 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
         if texto:
             patron = f"%{texto}%"
             condiciones.append(
-                "(f.uuid_cfdi ILIKE %s OR f.nombre_emisor ILIKE %s OR f.rfc_emisor ILIKE %s OR f.rfc_receptor ILIKE %s)"
+                "(f.uuid_cfdi ILIKE %s OR f.nombre_emisor ILIKE %s OR f.rfc_emisor ILIKE %s"
+                " OR f.rfc_receptor ILIKE %s OR f.nombre_receptor ILIKE %s)"
             )
-            valores.extend([patron, patron, patron, patron])
+            valores.extend([patron, patron, patron, patron, patron])
         if anio is not None:
             condiciones.append("EXTRACT(YEAR FROM f.fecha) = %s")
             valores.append(anio)
@@ -875,11 +910,16 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
                 ("fecha", col_fecha),
                 ("tipo", col_tipo),
                 ("emisor", col_emisor),
+                ("cliente", col_cliente),
                 ("rfc_emisor", col_rfc_emisor),
                 ("lado", col_lado),
                 ("uuid", col_uuid),
+                ("subtotal", col_subtotal),
+                ("iva", col_iva),
                 ("total", col_total),
                 ("moneda", col_moneda),
+                ("metodo_pago", col_metodo_pago),
+                ("cuenta", col_cuenta),
                 ("estatus_sat", col_estatus_sat),
                 ("estado", col_estado),
                 ("fuente", col_fuente),
@@ -954,7 +994,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
                             continue
                     if clave in ("bloqueos", "hallazgos") and filtro.isdigit():
                         coincide = str(int(valor or 0)) == str(int(filtro))
-                    elif clave == "total":
+                    elif clave in ("subtotal", "iva", "total"):
                         sin_formato = _normalizar_filtro(filtro).replace(",", "").replace("$", "").replace(" ", "")
                         coincide = sin_formato in _normalizar_filtro(valor).replace(",", "").replace(" ", "")
                     else:

@@ -199,6 +199,22 @@ def main() -> int:
         )
         por_uuid = {fila["uuid_cfdi"]: fila for fila in base["facturas"]}
         revisar(
+            all(
+                "nombre_receptor" in fila
+                and "subtotal" in fila
+                and "iva_trasladado" in fila
+                and "metodo_pago" in fila
+                and "cuenta" in fila
+                for fila in base["facturas"]
+            )
+            and por_uuid[UUID_01]["nombre_receptor"] == "GRUPO HALCON SA DE CV"
+            and por_uuid[UUID_01]["subtotal"] == "1000.00"
+            and por_uuid[UUID_01]["iva_trasladado"] == "160.00"
+            and por_uuid[UUID_01]["metodo_pago"] == "PUE"
+            and por_uuid[UUID_01]["rfc_receptor"] == RFC_A,
+            "la bandeja expone cliente, subtotal, IVA, método de pago y cuenta aunque la hoja los muestre desde el inicio",
+        )
+        revisar(
             por_uuid[UUID_01]["estatus_sat_visible"] == "vigente"
             and por_uuid[UUID_02]["estatus_sat_visible"] == "cancelada"
             and por_uuid[UUID_06]["estatus_sat_visible"] == "no_encontrada"
@@ -420,6 +436,41 @@ def main() -> int:
             and all(f["bloqueos_abiertos"] == 0 for f in sin_bloqueos["facturas"]),
             "el filtro numérico de Bloqueos compara el número exacto",
         )
+        por_cliente = leer(token_admin, {"col_cliente": "GRUPO HALCON"})
+        revisar(
+            por_cliente["total"] == 8
+            and all(f["nombre_receptor"] == "GRUPO HALCON SA DE CV" for f in por_cliente["facturas"]),
+            "el filtro de la columna Cliente usa el nombre del receptor y coincide con lo visible",
+        )
+        subtotal_con_coma = leer(token_admin, {"col_subtotal": "20,000"})
+        subtotal_sin_coma = leer(token_admin, {"col_subtotal": "20000"})
+        revisar(
+            subtotal_con_coma["total"] == 1
+            and subtotal_con_coma["facturas"][0]["uuid_cfdi"] == UUID_09
+            and subtotal_con_coma["total"] == subtotal_sin_coma["total"]
+            and [f["uuid_cfdi"] for f in subtotal_con_coma["facturas"]] == [f["uuid_cfdi"] for f in subtotal_sin_coma["facturas"]],
+            "el filtro de Subtotal reconoce 20,000 con coma y 20000 sin coma",
+        )
+        iva_esperados = [f for f in base["facturas"] if str(f["iva_trasladado"]) == "160.00"]
+        por_iva = leer(token_admin, {"col_iva": "160.00", "limite": 100})
+        revisar(
+            por_iva["total"] == len(iva_esperados)
+            and sorted(f["uuid_cfdi"] for f in por_iva["facturas"]) == sorted(f["uuid_cfdi"] for f in iva_esperados),
+            "el filtro de IVA coincide con el IVA trasladado visible de cada factura",
+        )
+        por_metodo = leer(token_admin, {"col_metodo_pago": "ppd"})
+        revisar(
+            por_metodo["total"] == 2
+            and sorted(f["uuid_cfdi"] for f in por_metodo["facturas"]) == sorted([UUID_09, UUID_14]),
+            "el filtro de Método de pago devuelve sólo las facturas PPD",
+        )
+        cuenta_esperada = [f for f in base["facturas"] if (f["cuenta"] or "Sin asignar") == "Sin asignar"]
+        por_cuenta = leer(token_admin, {"col_cuenta": "sin asignar", "limite": 100})
+        revisar(
+            por_cuenta["total"] == len(cuenta_esperada)
+            and sorted(f["uuid_cfdi"] for f in por_cuenta["facturas"]) == sorted(f["uuid_cfdi"] for f in cuenta_esperada),
+            "el filtro de Cuenta coincide con la cuenta visible o «Sin asignar»",
+        )
         emisores_nube = sum(1 for f in base["facturas"] if "nube" in f["nombre_emisor"].lower())
         por_texto = leer(token_admin, {"texto": "nube"})
         revisar(por_texto["total"] == emisores_nube and emisores_nube > 0, "la búsqueda de texto sigue encontrando por emisor sin distinguir mayúsculas")
@@ -443,10 +494,10 @@ def main() -> int:
         filtrado_paginado = leer(token_admin, {"col_estado": "Excepción", "limite": 1})
         filtrado_completo = leer(token_admin, {"col_estado": "Excepción", "limite": 100})
         revisar(len(filtrado_paginado["facturas"]) == 1 and filtrado_paginado["totales"] == filtrado_completo["totales"], "los totales del filtro se calculan sobre todo el resultado y no sobre la página")
-        for clave in ("fecha", "tipo", "emisor", "rfc_emisor", "lado", "uuid", "total", "moneda", "estatus_sat", "estado", "fuente", "bloqueos", "hallazgos", "segunda_revision", "aviso"):
+        for clave in ("fecha", "tipo", "emisor", "cliente", "rfc_emisor", "lado", "uuid", "subtotal", "iva", "total", "moneda", "metodo_pago", "cuenta", "estatus_sat", "estado", "fuente", "bloqueos", "hallazgos", "segunda_revision", "aviso"):
             respuesta = cliente.get("/api/v1/facturas", headers=cabecera(token_admin), params={"orden": clave, "direccion": "asc", "limite": 2})
             revisar(respuesta.status_code == 200, f"la bandeja acepta ordenar por {clave}")
-        for clave in ("estado_auditoria", "nombre_emisor", "uuid_cfdi", "fuente_estado", "bloqueos_abiertos", "tipo_cfdi"):
+        for clave in ("estado_auditoria", "nombre_emisor", "nombre_receptor", "rfc_receptor", "uuid_cfdi", "iva_trasladado", "fuente_estado", "bloqueos_abiertos", "tipo_cfdi"):
             respuesta = cliente.get("/api/v1/facturas", headers=cabecera(token_admin), params={"orden": clave})
             revisar(respuesta.status_code == 200, f"la bandeja acepta el alias de orden {clave}")
         for params, nombre in (

@@ -141,15 +141,32 @@ async function irASeccion(page: Page, etiquetaNav: string, titulo: string): Prom
 }
 
 async function irAFuenteDeVerdad(page: Page, anio: number, mes: number): Promise<void> {
-  await irASeccion(page, "Fuente de verdad", "Fuente de verdad");
-  await page.locator(".filtro-periodo input[type='number']").fill(String(anio));
-  await page.locator(".filtro-periodo select").selectOption(String(mes));
+  await irASeccion(page, "Facturas", "Bandeja de facturas");
+  const panel = page.locator("details.fuente-verdad-periodo");
+  if (!(await panel.evaluate((elemento) => (elemento as HTMLDetailsElement).open))) {
+    await panel.locator(":scope > summary").click();
+  }
+  await panel.locator(".filtro-periodo input[type='number']").fill(String(anio));
+  await panel.locator(".filtro-periodo select").selectOption(String(mes));
   const periodo = `${String(mes).padStart(2, "0")}/${anio}`;
-  await expect(page.locator(".nota").filter({ hasText: `Periodo ${periodo}` })).toBeVisible({ timeout: 20_000 });
+  await expect(panel.locator(".nota").filter({ hasText: `Periodo ${periodo}` })).toBeVisible({ timeout: 20_000 });
+}
+
+async function abrirFacturaEnBandeja(page: Page): Promise<void> {
+  const fila = page.locator("section.facturas-panel table.hoja-calculo tbody tr.fila-click").first();
+  await expect(fila).toBeVisible({ timeout: 20_000 });
+  await fila.click();
+  await expect(page.locator(".drawer")).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator(".comprobaciones-verdad")).toBeVisible({ timeout: 20_000 });
+}
+
+async function cerrarDetalleFactura(page: Page): Promise<void> {
+  await page.getByRole("button", { name: "Cerrar detalle" }).click();
+  await expect(page.locator(".drawer")).toHaveCount(0);
 }
 
 function tarjetaResumen(page: Page, etiqueta: string) {
-  const panel = page.locator("section.panel").filter({ has: page.locator(".filtro-periodo") }).first();
+  const panel = page.locator("details.fuente-verdad-periodo");
   return panel.locator(".resumen-factura > div").filter({ hasText: etiqueta }).locator("strong");
 }
 
@@ -160,8 +177,12 @@ function tarjetaHecho(page: Page, clave: string) {
 }
 
 async function verificarPeriodo(page: Page): Promise<void> {
-  await page.getByRole("button", { name: "Verificar periodo" }).click();
-  await expect(page.locator(".aviso-info").filter({ hasText: "verificado contra las fuentes disponibles" })).toBeVisible({ timeout: 30_000 });
+  const panel = page.locator("details.fuente-verdad-periodo");
+  if (!(await panel.evaluate((elemento) => (elemento as HTMLDetailsElement).open))) {
+    await panel.locator(":scope > summary").click();
+  }
+  await panel.getByRole("button", { name: "Verificar periodo" }).click();
+  await expect(panel.locator(".aviso-info").filter({ hasText: "verificado contra las fuentes disponibles" })).toBeVisible({ timeout: 30_000 });
 }
 
 test.describe.configure({ mode: "serial" });
@@ -255,8 +276,11 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
     await expect(page.getByRole("button", { name: "Expandir menú" })).toHaveAttribute("aria-expanded", "false");
     await expect(page.locator(".nav-item-texto").first()).toBeHidden();
 
-    await page.getByRole("button", { name: "Excepciones", exact: true }).click();
-    await expect(page.locator(".principal header h1")).toHaveText("Excepciones");
+    await expect(page.getByRole("button", { name: "Excepciones", exact: true })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Fuente de verdad", exact: true })).toHaveCount(0);
+    await irASeccion(page, "Facturas", "Bandeja de facturas");
+    await expect(page.getByRole("button", { name: "Excepciones por atender" })).toBeVisible();
+    await expect(page.locator("details.fuente-verdad-periodo > summary")).toContainText("Fuente de verdad del periodo");
 
     await page.getByRole("button", { name: "Expandir menú" }).click();
     await expect(page.locator(".app")).not.toHaveClass(/menu-colapsado/);
@@ -325,13 +349,15 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
     }
   });
 
-  await test.step("las ocho secciones de Auditoría abren con su título", async () => {
-    await irASeccion(page, "Excepciones", "Excepciones");
+  await test.step("las secciones de Auditoría abren con su título", async () => {
+    await irASeccion(page, "Facturas", "Bandeja de facturas");
+    await irASeccion(page, "Flujo en vivo", "Flujo en vivo");
+    await irASeccion(page, "Monitoreo por etapa", "Monitoreo por etapa");
+    await irASeccion(page, "Control manual", "Control manual");
+    await irASeccion(page, "Análisis", "Análisis por empresa y periodo");
     await irASeccion(page, "SAT / PAC", "Módulo SAT / PAC");
     await irASeccion(page, "Libro de IVA", "Libro de IVA");
     await irASeccion(page, "Banco", "Conciliación bancaria");
-    await irASeccion(page, "Fuente de verdad", "Fuente de verdad");
-    await irASeccion(page, "Facturas", "Bandeja de facturas");
     await irASeccion(page, "Cargar archivo", "Cargar archivos");
     await irASeccion(page, "Puente", "Puente entre servicios");
   });
@@ -412,16 +438,39 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
     await expect(page.locator(".drawer")).toHaveCount(0);
   });
 
-  await test.step("fuente de verdad muestra el expediente, sus hechos y la evidencia", async () => {
+  await test.step("Excepciones está integrada en Facturas y permite abrir la factura o marcarla en revisión", async () => {
+    await irASeccion(page, "Facturas", "Bandeja de facturas");
+    await expect(page.locator("nav.nav").getByRole("button", { name: "Excepciones", exact: true })).toHaveCount(0);
+    await page.getByRole("button", { name: "Excepciones por atender" }).click();
+    const panel = page.locator("section.excepciones-embebidas");
+    await expect(panel.locator("article.excepcion-card").first()).toBeVisible({ timeout: 20_000 });
+    const tarjeta = panel.locator("article.excepcion-card").filter({ hasText: "NUBE DIGITAL SA DE CV" }).first();
+    await expect(tarjeta).toBeVisible();
+    await tarjeta.getByLabel(/Nota para la excepción/).fill("Revisión de prueba E2E");
+    const guardado = page.waitForResponse((respuesta) => respuesta.url().includes("/api/v1/excepciones/") && respuesta.request().method() === "PATCH");
+    await tarjeta.getByRole("button", { name: "En revisión", exact: true }).click();
+    expect((await guardado).status()).toBe(200);
+    const respuestaRevision = page.waitForResponse((respuesta) => respuesta.url().includes("/api/v1/excepciones?") && respuesta.url().includes("estado=en_revision"));
+    await panel.locator(".excepciones-filtros").getByRole("button", { name: "En revisión", exact: true }).click();
+    await respuestaRevision;
+    const tarjetaEnRevision = panel.locator("article.excepcion-card").filter({ hasText: "Revisión de prueba E2E" }).first();
+    await expect(tarjetaEnRevision).toContainText(/en revision/i, { timeout: 20_000 });
+    await expect(tarjetaEnRevision).toContainText("NUBE DIGITAL SA DE CV");
+    await tarjetaEnRevision.getByRole("button", { name: /Abrir factura/ }).click();
+    await expect(page.locator(".drawer")).toBeVisible({ timeout: 15_000 });
+    await expect(page.locator(".drawer")).toContainText(datos.fixture.uuid);
+    await cerrarDetalleFactura(page);
+    await panel.getByRole("button", { name: "Excepciones por atender" }).click();
+    await expect(panel.locator("article.excepcion-card")).toHaveCount(0);
+  });
+
+  await test.step("fuente de verdad integrada muestra el resumen del periodo y las comprobaciones del expediente", async () => {
     await irAFuenteDeVerdad(page, datos.fixture.anio, datos.fixture.mes);
     await expect(tarjetaResumen(page, "Facturas del mes")).toHaveText("1", { timeout: 20_000 });
-    await expect(page.locator(".chip").filter({ hasText: "Parciales 1" })).toBeVisible();
-    const item = page.locator(".expediente-item");
-    await expect(item).toHaveCount(1);
-    await expect(item).toContainText("Parcial");
-    await item.click();
+    await expect(page.locator(".fuente-verdad-periodo .chip").filter({ hasText: "Parciales 1" })).toBeVisible();
+    await abrirFacturaEnBandeja(page);
     await expect(page.getByRole("heading", { name: new RegExp(`Expediente\\s*${datos.fixture.uuid}`) })).toBeVisible({ timeout: 20_000 });
-    const hechos = page.locator("article.hecho-verdad");
+    const hechos = page.locator(".comprobaciones-verdad article.hecho-verdad");
     expect(await hechos.count()).toBeGreaterThanOrEqual(20);
 
     const total = tarjetaHecho(page, "total");
@@ -438,11 +487,12 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
     await evidencia.locator("summary").click();
     await expect(evidencia.locator("pre")).toContainText('"fuente"');
 
-    await page.getByRole("button", { name: "Verificar factura" }).click();
-    await expect(page.locator(".aviso-info").filter({ hasText: "Expediente recalculado: Parcial" })).toBeVisible({ timeout: 30_000 });
+    await page.locator(".comprobaciones-verdad").getByRole("button", { name: "Verificar factura" }).click();
+    await expect(page.locator(".comprobaciones-verdad .aviso-info").filter({ hasText: "Expediente recalculado: Parcial" })).toBeVisible({ timeout: 30_000 });
 
-    await page.locator("details").filter({ hasText: "Jerarquía de fuentes de verdad y certificados cargados" }).locator("summary").click();
-    const panelFuentes = page.locator("section.panel").filter({ hasText: "Jerarquía de fuentes de verdad y certificados cargados" });
+    await cerrarDetalleFactura(page);
+    await page.locator("details.fuentes-jerarquia summary").click();
+    const panelFuentes = page.locator("details.fuente-verdad-periodo");
     await expect(panelFuentes).toContainText(/CFDI 4\.0 sí, timbre 1\.1 sí/);
     await expect(panelFuentes).toContainText("30001000000400002495");
     await expect(panelFuentes).toContainText("autoridades raíz del SAT: 18");
@@ -454,8 +504,9 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
   await test.step("una copia local alterada se vuelve contradiccion del sistema y se descarta o reabre", async () => {
     python("alterar", ["--rfc", datos.rfc, "--uuid", datos.fixture.uuid]);
     await verificarPeriodo(page);
-    const item = page.locator(".expediente-item");
-    await expect(item).toContainText("Con contradicciones", { timeout: 20_000 });
+    await abrirFacturaEnBandeja(page);
+    const veredicto = page.locator(".comprobaciones-veredicto");
+    await expect(veredicto).toContainText("Con contradicciones", { timeout: 20_000 });
 
     const tarjetaIva = tarjetaHecho(page, "iva_libro");
     await expect(tarjetaIva).toHaveClass(/hecho-contradicho/, { timeout: 20_000 });
@@ -466,15 +517,15 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
     const botonDescartar = tarjetaIva.getByRole("button", { name: "Descartar como falso positivo" });
     await motivo.fill("corto");
     await botonDescartar.click();
-    await expect(page.locator(".aviso-error").filter({ hasText: "al menos 10 caracteres" })).toBeVisible();
+    await expect(page.locator(".comprobaciones-verdad .aviso-error").filter({ hasText: "al menos 10 caracteres" })).toBeVisible();
 
     await motivo.fill("Diferencia provocada por la prueba E2E en la copia local");
     await botonDescartar.click();
-    await expect(page.locator(".aviso-info").filter({ hasText: "Contradicción descartada con motivo" })).toBeVisible({ timeout: 20_000 });
+    await expect(page.locator(".comprobaciones-verdad .aviso-info").filter({ hasText: "Contradicción descartada con motivo" })).toBeVisible({ timeout: 20_000 });
     await expect(tarjetaIva).toHaveClass(/hecho-descartado/);
     await expect(tarjetaIva.locator(".hecho-descarte")).toContainText("Diferencia provocada por la prueba E2E en la copia local");
     await expect(tarjetaResumen(page, "Descartados (falsos positivos)")).toHaveText("1", { timeout: 20_000 });
-    await expect(page.locator(".expediente-item")).toContainText("Con contradicciones");
+    await expect(veredicto).toContainText("Con contradicciones");
 
     // El IVA trasladado de la copia local tambien quedo contradicho: se descarta para que la factura vuelva a parcial.
     const tarjetaIvaTrasladado = tarjetaHecho(page, "iva_trasladado");
@@ -484,23 +535,26 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
     await expect(tarjetaIvaTrasladado).toHaveClass(/hecho-descartado/);
     await expect(tarjetaResumen(page, "Descartados (falsos positivos)")).toHaveText("2", { timeout: 20_000 });
     await expect(tarjetaResumen(page, "Contradicciones abiertas")).toHaveText("0", { timeout: 20_000 });
-    await expect(page.locator(".expediente-item")).toContainText("Parcial");
-    await expect(page.locator(".expediente-item")).not.toContainText("Con contradicciones");
+    await expect(veredicto).toContainText("Parcial", { timeout: 20_000 });
+    await expect(veredicto).not.toContainText("Con contradicciones");
 
     await tarjetaIva.getByRole("button", { name: "Reabrir contradicción" }).click();
-    await expect(page.locator(".aviso-info").filter({ hasText: "Contradicción reabierta" })).toBeVisible({ timeout: 20_000 });
+    await expect(page.locator(".comprobaciones-verdad .aviso-info").filter({ hasText: "Contradicción reabierta" })).toBeVisible({ timeout: 20_000 });
     await expect(tarjetaIva).toHaveClass(/hecho-contradicho/);
     await expect(tarjetaResumen(page, "Descartados (falsos positivos)")).toHaveText("1", { timeout: 20_000 });
-    await expect(page.locator(".expediente-item")).toContainText("Con contradicciones");
+    await expect(veredicto).toContainText("Con contradicciones");
 
+    await cerrarDetalleFactura(page);
     python("restaurar", ["--rfc", datos.rfc, "--uuid", datos.fixture.uuid]);
     await verificarPeriodo(page);
     await expect(tarjetaResumen(page, "Contradicciones abiertas")).toHaveText("0", { timeout: 20_000 });
     await expect(tarjetaResumen(page, "Descartados (falsos positivos)")).toHaveText("0", { timeout: 20_000 });
-    await expect(page.locator(".expediente-item")).toContainText("Parcial");
+    await abrirFacturaEnBandeja(page);
+    await expect(page.locator(".comprobaciones-veredicto")).toContainText("Parcial", { timeout: 20_000 });
     // Sin movimientos bancarios cargados el IVA sigue acreditable, con aviso: consistente y no el caso 14.
     await expect(tarjetaIva).toHaveClass(/hecho-consistente/);
     await expect(tarjetaIva).toContainText("no se puede comprobar el pago");
+    await cerrarDetalleFactura(page);
   });
 
   await test.step("banco: crea cuenta, importa un estado y muestra la comparación del movimiento conciliado", async () => {
@@ -1038,18 +1092,22 @@ test("capturista: consulta la fuente de verdad en solo lectura", async () => {
 
     await irAFuenteDeVerdad(page, datos.fixture.anio, datos.fixture.mes);
     // No depende del orden: otras pruebas pueden haber cargado más facturas en
-    // el mismo mes; basta que exista al menos una y localizar la del fixture.
+    // el mismo mes; basta que exista al menos una y abrir la del fixture.
     await expect(tarjetaResumen(page, "Facturas del mes")).toHaveText(/^[1-9]\d*$/, { timeout: 20_000 });
-    const item = page.locator(".expediente-item").filter({ hasText: datos.fixture.uuid.slice(0, 8) });
-    await expect(item).toHaveCount(1);
-    await item.click();
+    const fila = page.locator("section.facturas-panel table.hoja-calculo tbody tr.fila-click")
+      .filter({ hasText: "NUBE DIGITAL SA DE CV" });
+    await expect(fila).toHaveCount(1);
+    await fila.click();
+    await expect(page.locator(".drawer")).toBeVisible({ timeout: 15_000 });
     await expect(page.getByRole("heading", { name: new RegExp(`Expediente\\s*${datos.fixture.uuid}`) })).toBeVisible({ timeout: 20_000 });
     await expect(tarjetaHecho(page, "total")).toBeVisible();
 
-    await expect(page.getByRole("button", { name: "Verificar periodo" })).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "Verificar factura" })).toBeDisabled();
-    await expect(page.locator(".nota").filter({ hasText: "Tu rol es de solo lectura: no puedes verificar ni descartar contradicciones." })).toBeVisible();
-    await expect(page.getByRole("button", { name: "Descartar como falso positivo" })).toHaveCount(0);
+    await expect(page.locator("details.fuente-verdad-periodo").getByRole("button", { name: "Verificar periodo" })).toHaveCount(0);
+    const comprobaciones = page.locator(".comprobaciones-verdad");
+    await expect(comprobaciones.getByRole("button", { name: "Verificar factura" })).toBeDisabled();
+    await expect(comprobaciones.locator(".nota").filter({ hasText: "Tu rol es de solo lectura: no puedes verificar ni descartar contradicciones." })).toBeVisible();
+    await expect(comprobaciones.getByRole("button", { name: "Descartar como falso positivo" })).toHaveCount(0);
+    await cerrarDetalleFactura(page);
     expect(erroresPagina, "sin errores no capturados en la interfaz").toEqual([]);
   } finally {
     await app.close().catch(() => undefined);

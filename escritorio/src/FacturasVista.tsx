@@ -3,6 +3,8 @@ import { Factura, fechaHora, pedir } from "./api";
 import { EtiquetaEstado, mensajeDe } from "./comun";
 import HojaCalculo, { type CeldaPie, type ColumnaHoja, type FilaHoja, type OrdenHoja } from "./HojaCalculo";
 import TotalesGrupos, { type TotalesBase } from "./TotalesGrupos";
+import ExcepcionesPanel from "./ExcepcionesPanel";
+import FuenteVerdadPeriodo from "./FuenteVerdadPeriodo";
 
 const MESES = [
   "enero", "febrero", "marzo", "abril", "mayo", "junio",
@@ -33,9 +35,11 @@ type RespuestaFacturas = {
 type Props = {
   servidor: string;
   token: string;
+  rol: string;
   recarga: number;
   alAbrirDetalle: (uuid: string) => void;
   alCambiarTotal?: (total: number) => void;
+  alActualizar?: () => void;
 };
 
 function fechaDiaMesAnio(iso: string | null | undefined): string {
@@ -128,7 +132,7 @@ function tituloManual(f: FilaHoja): string | undefined {
   return `Manual: ${f.ajuste_manual.motivo} · ${f.ajuste_manual.creado_por?.email || f.ajuste_manual.creado_por?.nombre || "usuario"} · ${fechaHora(f.ajuste_manual.creado_en)}`;
 }
 
-export default function FacturasVista({ servidor, token, recarga, alAbrirDetalle, alCambiarTotal }: Props) {
+export default function FacturasVista({ servidor, token, rol, recarga, alAbrirDetalle, alCambiarTotal, alActualizar }: Props) {
   const [facturas, setFacturas] = useState<Factura[]>([]);
   const [total, setTotal] = useState(0);
   const [paginas, setPaginas] = useState(1);
@@ -285,6 +289,21 @@ export default function FacturasVista({ servidor, token, recarga, alAbrirDetalle
       valor: (f) => f.nombre_emisor || "",
       render: (f) => <strong>{f.nombre_emisor}</strong>,
     },
+    {
+      clave: "cliente",
+      etiqueta: "Cliente",
+      ancho: 230,
+      envolver: true,
+      filtrarValor: (f) => `${f.nombre_receptor || f.rfc_receptor || ""} ${f.rfc_receptor || ""}`.trim(),
+      ordenarValor: (f) => f.nombre_receptor || f.rfc_receptor || "",
+      valor: (f) => f.nombre_receptor || f.rfc_receptor || "",
+      render: (f) => (
+        <div>
+          <strong>{f.nombre_receptor || f.rfc_receptor}</strong>
+          {f.nombre_receptor && f.rfc_receptor && <div className="subtexto mono">{f.rfc_receptor}</div>}
+        </div>
+      ),
+    },
     { clave: "rfc_emisor", etiqueta: "RFC emisor", ancho: 124, valor: (f) => f.rfc_emisor || "" },
     {
       clave: "lado",
@@ -304,6 +323,26 @@ export default function FacturasVista({ servidor, token, recarga, alAbrirDetalle
       render: (f) => <span className="mono" title={f.uuid_cfdi}>{f.uuid_cfdi.slice(0, 8)}…</span>,
     },
     {
+      clave: "subtotal",
+      etiqueta: "Subtotal",
+      ancho: 110,
+      alinear: "der",
+      tipo: "numero",
+      ordenarValor: (f) => Number(f.subtotal ?? 0),
+      valor: (f) => f.subtotal ?? "0.00",
+      render: (f) => <span>{f.subtotal ?? "0.00"}</span>,
+    },
+    {
+      clave: "iva",
+      etiqueta: "IVA",
+      ancho: 100,
+      alinear: "der",
+      tipo: "numero",
+      ordenarValor: (f) => Number(f.iva_trasladado ?? 0),
+      valor: (f) => f.iva_trasladado ?? "0.00",
+      render: (f) => <span title="IVA trasladado en el CFDI">{f.iva_trasladado ?? "0.00"}</span>,
+    },
+    {
       clave: "total",
       etiqueta: "Total",
       ancho: 120,
@@ -314,6 +353,34 @@ export default function FacturasVista({ servidor, token, recarga, alAbrirDetalle
       render: (f) => <span>{f.total}</span>,
     },
     { clave: "moneda", etiqueta: "Moneda", ancho: 86, opcionesFiltro: monedas, valor: (f) => f.moneda },
+    {
+      clave: "metodo_pago",
+      etiqueta: "Método de pago",
+      ancho: 118,
+      alinear: "centro",
+      opcionesFiltro: ["PUE", "PPD"],
+      ordenarValor: (f) => (f.metodo_pago || "").toUpperCase(),
+      filtrarValor: (f) => f.metodo_pago || "",
+      valor: (f) => f.metodo_pago || "",
+      render: (f) => (
+        <span title={f.metodo_pago === "PUE" ? "Pago en una sola exhibición" : f.metodo_pago === "PPD" ? "Pago en parcialidades o diferido" : undefined}>
+          {f.metodo_pago || "—"}
+        </span>
+      ),
+    },
+    {
+      clave: "cuenta",
+      etiqueta: "Cuenta",
+      ancho: 150,
+      envolver: true,
+      filtrarValor: (f) => f.cuenta || "Sin asignar",
+      valor: (f) => f.cuenta || "Sin asignar",
+      render: (f) => (
+        <span className={f.cuenta ? "mono" : "subtexto"} title={f.ajuste_clasificacion ? "Clasificación manual vigente" : undefined}>
+          {f.cuenta || "Sin asignar"}
+        </span>
+      ),
+    },
     {
       clave: "estatus_sat",
       etiqueta: "Estatus SAT",
@@ -499,8 +566,8 @@ export default function FacturasVista({ servidor, token, recarga, alAbrirDetalle
           <input
             value={texto}
             onChange={(evento) => setTexto(evento.target.value)}
-            placeholder="Buscar por emisor, RFC o UUID"
-            aria-label="Buscar facturas por emisor, RFC o UUID"
+            placeholder="Buscar por emisor, cliente, RFC o UUID"
+            aria-label="Buscar facturas por emisor, cliente, RFC o UUID"
           />
           <button className="boton boton-secundario" type="submit">Buscar</button>
         </form>
@@ -566,6 +633,18 @@ export default function FacturasVista({ servidor, token, recarga, alAbrirDetalle
           {cargando && <span className="hoja-cargando">Actualizando…</span>}
         </div>
         <TotalesGrupos totales={totales} />
+      </div>
+
+      <div className="facturas-integradas">
+        <ExcepcionesPanel
+          servidor={servidor}
+          token={token}
+          rol={rol}
+          recarga={recarga}
+          alAbrirFactura={alAbrirDetalle}
+          alActualizar={alActualizar}
+        />
+        <FuenteVerdadPeriodo servidor={servidor} token={token} rol={rol} recarga={recarga} alActualizar={alActualizar} />
       </div>
 
       <HojaCalculo
