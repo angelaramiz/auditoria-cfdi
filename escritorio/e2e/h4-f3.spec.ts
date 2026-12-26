@@ -93,6 +93,106 @@ async function entrar(page: Page): Promise<void> {
   await expect(page.locator("h1")).toHaveText("Bandeja de facturas", { timeout: 20_000 });
 }
 
+async function asegurarDatosBase(page: Page): Promise<void> {
+  const filas = page.locator("section.facturas-panel table.hoja-calculo tbody tr.fila-click");
+  await page.locator("nav.nav button.nav-item", { hasText: "Facturas" }).click();
+  await expect(page.locator(".principal header h1")).toHaveText("Bandeja de facturas");
+  await page.waitForTimeout(500);
+  if ((await filas.count()) >= 19) return;
+  if ((await filas.count()) === 0) {
+    await page.locator("nav.nav button.nav-item", { hasText: "Cargar archivo" }).click();
+    await expect(page.locator(".principal header h1")).toHaveText("Cargar archivos");
+    await page.locator('input[type="file"]').setInputFiles(datos.fixture.ruta);
+    const tarjeta = page.locator(".trabajo-card").filter({ hasText: datos.fixture.nombre });
+    await expect(tarjeta.getByText("terminado", { exact: true })).toBeVisible({ timeout: 90_000 });
+    await tarjeta.getByRole("button", { name: /Ver en bandeja/ }).click();
+    await expect(filas).toHaveCount(1, { timeout: 20_000 });
+  }
+  if ((await filas.count()) < 19) {
+    python("sembrar-hoja", ["--rfc", datos.rfc, "--base-uuid", datos.fixture.uuid, "--cantidad", "18"]);
+    await page.locator(".principal header").getByRole("button", { name: "Actualizar" }).click();
+    await expect(filas).toHaveCount(19, { timeout: 20_000 });
+  }
+}
+
+async function esperarScrollQuieto(page: Page): Promise<void> {
+  await page.evaluate(() => new Promise<void>((resolve) => {
+    let ultimo = "";
+    let estable = 0;
+    let vueltas = 0;
+    const revisar = () => {
+      const principal = document.querySelector(".principal") as HTMLElement | null;
+      const actual = `${principal?.scrollTop ?? 0}:${window.scrollY}`;
+      estable = actual === ultimo ? estable + 1 : 0;
+      ultimo = actual;
+      vueltas += 1;
+      if (estable >= 4 || vueltas > 90) resolve();
+      else requestAnimationFrame(revisar);
+    };
+    requestAnimationFrame(revisar);
+  }));
+}
+
+async function prepararCeldaVisible(page: Page) {
+  return page.evaluate(() => {
+    const w = document.querySelector("section.facturas-panel .hoja-envoltura") as HTMLElement;
+    w.scrollTop = 240;
+    w.scrollLeft = 340;
+    const cont = w.getBoundingClientRect();
+    const left = cont.left + w.clientLeft;
+    const right = left + w.clientWidth;
+    const top = cont.top + w.clientTop;
+    const bottom = top + w.clientHeight;
+    const esquina = Array.from(w.querySelectorAll("thead th.hoja-esquina")).reduce(
+      (max, th) => Math.max(max, th.getBoundingClientRect().bottom), top,
+    );
+    const celdas = Array.from(w.querySelectorAll("tbody tr.fila-click td[data-celda]")) as HTMLElement[];
+    const visibles = celdas.filter((td) => {
+      if (td.classList.contains("hoja-col-secundaria")) return false;
+      const r = td.getBoundingClientRect();
+      return r.width > 24 && r.height > 10 && r.left >= left + 8 && r.right <= right - 8
+        && r.top >= esquina + 8 && r.bottom <= bottom - 8;
+    });
+    const td = visibles.find((el) => !el.classList.contains("hoja-col-fija") && !String(el.getAttribute("data-celda")).match(/^[A-Z]1$/)) || visibles[0];
+    if (!td) return null;
+    const r = td.getBoundingClientRect();
+    const fila = td.closest("tr") as HTMLElement;
+    return {
+      dataCelda: td.getAttribute("data-celda") as string,
+      x: r.left + r.width / 2,
+      y: r.top + r.height / 2,
+      emisor: (fila.querySelector("td[data-celda$='1']")?.textContent || "").trim(),
+      scrollTop: w.scrollTop,
+      scrollLeft: w.scrollLeft,
+    };
+  });
+}
+
+async function scrollActual(page: Page) {
+  return page.evaluate(() => {
+    const w = document.querySelector("section.facturas-panel .hoja-envoltura") as HTMLElement;
+    return { top: w.scrollTop, left: w.scrollLeft };
+  });
+}
+
+async function resetGrillaFacturas(page: Page): Promise<void> {
+  const w = page.locator("section.facturas-panel .hoja-envoltura");
+  await w.focus();
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+  await page.waitForTimeout(100);
+  await page.evaluate(() => {
+    const el = document.querySelector("section.facturas-panel .hoja-envoltura") as HTMLElement;
+    el.blur();
+    el.focus();
+  });
+  await expect(page.locator("section.facturas-panel .hoja-celda-sel")).toHaveAttribute("data-celda", "A1");
+  await page.keyboard.press("Escape");
+  await expect(page.locator("section.facturas-panel .hoja-celda-sel")).toHaveCount(0);
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+  await esperarScrollQuieto(page);
+}
+
 test.beforeAll(async () => {
   const salud = await fetch(`${SERVIDOR}/salud`).catch(() => null);
   if (!salud || !salud.ok) throw new Error(`La API no responde en ${SERVIDOR}. Levanta los servicios locales antes de las E2E.`);
@@ -492,6 +592,7 @@ test("H4-F3 R-1: el primer clic real en una hoja recorrida marca esa celda y abr
   try {
     await entrar(page);
     await page.setViewportSize({ width: 1440, height: 900 });
+    await asegurarDatosBase(page);
     const filas = page.locator("section.facturas-panel table.hoja-calculo tbody tr.fila-click");
     await expect(filas).toHaveCount(19, { timeout: 20_000 });
     const envoltura = page.locator("section.facturas-panel .hoja-envoltura");
@@ -506,50 +607,13 @@ test("H4-F3 R-1: el primer clic real en una hoja recorrida marca esa celda y abr
     // sobre una celda debe enfocar y seleccionar esa celda sin saltar a A1.
     await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
 
-    const prepararCeldaVisible = async () => page.evaluate(() => {
-      const w = document.querySelector("section.facturas-panel .hoja-envoltura") as HTMLElement;
-      w.scrollTop = 260;
-      w.scrollLeft = 360;
-      const cont = w.getBoundingClientRect();
-      const left = cont.left + w.clientLeft;
-      const right = left + w.clientWidth;
-      const top = cont.top + w.clientTop;
-      const bottom = top + w.clientHeight;
-      const esquina = Array.from(w.querySelectorAll("thead th.hoja-esquina")).reduce(
-        (max, th) => Math.max(max, th.getBoundingClientRect().bottom), top,
-      );
-      const celdas = Array.from(w.querySelectorAll("tbody tr.fila-click td[data-celda]")) as HTMLElement[];
-      const visibles = celdas.filter((td) => {
-        if (td.classList.contains("hoja-col-secundaria")) return false;
-        const r = td.getBoundingClientRect();
-        return r.width > 24 && r.height > 10 && r.left >= left + 8 && r.right <= right - 8
-          && r.top >= esquina + 8 && r.bottom <= bottom - 8;
-      });
-      // Preferir una fila intermedia (no la base) y una columna de datos no fija.
-      const td = visibles.find((el) => !el.classList.contains("hoja-col-fija") && !String(el.getAttribute("data-celda")).match(/^[A-Z]1$/)) || visibles[0];
-      if (!td) return null;
-      const r = td.getBoundingClientRect();
-      const fila = td.closest("tr") as HTMLElement;
-      return {
-        dataCelda: td.getAttribute("data-celda") as string,
-        x: r.left + r.width / 2,
-        y: r.top + r.height / 2,
-        emisor: (fila.querySelector("td[data-celda$='1']")?.textContent || "").trim(),
-        scrollTop: w.scrollTop,
-        scrollLeft: w.scrollLeft,
-      };
-    });
-    const scrollActual = async () => page.evaluate(() => {
-      const w = document.querySelector("section.facturas-panel .hoja-envoltura") as HTMLElement;
-      return { top: w.scrollTop, left: w.scrollLeft };
-    });
-
-    const objetivo = await prepararCeldaVisible();
+    await esperarScrollQuieto(page);
+    const objetivo = await prepararCeldaVisible(page);
     expect(objetivo, "debe haber una celda visible tras recorrer la hoja").not.toBeNull();
-    const antes = await scrollActual();
+    const antes = await scrollActual(page);
     await page.mouse.click(objetivo!.x, objetivo!.y);
     await expect(seleccion).toHaveAttribute("data-celda", objetivo!.dataCelda);
-    const despues = await scrollActual();
+    const despues = await scrollActual(page);
     expect(Math.abs(despues.top - antes.top)).toBeLessThanOrEqual(1);
     expect(Math.abs(despues.left - antes.left)).toBeLessThanOrEqual(1);
     await expect(page.locator(".drawer")).toBeVisible({ timeout: 15_000 });
@@ -565,12 +629,13 @@ test("H4-F3 R-1: el primer clic real en una hoja recorrida marca esa celda y abr
     await expect(page.locator("section.facturas-panel .hoja-cargando")).toHaveCount(0, { timeout: 20_000 });
     await expect(seleccion).toHaveCount(0);
     await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
-    const objetivo2 = await prepararCeldaVisible();
+    await esperarScrollQuieto(page);
+    const objetivo2 = await prepararCeldaVisible(page);
     expect(objetivo2, "debe haber una celda visible tras ordenar").not.toBeNull();
-    const antes2 = await scrollActual();
+    const antes2 = await scrollActual(page);
     await page.mouse.click(objetivo2!.x, objetivo2!.y);
     await expect(seleccion).toHaveAttribute("data-celda", objetivo2!.dataCelda);
-    const despues2 = await scrollActual();
+    const despues2 = await scrollActual(page);
     expect(Math.abs(despues2.top - antes2.top)).toBeLessThanOrEqual(1);
     expect(Math.abs(despues2.left - antes2.left)).toBeLessThanOrEqual(1);
     await expect(page.locator(".drawer")).toBeVisible({ timeout: 15_000 });
@@ -594,6 +659,8 @@ test("H4-F3 F-2: bajar y subir 18 filas mantiene la celda completa a la vista en
   const page = await app.firstWindow({ timeout: 30_000 });
   try {
     await entrar(page);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await asegurarDatosBase(page);
     const irA = async (etiqueta: string, ancho: number) => {
       if (ancho <= 720) {
         await page.getByRole("button", { name: "Abrir menú" }).click();
@@ -687,6 +754,56 @@ test("H4-F3 F-2: bajar y subir 18 filas mantiene la celda completa a la vista en
       await recorrer("monitoreo", viewport, fallos);
     }
     expect(fallos.slice(0, 16), `${fallos.length} paso(s) con la celda activa fuera de vista: ${JSON.stringify(fallos.slice(0, 4))}`).toEqual([]);
+  } finally {
+    await app.close().catch(() => undefined);
+  }
+});
+test("H4-F3 R-1 dedo: un toque real en hoja recorrida marca esa celda, no mueve la hoja y abre la factura", async () => {
+  const perfil = path.join(perfilTemporal, "touch");
+  fs.mkdirSync(perfil, { recursive: true });
+  const app = await electron.launch({
+    args: [`--user-data-dir=${perfil}`, "electron/main.cjs"],
+    cwd: ESCRITORIO,
+    env: { ...process.env, AUDITORIA_E2E: "1", AUDITORIA_PRODUCTO: "auditoria" },
+    timeout: 60_000,
+  });
+  const page = await app.firstWindow({ timeout: 30_000 });
+  try {
+    await entrar(page);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await asegurarDatosBase(page);
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
+    for (const [ancho, alto] of [[1440, 900], [1280, 720], [430, 900]]) {
+      await page.setViewportSize({ width: ancho, height: alto });
+      await page.waitForTimeout(350);
+      if (ancho <= 720) {
+        await page.getByRole("button", { name: "Abrir menú" }).click();
+        await page.locator("aside.lateral").getByRole("button", { name: "Facturas", exact: true }).click();
+      } else {
+        await page.locator("nav.nav button.nav-item", { hasText: "Facturas" }).click();
+      }
+      await expect(page.locator(".principal header h1")).toHaveText("Bandeja de facturas");
+      const filas = page.locator("section.facturas-panel table.hoja-calculo tbody tr.fila-click");
+      await expect(filas).toHaveCount(19, { timeout: 20_000 });
+      await resetGrillaFacturas(page);
+      const objetivo = await prepararCeldaVisible(page);
+      expect(objetivo, `toque ${ancho}px: debe haber una celda visible`).not.toBeNull();
+      const antes = await scrollActual(page);
+      await cdp.send("Input.dispatchTouchEvent", {
+        type: "touchStart",
+        touchPoints: [{ x: objetivo!.x, y: objetivo!.y, id: 1, radiusX: 2, radiusY: 2, force: 1 }],
+      });
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await expect(page.locator("section.facturas-panel .hoja-celda-sel")).toHaveAttribute("data-celda", objetivo!.dataCelda);
+      const despues = await scrollActual(page);
+      expect(Math.abs(despues.top - antes.top), `toque ${ancho}px: no debe mover scrollTop`).toBeLessThanOrEqual(1);
+      expect(Math.abs(despues.left - antes.left), `toque ${ancho}px: no debe mover scrollLeft`).toBeLessThanOrEqual(1);
+      await expect(page.locator(".drawer")).toBeVisible({ timeout: 15_000 });
+      await expect(page.locator(".drawer h2")).toContainText("EMISOR HOJA");
+      await page.keyboard.press("Escape");
+      await expect(page.locator(".drawer")).toHaveCount(0);
+    }
   } finally {
     await app.close().catch(() => undefined);
   }

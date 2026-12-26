@@ -207,6 +207,16 @@ export default function HojaCalculo({
   }, []);
 
   useEffect(() => {
+    // Si se presionó dentro y se soltó fuera, o llega una tecla antes del
+    // clic, la marca no debe quedar encendida y bloquear Tab o las flechas.
+    const alPulsarTecla = () => {
+      punteroEnGrillaRef.current = false;
+    };
+    window.addEventListener("keydown", alPulsarTecla, true);
+    return () => window.removeEventListener("keydown", alPulsarTecla, true);
+  }, []);
+
+  useEffect(() => {
     const envoltura = envolturaRef.current;
     if (!envoltura) return;
     const medir = () => {
@@ -551,7 +561,6 @@ export default function HojaCalculo({
         tabIndex={0}
         onFocus={alEnfocarGrilla}
         onPointerDown={() => { punteroEnGrillaRef.current = true; }}
-        onPointerUp={() => { punteroEnGrillaRef.current = false; }}
         onPointerCancel={() => { punteroEnGrillaRef.current = false; }}
         onKeyDown={alTeclado}
         role="region"
@@ -563,6 +572,7 @@ export default function HojaCalculo({
           style={variablesHoja}
           role="grid"
           aria-label={titulo || "Hoja de cálculo"}
+          onClickCapture={() => { punteroEnGrillaRef.current = false; }}
         >
           <thead>
             <tr className="hoja-letras" aria-hidden="true">
