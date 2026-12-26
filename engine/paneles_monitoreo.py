@@ -7,6 +7,9 @@ from decimal import Decimal, InvalidOperation
 from functools import cmp_to_key
 from typing import Any
 import unicodedata
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+import facturas_totales
 
 from paneles import (
     ETAPAS,
@@ -45,6 +48,7 @@ COLUMNAS_CFDI_MONITOREO = (
     "uuid",
     "total",
     "moneda",
+    "estatus_sat",
     "etapa",
     "estado",
     "ultimo_evento",
@@ -403,7 +407,9 @@ def listar_cfdi_monitoreo(
     con,
     tenant_id: str,
     *,
+    empresa_rfc: str | None = None,
     etapa: str | None = None,
+    etapa_paso: str | None = None,
     estado: str | None = None,
     texto: str | None = None,
     anio: int | None = None,
@@ -415,9 +421,10 @@ def listar_cfdi_monitoreo(
     direccion: str = "desc",
     pagina: int = 1,
     limite: int = 100,
+    huso: str | None = None,
     momento: datetime | None = None,
 ) -> dict:
-    """Lista plana de CFDI monitoreados con los mismos filtros y totales de la hoja."""
+    """Lista plana de CFDI monitoreados con filtros, orden y totales por grupo."""
     if pagina < 1:
         raise ErrorPanel("La página debe ser mayor o igual a 1.", 422, "pagina_invalida")
     limite = max(1, min(int(limite), 500))
@@ -438,6 +445,11 @@ def listar_cfdi_monitoreo(
         etapa = etapa.strip().lower() or None
         if etapa and etapa not in ETAPAS:
             raise ErrorPanel(f"Etapa desconocida: {etapa}.", 422, "etapa_invalida")
+    if etapa_paso is not None:
+        rechazar_nulo(etapa_paso, "La etapa por la que pasó")
+        etapa_paso = etapa_paso.strip().lower() or None
+        if etapa_paso and etapa_paso not in ETAPAS:
+            raise ErrorPanel(f"Etapa desconocida: {etapa_paso}.", 422, "etapa_invalida")
     if estado is not None:
         rechazar_nulo(estado, "El estado")
         estado = estado.strip().lower() or None
@@ -453,6 +465,16 @@ def listar_cfdi_monitoreo(
         moneda = moneda.strip().upper() or None
         if moneda and (len(moneda) != 3 or not moneda.isalpha()):
             raise ErrorPanel("La moneda debe tener tres letras, por ejemplo MXN o USD.", 422, "moneda_invalida")
+    if huso is not None:
+        rechazar_nulo(huso, "El huso horario")
+        huso = huso.strip() or None
+    if huso is not None and len(huso) > 64:
+        raise ErrorPanel("El huso horario es demasiado largo.", 422, "huso_invalido")
+    nombre_huso = huso or "America/Mexico_City"
+    try:
+        zona = ZoneInfo(nombre_huso)
+    except (ZoneInfoNotFoundError, ValueError) as error:
+        raise ErrorPanel(f"El huso horario no es válido: {nombre_huso}.", 422, "huso_invalido") from error
 
     filtros = {}
     for clave, valor in (col_filtros or {}).items():
@@ -486,14 +508,31 @@ def listar_cfdi_monitoreo(
         except ValueError:
             return valor
 
+    def fecha_hora_local(valor: Any) -> str:
+        fecha_local = _normalizar(valor)
+        if not fecha_local:
+            return ""
+        return fecha_local.astimezone(zona).strftime("%d/%m/%Y %H:%M")
+
     def importe(valor: Any) -> Decimal:
         try:
             return Decimal(str(valor))
         except (InvalidOperation, ValueError, TypeError):
             return Decimal("0")
 
-    def importe_texto(valor: Decimal) -> str:
-        return f"{valor.quantize(Decimal('0.01')):.2f}"
+    def horas_texto(horas: float | None) -> str:
+        if horas is None:
+            return "—"
+        if horas < 1:
+            return f"{round(horas * 60)} min"
+        return f"{horas:.1f} h"
+
+    def horas_filtro(horas: float | None) -> str:
+        if horas is None:
+            return "—"
+        if horas < 1:
+            return f"{round(horas * 60)} min"
+        return f"{horas:.1f} h {format(horas, '.10g')} h"
 
     parametros = parametros_panel(con, tenant_id)
     umbral_minutos = int(parametros["umbral_etapa_minutos"])
@@ -509,13 +548,37 @@ def listar_cfdi_monitoreo(
         )
         SELECT u.uuid_cfdi, u.etapa, u.estado, u.etiqueta, u.detalle,
                u.creado_en AS ultimo_evento_en,
-               f.fecha, f.nombre_emisor, f.rfc_emisor, f.total, f.moneda
+               f.tipo, f.fecha, f.nombre_emisor, f.rfc_emisor, f.rfc_receptor,
+               f.total, f.moneda, f.estatus_sat,
+               sat.estado AS sat_estado, sat.consultado_en AS sat_consultado_en
           FROM ultimos u
           LEFT JOIN facturas f ON f.uuid_cfdi = u.uuid_cfdi AND f.tenant_id = %s
+          LEFT JOIN LATERAL (
+              SELECT sc.estado, sc.consultado_en
+                FROM sat_estatus_cfdi sc
+               WHERE sc.tenant_id = f.tenant_id AND sc.factura_id = f.id
+                 AND sc.consultado_en IS NOT NULL
+               ORDER BY sc.consultado_en DESC, sc.id DESC
+               LIMIT 1
+          ) sat ON TRUE
          ORDER BY u.creado_en DESC, u.uuid_cfdi
         """,
         (str(tenant_id), str(tenant_id)),
     ).fetchall()
+
+    eventos_paso: dict[str, dict] = {}
+    if etapa_paso:
+        for evento in con.execute(
+            """
+            SELECT DISTINCT ON (uuid_cfdi)
+                   uuid_cfdi, estado, etiqueta, detalle, creado_en
+              FROM flujo_eventos
+             WHERE tenant_id = %s AND etapa = %s AND uuid_cfdi IS NOT NULL
+             ORDER BY uuid_cfdi, id DESC
+            """,
+            (str(tenant_id), etapa_paso),
+        ).fetchall():
+            eventos_paso[evento["uuid_cfdi"]] = dict(evento)
 
     filas: list[dict] = []
     presentaciones: list[dict[str, str]] = []
@@ -531,13 +594,51 @@ def listar_cfdi_monitoreo(
         estado_label = ETIQUETAS_ETAPA_ESTADO.get(estado_raw.lower(), estado_raw)
         etapa_raw = str(fila["etapa"] or "")
         etapa_nombre = NOMBRES_ETAPA.get(etapa_raw, etapa_raw)
+        estatus_visible = facturas_totales.estatus_sat_visible(
+            fila.get("sat_consultado_en"), fila.get("sat_estado")
+        )
+        estatus_label = facturas_totales.ETIQUETAS_ESTATUS_SAT.get(estatus_visible, estatus_visible)
+        consulta_local = fecha_hora_local(fila.get("sat_consultado_en"))
+
+        evento_paso = eventos_paso.get(fila["uuid_cfdi"]) if etapa_paso else None
+        paso_creado = _normalizar(evento_paso["creado_en"]) if evento_paso else None
+        estado_paso_raw = str(evento_paso["estado"] or "") if evento_paso else ""
+        estado_paso_label = (
+            ETIQUETAS_ETAPA_ESTADO.get(estado_paso_raw.lower(), estado_paso_raw)
+            if estado_paso_raw
+            else "Sin registro en la etapa"
+        )
+        ultimo_paso_iso = iso(paso_creado) if paso_creado else None
+
+        estado_mostrado_raw = estado_paso_raw if etapa_paso else estado_raw
+        estado_mostrado_label = estado_paso_label if etapa_paso else estado_label
+        detalle_mostrado = (
+            str(evento_paso.get("detalle") or "") if evento_paso else ("" if etapa_paso else str(fila.get("detalle") or ""))
+        )
+        etiqueta_mostrada = (
+            str(evento_paso.get("etiqueta") or "") if evento_paso else ("" if etapa_paso else str(fila.get("etiqueta") or ""))
+        )
+        ultimo_mostrado_iso = ultimo_paso_iso if etapa_paso else ultimo_iso
+        ultimo_mostrado_local = (
+            fecha_hora_local(paso_creado) if etapa_paso else fecha_hora_local(creado)
+        )
+        total_texto = "" if fila.get("total") is None else str(fila.get("total"))
+        moneda_texto = (fila.get("moneda") or "MXN").upper()
+        estado_atraso = "Atrasada" if atrasada else ("Terminada" if terminada else "Al día")
+
         datos = {
             "uuid_cfdi": fila["uuid_cfdi"],
+            "tipo": str(fila.get("tipo") or "").strip().upper(),
             "fecha": fecha_factura,
             "nombre_emisor": fila.get("nombre_emisor") or "",
             "rfc_emisor": fila.get("rfc_emisor") or "",
-            "total": "" if fila.get("total") is None else str(fila.get("total")),
-            "moneda": (fila.get("moneda") or "MXN").upper(),
+            "rfc_receptor": fila.get("rfc_receptor") or "",
+            "total": total_texto,
+            "moneda": moneda_texto,
+            "estatus_sat": fila.get("estatus_sat") or "sin_consultar",
+            "sat_consultado_en": iso(_normalizar(fila.get("sat_consultado_en"))) if fila.get("sat_consultado_en") else None,
+            "sat_estado": fila.get("sat_estado"),
+            "estatus_sat_visible": estatus_visible,
             "etapa_actual": etapa_raw,
             "etapa_nombre": etapa_nombre,
             "estado_etapa": estado_raw,
@@ -548,27 +649,43 @@ def listar_cfdi_monitoreo(
             "horas_atraso": None if terminada else horas,
             "atrasada": atrasada,
             "terminada": terminada,
+            "etapa_paso": etapa_paso,
+            "estado_paso": estado_paso_raw,
+            "estado_paso_etiqueta": estado_paso_label,
+            "etiqueta_paso": str(evento_paso.get("etiqueta") or "") if evento_paso else "",
+            "detalle_paso": str(evento_paso.get("detalle") or "") if evento_paso else "",
+            "ultimo_evento_paso_en": ultimo_paso_iso,
+            "estado_mostrado": estado_mostrado_label,
+            "ultimo_evento_mostrado_en": ultimo_mostrado_iso,
         }
         pres = {
             "fecha": f"{fecha_ddmmaaaa(fecha_factura)} {fecha_factura}".strip(),
             "emisor": datos["nombre_emisor"],
             "rfc_emisor": datos["rfc_emisor"],
             "uuid": datos["uuid_cfdi"],
-            "total": datos["total"] or "0.00",
-            "moneda": datos["moneda"],
+            "total": total_texto or "0.00",
+            "moneda": moneda_texto,
+            "estatus_sat": f"{estatus_label} {consulta_local}".strip(),
             "etapa": etapa_nombre,
-            "estado": estado_label,
-            "ultimo_evento": f"{fecha_ddmmaaaa(ultimo_iso[:10] if ultimo_iso else '')} {ultimo_iso or ''}".strip(),
-            "atraso": "Atrasada" if atrasada else ("Terminada" if terminada else "Al día"),
-            "detalle": datos["detalle"],
+            "estado": estado_mostrado_label,
+            "ultimo_evento": f"{ultimo_mostrado_local} {ultimo_mostrado_iso or ''}".strip(),
+            "atraso": f"{estado_atraso} {horas_filtro(horas)}",
+            "detalle": detalle_mostrado or etiqueta_mostrada,
         }
+
         if etapa and etapa_raw != etapa:
             continue
-        if estado and estado_raw.lower() != estado:
+        if etapa_paso and ETAPAS.index(etapa_raw) < ETAPAS.index(etapa_paso):
+            continue
+        if estado and estado_mostrado_raw.lower() != estado:
             continue
         if texto:
             buscado = norm(texto)
-            if buscado not in norm(datos["uuid_cfdi"]) and buscado not in norm(datos["nombre_emisor"]) and buscado not in norm(datos["rfc_emisor"]):
+            if (
+                buscado not in norm(datos["uuid_cfdi"])
+                and buscado not in norm(datos["nombre_emisor"])
+                and buscado not in norm(datos["rfc_emisor"])
+            ):
                 continue
         if anio is not None and (len(fecha_factura) < 4 or fecha_factura[:4] != str(anio)):
             continue
@@ -581,8 +698,10 @@ def listar_cfdi_monitoreo(
         coincide = True
         for clave, filtro in filtros.items():
             valor = pres.get(clave, "")
-            if clave in ("total",) and filtro.replace(".", "", 1).isdigit():
-                coincide = norm(filtro) in norm(valor) or norm(str(importe(valor))) == norm(filtro)
+            if clave == "total":
+                izquierda = norm(filtro).replace(",", "").replace("$", "").replace(" ", "")
+                derecha = norm(valor).replace(",", "").replace(" ", "")
+                coincide = izquierda in derecha
             else:
                 coincide = norm(filtro) in norm(valor)
             if not coincide:
@@ -605,6 +724,8 @@ def listar_cfdi_monitoreo(
             return importe(fila["total"]) if fila["total"] not in ("", None) else None
         if orden == "moneda":
             return pres["moneda"] or None
+        if orden == "estatus_sat":
+            return norm(pres["estatus_sat"]) or None
         if orden == "etapa":
             try:
                 return ETAPAS.index(fila["etapa_actual"])
@@ -613,7 +734,7 @@ def listar_cfdi_monitoreo(
         if orden == "estado":
             return norm(pres["estado"]) or None
         if orden == "ultimo_evento":
-            return fila["ultimo_evento_en"] or None
+            return fila["ultimo_evento_mostrado_en"] or fila["ultimo_evento_en"] or None
         if orden == "atraso":
             return fila["horas_atraso"]
         if orden == "detalle":
@@ -641,29 +762,32 @@ def listar_cfdi_monitoreo(
     filas = [item[1] for item in ordenados]
     presentaciones = [item[2] for item in ordenados]
 
-    por_estado: dict[str, int] = {}
     por_etapa: dict[str, int] = {}
-    por_moneda: dict[str, int] = {}
-    importe_mxn = Decimal("0")
     con_alerta = 0
     con_error = 0
     atrasadas = 0
     for fila in filas:
-        estado_raw = fila["estado_etapa"].lower()
-        por_estado[estado_raw] = por_estado.get(estado_raw, 0) + 1
-        por_etapa[fila["etapa_actual"]] = por_etapa.get(fila["etapa_actual"], 0) + 1
-        por_moneda[fila["moneda"]] = por_moneda.get(fila["moneda"], 0) + 1
-        if fila["moneda"] == "MXN":
-            importe_mxn += importe(fila["total"])
-        if estado_raw in ESTADOS_ALERTA:
+        etapa_actual = fila["etapa_actual"]
+        por_etapa[etapa_actual] = por_etapa.get(etapa_actual, 0) + 1
+        estado_ref = (fila["estado_paso"] if etapa_paso else fila["estado_etapa"]).lower()
+        if estado_ref in ESTADOS_ALERTA:
             con_alerta += 1
-        if estado_raw == "error":
+        if estado_ref == "error":
             con_error += 1
         if fila["atrasada"]:
             atrasadas += 1
+
     total = len(filas)
     paginas = max(1, (total + limite - 1) // limite)
     inicio = (pagina - 1) * limite
+    totales = facturas_totales.acumular_totales(filas, empresa_rfc)
+    totales.update({
+        "cfdi": total,
+        "por_etapa": por_etapa,
+        "con_alerta": con_alerta,
+        "con_error": con_error,
+        "atrasadas": atrasadas,
+    })
     return {
         "servidor_ahora": iso(referencia),
         "cfdi": filas[inicio : inicio + limite],
@@ -672,18 +796,8 @@ def listar_cfdi_monitoreo(
         "limite": limite,
         "paginas": paginas,
         "orden": {"clave": orden, "direccion": direccion},
-        "totales": {
-            "cfdi": total,
-            "importe_mxn": importe_texto(importe_mxn),
-            "facturas_mxn": por_moneda.get("MXN", 0),
-            "facturas_otra_moneda": total - por_moneda.get("MXN", 0),
-            "por_moneda": {clave: por_moneda[clave] for clave in sorted(por_moneda)},
-            "por_estado": {clave: por_estado[clave] for clave in sorted(por_estado)},
-            "por_etapa": por_etapa,
-            "con_alerta": con_alerta,
-            "con_error": con_error,
-            "atrasadas": atrasadas,
-        },
+        "huso": nombre_huso,
+        "totales": totales,
     }
 
 

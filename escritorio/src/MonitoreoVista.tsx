@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { pedir } from "./api";
 import { EtiquetaEstado, mensajeDe } from "./comun";
 import { duracion, horaLocal, horasTexto, textoError } from "./panelesComun";
 import HojaCalculo, { type CeldaPie, type ColumnaHoja, type FilaHoja, type OrdenHoja } from "./HojaCalculo";
+import TotalesGrupos, { type TotalesBase } from "./TotalesGrupos";
 import "./paneles.css";
 
 const MESES = [
@@ -71,11 +72,15 @@ type Monitoreo = {
 
 type CfdiMonitoreo = {
   uuid_cfdi: string;
+  tipo: string;
   fecha: string;
   nombre_emisor: string;
   rfc_emisor: string;
+  rfc_receptor: string;
   total: string;
   moneda: string;
+  estatus_sat_visible: "sin_consultar" | "vigente" | "cancelada" | "no_encontrada";
+  sat_consultado_en: string | null;
   etapa_actual: string;
   etapa_nombre: string;
   estado_etapa: string;
@@ -86,15 +91,13 @@ type CfdiMonitoreo = {
   horas_atraso: number | null;
   atrasada: boolean;
   terminada: boolean;
+  estado_paso: string;
+  estado_paso_etiqueta: string;
+  ultimo_evento_paso_en: string | null;
 };
 
-type TotalesCfdi = {
+type TotalesCfdi = TotalesBase & {
   cfdi: number;
-  importe_mxn: string;
-  facturas_mxn: number;
-  facturas_otra_moneda: number;
-  por_moneda: Record<string, number>;
-  por_estado: Record<string, number>;
   por_etapa: Record<string, number>;
   con_alerta: number;
   con_error: number;
@@ -162,6 +165,27 @@ function fechaDiaMesAnio(iso: string | null | undefined): string {
   return `${partes[3]}/${partes[2]}/${partes[1]}`;
 }
 
+function fechaHoraLocalDdMmAaaa(iso: string | null | undefined): string {
+  if (!iso) return "—";
+  const fecha = new Date(iso);
+  if (Number.isNaN(fecha.getTime())) return iso;
+  const dos = (valor: number) => String(valor).padStart(2, "0");
+  return `${dos(fecha.getDate())}/${dos(fecha.getMonth() + 1)}/${fecha.getFullYear()} ${dos(fecha.getHours())}:${dos(fecha.getMinutes())}`;
+}
+
+function etiquetaEstatusSat(visible: string | null | undefined): string {
+  if (visible === "vigente") return "Vigente";
+  if (visible === "cancelada") return "Cancelada";
+  if (visible === "no_encontrada") return "No encontrada";
+  return "Sin consultar";
+}
+
+function tonoEstatusSat(visible: string | null | undefined): "ok" | "peligro" | "neutro" {
+  if (visible === "vigente") return "ok";
+  if (visible === "cancelada" || visible === "no_encontrada") return "peligro";
+  return "neutro";
+}
+
 function tonoEstadoEtapa(estado: string): "ok" | "info" | "alerta" | "peligro" | "neutro" {
   const valor = (estado || "").toLowerCase();
   if (valor === "ok" || valor === "terminado" || valor === "terminada") return "ok";
@@ -191,6 +215,7 @@ export default function MonitoreoVista({ servidor, token, rol, recarga }: Props)
   const [errorCfdi, setErrorCfdi] = useState("");
   const [reintentoCfdi, setReintentoCfdi] = useState(0);
   const [filtroEtapa, setFiltroEtapa] = useState("");
+  const [filtroEtapaPaso, setFiltroEtapaPaso] = useState("");
   const [filtroEstado, setFiltroEstado] = useState("");
   const [texto, setTexto] = useState("");
   const [textoAplicado, setTextoAplicado] = useState("");
@@ -198,7 +223,14 @@ export default function MonitoreoVista({ servidor, token, rol, recarga }: Props)
   const [mesC, setMesC] = useState("");
   const [soloAtrasadas, setSoloAtrasadas] = useState(false);
   const [filtrosColumna, setFiltrosColumna] = useState<Record<string, string>>({});
+  const [filtrosAplicados, setFiltrosAplicados] = useState<Record<string, string>>({});
   const [ordenCfdi, setOrdenCfdi] = useState<OrdenHoja>({ clave: "ultimo_evento", direccion: "desc" });
+  const solicitudCfdiRef = useRef(0);
+
+  useEffect(() => {
+    const temporizador = window.setTimeout(() => setFiltrosAplicados(filtrosColumna), 300);
+    return () => window.clearTimeout(temporizador);
+  }, [filtrosColumna]);
 
   const cargar = useCallback(async () => {
     setCargando(true);
@@ -224,10 +256,16 @@ export default function MonitoreoVista({ servidor, token, rol, recarga }: Props)
       setCargandoCfdi(false);
       return;
     }
+    const solicitud = solicitudCfdiRef.current + 1;
+    solicitudCfdiRef.current = solicitud;
     let activo = true;
     const anioLimpio = anioC.trim();
     if (anioLimpio && !/^(19|20|21)\d{2}$/.test(anioLimpio)) {
       setErrorCfdi("El año debe tener cuatro dígitos, por ejemplo 2026.");
+      setCfdi([]);
+      setTotalesCfdi(null);
+      setTotalCfdi(0);
+      setPaginasCfdi(1);
       setCargandoCfdi(false);
       return () => {
         activo = false;
@@ -240,13 +278,16 @@ export default function MonitoreoVista({ servidor, token, rol, recarga }: Props)
     params.set("limite", String(LIMITE_CFDI));
     params.set("orden", ordenCfdi.clave);
     params.set("direccion", ordenCfdi.direccion);
+    const huso = Intl.DateTimeFormat().resolvedOptions().timeZone || "America/Mexico_City";
+    params.set("huso", huso);
     if (filtroEtapa) params.set("etapa", filtroEtapa);
+    if (filtroEtapaPaso) params.set("etapa_paso", filtroEtapaPaso);
     if (filtroEstado) params.set("estado", filtroEstado);
     if (textoAplicado.trim()) params.set("texto", textoAplicado.trim());
     if (anioLimpio) params.set("anio", anioLimpio);
     if (mesC) params.set("mes", mesC);
     if (soloAtrasadas) params.set("solo_atrasadas", "true");
-    for (const [clave, valor] of Object.entries(filtrosColumna)) {
+    for (const [clave, valor] of Object.entries(filtrosAplicados)) {
       if (valor.trim() && clave !== "abrir") params.set(`col_${clave}`, valor.trim());
     }
     const control = new AbortController();
@@ -257,14 +298,18 @@ export default function MonitoreoVista({ servidor, token, rol, recarga }: Props)
     }, 30000);
     pedir<RespuestaCfdi>(servidor, token, `/api/v1/paneles/monitoreo/cfdi?${params.toString()}`, { signal: control.signal })
       .then((respuesta) => {
-        if (!activo) return;
+        if (!activo || solicitudCfdiRef.current !== solicitud) return;
         setCfdi(respuesta.cfdi);
         setTotalesCfdi(respuesta.totales);
         setTotalCfdi(respuesta.total);
         setPaginasCfdi(respuesta.paginas || 1);
       })
       .catch((fallo) => {
-        if (!activo) return;
+        if (!activo || solicitudCfdiRef.current !== solicitud) return;
+        setCfdi([]);
+        setTotalesCfdi(null);
+        setTotalCfdi(0);
+        setPaginasCfdi(1);
         if (vencido) {
           setErrorCfdi("La lista de CFDI tardó más de 30 segundos en responder. Revisa la conexión e inténtalo de nuevo.");
         } else {
@@ -273,14 +318,14 @@ export default function MonitoreoVista({ servidor, token, rol, recarga }: Props)
       })
       .finally(() => {
         window.clearTimeout(temporizador);
-        if (activo) setCargandoCfdi(false);
+        if (activo && solicitudCfdiRef.current === solicitud) setCargandoCfdi(false);
       });
     return () => {
       activo = false;
       window.clearTimeout(temporizador);
       control.abort();
     };
-  }, [pestana, servidor, token, recarga, reintentoCfdi, paginaCfdi, ordenCfdi, filtroEtapa, filtroEstado, textoAplicado, anioC, mesC, soloAtrasadas, filtrosColumna]);
+  }, [pestana, servidor, token, recarga, reintentoCfdi, paginaCfdi, ordenCfdi, filtroEtapa, filtroEtapaPaso, filtroEstado, textoAplicado, anioC, mesC, soloAtrasadas, filtrosAplicados]);
 
   async function abrirFactura(uuid: string) {
     setUuidAbierto(uuid);
@@ -295,20 +340,9 @@ export default function MonitoreoVista({ servidor, token, rol, recarga }: Props)
   }
 
   function abrirEtapa(etapa: string) {
-    setFiltroEtapa(etapa);
-    setFiltroEstado("");
-    setTexto("");
-    setTextoAplicado("");
-    setAnioC("");
-    setMesC("");
-    setSoloAtrasadas(false);
-    setFiltrosColumna({});
-    setPaginaCfdi(1);
-    setPestana("cfdi");
-  }
-
-  function limpiarFiltrosCfdi() {
-    setPaginaCfdi(1);
+    // B-3: "Ver CFDI" de una etapa lista las que pasaron por esa etapa, no sólo
+    // las que tienen esa etapa como actual.
+    setFiltroEtapaPaso(etapa);
     setFiltroEtapa("");
     setFiltroEstado("");
     setTexto("");
@@ -317,6 +351,23 @@ export default function MonitoreoVista({ servidor, token, rol, recarga }: Props)
     setMesC("");
     setSoloAtrasadas(false);
     setFiltrosColumna({});
+    setFiltrosAplicados({});
+    setPaginaCfdi(1);
+    setPestana("cfdi");
+  }
+
+  function limpiarFiltrosCfdi() {
+    setPaginaCfdi(1);
+    setFiltroEtapa("");
+    setFiltroEtapaPaso("");
+    setFiltroEstado("");
+    setTexto("");
+    setTextoAplicado("");
+    setAnioC("");
+    setMesC("");
+    setSoloAtrasadas(false);
+    setFiltrosColumna({});
+    setFiltrosAplicados({});
   }
 
   if (!datos) {
@@ -331,6 +382,7 @@ export default function MonitoreoVista({ servidor, token, rol, recarga }: Props)
   const alertas = datos.alertas || [];
   const hayFiltrosCfdi =
     filtroEtapa !== "" ||
+    filtroEtapaPaso !== "" ||
     filtroEstado !== "" ||
     texto !== "" ||
     textoAplicado !== "" ||
@@ -447,6 +499,16 @@ export default function MonitoreoVista({ servidor, token, rol, recarga }: Props)
     },
   ];
 
+  const esVistaPaso = filtroEtapaPaso !== "";
+  const estadoEtiquetaFila = (f: FilaHoja): string =>
+    esVistaPaso
+      ? (f.estado_paso ? String(f.estado_paso_etiqueta || f.estado_paso) : "Sin registro en la etapa")
+      : String(f.estado_etiqueta || f.estado_etapa || "");
+  const estadoRawFila = (f: FilaHoja): string =>
+    esVistaPaso ? String(f.estado_paso || "") : String(f.estado_etapa || "");
+  const ultimoEventoFila = (f: FilaHoja): string | null =>
+    esVistaPaso ? (f.ultimo_evento_paso_en || null) : (f.ultimo_evento_en || null);
+
   const columnasCfdi: ColumnaHoja[] = [
     {
       clave: "fecha",
@@ -489,45 +551,74 @@ export default function MonitoreoVista({ servidor, token, rol, recarga }: Props)
     },
     { clave: "moneda", etiqueta: "Moneda", ancho: 80, ordenarValor: (f) => f.moneda || "", valor: (f) => f.moneda || "" },
     {
+      clave: "estatus_sat",
+      etiqueta: "Estatus SAT",
+      ancho: 160,
+      opcionesFiltro: ["Vigente", "Cancelada", "No encontrada", "Sin consultar"],
+      ordenarValor: (f) => etiquetaEstatusSat(f.estatus_sat_visible as string),
+      filtrarValor: (f) =>
+        `${etiquetaEstatusSat(f.estatus_sat_visible as string)} ${fechaHoraLocalDdMmAaaa(f.sat_consultado_en as string)}`.trim(),
+      valor: (f) => etiquetaEstatusSat(f.estatus_sat_visible as string),
+      render: (f) => (
+        <div className="estatus-sat-celda">
+          <EtiquetaEstado
+            valor={String(f.estatus_sat_visible || "sin_consultar")}
+            tono={tonoEstatusSat(f.estatus_sat_visible as string)}
+            etiqueta={etiquetaEstatusSat(f.estatus_sat_visible as string)}
+          />
+          <span className="subtexto">
+            {f.sat_consultado_en
+              ? `Consulta ${fechaHoraLocalDdMmAaaa(f.sat_consultado_en as string)}`
+              : "Sin consulta al SAT"}
+          </span>
+        </div>
+      ),
+    },
+    {
       clave: "etapa",
       etiqueta: "Etapa actual",
       ancho: 140,
-      ordenarValor: (f) => ETAPAS_ORDEN.indexOf(f.etapa_actual as string),
+      ordenarValor: (f) => ETAPAS_ORDEN.indexOf(String(f.etapa_actual || "")),
       valor: (f) => f.etapa_nombre || f.etapa_actual,
     },
     {
       clave: "estado",
       etiqueta: "Estado en etapa",
-      ancho: 124,
-      ordenarValor: (f) => f.estado_etiqueta || f.estado_etapa || "",
-      filtrarValor: (f) => `${f.estado_etapa || ""} ${f.estado_etiqueta || ""} ${f.detalle || ""}`,
-      valor: (f) => f.estado_etiqueta || f.estado_etapa,
+      ancho: 136,
+      ordenarValor: (f) => estadoEtiquetaFila(f),
+      filtrarValor: (f) => `${estadoRawFila(f)} ${estadoEtiquetaFila(f)} ${esVistaPaso ? (f.detalle_paso || "") : (f.detalle || "")}`,
+      valor: (f) => estadoEtiquetaFila(f),
       render: (f) => (
         <EtiquetaEstado
-          valor={f.estado_etiqueta || f.estado_etapa}
-          tono={tonoEstadoEtapa(f.estado_etapa)}
-          etiqueta={f.estado_etiqueta || f.estado_etapa}
-          titulo={f.detalle || f.etiqueta || undefined}
+          valor={estadoRawFila(f) || estadoEtiquetaFila(f)}
+          tono={tonoEstadoEtapa(estadoRawFila(f))}
+          etiqueta={estadoEtiquetaFila(f)}
+          titulo={
+            (esVistaPaso ? String(f.detalle_paso || f.etiqueta_paso || "") : String(f.detalle || f.etiqueta || "")) || undefined
+          }
         />
       ),
     },
     {
       clave: "ultimo_evento",
       etiqueta: "Último evento",
-      ancho: 150,
+      ancho: 158,
       tipo: "fecha",
-      ordenarValor: (f) => f.ultimo_evento_en || "",
-      filtrarValor: (f) => `${horaLocal(f.ultimo_evento_en)} ${f.ultimo_evento_en || ""}`,
-      valor: (f) => horaLocal(f.ultimo_evento_en),
+      ordenarValor: (f) => ultimoEventoFila(f) || "",
+      filtrarValor: (f) => `${fechaHoraLocalDdMmAaaa(ultimoEventoFila(f))} ${ultimoEventoFila(f) || ""}`,
+      valor: (f) => (ultimoEventoFila(f) ? fechaHoraLocalDdMmAaaa(ultimoEventoFila(f)) : "—"),
     },
     {
       clave: "atraso",
       etiqueta: "Atraso",
-      ancho: 112,
+      ancho: 122,
       alinear: "der",
       tipo: "numero",
       ordenarValor: (f) => f.horas_atraso,
-      filtrarValor: (f) => (f.horas_atraso === null || f.horas_atraso === undefined ? "—" : horasTexto(f.horas_atraso)),
+      filtrarValor: (f) =>
+        f.horas_atraso === null || f.horas_atraso === undefined
+          ? "—"
+          : `${f.atrasada ? "Atrasada" : f.terminada ? "Terminada" : "Al día"} ${horasTexto(f.horas_atraso)} ${Number(f.horas_atraso).toFixed(1).replace(/\.0$/, "")} h`,
       valor: (f) => (f.horas_atraso === null || f.horas_atraso === undefined ? "—" : horasTexto(f.horas_atraso)),
       render: (f) =>
         f.atrasada ? (
@@ -563,15 +654,15 @@ export default function MonitoreoVista({ servidor, token, rol, recarga }: Props)
   const pieCfdi: CeldaPie[] = [
     {
       contenido: (
-        <span>
-          Totales filtrados: <strong>{totalesCfdi?.cfdi ?? totalCfdi} CFDI</strong> · Importe MXN{" "}
-          <strong>{totalesCfdi?.importe_mxn ?? "0.00"}</strong> · MXN <strong>{totalesCfdi?.facturas_mxn ?? 0}</strong>
-          {(totalesCfdi?.facturas_otra_moneda ?? 0) > 0
-            ? ` · ${totalesCfdi?.facturas_otra_moneda} en otra moneda (no suman en MXN)`
-            : ""}{" "}
-          · Con alerta <strong>{totalesCfdi?.con_alerta ?? 0}</strong> · Con error <strong>{totalesCfdi?.con_error ?? 0}</strong> ·
-          Atrasadas <strong>{totalesCfdi?.atrasadas ?? 0}</strong>
-        </span>
+        <div>
+          <div className="totales-resumen-linea">
+            <strong>Totales filtrados: {totalesCfdi?.cfdi ?? totalCfdi} CFDI</strong>
+            <span>Con alerta <strong>{totalesCfdi?.con_alerta ?? 0}</strong></span>
+            <span>Con error <strong>{totalesCfdi?.con_error ?? 0}</strong></span>
+            <span>Atrasadas <strong>{totalesCfdi?.atrasadas ?? 0}</strong></span>
+          </div>
+          <TotalesGrupos totales={totalesCfdi} compacto />
+        </div>
       ),
       colSpan: columnasCfdi.length,
     },
@@ -698,7 +789,16 @@ export default function MonitoreoVista({ servidor, token, rol, recarga }: Props)
         <>
           <div className="filtros facturas-filtros">
             <label className="filtro-compacto">
-              Etapa
+              Pasó por la etapa
+              <select value={filtroEtapaPaso} onChange={(evento) => { setPaginaCfdi(1); setFiltroEtapaPaso(evento.target.value); }}>
+                <option value="">Todas</option>
+                {ETAPAS_ORDEN.map((etapa) => (
+                  <option key={etapa} value={etapa}>{NOMBRES_ETAPA[etapa] || etapa}</option>
+                ))}
+              </select>
+            </label>
+            <label className="filtro-compacto">
+              Etapa actual
               <select value={filtroEtapa} onChange={(evento) => { setPaginaCfdi(1); setFiltroEtapa(evento.target.value); }}>
                 <option value="">Todas</option>
                 {ETAPAS_ORDEN.map((etapa) => (
@@ -776,21 +876,24 @@ export default function MonitoreoVista({ servidor, token, rol, recarga }: Props)
           )}
 
           <div className="hoja-resumen-totales" role="status" aria-live="polite">
-            <span><strong>Total filtrado:</strong> {totalCfdi} CFDI</span>
-            <span><strong>Importe MXN:</strong> {totalesCfdi?.importe_mxn ?? "0.00"}</span>
-            <span><strong>Mostrando:</strong> {inicioCfdi}–{finCfdi}</span>
-            <span><strong>Con alerta:</strong> {totalesCfdi?.con_alerta ?? 0}</span>
-            <span><strong>Con error:</strong> {totalesCfdi?.con_error ?? 0}</span>
-            <span><strong>Atrasadas:</strong> {totalesCfdi?.atrasadas ?? 0}</span>
-            {(totalesCfdi?.facturas_otra_moneda ?? 0) > 0 && (
-              <span>{totalesCfdi?.facturas_otra_moneda} en otra moneda (no suman en MXN)</span>
-            )}
-            {cargandoCfdi && <span className="hoja-cargando">Actualizando…</span>}
+            <div className="totales-resumen-linea">
+              <span><strong>Total filtrado:</strong> {totalCfdi} CFDI</span>
+              <span><strong>Mostrando:</strong> {inicioCfdi}–{finCfdi}</span>
+              <span><strong>Con alerta:</strong> {totalesCfdi?.con_alerta ?? 0}</span>
+              <span><strong>Con error:</strong> {totalesCfdi?.con_error ?? 0}</span>
+              <span><strong>Atrasadas:</strong> {totalesCfdi?.atrasadas ?? 0}</span>
+              {cargandoCfdi && <span className="hoja-cargando">Actualizando…</span>}
+            </div>
+            <TotalesGrupos totales={totalesCfdi} />
           </div>
 
           <HojaCalculo
-            titulo="CFDI en etapa"
-            descripcion="Lista plana de CFDI monitoreados. Clic en un encabezado ordena en servidor; los filtros de columna y la búsqueda se aplican antes de paginar."
+            titulo={esVistaPaso ? `CFDI que pasaron por ${NOMBRES_ETAPA[filtroEtapaPaso] || filtroEtapaPaso}` : "CFDI monitoreados"}
+            descripcion={
+              esVistaPaso
+                ? "Lista de los CFDI que pasaron por la etapa elegida, con su estado en esa etapa. Clic en un encabezado ordena en servidor; usa los filtros de columna o de la barra superior."
+                : "Lista plana de CFDI monitoreados. Clic en un encabezado ordena en servidor; los filtros de columna y la búsqueda se aplican antes de paginar."
+            }
             columnas={columnasCfdi}
             filas={cfdi as unknown as FilaHoja[]}
             filaClave={(fila) => String(fila.uuid_cfdi)}
@@ -809,6 +912,7 @@ export default function MonitoreoVista({ servidor, token, rol, recarga }: Props)
             buscador={false}
             pie={pieCfdi}
             alturaMaxima={520}
+            congelarPrimeraColumna
             textoVacio="Sin CFDI con estos filtros."
             alAbrirFila={(fila) => void abrirFactura(String(fila.uuid_cfdi))}
           />

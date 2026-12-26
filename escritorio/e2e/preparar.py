@@ -372,11 +372,23 @@ def sembrar_facturas_hoja(args: argparse.Namespace) -> dict:
         ).fetchone()
         if not base:
             raise SystemExit(f"No existe la factura base {base_uuid} para {rfc}.")
+        # Las filas sintéticas de la prueba no deben ser reauditadas por el
+        # ciclo de segunda revisión del worker mientras corre la E2E.
+        con.execute(
+            """
+            INSERT INTO control_automatico_empresa (tenant_id, pausado, motivo)
+            VALUES (%s, true, 'Prueba E2E H4-F2: filas sintéticas sin ciclo de segunda revisión')
+            ON CONFLICT (tenant_id) DO UPDATE
+               SET pausado = true, motivo = EXCLUDED.motivo, actualizado_en = now()
+            """,
+            (tenant_id,),
+        )
         hoy = date.today()
+        periodo_futuro = date(hoy.year + 1, 1, 1)
         filas: list[dict] = []
         for i in range(cantidad):
             uuid_cfdi = str(uuidlib.uuid5(uuidlib.NAMESPACE_URL, f"h4f2-{tenant_id}-{i}"))
-            fecha = date(hoy.year, hoy.month, 1) + timedelta(days=(i % 27))
+            fecha = periodo_futuro + timedelta(days=(i % 27))
             emisor = f"EMISOR HOJA {i + 1:02d} SA DE CV"
             rfc_emisor = f"HOF010101AB{i % 10}"
             tipo = "E" if i % 7 == 0 else "I"

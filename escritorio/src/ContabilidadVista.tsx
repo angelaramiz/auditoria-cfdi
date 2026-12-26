@@ -314,9 +314,9 @@ function textoImportePlano(centavos: number): string {
   return `${signo}${Math.floor(absoluto / 100)}.${String(absoluto % 100).padStart(2, "0")}`;
 }
 
-function renderImporteResultado(valor: unknown) {
+function renderImporteResultado(valor: unknown, esUtilidad = false) {
   const texto = String(valor ?? "");
-  if (texto.startsWith("-") || texto.startsWith("−")) {
+  if (esUtilidad && (texto.startsWith("-") || texto.startsWith("−"))) {
     return (
       <span className="importe-resultado">
         <span className="importe-negativo">{texto}</span>
@@ -325,6 +325,64 @@ function renderImporteResultado(valor: unknown) {
     );
   }
   return <span className="importe-resultado">{texto}</span>;
+}
+
+function subtotalesPorSeccion(filas: FilaHoja[], campo: "grupo" | "seccion") {
+  const importes: Record<string, number> = { Ingresos: 0, Costos: 0, Gastos: 0 };
+  const facturas = new Set<string>();
+  let pendientes = 0;
+  let pendientesImporte = 0;
+  for (const fila of filas) {
+    const seccion = String(fila[campo] || "");
+    if (seccion === "Pendiente") {
+      pendientes += 1;
+      pendientesImporte += centavosDeImporte(fila.importe);
+      continue;
+    }
+    if (seccion in importes) importes[seccion] += centavosDeImporte(fila.importe);
+    if (fila.factura_uuid) facturas.add(String(fila.factura_uuid));
+  }
+  return {
+    ingresos: importes.Ingresos,
+    costos: importes.Costos,
+    gastos: importes.Gastos,
+    resultado: importes.Ingresos - importes.Costos - importes.Gastos,
+    pendientes,
+    pendientesImporte,
+    facturasUnicas: facturas.size,
+  };
+}
+
+function ResumenTotalesResultados({
+  estado,
+  subtotales,
+  facturasUnicas,
+}: {
+  estado: EstadoResultados;
+  subtotales: ReturnType<typeof subtotalesPorSeccion>;
+  facturasUnicas?: number | null;
+}) {
+  const resultadoFiltrado = subtotales.resultado;
+  return (
+    <div className="resultados-totales">
+      <div>
+        <strong>Del mes completo (no cambia con filtros):</strong> Ingresos {estado.ingresos.total} · Costos {estado.costos.total} · Gastos{" "}
+        {estado.gastos.total} · Resultado {estado.resultado}
+      </div>
+      <div>
+        <strong>Subtotales de lo filtrado:</strong> Ingresos {textoImportePlano(subtotales.ingresos)} · Costos{" "}
+        {textoImportePlano(subtotales.costos)} · Gastos {textoImportePlano(subtotales.gastos)} · Resultado de lo filtrado (ingresos −
+        costos − gastos): {textoImportePlano(resultadoFiltrado)}
+        {resultadoFiltrado < 0 ? " (pérdida)" : ""}
+        {subtotales.pendientes > 0
+          ? ` · Pendientes fuera de la suma: ${subtotales.pendientes} (${textoImportePlano(subtotales.pendientesImporte)})`
+          : ""}
+        {facturasUnicas !== null && facturasUnicas !== undefined
+          ? ` · Facturas únicas visibles: ${facturasUnicas}`
+          : ` · Facturas únicas del mes: ${estado.cuadre.facturas_incluidas}`}
+      </div>
+    </div>
+  );
 }
 
 const ETIQUETAS_TIPO_ALERTA: Record<string, string> = {
@@ -839,7 +897,7 @@ export default function ContabilidadVista({
     { clave: "grupo", etiqueta: "Sección", ancho: 92 },
     { clave: "codigo", etiqueta: "Código", ancho: 88 },
     { clave: "nombre", etiqueta: "Cuenta o concepto", ancho: 260, envolver: true },
-    { clave: "importe", etiqueta: "Importe", ancho: 126, alinear: "der", tipo: "numero", render: (f) => renderImporteResultado(f.importe) },
+    { clave: "importe", etiqueta: "Importe", ancho: 126, alinear: "der", tipo: "numero", render: (f) => renderImporteResultado(f.importe, Boolean(f.resumen)) },
     { clave: "conceptos", etiqueta: "Conceptos", ancho: 86, alinear: "der", tipo: "numero" },
     { clave: "facturas", etiqueta: "Facturas", ancho: 80, alinear: "der", tipo: "numero" },
     { clave: "atributos", etiqueta: "Atributos", ancho: 190, envolver: true },
@@ -867,7 +925,7 @@ export default function ContabilidadVista({
     { clave: "descripcion", etiqueta: "Descripción", ancho: 280, envolver: true },
     { clave: "clave_prod_serv", etiqueta: "Clave SAT", ancho: 86 },
     { clave: "item_clave", etiqueta: "Renglón", ancho: 120, envolver: true },
-    { clave: "importe", etiqueta: "Importe", ancho: 126, alinear: "der", tipo: "numero", render: (f) => renderImporteResultado(f.importe) },
+    { clave: "importe", etiqueta: "Importe", ancho: 126, alinear: "der", tipo: "numero", render: (f) => renderImporteResultado(f.importe, false) },
     {
       clave: "origen", etiqueta: "Origen", ancho: 108,
       render: (f) => (
@@ -1282,17 +1340,21 @@ export default function ContabilidadVista({
                 filas={filasEstadoCuentas as unknown as FilaHoja[]}
                 filaClave={(f) => f.clave}
                 claseFila={(f) => (f.resumen ? "hoja-fila-total" : "")}
+                congelarPrimeraColumna
                 pie={(visibles) => {
                   const cuentas = visibles.filter((fila) => !fila.resumen);
-                  const total = cuentas.reduce((suma, fila) => suma + centavosDeImporte(fila.importe), 0);
-                  const conceptos = cuentas.reduce((suma, fila) => suma + Number(fila.conceptos || 0), 0);
-                  const facturas = cuentas.reduce((suma, fila) => suma + Number(fila.facturas || 0), 0);
+                  const subtotales = subtotalesPorSeccion(cuentas, "grupo");
                   return [
-                    { contenido: <strong>Totales visibles ({cuentas.length} cuenta(s))</strong>, colSpan: 3 },
-                    { contenido: <strong>{textoImportePlano(total)}</strong>, alinear: "der" },
-                    { contenido: <strong>{conceptos}</strong>, alinear: "der" },
-                    { contenido: <strong>{facturas}</strong>, alinear: "der" },
-                    { contenido: "" },
+                    {
+                      contenido: (
+                        <ResumenTotalesResultados
+                          estado={estado}
+                          subtotales={subtotales}
+                          facturasUnicas={null}
+                        />
+                      ),
+                      colSpan: columnasEstadoCuentas.length,
+                    },
                   ];
                 }}
                 alturaMaxima={380}
@@ -1323,16 +1385,20 @@ export default function ContabilidadVista({
             columnas={columnasDetalleEstado}
             filas={filasDetalleEstado}
             filaClave={(_f, i) => `detalle-${i}`}
+            congelarPrimeraColumna
             pie={(visibles) => {
-              const clasificados = visibles.filter((fila) => fila.seccion !== "Pendiente");
-              const total = clasificados.reduce((suma, fila) => suma + centavosDeImporte(fila.importe), 0);
-              const manuales = clasificados.filter((fila) => fila.origen === "Manual").length;
-              const reglas = clasificados.filter((fila) => fila.origen === "Regla").length;
+              const subtotales = subtotalesPorSeccion(visibles, "seccion");
               return [
-                { contenido: <strong>Totales visibles ({clasificados.length} renglón(es) clasificados)</strong>, colSpan: 10 },
-                { contenido: <strong>{textoImportePlano(total)}</strong>, alinear: "der" },
-                { contenido: <span className="subtexto">Manual {manuales} · Regla {reglas}</span> },
-                { contenido: "" },
+                {
+                  contenido: (
+                    <ResumenTotalesResultados
+                      estado={estado}
+                      subtotales={subtotales}
+                      facturasUnicas={subtotales.facturasUnicas}
+                    />
+                  ),
+                  colSpan: columnasDetalleEstado.length,
+                },
               ];
             }}
             alturaMaxima={480}

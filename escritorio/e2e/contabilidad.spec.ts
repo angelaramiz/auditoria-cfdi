@@ -439,10 +439,17 @@ test("contabilidad: login, carga con e.firma/XML, cola de dudas, clasificación,
     await buscarHoja.fill("");
     await expect(panelDetalle.locator(".hoja-dimensiones")).toContainText("1 fila(s) × 13 columna(s)");
     // H4-F2: filtros por columna, orden y totales fijos en las hojas de resultados.
-    await expect(hojaCuentas.locator("tfoot")).toContainText("Totales visibles (1 cuenta(s))");
-    await expect(hojaCuentas.locator("tfoot")).toContainText("1000.00");
-    await expect(hojaDetalle.locator("tfoot")).toContainText("Totales visibles (1 renglón(es) clasificados)");
-    await expect(hojaDetalle.locator("tfoot")).toContainText("1000.00");
+    await expect(hojaCuentas.locator("tfoot")).toContainText("Del mes completo (no cambia con filtros):");
+    await expect(hojaCuentas.locator("tfoot")).toContainText("Subtotales de lo filtrado:");
+    await expect(hojaCuentas.locator("tfoot")).toContainText("Gastos 1000.00");
+    await expect(hojaCuentas.locator("tfoot")).toContainText("Resultado de lo filtrado (ingresos − costos − gastos): -1000.00 (pérdida)");
+    await expect(hojaCuentas.locator("tfoot")).toContainText("Facturas únicas del mes: 1");
+    await expect(hojaCuentas.locator("tfoot")).not.toContainText("2900.00");
+    await expect(hojaDetalle.locator("tfoot")).toContainText("Subtotales de lo filtrado:");
+    await expect(hojaDetalle.locator("tfoot")).toContainText("Gastos 1000.00");
+    await expect(hojaDetalle.locator("tfoot")).toContainText("Resultado de lo filtrado (ingresos − costos − gastos): -1000.00 (pérdida)");
+    await expect(hojaDetalle.locator("tfoot")).toContainText("Facturas únicas visibles: 1");
+    await expect(hojaDetalle.locator("tfoot")).not.toContainText("2900.00");
     expect(await hojaDetalle.locator("thead tr.hoja-etiquetas th").nth(1).evaluate((el) => getComputedStyle(el).position)).toBe("sticky");
     expect(await hojaDetalle.locator("tfoot td").first().evaluate((el) => getComputedStyle(el).position)).toBe("sticky");
     await panelDetalle.getByLabel("Filtrar por Cuenta").fill("no-existe-xyz");
@@ -1679,6 +1686,100 @@ test("banco en Contabilidad: consulta de solo lectura, estados, CSV seguro, no d
 
     expect(erroresPagina, "sin errores no capturados en la interfaz").toEqual([]);
   } finally {
+    await app.close().catch(() => undefined);
+    appAdmin = null;
+    paginaActual = null;
+  }
+});
+
+test("H4-F2: totales de Resultados separan subtotales por sección y no suman ingresos con gastos", async () => {
+  const erroresPagina: string[] = [];
+  const { app, page } = await abrirApp("admin-totales-resultados");
+  appAdmin = app;
+  paginaActual = page;
+  page.on("pageerror", (error) => erroresPagina.push(String(error)));
+  try {
+    await entrar(page, datos.usuarios.administrador, datos.password);
+    await page.route("**/api/v1/contabilidad/estado-resultados*", async (route) => {
+      const respuesta = await route.fetch();
+      const estado = await respuesta.json();
+      if (estado.periodo?.mes === datos.fixture.mes && estado.periodo?.anio === datos.fixture.anio) {
+        const gasto = estado.gastos.cuentas[0];
+        const filaGasto = gasto.filas?.[0] || {
+          factura_uuid: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+          tipo_cfdi: "I",
+          fecha: "2026-11-20",
+          ambito: "recibida",
+          rfc_contraparte: "PRV010101AB1",
+          nombre_contraparte: "Proveedor de prueba",
+          descripcion: "Gasto de prueba",
+          clave_prod_serv: "81111500",
+          item_clave: "1",
+          importe: "1400.00",
+          origen_clasificacion: "manual",
+          justificacion: "Prueba de subtotales",
+          regla: null,
+        };
+        estado.ingresos = {
+          total: "1500.00",
+          cuentas: [{
+            ...gasto,
+            cuenta_id: "cuenta-ingreso-prueba",
+            codigo: "401-001",
+            nombre: "Ingresos de prueba",
+            tipo: "ingreso",
+            importe: "1500.00",
+            conceptos: 1,
+            facturas: 1,
+            filas: [{
+              ...filaGasto,
+              factura_uuid: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+              tipo_cfdi: "I",
+              ambito: "emitida",
+              rfc_contraparte: "CLI010101AB1",
+              nombre_contraparte: "Cliente de prueba",
+              descripcion: "Servicio de prueba",
+              importe: "1500.00",
+              origen_clasificacion: "manual",
+              justificacion: "Prueba de subtotales de ingreso",
+            }],
+          }],
+        };
+        estado.costos = { total: "0.00", cuentas: [] };
+        estado.gastos = {
+          total: "1400.00",
+          cuentas: [{ ...gasto, importe: "1400.00", filas: [{ ...filaGasto, importe: "1400.00" }] }],
+        };
+        estado.utilidad_bruta = "1500.00";
+        estado.utilidad_operativa = "100.00";
+        estado.resultado = "100.00";
+        estado.cuadre = { ...estado.cuadre, base_clasificada: "2900.00", base_facturas: "2900.00", cuadra: true };
+      }
+      await route.fulfill({ response: respuesta, json: estado });
+    });
+    await fijarPeriodo(page, datos.fixture.anio, datos.fixture.mes);
+    await page.locator(".principal header").getByRole("button", { name: "Actualizar" }).click();
+
+    const panelCuentas = page.locator("section.panel").filter({ hasText: "Cuentas con movimiento" });
+    await expect(panelCuentas.locator("table.hoja-calculo tbody tr").filter({ hasText: "401-001" })).toBeVisible({ timeout: 20_000 });
+    const pieCuentas = panelCuentas.locator("tfoot");
+    await expect(pieCuentas).toContainText("Ingresos 1500.00");
+    await expect(pieCuentas).toContainText("Costos 0.00");
+    await expect(pieCuentas).toContainText("Gastos 1400.00");
+    await expect(pieCuentas).toContainText("Resultado de lo filtrado (ingresos − costos − gastos): 100.00");
+    await expect(pieCuentas).not.toContainText("2900.00");
+
+    const panelDetalle = page.locator("section.panel").filter({ hasText: "Detalle por factura y concepto" });
+    const pieDetalle = panelDetalle.locator("tfoot");
+    await expect(panelDetalle.locator("table.hoja-calculo tbody tr")).toHaveCount(2, { timeout: 20_000 });
+    await expect(pieDetalle).toContainText("Ingresos 1500.00");
+    await expect(pieDetalle).toContainText("Gastos 1400.00");
+    await expect(pieDetalle).toContainText("Resultado de lo filtrado (ingresos − costos − gastos): 100.00");
+    await expect(pieDetalle).not.toContainText("2900.00");
+    await expect(pieDetalle).toContainText("Facturas únicas visibles: 2");
+    expect(erroresPagina, "sin errores no capturados en la interfaz").toEqual([]);
+  } finally {
+    await page.unroute("**/api/v1/contabilidad/estado-resultados*").catch(() => undefined);
     await app.close().catch(() => undefined);
     appAdmin = null;
     paginaActual = null;

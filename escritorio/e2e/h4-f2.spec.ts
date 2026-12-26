@@ -182,7 +182,7 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
       await expect(page.locator(".principal header h1")).toHaveText("Bandeja de facturas");
       const filas = page.locator("section.facturas-panel table.hoja-calculo tbody tr");
       await expect(filas.filter({ hasText: "NUBE DIGITAL SA DE CV" })).toBeVisible({ timeout: 20_000 });
-      await expect(page.locator(".hoja-resumen-totales")).toContainText("Total MXN: 1160.00");
+      await expect(page.locator(".hoja-resumen-totales")).toContainText("Ingresos (I): 1160.00");
 
       const sembrar = python("sembrar-hoja", [
         "--rfc", datos.rfc,
@@ -194,29 +194,49 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
       await expect(filas).toHaveCount(19, { timeout: 20_000 });
     });
 
-    const totalMxnEsperado = (estado?: string, moneda?: string) => {
-      const incluirBase = (!estado || estado === "EXCEPCION") && (!moneda || moneda === "MXN");
-      const clones = sembradas
-        .filter((fila) => (!estado || fila.estado === estado) && (moneda ? fila.moneda === moneda : fila.moneda === "MXN"))
-        .map((fila) => fila.total);
-      return formatearCentavos(sumaCentavos([...(incluirBase ? ["1160.00"] : []), ...clones]));
+    const filasEsperadas = (estadoFiltro?: string, monedaFiltro?: string) => {
+      const base = [{ tipo: "I", moneda: "MXN", total: "1160.00", estado: "EXCEPCION" }];
+      const clones = sembradas.map((fila) => ({ tipo: fila.tipo, moneda: fila.moneda, total: fila.total, estado: fila.estado }));
+      return [...base, ...clones].filter(
+        (fila) => (!estadoFiltro || fila.estado === estadoFiltro) && (!monedaFiltro || fila.moneda === monedaFiltro),
+      );
     };
+    const montoMxnCategoria = (tipo: "I" | "E", estadoFiltro?: string) =>
+      formatearCentavos(
+        sumaCentavos(
+          filasEsperadas(estadoFiltro)
+            .filter((fila) => fila.tipo === tipo && fila.moneda === "MXN")
+            .map((fila) => fila.total),
+        ),
+      );
 
     const filasFacturas = page.locator("section.facturas-panel table.hoja-calculo tbody tr");
     const totalesResumen = page.locator("section.facturas-panel .hoja-resumen-totales");
 
     await test.step("encabezado, filtros y totales quedan fijos al hacer scroll", async () => {
-      await expect(totalesResumen).toContainText(`Total MXN: ${totalMxnEsperado()}`);
+      await expect(totalesResumen).toContainText("Recibidas por la empresa");
+      await expect(totalesResumen).toContainText(`Ingresos (I): ${montoMxnCategoria("I")}`);
+      await expect(totalesResumen).toContainText(`Notas de crédito (E): ${montoMxnCategoria("E")}`);
+      await expect(totalesResumen).toContainText("no hay una cifra neta única");
+      await expect(totalesResumen).toContainText("4 factura(s) en otra moneda se cuentan aparte");
+      await expect(totalesResumen).not.toContainText("Total MXN:");
       const pegado = await page.evaluate(() => {
         const envoltura = document.querySelector("section.facturas-panel .hoja-envoltura") as HTMLElement;
         const etiqueta = envoltura.querySelector("thead tr.hoja-etiquetas th:nth-child(2)") as HTMLElement;
         const filtro = envoltura.querySelector("thead tr.hoja-filtros input") as HTMLElement;
         const pie = envoltura.querySelector("tfoot td") as HTMLElement;
+        const fija = envoltura.querySelector("tbody td.hoja-col-fija") as HTMLElement;
         envoltura.scrollTop = envoltura.scrollHeight;
         const marco = envoltura.getBoundingClientRect();
         const cabecera = etiqueta.getBoundingClientRect();
         const control = filtro.getBoundingClientRect();
         const totales = pie.getBoundingClientRect();
+        const posicionFija = getComputedStyle(fija).position;
+        envoltura.scrollLeft = envoltura.scrollWidth;
+        const fijaDespues = fija.getBoundingClientRect();
+        const marcoHorizontal = envoltura.getBoundingClientRect();
+        const desplazamientoHorizontal = envoltura.scrollLeft;
+        envoltura.scrollLeft = 0;
         return {
           desplazado: envoltura.scrollTop,
           recorrible: envoltura.scrollHeight > envoltura.clientHeight,
@@ -231,6 +251,9 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
           posicionCabecera: getComputedStyle(etiqueta).position,
           posicionFiltro: getComputedStyle(filtro.closest("th") as HTMLElement).position,
           posicionTotales: getComputedStyle(pie).position,
+          posicionFija,
+          fijaIzquierda: fijaDespues.left - marcoHorizontal.left,
+          desplazamientoHorizontal,
         };
       });
       expect(pegado.recorrible).toBe(true);
@@ -238,23 +261,34 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
       expect(pegado.posicionCabecera).toBe("sticky");
       expect(pegado.posicionFiltro).toBe("sticky");
       expect(pegado.posicionTotales).toBe("sticky");
+      expect(pegado.posicionFija).toBe("sticky");
       expect(pegado.cabeceraArriba).toBeGreaterThanOrEqual(pegado.marcoArriba - 1);
       expect(pegado.cabeceraAbajo).toBeLessThanOrEqual(pegado.marcoAbajo);
       expect(pegado.controlArriba).toBeGreaterThanOrEqual(pegado.marcoArriba - 1);
       expect(pegado.controlAbajo).toBeLessThanOrEqual(pegado.marcoAbajo);
       expect(pegado.totalesArriba).toBeGreaterThanOrEqual(pegado.marcoArriba - 1);
       expect(pegado.totalesAbajo).toBeLessThanOrEqual(pegado.marcoAbajo + 1);
+      expect(pegado.desplazamientoHorizontal).toBeGreaterThan(0);
+      expect(pegado.fijaIzquierda).toBeLessThanOrEqual(60);
+      expect(pegado.fijaIzquierda).toBeGreaterThanOrEqual(30);
       await page.evaluate(() => {
-        (document.querySelector("section.facturas-panel .hoja-envoltura") as HTMLElement).scrollTop = 0;
+        const envoltura = document.querySelector("section.facturas-panel .hoja-envoltura") as HTMLElement;
+        envoltura.scrollTop = 0;
+        envoltura.scrollLeft = 0;
       });
     });
 
-    await test.step("los estados llevan símbolo y palabra, no solo color", async () => {
+    await test.step("los estados llevan símbolo y palabra y el estatus SAT no inventa vigencia", async () => {
       const filaBase = filasFacturas.filter({ hasText: "NUBE DIGITAL SA DE CV" }).first();
       const chipBase = filaBase.locator("td").nth(8).locator(".chip");
       await expect(chipBase).toHaveAttribute("data-tono", "peligro");
       await expect(chipBase.locator(".chip-simbolo")).toHaveText("×");
       await expect(chipBase).toContainText("Excepción");
+      const chipSatBase = filaBase.locator("td").nth(7).locator(".chip");
+      await expect(chipSatBase).toHaveAttribute("data-tono", "neutro");
+      await expect(chipSatBase.locator(".chip-simbolo")).toHaveText("–");
+      await expect(chipSatBase).toContainText("Sin consultar");
+      await expect(filaBase.locator("td").nth(7)).toContainText("Sin consulta al SAT");
 
       const filaLista = filasFacturas.filter({ hasText: "EMISOR HOJA 01 SA DE CV" });
       const chipLista = filaLista.locator("td").nth(8).locator(".chip");
@@ -272,16 +306,21 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
     await test.step("filtrar por columna recalcula filas y totales del servidor", async () => {
       await page.getByLabel("Filtrar por Estado").fill("Listo");
       await expect(filasFacturas).toHaveCount(6, { timeout: 20_000 });
-      await expect(totalesResumen).toContainText(`Total MXN: ${totalMxnEsperado("LISTO", "MXN")}`);
+      await expect(totalesResumen).toContainText(`Ingresos (I): ${montoMxnCategoria("I", "LISTO")}`);
+      await expect(totalesResumen).toContainText(`Notas de crédito (E): ${montoMxnCategoria("E", "LISTO")}`);
       await expect(filasFacturas.first().locator("td").nth(8).locator(".chip")).toContainText("Listo");
+      await page.getByLabel("Filtrar por Estatus SAT").selectOption("Sin consultar");
+      await expect(filasFacturas).toHaveCount(6, { timeout: 20_000 });
 
       await page.getByRole("button", { name: "Limpiar filtros", exact: true }).click();
       await expect(filasFacturas).toHaveCount(19, { timeout: 20_000 });
 
       await page.getByLabel("Filtrar por Moneda").selectOption("USD");
       await expect(filasFacturas).toHaveCount(4, { timeout: 20_000 });
-      await expect(totalesResumen).toContainText("Total MXN: 0.00");
-      await expect(totalesResumen).toContainText("4 en otra moneda (no suman en MXN)");
+      await expect(totalesResumen).toContainText("Ingresos (I): 0.00");
+      await expect(totalesResumen).toContainText("Notas de crédito (E): 0.00");
+      await expect(totalesResumen).toContainText("4 factura(s) en otra moneda se cuentan aparte");
+      await expect(totalesResumen).not.toContainText("Total MXN:");
       await expect(filasFacturas.first().locator("td").nth(6)).toHaveText("USD");
 
       await page.getByRole("button", { name: "Limpiar filtros", exact: true }).click();
@@ -294,7 +333,43 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
       await expect(filasFacturas).toHaveCount(19, { timeout: 20_000 });
     });
 
+    await test.step("una ráfaga de teclas en el filtro se agrupa en una consulta", async () => {
+      let consultas = 0;
+      const escuchar = (peticion: { url: () => string }) => {
+        if (peticion.url().includes("/api/v1/facturas?")) consultas += 1;
+      };
+      page.on("request", escuchar);
+      const campo = page.getByLabel("Filtrar por Emisor / Proveedor");
+      await campo.click();
+      await campo.pressSequentially("EMISOR HOJA 07", { delay: 20 });
+      await expect(filasFacturas).toHaveCount(1, { timeout: 20_000 });
+      await page.waitForTimeout(400);
+      page.off("request", escuchar);
+      expect(consultas).toBeLessThanOrEqual(2);
+      await page.getByRole("button", { name: "Limpiar filtros", exact: true }).click();
+      await expect(filasFacturas).toHaveCount(19, { timeout: 20_000 });
+    });
+
+    await test.step("si falla la consulta no quedan filas ni totales del filtro anterior", async () => {
+      await page.route("**/api/v1/facturas?*", async (route) => {
+        await route.fulfill({
+          status: 500,
+          contentType: "application/json",
+          body: JSON.stringify({ detail: "Fallo sintético de prueba" }),
+        });
+      });
+      await page.getByLabel("Filtrar por Emisor / Proveedor").fill("fallo-simulado");
+      await expect(page.locator("section.facturas-panel .aviso-error")).toBeVisible({ timeout: 20_000 });
+      await expect(totalesResumen).toContainText("Sin totales para este filtro.");
+      await expect(page.locator("section.facturas-panel table.hoja-calculo tbody tr.hoja-vacia")).toBeVisible();
+      await page.unroute("**/api/v1/facturas?*");
+      await page.getByRole("button", { name: "Limpiar filtros", exact: true }).click();
+      await expect(filasFacturas).toHaveCount(19, { timeout: 20_000 });
+    });
+
     await test.step("la búsqueda y los chips de estado filtran y conservan totales", async () => {
+
+
       await page.locator("section.facturas-panel .buscador input").fill("NUBE");
       await page.locator("section.facturas-panel .buscador").getByRole("button", { name: "Buscar", exact: true }).click();
       await expect(filasFacturas).toHaveCount(1, { timeout: 20_000 });
@@ -304,7 +379,8 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
 
       await page.locator("section.facturas-panel .facturas-filtros").getByRole("button", { name: "Con excepción", exact: true }).click();
       await expect(filasFacturas).toHaveCount(7, { timeout: 20_000 });
-      await expect(totalesResumen).toContainText(`Total MXN: ${totalMxnEsperado("EXCEPCION", "MXN")}`);
+      await expect(totalesResumen).toContainText(`Ingresos (I): ${montoMxnCategoria("I", "EXCEPCION")}`);
+      await expect(totalesResumen).toContainText(`Notas de crédito (E): ${montoMxnCategoria("E", "EXCEPCION")}`);
       await page.getByRole("button", { name: "Limpiar filtros", exact: true }).click();
       await expect(filasFacturas).toHaveCount(19, { timeout: 20_000 });
     });
@@ -374,19 +450,23 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
       await vista.getByRole("tab", { name: "CFDI en etapa", exact: true }).click();
       const hojaCfdi = vista.locator("table.hoja-calculo");
       await expect(hojaCfdi.locator("tbody tr")).toHaveCount(19, { timeout: 20_000 });
-      await expect(vista.locator(".hoja-resumen-totales")).toContainText(`Total filtrado: 19 CFDI`);
-      await expect(vista.locator(".hoja-resumen-totales")).toContainText(`Importe MXN: ${totalMxnEsperado()}`);
+      await expect(vista.locator(".hoja-resumen-totales")).toContainText("Total filtrado: 19 CFDI");
+      await expect(vista.locator(".hoja-resumen-totales")).toContainText("Recibidas por la empresa");
+      await expect(vista.locator(".hoja-resumen-totales")).toContainText("no hay una cifra neta única");
+      await expect(vista.locator(".hoja-resumen-totales")).toContainText("4 factura(s) en otra moneda se cuentan aparte");
 
-      await vista.locator(".filtros select").first().selectOption("g2");
+      await vista.locator(".filtros select").nth(1).selectOption("g2");
       await expect(hojaCfdi.locator("tbody tr")).toHaveCount(3, { timeout: 20_000 });
       await expect(hojaCfdi.locator("tbody tr").first()).toContainText("G2");
       await expect(hojaCfdi.locator("tbody tr").first().locator(".chip").filter({ hasText: "Atrasada" })).toBeVisible();
       await vista.getByRole("button", { name: "Limpiar filtros", exact: true }).click();
       await expect(hojaCfdi.locator("tbody tr")).toHaveCount(19, { timeout: 20_000 });
 
+      await expect(hojaCfdi.locator("tbody tr").filter({ hasText: "NUBE DIGITAL SA DE CV" }).first().locator("td").nth(6).locator(".chip")).toContainText("Sin consultar");
+
       await vista.getByLabel("Filtrar por Emisor").fill("EMISOR HOJA 03");
       await expect(hojaCfdi.locator("tbody tr")).toHaveCount(1, { timeout: 20_000 });
-      const chipTerminada = hojaCfdi.locator("tbody tr").first().locator("td").nth(7).locator(".chip");
+      const chipTerminada = hojaCfdi.locator("tbody tr").first().locator("td").nth(8).locator(".chip");
       await expect(chipTerminada).toContainText("Terminada");
       await expect(chipTerminada.locator(".chip-simbolo")).toHaveText("✓");
       await expect(chipTerminada).toHaveAttribute("data-tono", "ok");
@@ -400,6 +480,17 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
       await expect(vista.locator(".panel-recorrido")).toContainText(sembradas.find((fila) => fila.emisor === "EMISOR HOJA 02 SA DE CV")!.uuid);
       await vista.locator(".panel-recorrido").getByRole("button", { name: "Cerrar", exact: true }).click();
       await expect(vista.locator(".panel-recorrido")).toHaveCount(0);
+
+      // B-3: desde Etapas, "Ver CFDI" lista las que pasaron por la etapa (no una lista vacía).
+      await vista.getByRole("tab", { name: "Etapas", exact: true }).click();
+      const tarjetaG2 = vista.locator(".monitoreo-etapa").filter({ has: page.getByRole("button", { name: "Abrir etapa G2 · Vigencia" }) });
+      await tarjetaG2.getByRole("button", { name: /Ver CFDI de la etapa/ }).click();
+      await expect(vista.getByRole("tab", { name: "CFDI en etapa", exact: true })).toHaveAttribute("aria-selected", "true");
+      await expect(vista.locator(".hoja-titulo")).toContainText("CFDI que pasaron por G2");
+      await expect(hojaCfdi.locator("tbody tr")).toHaveCount(19, { timeout: 20_000 });
+      await expect(vista.locator(".filtros select").first()).toHaveValue("g2");
+      await vista.getByRole("button", { name: "Limpiar filtros", exact: true }).click();
+      await expect(hojaCfdi.locator("tbody tr")).toHaveCount(19, { timeout: 20_000 });
 
       await page.setViewportSize({ width: 430, height: 900 });
       await page.waitForTimeout(200);

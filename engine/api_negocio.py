@@ -25,6 +25,11 @@ from pydantic import BaseModel, Field
 
 import almacen
 import verdad
+from facturas_totales import (
+    ETIQUETAS_ESTATUS_SAT as ETIQUETAS_ESTATUS_SAT_COMPARTIDAS,
+    acumular_totales,
+    estatus_sat_visible as estatus_sat_visible_fn,
+)
 from paneles import (
     ESTADO_EFECTIVO_SQL,
     ErrorPanel,
@@ -92,11 +97,7 @@ _ETIQUETAS_FUENTE_FACTURA = {
     "revision": "Revisión",
     "sin_auditoria": "Sin auditoría",
 }
-_ETIQUETAS_ESTATUS_SAT = {
-    "vigente": "Vigente",
-    "cancelado": "Cancelado",
-    "sin_consultar": "Sin consultar",
-}
+_ETIQUETAS_ESTATUS_SAT = ETIQUETAS_ESTATUS_SAT_COMPARTIDAS
 
 
 def _normalizar_filtro(valor: Any) -> str:
@@ -135,7 +136,11 @@ def _aviso_factura(fila: dict) -> str:
 def _presentacion_factura(fila: dict) -> dict[str, str]:
     estado = fila.get("estado_auditoria") or "SIN_AUDITORIA"
     fuente = fila.get("fuente_estado") or "sin_auditoria"
-    estatus = (fila.get("estatus_sat") or "sin_consultar").strip()
+    estatus_code = fila.get("estatus_sat_visible") or estatus_sat_visible_fn(
+        fila.get("sat_consultado_en"), fila.get("sat_estado")
+    )
+    estatus_label = _ETIQUETAS_ESTATUS_SAT.get(estatus_code, estatus_code)
+    consulta = _fecha_ddmmaaaa(fila.get("sat_consultado_en"))
     return {
         "fecha": f"{_fecha_ddmmaaaa(fila.get('fecha'))} {fila.get('fecha') or ''}".strip(),
         "tipo": str(fila.get("tipo") or ""),
@@ -144,7 +149,7 @@ def _presentacion_factura(fila: dict) -> dict[str, str]:
         "uuid": str(fila.get("uuid_cfdi") or ""),
         "total": str(fila.get("total") or "0.00"),
         "moneda": str(fila.get("moneda") or ""),
-        "estatus_sat": _ETIQUETAS_ESTATUS_SAT.get(estatus.lower(), estatus),
+        "estatus_sat": f"{estatus_label} {consulta}".strip(),
         "estado": _ETIQUETAS_ESTADO_FACTURA.get(estado, estado),
         "fuente": _ETIQUETAS_FUENTE_FACTURA.get(fuente, fuente),
         "bloqueos": str(int(fila.get("bloqueos_abiertos") or 0)),
@@ -418,7 +423,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
             LIMIT 1
         ) r ON TRUE
         LEFT JOIN LATERAL (
-            SELECT consultado_en
+            SELECT estado, consultado_en
             FROM sat_estatus_cfdi sc
             WHERE sc.tenant_id = f.tenant_id AND sc.factura_id = f.id
               AND sc.consultado_en IS NOT NULL
@@ -447,7 +452,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
                r.id AS regreso_id, r.origen AS regreso_origen, r.ajuste_id AS regreso_ajuste_id,
                r.auditoria_id AS regreso_auditoria_id, r.estado_anterior AS regreso_estado_anterior,
                r.bloqueos_detalle AS regreso_bloqueos_detalle, r.desde AS regreso_desde,
-               sc.consultado_en AS sat_consultado_en,
+               sc.estado AS sat_estado, sc.consultado_en AS sat_consultado_en,
                (SELECT count(*) FROM hallazgos h WHERE h.auditoria_id = a.id) AS total_hallazgos,
                (SELECT count(*) FROM hallazgos h WHERE h.auditoria_id = a.id AND h.gravedad = 'BLOQUEO') AS bloqueos,
                (SELECT count(*) FROM hallazgos h WHERE h.auditoria_id = a.id AND h.gravedad = 'ALERTA') AS alertas,
@@ -589,6 +594,9 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
             "isr_retenido": _texto(f["isr_retenido"]),
             "ieps": _texto(f["ieps"]),
             "estatus_sat": f["estatus_sat"],
+            "sat_consultado_en": _iso(f.get("sat_consultado_en")),
+            "sat_estado": f.get("sat_estado"),
+            "estatus_sat_visible": estatus_sat_visible_fn(f.get("sat_consultado_en"), f.get("sat_estado")),
             "estado_auditoria": estado_efectivo,
             "estado_automatico": estado_auto,
             "cuenta_automatica": f.get("cuenta_automatica"),
@@ -759,6 +767,9 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
                     valor = presentacion.get(clave, "")
                     if clave in ("bloqueos", "hallazgos") and filtro.isdigit():
                         coincide = str(int(valor or 0)) == str(int(filtro))
+                    elif clave == "total":
+                        sin_formato = _normalizar_filtro(filtro).replace(",", "").replace("$", "").replace(" ", "")
+                        coincide = sin_formato in _normalizar_filtro(valor).replace(",", "").replace(" ", "")
                     else:
                         coincide = _normalizar_filtro(filtro) in _normalizar_filtro(valor)
                     if not coincide:
@@ -772,8 +783,6 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
 
         por_estado = {"LISTO": 0, "EXCEPCION": 0, "SIN_AUDITORIA": 0}
         por_fuente = {clave: 0 for clave in _FUENTES_FACTURA}
-        por_moneda: dict[str, int] = {}
-        importe_mxn = Decimal("0")
         bloqueos_totales = 0
         hallazgos_totales = 0
         con_bloqueos_total = 0
@@ -782,10 +791,6 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
             por_estado[estado_fila] = por_estado.get(estado_fila, 0) + 1
             fuente_fila = fila.get("fuente_estado") or "sin_auditoria"
             por_fuente[fuente_fila] = por_fuente.get(fuente_fila, 0) + 1
-            moneda_fila = (fila.get("moneda") or "").upper()
-            por_moneda[moneda_fila] = por_moneda.get(moneda_fila, 0) + 1
-            if moneda_fila == "MXN":
-                importe_mxn += _importe_decimal(fila.get("total"))
             bloqueos_fila = int(fila.get("bloqueos_abiertos") or 0)
             bloqueos_totales += bloqueos_fila
             if bloqueos_fila > 0:
@@ -796,18 +801,14 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
         paginas = max(1, (total + limite - 1) // limite)
         pagina = offset // limite + 1
         visibles = facturas[offset : offset + limite]
-        totales = {
-            "facturas": total,
-            "importe_mxn": _importe_texto(importe_mxn),
-            "facturas_mxn": por_moneda.get("MXN", 0),
-            "facturas_otra_moneda": total - por_moneda.get("MXN", 0),
-            "por_moneda": {clave: por_moneda[clave] for clave in sorted(por_moneda)},
+        totales = acumular_totales(facturas, sesion.get("empresa_rfc"))
+        totales.update({
             "por_estado": por_estado,
             "por_fuente": por_fuente,
             "con_bloqueos": con_bloqueos_total,
             "bloqueos_abiertos": bloqueos_totales,
             "hallazgos": hallazgos_totales,
-        }
+        })
         print(
             f"GET /api/v1/facturas estado={estado or 'TODAS'} filas={len(visibles)} total={total} "
             f"limite={limite} offset={offset} orden={orden}/{direccion} "

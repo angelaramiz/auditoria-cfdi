@@ -2,6 +2,7 @@ import { FormEvent, useEffect, useRef, useState } from "react";
 import { Factura, fechaHora, pedir } from "./api";
 import { EtiquetaEstado, mensajeDe } from "./comun";
 import HojaCalculo, { type CeldaPie, type ColumnaHoja, type FilaHoja, type OrdenHoja } from "./HojaCalculo";
+import TotalesGrupos, { type TotalesBase } from "./TotalesGrupos";
 
 const MESES = [
   "enero", "febrero", "marzo", "abril", "mayo", "junio",
@@ -9,12 +10,7 @@ const MESES = [
 ];
 const LIMITE = 100;
 
-type TotalesFacturas = {
-  facturas: number;
-  importe_mxn: string;
-  facturas_mxn: number;
-  facturas_otra_moneda: number;
-  por_moneda: Record<string, number>;
+type TotalesFacturas = TotalesBase & {
   por_estado: Record<string, number>;
   por_fuente: Record<string, number>;
   con_bloqueos: number;
@@ -68,18 +64,33 @@ function tonoFuente(fuente: string | undefined): "info" | "neutro" | "alerta" {
   return "neutro";
 }
 
-function etiquetaEstatusSat(estatus: string | null | undefined): string {
-  const valor = (estatus || "sin_consultar").toLowerCase();
+function etiquetaEstatusSat(estatusVisible: string | null | undefined): string {
+  const valor = (estatusVisible || "sin_consultar").toLowerCase();
   if (valor === "vigente") return "Vigente";
-  if (valor === "cancelado") return "Cancelado";
+  if (valor === "cancelada") return "Cancelada";
+  if (valor === "no_encontrada") return "No encontrada";
   return "Sin consultar";
 }
 
-function tonoEstatusSat(estatus: string | null | undefined): "ok" | "peligro" | "neutro" {
-  const valor = (estatus || "sin_consultar").toLowerCase();
+function tonoEstatusSat(estatusVisible: string | null | undefined): "ok" | "peligro" | "neutro" {
+  const valor = (estatusVisible || "sin_consultar").toLowerCase();
   if (valor === "vigente") return "ok";
-  if (valor === "cancelado") return "peligro";
+  if (valor === "cancelada" || valor === "no_encontrada") return "peligro";
   return "neutro";
+}
+
+function fechaHoraConsulta(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const fecha = new Date(iso);
+  if (Number.isNaN(fecha.getTime())) return fechaDiaMesAnio(iso);
+  return fecha.toLocaleString("es-MX", {
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
 }
 
 function textoAviso(f: FilaHoja): string {
@@ -107,6 +118,7 @@ export default function FacturasVista({ servidor, token, recarga, alAbrirDetalle
   const [conBloqueos, setConBloqueos] = useState(false);
   const [conHallazgos, setConHallazgos] = useState(false);
   const [filtrosColumna, setFiltrosColumna] = useState<Record<string, string>>({});
+  const [filtrosAplicados, setFiltrosAplicados] = useState<Record<string, string>>({});
   const [orden, setOrden] = useState<OrdenHoja>({ clave: "fecha", direccion: "desc" });
   const [offset, setOffset] = useState(0);
   const [cargando, setCargando] = useState(false);
@@ -114,14 +126,27 @@ export default function FacturasVista({ servidor, token, recarga, alAbrirDetalle
   const [reintento, setReintento] = useState(0);
   const alCambiarTotalRef = useRef(alCambiarTotal);
   alCambiarTotalRef.current = alCambiarTotal;
+  const solicitudRef = useRef(0);
 
   useEffect(() => {
+    const temporizador = window.setTimeout(() => setFiltrosAplicados(filtrosColumna), 300);
+    return () => window.clearTimeout(temporizador);
+  }, [filtrosColumna]);
+
+  useEffect(() => {
+    const solicitud = solicitudRef.current + 1;
+    solicitudRef.current = solicitud;
     let activo = true;
     setCargando(true);
     setError("");
     const anioLimpio = anio.trim();
     if (anioLimpio && !/^(19|20|21)\d{2}$/.test(anioLimpio)) {
       setError("El año debe tener cuatro dígitos, por ejemplo 2026.");
+      setFacturas([]);
+      setTotales(null);
+      setTotal(0);
+      setPaginas(1);
+      alCambiarTotalRef.current?.(0);
       setCargando(false);
       return () => {
         activo = false;
@@ -138,7 +163,7 @@ export default function FacturasVista({ servidor, token, recarga, alAbrirDetalle
     if (mes) params.set("mes", mes);
     if (conBloqueos) params.set("con_bloqueos", "true");
     if (conHallazgos) params.set("con_hallazgos", "true");
-    for (const [clave, valor] of Object.entries(filtrosColumna)) {
+    for (const [clave, valor] of Object.entries(filtrosAplicados)) {
       if (valor.trim()) params.set(`col_${clave}`, valor.trim());
     }
     const control = new AbortController();
@@ -149,7 +174,7 @@ export default function FacturasVista({ servidor, token, recarga, alAbrirDetalle
     }, 30000);
     pedir<RespuestaFacturas>(servidor, token, `/api/v1/facturas?${params.toString()}`, { signal: control.signal })
       .then((datos) => {
-        if (!activo) return;
+        if (!activo || solicitudRef.current !== solicitud) return;
         setFacturas(datos.facturas);
         setTotal(datos.total);
         setPaginas(datos.paginas || 1);
@@ -157,7 +182,14 @@ export default function FacturasVista({ servidor, token, recarga, alAbrirDetalle
         alCambiarTotalRef.current?.(datos.total);
       })
       .catch((fallo) => {
-        if (!activo) return;
+        if (!activo || solicitudRef.current !== solicitud) return;
+        // Si la consulta falla no se dejan filas ni totales del filtro
+        // anterior como si fueran la respuesta del filtro vigente.
+        setFacturas([]);
+        setTotales(null);
+        setTotal(0);
+        setPaginas(1);
+        alCambiarTotalRef.current?.(0);
         if (vencido) {
           setError("La bandeja de facturas tardó más de 30 segundos en responder. Revisa la conexión e inténtalo de nuevo.");
         } else {
@@ -166,14 +198,14 @@ export default function FacturasVista({ servidor, token, recarga, alAbrirDetalle
       })
       .finally(() => {
         window.clearTimeout(temporizador);
-        if (activo) setCargando(false);
+        if (activo && solicitudRef.current === solicitud) setCargando(false);
       });
     return () => {
       activo = false;
       window.clearTimeout(temporizador);
       control.abort();
     };
-  }, [servidor, token, recarga, reintento, estado, textoAplicado, anio, mes, conBloqueos, conHallazgos, filtrosColumna, orden, offset]);
+  }, [servidor, token, recarga, reintento, estado, textoAplicado, anio, mes, conBloqueos, conHallazgos, filtrosAplicados, orden, offset]);
 
   function cambiarEstado(valor: string) {
     setOffset(0);
@@ -190,6 +222,7 @@ export default function FacturasVista({ servidor, token, recarga, alAbrirDetalle
     setConBloqueos(false);
     setConHallazgos(false);
     setFiltrosColumna({});
+    setFiltrosAplicados({});
   }
 
   const hayFiltros =
@@ -206,7 +239,6 @@ export default function FacturasVista({ servidor, token, recarga, alAbrirDetalle
   const listas = totales?.por_estado?.LISTO ?? 0;
   const excepciones = totales?.por_estado?.EXCEPCION ?? 0;
   const sinAuditar = totales?.por_estado?.SIN_AUDITORIA ?? 0;
-  const otrasMonedas = totales?.facturas_otra_moneda ?? 0;
 
   const columnas: ColumnaHoja[] = [
     {
@@ -251,15 +283,23 @@ export default function FacturasVista({ servidor, token, recarga, alAbrirDetalle
     {
       clave: "estatus_sat",
       etiqueta: "Estatus SAT",
-      ancho: 116,
-      filtrarValor: (f) => etiquetaEstatusSat(f.estatus_sat),
-      valor: (f) => etiquetaEstatusSat(f.estatus_sat),
+      ancho: 158,
+      opcionesFiltro: ["Vigente", "Cancelada", "No encontrada", "Sin consultar"],
+      ordenarValor: (f) => etiquetaEstatusSat(f.estatus_sat_visible),
+      filtrarValor: (f) =>
+        `${etiquetaEstatusSat(f.estatus_sat_visible)} ${fechaHoraConsulta(f.sat_consultado_en)}`.trim(),
+      valor: (f) => etiquetaEstatusSat(f.estatus_sat_visible),
       render: (f) => (
-        <EtiquetaEstado
-          valor={f.estatus_sat || "sin_consultar"}
-          tono={tonoEstatusSat(f.estatus_sat)}
-          etiqueta={etiquetaEstatusSat(f.estatus_sat)}
-        />
+        <div className="estatus-sat-celda">
+          <EtiquetaEstado
+            valor={f.estatus_sat_visible || "sin_consultar"}
+            tono={tonoEstatusSat(f.estatus_sat_visible)}
+            etiqueta={etiquetaEstatusSat(f.estatus_sat_visible)}
+          />
+          <span className="subtexto">
+            {f.sat_consultado_en ? `Consulta ${fechaHoraConsulta(f.sat_consultado_en)}` : "Sin consulta al SAT"}
+          </span>
+        </div>
       ),
     },
     {
@@ -349,7 +389,7 @@ export default function FacturasVista({ servidor, token, recarga, alAbrirDetalle
             <EtiquetaEstado
               valor="ALERTA"
               tono="alerta"
-              etiqueta="Cambio tras ajuste"
+              etiqueta="Cambio después del ajuste"
               titulo={f.aviso_cambio_ajuste || "Cambió después del ajuste manual"}
             />
           );
@@ -360,22 +400,10 @@ export default function FacturasVista({ servidor, token, recarga, alAbrirDetalle
   ];
 
   const pie: CeldaPie[] = [
-    { contenido: <strong>Totales ({totales?.facturas ?? total} factura(s))</strong>, colSpan: 5 },
-    { contenido: <strong>{totales?.importe_mxn ?? "0.00"}</strong>, alinear: "der" },
     {
-      contenido: (
-        <span className="subtexto">
-          MXN {totales?.facturas_mxn ?? 0}
-          {otrasMonedas > 0 ? ` · ${otrasMonedas} otra(s)` : ""}
-        </span>
-      ),
+      contenido: <TotalesGrupos totales={totales} compacto />,
+      colSpan: columnas.length,
     },
-    { contenido: "" },
-    { contenido: <span className="subtexto">Listas {listas} · Excepción {excepciones} · Sin auditar {sinAuditar}</span> },
-    { contenido: "" },
-    { contenido: <strong>{totales?.bloqueos_abiertos ?? 0}</strong>, alinear: "der" },
-    { contenido: <strong>{totales?.hallazgos ?? 0}</strong>, alinear: "der" },
-    { contenido: otrasMonedas > 0 ? <span className="subtexto">{otrasMonedas} en otra moneda (no suman en MXN)</span> : "" },
   ];
 
   const paginaActual = Math.min(paginas || 1, Math.floor(offset / LIMITE) + 1);
@@ -463,18 +491,18 @@ export default function FacturasVista({ servidor, token, recarga, alAbrirDetalle
       )}
 
       <div className="hoja-resumen-totales" role="status" aria-live="polite">
-        <span><strong>Total MXN:</strong> {totales?.importe_mxn ?? "0.00"}</span>
-        <span><strong>Mostrando:</strong> {inicioMostrado}–{finMostrado} de {total}</span>
-        <span><strong>MXN:</strong> {totales?.facturas_mxn ?? 0}</span>
-        {otrasMonedas > 0 && <span>{otrasMonedas} en otra moneda (no suman en MXN)</span>}
-        <EtiquetaEstado valor="LISTO" etiqueta={`Listas ${listas}`} />
-        <EtiquetaEstado valor="EXCEPCION" etiqueta={`Excepción ${excepciones}`} />
-        <EtiquetaEstado valor="SIN_AUDITORIA" etiqueta={`Sin auditar ${sinAuditar}`} />
-        {(totales?.bloqueos_abiertos ?? 0) > 0 && (
-          <EtiquetaEstado valor="BLOQUEO" etiqueta={`Bloqueos abiertos ${totales?.bloqueos_abiertos}`} />
-        )}
-        <span><strong>Hallazgos:</strong> {totales?.hallazgos ?? 0}</span>
-        {cargando && <span className="hoja-cargando">Actualizando…</span>}
+        <div className="totales-resumen-linea">
+          <span><strong>Mostrando:</strong> {inicioMostrado}–{finMostrado} de {total}</span>
+          <EtiquetaEstado valor="LISTO" etiqueta={`Listas ${listas}`} />
+          <EtiquetaEstado valor="EXCEPCION" etiqueta={`Excepción ${excepciones}`} />
+          <EtiquetaEstado valor="SIN_AUDITORIA" etiqueta={`Sin auditar ${sinAuditar}`} />
+          {(totales?.bloqueos_abiertos ?? 0) > 0 && (
+            <EtiquetaEstado valor="BLOQUEO" etiqueta={`Bloqueos abiertos ${totales?.bloqueos_abiertos}`} />
+          )}
+          <span><strong>Hallazgos:</strong> {totales?.hallazgos ?? 0}</span>
+          {cargando && <span className="hoja-cargando">Actualizando…</span>}
+        </div>
+        <TotalesGrupos totales={totales} />
       </div>
 
       <HojaCalculo
@@ -498,6 +526,7 @@ export default function FacturasVista({ servidor, token, recarga, alAbrirDetalle
         buscador={false}
         pie={pie}
         alturaMaxima={520}
+        congelarPrimeraColumna
         textoVacio="No hay facturas con este filtro."
         alAbrirFila={(fila) => alAbrirDetalle(String(fila.uuid_cfdi))}
       />

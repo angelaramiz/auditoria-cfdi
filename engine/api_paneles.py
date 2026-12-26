@@ -84,6 +84,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
     def monitoreo_cfdi(
         sesion: dict = Depends(sesion_actual),
         etapa: str | None = None,
+        etapa_paso: str | None = None,
         estado: str | None = None,
         texto: str | None = None,
         anio: int | None = None,
@@ -94,12 +95,14 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
         direccion: str = "desc",
         pagina: int = 1,
         limite: int = 100,
+        huso: str | None = None,
         col_fecha: str | None = None,
         col_emisor: str | None = None,
         col_rfc_emisor: str | None = None,
         col_uuid: str | None = None,
         col_total: str | None = None,
         col_moneda: str | None = None,
+        col_estatus_sat: str | None = None,
         col_etapa: str | None = None,
         col_estado: str | None = None,
         col_ultimo_evento: str | None = None,
@@ -114,6 +117,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             "uuid": col_uuid,
             "total": col_total,
             "moneda": col_moneda,
+            "estatus_sat": col_estatus_sat,
             "etapa": col_etapa,
             "estado": col_estado,
             "ultimo_evento": col_ultimo_evento,
@@ -125,7 +129,9 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                 return paneles_monitoreo.listar_cfdi_monitoreo(
                     con,
                     sesion["tenant_id"],
+                    empresa_rfc=sesion.get("empresa_rfc"),
                     etapa=etapa,
+                    etapa_paso=etapa_paso,
                     estado=estado,
                     texto=texto,
                     anio=anio,
@@ -137,6 +143,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                     direccion=direccion,
                     pagina=pagina,
                     limite=limite,
+                    huso=huso,
                 )
         except ErrorPanel as error:
             raise _error(error) from error

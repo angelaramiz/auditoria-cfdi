@@ -61,6 +61,8 @@ type Props = {
   numeracionInicio?: number;
   /** Texto propio para el contador de dimensiones (paginación en servidor). */
   textoDimensiones?: string;
+  /** Mantiene fija la primera columna de datos al desplazarse en horizontal. */
+  congelarPrimeraColumna?: boolean;
   alAbrirFila?: (fila: FilaHoja, indice: number) => void;
 };
 
@@ -174,6 +176,7 @@ export default function HojaCalculo({
   filtrosColumna = true,
   numeracionInicio = 0,
   textoDimensiones,
+  congelarPrimeraColumna = false,
   alAbrirFila,
 }: Props) {
   const [busquedaInterna, setBusquedaInterna] = useState("");
@@ -362,26 +365,33 @@ export default function HojaCalculo({
         aria-label={titulo || "Hoja de cálculo"}
         style={{ maxHeight: alturaMaxima }}
       >
-        <table className={className ? `hoja-calculo ${className}` : "hoja-calculo"} role="grid" aria-label={titulo || "Hoja de cálculo"}>
+        <table
+          className={`hoja-calculo${congelarPrimeraColumna ? " hoja-congela-primera" : ""}${className ? ` ${className}` : ""}`}
+          role="grid"
+          aria-label={titulo || "Hoja de cálculo"}
+        >
           <thead>
             <tr className="hoja-letras" aria-hidden="true">
               <th className="hoja-esquina"></th>
-              {letras.map((letra) => (
-                <th key={letra}>{letra}</th>
+              {letras.map((letra, indice) => (
+                <th key={letra} className={congelarPrimeraColumna && indice === 0 ? "hoja-col-fija" : undefined}>{letra}</th>
               ))}
             </tr>
             <tr className="hoja-etiquetas">
               <th className="hoja-esquina" scope="col" title="Número de fila">
                 #
               </th>
-              {columnas.map((columna) => {
+              {columnas.map((columna, indice) => {
                 const activo = ordenActual?.clave === columna.clave;
                 const direccion = activo ? ordenActual?.direccion : undefined;
                 return (
                   <th
                     key={columna.clave}
                     scope="col"
-                    className={columna.alinear === "der" ? "der" : columna.alinear === "centro" ? "centro" : undefined}
+                    className={[
+                      columna.alinear === "der" ? "der" : columna.alinear === "centro" ? "centro" : "",
+                      congelarPrimeraColumna && indice === 0 ? "hoja-col-fija" : "",
+                    ].filter(Boolean).join(" ") || undefined}
                     style={columna.ancho ? { minWidth: `${columna.ancho}px` } : undefined}
                     title={columna.etiqueta}
                     aria-sort={activo ? (direccion === "asc" ? "ascending" : "descending") : "none"}
@@ -409,10 +419,11 @@ export default function HojaCalculo({
             {filtrosColumna && (
               <tr className="hoja-filtros">
                 <th className="hoja-esquina" aria-hidden="true"></th>
-                {columnas.map((columna) => {
+                {columnas.map((columna, indiceColumna) => {
                   const valor = filtrosActuales[columna.clave] || "";
+                  const claseFija = congelarPrimeraColumna && indiceColumna === 0 ? "hoja-col-fija" : undefined;
                   if (columna.filtrable === false) {
-                    return <th key={columna.clave} />;
+                    return <th key={columna.clave} className={claseFija} />;
                   }
                   if (columna.opcionesFiltro && columna.opcionesFiltro.length > 0) {
                     const opciones = columna.opcionesFiltro.map((opcion) =>
@@ -420,7 +431,7 @@ export default function HojaCalculo({
                     );
                     const faltaActual = valor && !opciones.some((opcion) => opcion.valor === valor);
                     return (
-                      <th key={columna.clave}>
+                      <th key={columna.clave} className={claseFija}>
                         <select
                           className="hoja-filtro-control"
                           aria-label={`Filtrar por ${columna.etiqueta}`}
@@ -439,7 +450,7 @@ export default function HojaCalculo({
                     );
                   }
                   return (
-                    <th key={columna.clave}>
+                    <th key={columna.clave} className={claseFija}>
                       <input
                         className="hoja-filtro-control"
                         aria-label={`Filtrar por ${columna.etiqueta}`}
@@ -483,6 +494,7 @@ export default function HojaCalculo({
                       const clases = [
                         columna.alinear === "der" ? "der" : columna.alinear === "centro" ? "centro" : "",
                         columna.envolver ? "hoja-envuelve" : "",
+                        congelarPrimeraColumna && ci === 0 ? "hoja-col-fija" : "",
                         esSel ? "hoja-celda-sel" : "",
                       ]
                         .filter(Boolean)

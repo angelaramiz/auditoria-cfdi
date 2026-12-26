@@ -188,6 +188,9 @@ export interface Factura {
   en_revision_por_bloqueo?: boolean;
   regresada_en?: string | null;
   estatus_sat: string;
+  estatus_sat_visible?: "sin_consultar" | "vigente" | "cancelada" | "no_encontrada";
+  sat_consultado_en?: string | null;
+  sat_estado?: string | null;
   desglose_impuestos?: boolean;
 };
 

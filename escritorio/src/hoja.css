@@ -415,6 +415,141 @@ select.hoja-filtro-control {
   font-weight: 600;
 }
 
+.totales-resumen-linea {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  flex: 1 1 100%;
+}
+
+.estatus-sat-celda {
+  display: grid;
+  gap: 2px;
+  justify-items: start;
+}
+
+.hoja-resumen-totales > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.estatus-sat-celda .subtexto {
+  margin-top: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.totales-grupos {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  align-items: baseline;
+  text-align: left;
+  white-space: normal;
+  font-weight: 500;
+  color: var(--tinta);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.totales-grupos.compacto {
+  gap: 2px 12px;
+  font-size: 11px;
+}
+
+.totales-grupo {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  align-items: baseline;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.totales-grupo strong {
+  color: var(--morado-oscuro);
+}
+
+.totales-categoria {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+
+.totales-categoria b {
+  font-variant-numeric: tabular-nums;
+  color: var(--tinta);
+}
+
+.totales-categoria small,
+.totales-nota,
+.totales-sat {
+  color: var(--tinta-suave);
+  font-size: 10.5px;
+  font-weight: 500;
+}
+
+.totales-nota,
+.totales-sat {
+  flex: 1 1 100%;
+}
+
+.totales-vacio {
+  color: var(--tinta-suave);
+  font-weight: 500;
+}
+
+.resultados-totales {
+  display: grid;
+  gap: 3px;
+  text-align: left;
+  white-space: normal;
+  font-weight: 500;
+  font-size: 11.5px;
+  color: var(--tinta);
+}
+
+.hoja-calculo.hoja-congela-primera thead tr.hoja-letras th.hoja-col-fija,
+.hoja-calculo.hoja-congela-primera thead tr.hoja-etiquetas th.hoja-col-fija,
+.hoja-calculo.hoja-congela-primera thead tr.hoja-filtros th.hoja-col-fija {
+  position: sticky;
+  left: 40px;
+  z-index: 4;
+}
+
+.hoja-calculo.hoja-congela-primera thead tr.hoja-letras th.hoja-col-fija {
+  background: #ece5da;
+}
+
+.hoja-calculo.hoja-congela-primera thead tr.hoja-etiquetas th.hoja-col-fija {
+  background: #f7f3ec;
+}
+
+.hoja-calculo.hoja-congela-primera thead tr.hoja-filtros th.hoja-col-fija {
+  background: #fffdf9;
+}
+
+.hoja-calculo.hoja-congela-primera tbody td.hoja-col-fija {
+  position: sticky;
+  left: 40px;
+  z-index: 1;
+  background: #fff;
+  box-shadow: 2px 0 0 #e3dccf;
+}
+
+.hoja-calculo.hoja-congela-primera tbody tr:nth-child(even) td.hoja-col-fija {
+  background: #fcfaf6;
+}
+
+.hoja-calculo.hoja-congela-primera tbody tr:hover td.hoja-col-fija {
+  background: #f6f1e7;
+}
+
+.hoja-calculo.hoja-congela-primera tbody td.hoja-col-fija.hoja-celda-sel {
+  background: #edf6f5 !important;
+}
+
 .hoja-calculo tfoot td {
   white-space: normal;
 }
