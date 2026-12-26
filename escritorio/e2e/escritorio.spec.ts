@@ -246,7 +246,7 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
   });
 
   await test.step("el menu se organiza por grupos y se contrae o expande sin perder la seccion", async () => {
-    await expect(page.locator("nav.nav .nav-grupo")).toHaveText(["Día a día", "Cierre mensual", "SAT", "Conexiones"]);
+    await expect(page.locator("nav.nav .nav-grupo")).toHaveText(["Paneles", "Día a día", "Cierre mensual", "SAT", "Conexiones"]);
     await expect(page.getByRole("button", { name: "Facturas", exact: true })).toHaveAttribute("title", /Bandeja de facturas/);
     await expect(page.getByRole("button", { name: "Contabilidad", exact: true })).toHaveCount(0);
 
@@ -498,7 +498,8 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
     await expect(tarjetaResumen(page, "Contradicciones abiertas")).toHaveText("0", { timeout: 20_000 });
     await expect(tarjetaResumen(page, "Descartados (falsos positivos)")).toHaveText("0", { timeout: 20_000 });
     await expect(page.locator(".expediente-item")).toContainText("Parcial");
-    await expect(tarjetaIva).toHaveClass(/hecho-confirmado/);
+    // La PUE recibida sin pago conciliado queda con IVA pendiente de comprobar (caso 14), no confirmada.
+    await expect(tarjetaIva).toHaveClass(/hecho-consistente/);
   });
 
   await test.step("banco: crea cuenta, importa un estado y muestra la comparación del movimiento conciliado", async () => {
