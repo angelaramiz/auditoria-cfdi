@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { _electron as electron, type ElectronApplication, type Page } from "playwright";
+import { _electron as electron, type ElectronApplication, type Locator, type Page } from "playwright";
 import { spawnSync } from "node:child_process";
 import { createHmac } from "node:crypto";
 import fs from "node:fs";
@@ -169,6 +169,52 @@ async function fijarPeriodo(page: Page, anio: number, mes: number): Promise<void
 
 function tarjetaResumen(page: Page, etiqueta: string) {
   return page.locator(".resumen-factura > div").filter({ hasText: etiqueta }).locator("strong");
+}
+
+async function revisarPieMovilDePanel(panel: Locator) {
+  return panel.evaluate((seccion) => {
+    const envoltura = seccion.querySelector(".hoja-envoltura") as HTMLElement;
+    const revisar = () => {
+      const marco = envoltura.getBoundingClientRect();
+      const pie = envoltura.querySelector("tfoot .hoja-pie-contenido") as HTMLElement;
+      const r = pie.getBoundingClientRect();
+      const textos = Array.from(pie.querySelectorAll("*"))
+        .filter((el) => (el.textContent || "").trim() !== "")
+        .map((el) => el.getBoundingClientRect())
+        .filter((rect) => rect.width > 0 && rect.height > 0);
+      return {
+        izquierda: r.left,
+        derecha: r.right,
+        arriba: r.top,
+        abajo: r.bottom,
+        marcoIzquierda: marco.left,
+        marcoDerecha: marco.right,
+        marcoArriba: marco.top,
+        marcoAbajo: marco.bottom,
+        desborda: pie.scrollWidth > pie.clientWidth + 1,
+        textosFuera: textos.filter((rect) => rect.left < marco.left - 1 || rect.right > marco.right + 1).length,
+      };
+    };
+    envoltura.scrollTop = envoltura.scrollHeight;
+    envoltura.scrollLeft = 0;
+    const inicio = revisar();
+    envoltura.scrollLeft = envoltura.scrollWidth;
+    const derecha = revisar();
+    envoltura.scrollLeft = 0;
+    envoltura.scrollTop = 0;
+    return { inicio, derecha };
+  });
+}
+
+function esperarPieMovilLegible(revisado: Awaited<ReturnType<typeof revisarPieMovilDePanel>>): void {
+  for (const posicion of [revisado.inicio, revisado.derecha]) {
+    expect(posicion.izquierda).toBeGreaterThanOrEqual(posicion.marcoIzquierda - 1);
+    expect(posicion.derecha).toBeLessThanOrEqual(posicion.marcoDerecha + 1);
+    expect(posicion.arriba).toBeGreaterThanOrEqual(posicion.marcoArriba - 1);
+    expect(posicion.abajo).toBeLessThanOrEqual(posicion.marcoAbajo + 1);
+    expect(posicion.desborda).toBe(false);
+    expect(posicion.textosFuera).toBe(0);
+  }
 }
 
 test.describe.configure({ mode: "serial" });
@@ -1833,6 +1879,7 @@ test("H4-F2: totales de Resultados separan subtotales por sección y no suman in
         expect(medidas.posicionFija).toBe("static");
         expect(medidas.pieFijo).toBe(false);
         expect(medidas.libreAlto).toBeGreaterThanOrEqual(medidas.alturaVisible / 2);
+        esperarPieMovilLegible(await revisarPieMovilDePanel(panel));
       }
     }
     await page.setViewportSize({ width: 1280, height: 900 });

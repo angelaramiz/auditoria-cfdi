@@ -125,6 +125,52 @@ async function irASeccion(page: Page, etiquetaNav: string, titulo: string): Prom
   await expect(page.locator(".principal header h1")).toHaveText(titulo, { timeout: 15_000 });
 }
 
+async function revisarPieMovil(page: Page, selectorEnvoltura: string) {
+  return page.evaluate((selector) => {
+    const envoltura = document.querySelector(selector) as HTMLElement;
+    const revisar = () => {
+      const marco = envoltura.getBoundingClientRect();
+      const pie = envoltura.querySelector("tfoot .hoja-pie-contenido") as HTMLElement;
+      const r = pie.getBoundingClientRect();
+      const textos = Array.from(pie.querySelectorAll("*"))
+        .filter((el) => (el.textContent || "").trim() !== "")
+        .map((el) => el.getBoundingClientRect())
+        .filter((rect) => rect.width > 0 && rect.height > 0);
+      return {
+        izquierda: r.left,
+        derecha: r.right,
+        arriba: r.top,
+        abajo: r.bottom,
+        marcoIzquierda: marco.left,
+        marcoDerecha: marco.right,
+        marcoArriba: marco.top,
+        marcoAbajo: marco.bottom,
+        desborda: pie.scrollWidth > pie.clientWidth + 1,
+        textosFuera: textos.filter((rect) => rect.left < marco.left - 1 || rect.right > marco.right + 1).length,
+      };
+    };
+    envoltura.scrollTop = envoltura.scrollHeight;
+    envoltura.scrollLeft = 0;
+    const inicio = revisar();
+    envoltura.scrollLeft = envoltura.scrollWidth;
+    const derecha = revisar();
+    envoltura.scrollLeft = 0;
+    envoltura.scrollTop = 0;
+    return { inicio, derecha };
+  }, selectorEnvoltura);
+}
+
+function esperarPieMovilLegible(revisado: Awaited<ReturnType<typeof revisarPieMovil>>): void {
+  for (const posicion of [revisado.inicio, revisado.derecha]) {
+    expect(posicion.izquierda).toBeGreaterThanOrEqual(posicion.marcoIzquierda - 1);
+    expect(posicion.derecha).toBeLessThanOrEqual(posicion.marcoDerecha + 1);
+    expect(posicion.arriba).toBeGreaterThanOrEqual(posicion.marcoArriba - 1);
+    expect(posicion.abajo).toBeLessThanOrEqual(posicion.marcoAbajo + 1);
+    expect(posicion.desborda).toBe(false);
+    expect(posicion.textosFuera).toBe(0);
+  }
+}
+
 test.describe.configure({ mode: "serial" });
 
 test.beforeAll(async () => {
@@ -532,6 +578,7 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
         expect(medidas.leftCabeceraFecha).toBe("auto");
         expect(medidas.pieFijo).toBe(false);
         expect(medidas.libreAlto).toBeGreaterThanOrEqual(medidas.alturaVisible / 2);
+        esperarPieMovilLegible(await revisarPieMovil(page, "section.facturas-panel .hoja-envoltura"));
         await expect(page.locator("section.facturas-panel .hoja-filtros input").first()).toBeVisible();
       }
       await page.setViewportSize({ width: 1280, height: 900 });
@@ -628,6 +675,7 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
         expect(movil.posicionFija).toBe("static");
         expect(movil.pieFijo).toBe(false);
         expect(movil.libreAlto).toBeGreaterThanOrEqual(movil.alturaVisible / 2);
+        esperarPieMovilLegible(await revisarPieMovil(page, ".monitoreo-vista .hoja-envoltura"));
       }
       await page.setViewportSize({ width: 1280, height: 900 });
     });
