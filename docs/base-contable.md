@@ -33,7 +33,11 @@ reaplicar sin error; las pruebas lo comprueban dentro de una transacción.
   catálogo y D31; el contenido no se supone. H7-F7 detendrá la generación si
   falta.
 - `es_agrupacion` marca cuentas que no reciben reglas ni clasificaciones; el
-  trigger correspondiente también rechaza reglas sobre cuentas de balance.
+  trigger correspondiente también rechaza reglas sobre cuentas de balance. Las
+  lecturas y escrituras simultáneas de cuentas y reglas se serializan con un
+  candado del mismo `pg_advisory_xact_lock` y `FOR SHARE`, de modo que una
+  edición concurrente con el alta de una subcuenta o el cruce de padres no
+  termina en error 500 y los rechazos llegan como 409.
 - Una cuenta usada por reglas o clasificaciones no puede cambiar tipo,
   naturaleza, padre ni marca de agrupación; se desactiva y se crea otra.
 - El catálogo inicial sigue siendo el de 12 cuentas de resultados, sin sembrar

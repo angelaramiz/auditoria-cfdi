@@ -373,9 +373,12 @@ BEGIN
     END IF;
 
     IF NEW.cuenta_transito_id IS NOT NULL THEN
+        -- Bloquea la fila de la cuenta para que no se desactive, agrupe ni
+        -- cambie de tipo mientras se fija como cuenta de tránsito.
         SELECT * INTO cuenta
           FROM cuentas_contables
-         WHERE tenant_id = NEW.tenant_id AND id = NEW.cuenta_transito_id;
+         WHERE tenant_id = NEW.tenant_id AND id = NEW.cuenta_transito_id
+         FOR SHARE;
         IF NOT FOUND THEN
             RAISE EXCEPTION 'La cuenta de tránsito no existe en la empresa'
                 USING ERRCODE = 'foreign_key_violation';

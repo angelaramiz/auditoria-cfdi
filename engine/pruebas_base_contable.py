@@ -7,7 +7,9 @@ Corre contra PostgreSQL local desechable con datos inventados. Cubre:
 - configuración por empresa con fecha de arranque, cuenta de tránsito, motivo,
   roles y bitácora; inmutabilidad de la fecha tras una apertura o póliza;
 - terceros con RFC normalizado, marcas, genéricos, duplicados e aislamiento;
-- bitácora append-only, permisos e integridad de la cadena.
+- bitácora append-only, permisos e integridad de la cadena;
+- concurrencia de edición/alta de cuentas, cruce de padres, cuenta de tránsito
+  y reglas contra marcas de agrupación.
 
     python engine/pruebas_base_contable.py
 """
@@ -51,8 +53,67 @@ def _dsn() -> str | None:
     return None
 
 
+def ejecutar_par_simultaneo(dsn: str, tenant_id: str, usuario_id: str, operacion_a, operacion_b) -> dict[str, str]:
+    """Corre dos operaciones en conexiones distintas tras una barrera común.
+
+    Devuelve ``{"a": "ok"|"NombreDelError", "b": ...}`` para que las pruebas
+    de concurrencia detecten errores crudos de PostgreSQL (deadlocks, checks
+    sin traducir) además de comprobar el estado final.
+    """
+    import threading
+
+    import psycopg
+    from psycopg.rows import dict_row
+
+    barrera = threading.Barrier(2)
+    resultados: dict[str, str] = {}
+
+    def correr(clave: str, operacion) -> None:
+        con = None
+        try:
+            con = psycopg.connect(dsn, row_factory=dict_row)
+            con.execute("SET ROLE rol_app")
+            con.execute(
+                "SELECT set_config('app.tenant_id', %s, true), "
+                "set_config('app.rol', 'fiscalista', true), "
+                "set_config('app.usuario_id', %s, true)",
+                (tenant_id, usuario_id),
+            )
+            barrera.wait(timeout=10)
+            operacion(con)
+            con.commit()
+            resultados[clave] = "ok"
+        except Exception as error:  # noqa: BLE001 - la prueba necesita el tipo de error
+            if con is not None:
+                try:
+                    con.rollback()
+                except Exception:  # noqa: BLE001
+                    pass
+            resultados[clave] = type(error).__name__
+        finally:
+            if con is not None:
+                con.close()
+
+    hilos = [
+        threading.Thread(target=correr, args=("a", operacion_a), daemon=True),
+        threading.Thread(target=correr, args=("b", operacion_b), daemon=True),
+    ]
+    for hilo in hilos:
+        hilo.start()
+    for hilo in hilos:
+        hilo.join(timeout=30)
+    for clave, hilo in zip(("a", "b"), hilos):
+        if hilo.is_alive():
+            resultados[clave] = "timeout"
+    return resultados
+
+
 def probar_migracion_dueno_sin_bypass(dsn: str) -> None:
-    """A-1: 051–053 aplican con un dueño sin BYPASSRLS y cuentas previas."""
+    """A-1: 051–053 aplican con un dueño sin BYPASSRLS y cuentas previas.
+
+    Requiere que el usuario de la prueba tenga CREATEROLE y CREATEDB (o sea
+    superusuario) para crear el rol y la base temporales.
+    """
     import uuid as _uuid
     from urllib.parse import urlsplit, urlunsplit
 
@@ -61,6 +122,15 @@ def probar_migracion_dueno_sin_bypass(dsn: str) -> None:
 
     partes = urlsplit(dsn)
     admin_dsn = urlunsplit((partes.scheme, partes.netloc, "/postgres", "", ""))
+    with psycopg.connect(admin_dsn) as _control:
+        privilegios = _control.execute(
+            "SELECT rolsuper, rolcreaterole, rolcreatedb FROM pg_roles WHERE rolname = current_user"
+        ).fetchone()
+    if not privilegios or not (privilegios[0] or (privilegios[1] and privilegios[2])):
+        raise RuntimeError(
+            "La prueba A-1 necesita un usuario con CREATEROLE y CREATEDB (o superusuario) para crear "
+            "el rol dueño temporal sin BYPASSRLS y su base; con un usuario limitado se omite con este aviso."
+        )
     sufijo = _uuid.uuid4().hex[:8]
     rol = f"h7dueno_{sufijo}"
     clave = f"Clave-{sufijo}"
@@ -303,6 +373,10 @@ def main() -> int:
             ),
             201,
         )["regla"]
+        regla_nula = json_ok(
+            put_json(f"/api/v1/contabilidad/reglas/{regla['id']}", tok_admin, {"activa": None})
+        )["regla"]
+        revisar(regla_nula["activa"] is True, "un null explícito en activa de regla se ignora y no desactiva la regla")
         estado_antes = json_ok(get_json("/api/v1/contabilidad/estado-resultados", tok_admin, {"anio": 2026, "mes": 11}))
         claves_cifras = ("resultado", "ingresos", "costos", "gastos", "utilidad_bruta", "utilidad_operativa", "cuadre", "conteos", "pendientes", "excluidas", "polizas")
         cifras_antes = {clave: estado_antes.get(clave) for clave in claves_cifras}
@@ -483,6 +557,154 @@ def main() -> int:
         revisar(
             tras_nulos["es_agrupacion"] is False and tras_nulos["activa"] is True and tras_nulos["deducible"] is True,
             "un null explícito en marcas booleanas de cuenta se ignora y no desactiva ni borra marcas",
+        )
+
+        print("Concurrencia: cuentas, tránsito y reglas (O-1 a O-3)")
+        import contabilidad as motor_contable
+        import contabilidad_base as motor_base
+
+        def cuenta_concurrente(codigo: str, tipo: str = "gasto") -> dict:
+            return json_ok(
+                post_json(
+                    "/api/v1/contabilidad/cuentas", tok_admin,
+                    {"codigo": codigo, "nombre": f"Cuenta concurrente {codigo}", "tipo": tipo},
+                ),
+                201,
+            )["cuenta"]
+
+        def operar_en_paralelo(operacion_a, operacion_b) -> dict[str, str]:
+            return ejecutar_par_simultaneo(
+                dsn, str(tenant_a), usuarios["fiscal@base.mx"], operacion_a, operacion_b
+            )
+
+        fallos_edicion: list[tuple[int, dict[str, str]]] = []
+        for i in range(10):
+            padre = cuenta_concurrente(f"190-{i:02d}", "activo")
+            resultado = operar_en_paralelo(
+                lambda con, padre=padre, i=i: motor_contable.actualizar_cuenta(
+                    con, padre["id"], {"nombre": f"Cuenta editada {i}"}
+                ),
+                lambda con, padre=padre, i=i: motor_contable.crear_cuenta(
+                    con, str(tenant_a),
+                    {"codigo": f"191-{i:02d}", "nombre": f"Subcuenta concurrente {i}",
+                     "tipo": "activo", "padre_id": padre["id"]},
+                ),
+            )
+            if resultado != {"a": "ok", "b": "ok"}:
+                fallos_edicion.append((i, resultado))
+        revisar(
+            not fallos_edicion,
+            f"O-1: 10 pares simultáneos de editar una cuenta y crearle una subcuenta sin errores ({fallos_edicion[:2]})",
+        )
+
+        fallos_cruce: list[tuple[int, dict[str, str]]] = []
+        for i in range(10):
+            cuenta_a = cuenta_concurrente(f"192-{i:02d}A", "activo")
+            cuenta_b = cuenta_concurrente(f"192-{i:02d}B", "activo")
+            resultado = operar_en_paralelo(
+                lambda con, a=cuenta_a, b=cuenta_b: motor_contable.actualizar_cuenta(
+                    con, a["id"], {"padre_id": b["id"]}
+                ),
+                lambda con, a=cuenta_a, b=cuenta_b: motor_contable.actualizar_cuenta(
+                    con, b["id"], {"padre_id": a["id"]}
+                ),
+            )
+            if sorted(resultado.values()) != ["ConflictoContable", "ok"]:
+                fallos_cruce.append((i, resultado))
+        revisar(
+            not fallos_cruce,
+            f"O-1: 10 cruces simultáneos de padre terminan en un 200 y un 409, sin ciclos ni errores crudos ({fallos_cruce[:2]})",
+        )
+
+        invalidas_transito: list[int] = []
+        inesperados_transito: list[tuple[int, dict[str, str]]] = []
+        for i in range(10):
+            cuenta = cuenta_concurrente(f"193-{i:02d}", "activo")
+            resultado = operar_en_paralelo(
+                lambda con, cuenta=cuenta: motor_base.guardar_configuracion(
+                    con, str(tenant_a), usuarios["fiscal@base.mx"],
+                    {**base_config, "motivo": "Prueba concurrente de tránsito",
+                     "cuenta_transito_id": cuenta["id"]},
+                ),
+                lambda con, cuenta=cuenta: motor_contable.actualizar_cuenta(
+                    con, cuenta["id"], {"activa": False}
+                ),
+            )
+            if (
+                not set(resultado.values()) <= {"ok", "ConflictoContable", "ErrorContabilidad"}
+                or "ok" not in resultado.values()
+            ):
+                inesperados_transito.append((i, resultado))
+            with psycopg.connect(dsn) as con:
+                con.execute("SET ROLE rol_app")
+                con.execute("SELECT set_config('app.tenant_id', %s, true)", (str(tenant_a),))
+                fila = con.execute(
+                    "SELECT c.activa, c.es_agrupacion FROM configuracion_contable cfg "
+                    "JOIN cuentas_contables c ON c.tenant_id = cfg.tenant_id AND c.id = cfg.cuenta_transito_id "
+                    "WHERE cfg.tenant_id = %s",
+                    (str(tenant_a),),
+                ).fetchone()
+                if fila and (not fila[0] or fila[1]):
+                    invalidas_transito.append(i)
+        json_ok(put_json("/api/v1/contabilidad/configuracion", tok_fiscal, base_config))
+        revisar(
+            not inesperados_transito and not invalidas_transito,
+            f"O-2: 10 pares simultáneos de fijar tránsito y desactivar la cuenta no dejan una cuenta inválida ni errores crudos ({inesperados_transito[:1]} / {invalidas_transito[:3]})",
+        )
+
+        fallos_alta_regla: list[tuple[int, dict[str, str]]] = []
+        for i in range(10):
+            cuenta = cuenta_concurrente(f"194-{i:02d}")
+            resultado = operar_en_paralelo(
+                lambda con, cuenta=cuenta, i=i: motor_contable.crear_regla(
+                    con, str(tenant_a), usuarios["fiscal@base.mx"],
+                    {"ambito": "recibida", "tipo": "descripcion",
+                     "patron": f"concurrencia-alta-{i}", "cuenta_id": cuenta["id"], "prioridad": 100},
+                ),
+                lambda con, cuenta=cuenta: motor_contable.actualizar_cuenta(
+                    con, cuenta["id"], {"es_agrupacion": True}
+                ),
+            )
+            estados = list(resultado.values())
+            if (
+                not set(estados) <= {"ok", "ConflictoContable", "ErrorContabilidad"}
+                or estados.count("ok") != 1
+            ):
+                fallos_alta_regla.append((i, resultado))
+        revisar(
+            not fallos_alta_regla,
+            f"O-3: 10 altas de regla simultáneas con marcar agrupación no dejan combinación prohibida ni errores crudos ({fallos_alta_regla[:2]})",
+        )
+
+        fallos_edicion_regla: list[tuple[int, dict[str, str]]] = []
+        for i in range(10):
+            origen = cuenta_concurrente(f"195-{i:02d}A")
+            destino = cuenta_concurrente(f"195-{i:02d}B")
+            regla = json_ok(
+                post_json(
+                    "/api/v1/contabilidad/reglas", tok_admin,
+                    {"ambito": "recibida", "tipo": "descripcion",
+                     "patron": f"concurrencia-edicion-{i}", "cuenta_id": origen["id"], "prioridad": 100},
+                ),
+                201,
+            )["regla"]
+            resultado = operar_en_paralelo(
+                lambda con, regla=regla, destino=destino: motor_contable.actualizar_regla(
+                    con, regla["id"], {"cuenta_id": destino["id"], "prioridad": 101}
+                ),
+                lambda con, destino=destino: motor_contable.actualizar_cuenta(
+                    con, destino["id"], {"es_agrupacion": True}
+                ),
+            )
+            estados = list(resultado.values())
+            if (
+                not set(estados) <= {"ok", "ConflictoContable", "ErrorContabilidad"}
+                or estados.count("ok") != 1
+            ):
+                fallos_edicion_regla.append((i, resultado))
+        revisar(
+            not fallos_edicion_regla,
+            f"O-3: 10 ediciones de regla simultáneas con marcar agrupación la cuenta destino no dejan combinación prohibida ni errores crudos ({fallos_edicion_regla[:2]})",
         )
 
         # Rol en base: un capturista no puede fijar configuración directamente.

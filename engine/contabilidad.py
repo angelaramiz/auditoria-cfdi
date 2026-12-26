@@ -235,6 +235,10 @@ def _normalizar_cuenta(datos: dict, con=None, cuenta_actual: dict | None = None)
 
 
 def crear_cuenta(con, tenant_id, datos: dict) -> dict:
+    # El candado por empresa se toma antes de leer o bloquear filas: el
+    # trigger de jerarquía también lo usa y así no hay abrazo mortal entre
+    # una edición y el alta simultánea de una subcuenta.
+    con.execute("SELECT pg_advisory_xact_lock(742028, hashtext(%s::text))", (str(tenant_id),))
     normalizado = _normalizar_cuenta({**datos, "tenant_id": str(tenant_id)}, con=con)
     try:
         fila = con.execute(
@@ -271,6 +275,8 @@ def obtener_cuenta(con, cuenta_id) -> dict:
 
 
 def actualizar_cuenta(con, cuenta_id, cambios: dict) -> dict:
+    actual = obtener_cuenta(con, cuenta_id)
+    con.execute("SELECT pg_advisory_xact_lock(742028, hashtext(%s::text))", (str(actual["tenant_id"]),))
     actual = obtener_cuenta(con, cuenta_id)
     cambios = dict(cambios)
     # Un null explícito en una marca booleana no debe desactivar ni borrar
@@ -504,6 +510,8 @@ def crear_regla(con, tenant_id, usuario_id, datos: dict) -> dict:
         ).fetchone()
     except psycopg.errors.UniqueViolation as error:
         raise ConflictoContable("Ya existe una regla con ese tipo y patrón para la empresa.") from error
+    except psycopg.errors.CheckViolation as error:
+        raise ConflictoContable(getattr(error.diag, "message_primary", None) or "La regla no cumple las reglas contables.") from error
     return _regla_publica(_regla_por_id(con, fila["id"]))
 
 
@@ -536,6 +544,9 @@ def listar_reglas(con, ambito: str | None = None, cuenta_id: str | None = None) 
 
 def actualizar_regla(con, regla_id, cambios: dict) -> dict:
     actual = _regla_por_id(con, regla_id)
+    cambios = dict(cambios)
+    if "activa" in cambios and cambios["activa"] is None:
+        cambios.pop("activa")
     fusion = {
         "ambito": actual["ambito"], "tipo": actual["tipo"], "patron": actual["patron"],
         "cuenta_id": str(actual["cuenta_id"]), "prioridad": int(actual["prioridad"]),
@@ -559,6 +570,8 @@ def actualizar_regla(con, regla_id, cambios: dict) -> dict:
         )
     except psycopg.errors.UniqueViolation as error:
         raise ConflictoContable("Ya existe otra regla con ese tipo y patrón para la empresa.") from error
+    except psycopg.errors.CheckViolation as error:
+        raise ConflictoContable(getattr(error.diag, "message_primary", None) or "La regla no cumple las reglas contables.") from error
     return _regla_publica(_regla_por_id(con, actual["id"]))
 
 
