@@ -1,14 +1,17 @@
-# H4-F1 — Propuesta de pantallas tipo hoja de cálculo (versión 2 corregida)
+# H4-F1 — Propuesta de pantallas tipo hoja de cálculo (versión 3 corregida)
 
-**Fecha:** 26-dic-2026. **Corrección de la versión 1** auditada en `255afa4` (dictamen NO APTA `c-my4ee7po-c787`): atiende los bloqueantes **A-1** (la explicación del resultado parte de lo que decide el estado, no de los hechos de Fuente de verdad) y **M-1** (reglas explícitas de cada total, sin cifras que mezclen lo no comparable) y precisa las observaciones 1 a 11. El documento no cambia el producto; describe columnas, filtros, totales, colores, navegación y comportamiento de **Monitoreo**, **Resultados** y **Detalle del auditor** antes de programar las fases siguientes.
+**Fecha:** 26-dic-2026. **Corrección de la versión 2** auditada en `36fdf40` (dictamen APTA CON OBSERVACIONES `c-my4gz5a6-3064`): atiende las observaciones bajas **O-1 a O-5** y ajusta las decisiones para Ángel a las cinco preguntas y la aprobación final. Se conservan corregidos los bloqueantes de la versión 1: **A-1** (la explicación del resultado parte de lo que decide el estado, no de los hechos de Fuente de verdad) y **M-1** (reglas explícitas de cada total, sin cifras que mezclen lo no comparable). El documento no cambia el producto; describe columnas, filtros, totales, colores, navegación y comportamiento de **Monitoreo**, **Resultados** y **Detalle del auditor** antes de programar las fases siguientes.
 
 La base visual es la hoja que ya usa la app (`HojaCalculo.tsx`: cuadrícula con letras de columna, números de fila, búsqueda, selección con teclado y copia TSV). H4 la convierte en la forma principal de leer las tres pantallas, reutilizando el componente en vez de duplicar tablas.
 
-## 0. Respuesta al dictamen anterior
+## 0. Respuesta al dictamen de la versión 2
 
-- **A-1 corregido:** el bloque «Por qué quedó así» se arma con lo que decide el estado efectivo: regreso a revisión o cambio posterior, ajuste manual vigente y bloqueos abiertos de las puertas G1–G6 (todos, con puerta, mensaje, esperado, encontrado, causante y acción). Los hechos de «Fuente de verdad» pasan a un segundo bloque, «Comprobaciones», y nunca se usan solos para explicar Listo/Excepción. Se corrigió el ejemplo del cuadre de IVA: la autoridad es el recálculo.
-- **M-1 corregido:** se define la regla de cada total. No hay una cifra MXN única que mezcle ingresos, notas de crédito, canceladas ni lados; se muestran cifras rotuladas por lado (emitidas/recibidas) y categoría (Ingresos I, Notas de crédito E, Otros comprobantes, Canceladas, No encontradas), con otra moneda contada aparte. En Resultados se separa «Del mes completo» de «Subtotales de lo filtrado» y se suman por sección; el resultado se calcula con signos (Ingresos − Costos − Gastos), nunca sumando los tres grupos.
-- **Observaciones precisadas:** estatus SAT tomado de la última consulta (no del default local), segunda revisión visible, conservación del expediente técnico actual, conteos de Monitoreo definidos, atraso definido, filtros y API completos con una sola definición, selector y estado del mes, cambios de navegación móvil declarados, columnas importantes por pantalla, teclado/refresco y reglas de exportación.
+- **O-1 atendida:** «Con alerta» y «Con error» al pie de Monitoreo cuentan los CFDI cuyo **último evento, en cualquier etapa**, está en alerta o error; no sólo los que ya llegaron a Dictamen. Una factura detenida con error en G3 aparece en la fila de G3 y también en el pie; la prueba de aceptación usa una factura con error en G3 y sin dictamen y comprueba que el pie no queda en cero sin aclaración.
+- **O-2 atendida:** se agrega como quinto ejemplo de «Por qué quedó así» la factura Lista automática que el SAT reporta cancelada después, sin ajuste manual ni nueva auditoría. La frase dice «el SAT ya no la reporta vigente» con la fecha de la última consulta; no atribuye la Excepción a las puertas ni a un ajuste.
+- **O-3 atendida:** «Sin lado identificado» se agrega a Facturas y a sus bloques de totales, y la hoja CFDI de Monitoreo muestra la columna **Lado** y su filtro. La suma de facturas de todos los bloques (Emitidas, Recibidas y Sin lado) es igual al número de facturas filtradas; ninguna queda fuera sin aviso.
+- **O-4 atendida:** se definen los cuatro estados de **Segunda revisión**: Sí, No, Pendiente y Excluida (con motivo). Sus conteos se muestran en los totales, suman todas las facturas filtradas y las faltantes del periodo coinciden con las que impiden cerrar el mes.
+- **O-5 atendida:** la frase sobre filtrar sólo Gastos en Resultados sale del ejemplo de Facturas y queda únicamente en la sección 4.
+- **Se conservan A-1 y M-1 corregidos:** «Por qué quedó así» se arma en orden con lo que decide el estado efectivo (regreso o cambio posterior, SAT no vigente, ajuste manual vigente y todos los bloqueos abiertos de G1–G6); los hechos de Fuente de verdad pasan a «Comprobaciones» y no explican solos Listo/Excepción. En totales no hay cifra neta única: se muestran bloques rotulados por lado y categoría, otra moneda contada aparte y, en Resultados, «Del mes completo» separado de «Subtotales de lo filtrado».
 
 ## 1. Principios comunes
 
@@ -65,7 +68,7 @@ Dos hojas dentro de la misma sección, con pestañas "Etapas" y "CFDI". La prime
 
 - **Conteos:** cada CFDI cuenta en una sola posición por etapa: en espera, en proceso o terminada (según el índice de su última etapa), y los conteos de una etapa no se suman con los de otra porque el mismo CFDI pasa por varias. El resumen del servidor no devuelve «en espera»: **pendientes = CFDI sin dictamen** (`resumen.en_proceso`), **terminadas = CFDI en Dictamen** (`resumen.terminadas`). Si un CFDI cumple varios estados de etapa, «con error» prevalece sobre «con alerta» en la etiqueta de la fila; ambos conteos del servidor se muestran como vienen.
 - **Filtros:** búsqueda por etapa; sólo etapas con pendientes; sólo con error; filtros por columna; limpiar filtros.
-- **Totales fijos:** CFDI monitoreadas, pendientes (sin dictamen), terminadas, con alerta, con error, trabajos en cola y trabajos procesando, tomados del `resumen` del servidor. El pie es fijo; no se suman columnas de etapas distintas.
+- **Totales fijos:** CFDI monitoreadas, pendientes (sin dictamen), terminadas, **con alerta** y **con error** del último evento en cualquier etapa (aunque no hayan llegado a Dictamen), trabajos en cola y trabajos procesando, tomados del `resumen` del servidor. El pie es fijo; no se suman columnas de etapas distintas.
 - **Colores:** alertas activas en ámbar con su texto; error en rojo; sin datos recientes en gris/ámbar con los avisos "Sin datos recientes" y "Worker sin latido"; nunca se pinta "todo bien" sin datos frescos. Las tarjetas de etapa se conservan como resumen y también abren la hoja CFDI con el filtro Pasó por la etapa.
 - **Atraso:** se calcula con la última marca de tiempo contra el umbral configurado (`umbral_etapa_minutos`). Un CFDI terminado en Dictamen deja el atraso vacío (no crece para siempre); «Atrasada» sólo aplica a CFDI no terminados que superan el umbral.
 
@@ -76,6 +79,7 @@ Dos hojas dentro de la misma sección, con pestañas "Etapas" y "CFDI". La prime
 | Fecha | Fecha de emisión del CFDI | Fecha |
 | Emisor | Nombre del emisor | Texto |
 | RFC emisor | RFC del emisor | Texto |
+| Lado | Emitida o Recibida por la empresa, o Sin lado identificado si ningún RFC coincide con el de la empresa | Texto |
 | UUID | UUID del CFDI (acortado; completo al copiar o abrir) | Texto |
 | Total | Importe total del CFDI (sin convertir moneda) | Numérico |
 | Moneda | MXN, USD u otra | Texto |
@@ -87,8 +91,8 @@ Dos hojas dentro de la misma sección, con pestañas "Etapas" y "CFDI". La prime
 | Abrir | Abre el recorrido completo del CFDI | No ordena |
 
 - **Estatus SAT:** se toma de la última consulta en `sat_estatus_cfdi`: `vigente` → Vigente, `cancelado` → Cancelada, `no_encontrado` → No encontrada; sin consulta → Sin consultar. El `facturas.estatus_sat='vigente'` por omisión no se presenta como verificado. Se muestra la fecha de consulta.
-- **Filtros:** búsqueda por UUID, emisor o RFC; **Pasó por la etapa** (CFDI cuyo último evento llegó a esa etapa o más adelante; lista los que pasaron por ella con su estado en esa etapa, como antes y coherente con el conteo de la hoja Etapas); **Etapa actual** (filtro distinto, por nombre claro); estado en etapa; mes/año; moneda; estatus SAT; sólo atrasadas; filtro por cualquier columna; limpiar filtros. El filtro de error/alerta usa el mismo estado visible en la columna «Estado en etapa».
-- **Totales fijos:** número de CFDI filtrados; conteos con alerta, con error y atrasadas; y bloques rotulados por lado (emitidas/recibidas/sin lado) y categoría (Ingresos I, Notas de crédito E, Otros comprobantes, Canceladas, No encontradas), con importes en MXN dentro de cada bloque y facturas en otra moneda contadas aparte. No hay una cifra MXN única que mezcle notas o canceladas. Las alertas y errores se cuentan por separado.
+- **Filtros:** búsqueda por UUID, emisor o RFC; **Pasó por la etapa** (CFDI cuyo último evento llegó a esa etapa o más adelante; lista los que pasaron por ella con su estado en esa etapa, como antes y coherente con el conteo de la hoja Etapas); **Etapa actual** (filtro distinto, por nombre claro); estado en etapa; lado (Emitida, Recibida o Sin lado identificado); mes/año; moneda; estatus SAT; sólo atrasadas; filtro por cualquier columna; limpiar filtros. El filtro de error/alerta usa el mismo estado visible en la columna «Estado en etapa».
+- **Totales fijos:** número de CFDI filtrados; conteos con alerta, con error y atrasadas; y bloques rotulados por lado (emitidas, recibidas y **sin lado identificado**) y categoría (Ingresos I, Notas de crédito E, Otros comprobantes, Canceladas, No encontradas), con importes en MXN dentro de cada bloque y facturas en otra moneda contadas aparte. La suma de facturas de todos los bloques por lado es igual al número de CFDI filtrados. No hay una cifra MXN única que mezcle notas o canceladas. Las alertas y errores se cuentan por separado.
 - **Colores:** los cinco tonos de la tabla común, siempre con su palabra. La fila con error no se pinta entera de rojo; el chip y el borde izquierdo lo indican sin perder legibilidad.
 - **Datos:** `GET /api/v1/paneles/monitoreo` para Etapas y recorrido; `GET /api/v1/paneles/monitoreo/cfdi` paginada con filtros de servidor, orden con lista blanca, `paso_por_etapa`/`etapa_paso`, `huso`, y totales por lado/categoría; `/etapas/{etapa}/facturas` se conserva para compatibilidad. La hoja plana y la de Etapas usan la misma definición de conteo y estatus.
 
@@ -152,7 +156,7 @@ La sección **Facturas** es la tabla principal del auditor. Al hacer clic en una
 | Emisor / Proveedor | Nombre del emisor | Texto |
 | RFC emisor | RFC del emisor | Texto |
 | UUID | UUID del CFDI (acortado; completo al copiar o abrir) | Texto |
-| Lado | Emitida o Recibida por la empresa (según RFC emisor/receptor contra el RFC de la empresa) | Texto |
+| Lado | Emitida o Recibida por la empresa, o Sin lado identificado si ningún RFC coincide con el de la empresa | Texto |
 | Total | Total del CFDI (sin convertir moneda) | Numérico |
 | Moneda | MXN, USD u otra | Texto |
 | Estatus SAT | Vigente, Cancelada, No encontrada o Sin consultar, con fecha de consulta si existe | Texto/estado |
@@ -160,26 +164,33 @@ La sección **Facturas** es la tabla principal del auditor. Al hacer clic en una
 | Fuente | Automático, Manual, Revisión o Sin auditoría | Texto |
 | Bloqueos | Número de bloqueos abiertos | Numérico |
 | Hallazgos | Número de hallazgos | Numérico |
-| Segunda revisión | Sí / No / Pendiente, con su motivo cuando falte | Texto/estado |
+| Segunda revisión | Sí, No, Pendiente o Excluida, con su motivo cuando corresponda | Texto/estado |
 | Aviso | "Regresó a revisión" o "Cambio después del ajuste" cuando aplique | Texto |
 
 - **Estatus SAT:** se toma de la última consulta en `sat_estatus_cfdi`: Vigente, Cancelada o No encontrada; sin consulta es **Sin consultar**. Nunca se usa el valor por omisión `vigente` de la tabla como si hubiera sido consultado. Cada texto distinto sirve como filtro y coincide con el expediente.
-- **Filtros:** chips Todas, Listas, Con excepción, Sin auditar; búsqueda por emisor, RFC, UUID o receptor; mes/año; tipo; moneda; lado (emitidas/recibidas); estatus SAT; fuente; segunda revisión (sí/no/pendiente); sólo con bloqueos; sólo con hallazgos; y filtro por cualquier columna (incluidos Total, RFC, Hallazgos y Aviso). Se puede ordenar por cualquier columna con lista blanca en servidor. «Sin consultar» no se mezcla con Vigente. Las facturas excluidas de la segunda revisión se muestran con su motivo en un aviso aparte.
-- **Totales fijos:** número de facturas y conteo por estado (Listas, Excepción, Sin auditar), bloqueos abiertos, hallazgos y **bloques rotulados por lado y categoría**:
+- **Segunda revisión (estados y conteo):**
+  - **Sí:** tiene segunda revisión completa y vigente: auditoría del sistema y confirmación de persona autorizada distinta de quien dio el primer Listo, coherentes con la versión actual de la factura.
+  - **No:** la factura no es candidata a segunda revisión porque su resultado efectivo no es Listo (Excepción o Sin auditoría); no se puede confirmar mientras siga así y, si es del periodo, cuenta como faltante para cerrar el mes.
+  - **Pendiente:** está Lista y requiere segunda revisión, pero falta la auditoría del sistema o la confirmación de la persona; cuenta como faltante para cerrar el mes.
+  - **Excluida:** no se le exige segunda revisión por cancelación confirmada por la última consulta SAT o por ser traslado (comprobante T) con XML; se muestra el motivo (Cancelada o Traslado) y no cuenta como faltante.
+  - Los cuatro conteos (Sí, No, Pendiente, Excluida) suman el total de facturas filtradas. Las facturas requeridas del periodo en **No** o **Pendiente** coinciden con las faltantes que impiden cerrar el mes.
+- **Filtros:** chips Todas, Listas, Con excepción, Sin auditar; búsqueda por emisor, RFC, UUID o receptor; mes/año; tipo; moneda; lado (emitida, recibida o sin lado identificado); estatus SAT; fuente; segunda revisión (sí, no, pendiente o excluida); sólo con bloqueos; sólo con hallazgos; y filtro por cualquier columna (incluidos Total, RFC, Hallazgos y Aviso). Se puede ordenar por cualquier columna con lista blanca en servidor. «Sin consultar» no se mezcla con Vigente. Las facturas excluidas de la segunda revisión se muestran con su motivo en un aviso aparte.
+- **Totales fijos:** número de facturas; conteo por estado (Listas, Excepción, Sin auditar); conteo de segunda revisión (Sí, No, Pendiente, Excluida); bloqueos abiertos; hallazgos y **bloques rotulados por lado y categoría**:
   - Emitidas por la empresa: Ingresos (I), Notas de crédito (E), Otros comprobantes, Canceladas, No encontradas.
   - Recibidas por la empresa: las mismas categorías.
-  - Cada categoría muestra su importe sumado **sólo en MXN**, número de facturas MXN y facturas en otra moneda (contadas aparte, sin convertirlas ni sumarlas).
-  - **Regla de canceladas/no encontradas:** las canceladas (última consulta SAT `cancelado`) y no encontradas (`no_encontrado`) van en su propia categoría y no se suman como Ingresos ni Notas. Los importes se suman sobre el filtro completo, no sobre la página visible. No hay una cifra neta única; si se quiere un neto, Ángel decide qué resta y qué excluye (pregunta 2 de la sección 8).
-  - Ejemplo de aceptación: 1,000 de ingreso, 200 de nota de crédito, 500 de cancelada y 100 USD dan tres cifras rotuladas (Ingresos 1,000 MXN; Notas 200 MXN; Canceladas 500 MXN) y la USD contada aparte; ninguna cifra dice 1,700. Si el filtro abarca sólo Gastos en Resultados, el total del mes no cambia y el resultado filtrado se rotula como parcial.
+  - Sin lado identificado: las mismas categorías; ninguna factura queda fuera de los bloques por no tener lado.
+  - Cada categoría muestra su importe sumado **sólo en MXN**, número de facturas MXN y facturas en otra moneda (contadas aparte, sin convertirlas ni sumarlas). La suma de facturas de todos los bloques por lado (Emitidas, Recibidas y Sin lado identificado) es igual al número de facturas filtradas.
+  - **Regla de canceladas/no encontradas:** las canceladas (última consulta SAT `cancelado`) y no encontradas (`no_encontrado`) van en su propia categoría y no se suman como Ingresos ni Notas. Los importes se suman sobre el filtro completo, no sobre la página visible. No hay una cifra neta única; si se quiere un neto, Ángel decide qué resta y qué excluye (pregunta 1 de la sección 8).
+  - Ejemplo de aceptación: 1,000 de ingreso, 200 de nota de crédito, 500 de cancelada y 100 USD dan tres cifras rotuladas (Ingresos 1,000 MXN; Notas 200 MXN; Canceladas 500 MXN) y la USD contada aparte; ninguna cifra dice 1,700.
 - **Colores:** Listo en verde con texto "Listo"; Excepción en rojo con texto "Excepción" (antes ámbar; cambio declarado); Sin auditoría en gris; Manual en petróleo; Revisión y «Cambio después del ajuste» en ámbar con mayúscula y texto, sin depender del color. La fila conserva fondo neutro y sólo el chip/borde indica el estado.
-- **Ajustes de API para H4-F2:** `GET /api/v1/facturas` agrega filtros por periodo, tipo, moneda, lado, fuente, estatus SAT, segunda revisión, bloqueos, hallazgos y filtros `col_*` de todas las columnas; orden con lista blanca; paginación; y `totales` con bloques por lado/categoría, además de los conteos de estado, fuente, bloqueos y hallazgos. Las columnas calculadas salen de la misma función para filtro, orden, totales y H4-F4. Los errores de consulta vacían la tabla o marcan los totales como no vigentes; una ráfaga de teclado espera unos 300 ms antes de consultar.
+- **Ajustes de API para H4-F2:** `GET /api/v1/facturas` agrega filtros por periodo, tipo, moneda, lado, fuente, estatus SAT, segunda revisión, bloqueos, hallazgos y filtros `col_*` de todas las columnas; orden con lista blanca; paginación; y `totales` con bloques por lado/categoría, además de los conteos de estado, fuente, lado, segunda revisión, bloqueos y hallazgos. Las columnas calculadas salen de la misma función para filtro, orden, totales y H4-F4. Los errores de consulta vacían la tabla o marcan los totales como no vigentes; una ráfaga de teclado espera unos 300 ms antes de consultar.
 - **Primera columna congelada:** al hacer scroll horizontal se quedan fijos el número de fila y la Fecha (primera columna de datos); en Monitoreo y Resultados se congela igual su primera columna de identificación.
 
 ### 5.2 Hoja "Expediente" (por qué quedó así, H4-F3)
 
 Al abrir una factura se muestra primero el bloque **«Por qué quedó así»**, en palabras sencillas y con plantillas deterministas (sin IA que invente cifras), armado **en este orden con lo que decide el estado efectivo**:
 
-1. **Regreso a revisión o cambio posterior al ajuste:** si existe, se nombra el aviso, la fecha, los bloqueos que lo motivaron y quién puede reabrir; explica por qué el estado efectivo es Excepción.
+1. **Regreso a revisión, cambio posterior o SAT no vigente:** si existe un regreso, se nombra el aviso, la fecha, los bloqueos que lo motivaron y quién puede reabrir; explica por qué el estado efectivo es Excepción. Si estaba Lista automática y la última consulta SAT la reporta cancelada o no encontrada, la frase dice «el SAT ya no la reporta vigente» con la fecha de la consulta; no atribuye la Excepción a las puertas ni a un ajuste manual.
 2. **Ajuste manual vigente:** quién lo hizo, cuándo y con qué motivo, valor anterior → valor nuevo; recuerda que el resultado automático y el XML original se conservan.
 3. **Bloqueos abiertos de las puertas G1–G6:** se listan **todos** los que deciden la Excepción, cada uno con puerta, código, mensaje, esperado, encontrado, causante y acción. No se elige sólo el primero.
 4. Si el estado es **Listo** sin ajuste manual, se dice que las puertas automáticas pasaron y que el resultado es automático. Si es **Sin auditoría**, se dice que no hay auditoría todavía. Si falta información para explicar una causa, se dice qué falta; no se inventa.
@@ -189,6 +200,7 @@ Ejemplos de aceptación:
 - Factura con IVA mal recalculado y sin orden de compra: la frase nombra las dos causas porque ambas son bloqueos abiertos.
 - Factura Lista por ajuste manual: dice quién la ajustó, cuándo y por qué.
 - Factura Lista con un hecho contradicho en Fuente de verdad: dice que está Lista y, en «Comprobaciones», advierte la contradicción como comprobación pendiente; no la presenta como causa del estado.
+- Factura Lista automática que el SAT reporta cancelada después, sin ajuste manual ni nueva auditoría: la frase dice «el SAT ya no la reporta vigente» con la fecha de la consulta; no atribuye la Excepción a las puertas ni a un ajuste.
 
 Debajo, el segundo bloque **«Comprobaciones (Fuente de verdad)»** muestra la hoja de hechos contrastados (no decide por sí solo Listo/Excepción):
 
@@ -206,7 +218,7 @@ Debajo, el segundo bloque **«Comprobaciones (Fuente de verdad)»** muestra la h
 - **Filtros:** chips Todos, Contradichos, No verificables, Confirmados, Consistentes, Descartados; búsqueda por hecho o texto; filtros por columna; limpiar filtros.
 - **Totales fijos:** número de hechos y conteo por veredicto; contradicciones con su conteo en rojo y símbolo; descartados con su motivo visible al abrir.
 - **Colores:** cada veredicto usa su tono con texto y símbolo (verde confirmado, petróleo consistente, rojo contradicho, ámbar no verificable, gris descartado). El descarte muestra motivo, autor y fecha; la evidencia se abre en un panel contiguo.
-- **El porqué en palabras de contador (A-1):** el primer bloque usa `regreso_revision`, `ajuste_manual`, `bloqueos_abiertos` (hallazgos de puertas) y el estado efectivo; el segundo usa `motivo`, `valor_afirmado`, `valor_verdad`, `autoridad_nombre` y `causante` de Fuente de verdad. En el cuadre de IVA la autoridad es el **recálculo**, no el XML original.
+- **El porqué en palabras de contador (A-1):** el primer bloque usa `regreso_revision`, `ajuste_manual`, `bloqueos_abiertos` (hallazgos de puertas), el estado efectivo y la última consulta SAT cuando el estado cambió a Excepción por «SAT ya no vigente»; el segundo usa `motivo`, `valor_afirmado`, `valor_verdad`, `autoridad_nombre` y `causante` de Fuente de verdad. En el cuadre de IVA la autoridad es el **recálculo**, no el XML original.
 - **Se conserva el expediente técnico actual:** puertas con botones "En revisión" y "Resolver", ajuste manual, conceptos, impuestos, retenciones y trazabilidad siguen debajo del resumen; no se quita nada.
 - **Teclado y móvil:** Tab entra a la cuadrícula con la primera celda activa; flechas recorren; Enter abre el expediente; Escape cierra y devuelve el foco a la celda; Inicio/Fin van a los extremos; Ctrl/Cmd+C copia la celda. En pantallas de hasta 720 px, la hoja de Facturas conserva **Fecha, Emisor, Total, Estado, Bloqueos y Aviso** (los bloqueos y el aviso no se esconden); las demás columnas pasan a un panel desplegable por fila y la tabla tiene scroll horizontal interno sin desbordar la página. En Monitoreo se conservan Fecha, Emisor, Total, Etapa actual, Estado en etapa y Atraso; en Resultados, Sección, Cuenta, Importe y Origen. La hoja del Expediente conserva Hecho, Estado y Explicación; fuente, causante y acción se despliegan por fila. Objetivos táctiles de al menos 44 px.
 
@@ -225,9 +237,9 @@ Debajo, el segundo bloque **«Comprobaciones (Fuente de verdad)»** muestra la h
 
 | Fase | Entregable | Prueba de aceptación |
 |---|---|---|
-| H4-F1 | Este documento corregido | `dev_auditor` revisa A-1/M-1 y observaciones; Ángel ve la propuesta (con capturas sintéticas enviadas aparte) y aprueba antes de cerrar H4-F1 |
-| H4-F2 | Hoja reutilizable + Facturas/Monitoreo/Resultados con encabezado y totales fijos, filtros y orden por columna, estatus SAT de última consulta, totales rotulados por lado/categoría y colores con texto | E2E de Electron: encabezado, primera columna y totales siguen visibles al hacer scroll; filtros y orden cambian filas y totales; el estatus SAT de cuatro casos coincide con el expediente; 1,000 + nota 200 + cancelada 500 no da 1,700; «Ver CFDI» de cada etapa coincide con su conteo; el pie de Resultados con ingresos 1,500 y gastos 1,400 nunca dice 2,900; filtros por valores visibles; error no deja datos viejos; una ráfaga de teclado no consulta por tecla; 1280 y 430 px sin desbordar |
-| H4-F3 | Explicación por fila con causas del estado y comprobaciones, navegación completa con teclado y columnas adaptadas a móvil | E2E: clic y Enter abren «Por qué quedó así» con regreso/ajuste/bloqueos (incluidos los cuatro ejemplos A-1 y sin contradicciones de Fuente de verdad como causa); flechas/Tab/Escape/Enter funcionan y devuelven foco; móvil conserva columnas importantes (Facturas con Bloqueos y Aviso) y permite abrir detalle |
+| H4-F1 | Este documento corregido v3 y capturas sintéticas | `dev_auditor` revisa A-1/M-1 y O-1 a O-5; Ángel ve la propuesta con las cinco capturas (Monitoreo, Resultados, Facturas, expediente abierto y Facturas en celular; en Facturas se ven Lista, Excepción, nota de crédito, cancelada y Sin consultar, con totales al pie) y aprueba antes de cerrar H4-F1 |
+| H4-F2 | Hoja reutilizable + Facturas/Monitoreo/Resultados con encabezado y totales fijos, filtros y orden por columna, estatus SAT de última consulta, Lado y segunda revisión visibles, totales rotulados por lado/categoría y colores con texto | E2E de Electron: encabezado, primera columna y totales siguen visibles al hacer scroll; filtros y orden cambian filas y totales; el estatus SAT de cuatro casos coincide con el expediente; 1,000 + nota 200 + cancelada 500 no da 1,700; «Ver CFDI» de cada etapa coincide con su conteo; el pie de Monitoreo muestra una factura con error en G3 aunque no esté en Dictamen; el pie de Resultados con ingresos 1,500 y gastos 1,400 nunca dice 2,900; los conteos de Lado y segunda revisión suman las facturas filtradas; filtros por valores visibles; error no deja datos viejos; una ráfaga de teclado no consulta por tecla; 1280 y 430 px sin desbordar |
+| H4-F3 | Explicación por fila con causas del estado y comprobaciones, navegación completa con teclado y columnas adaptadas a móvil | E2E: clic y Enter abren «Por qué quedó así» con regreso/ajuste/bloqueos/SAT ya no vigente (incluidos los cinco ejemplos A-1 y sin contradicciones de Fuente de verdad como causa); flechas/Tab/Escape/Enter funcionan y devuelven foco; móvil conserva columnas importantes (Facturas con Bloqueos y Aviso) y permite abrir detalle |
 | H4-F4 | Exportación `.xlsx` de lo visible | Prueba de archivo: abrir en lector XLSX, verificar filas filtradas, orden, celdas numéricas y totales al centavo contra pantalla; sin RFC/nombre/UUID en el nombre del archivo; textos con `=`, `+`, `-`, `@` salen como texto; registro de descarga y límite de filas |
 | H4-F5 | Prueba de comprensión con David | Depende de H4-F3, H4-F4 y H6-F1; no se puede cerrar mientras no se le dé acceso a David |
 
@@ -235,17 +247,20 @@ Las pruebas se harán con datos sintéticos y base desechable; no se usan CFDI, 
 
 ## 8. Decisiones que se piden a Ángel
 
-1. **¿Se aprueba esta propuesta corregida** de columnas, filtros, totales, colores y navegación, después de ver las capturas sintéticas?
-2. **Al pie de Facturas, ¿qué dinero se quiere ver sumado?** Recomendación: lo emitido y lo recibido por separado; dentro de cada lado, Ingresos (I), Notas de crédito (E), Canceladas y No encontradas en bloques distintos; otra moneda aparte. ¿Se quiere además un neto? Si sí, hay que decidir qué resta y qué excluye (p. ej. si las notas restan y si las canceladas se excluyen). Si no se pide neto, no se muestra una cifra neta única.
-3. **Si se filtra, ¿se ve el total del mes, el de lo filtrado o ambos?** Recomendación: ambos con nombres distintos («Del mes completo (no cambia con filtros)» y «Subtotales de lo filtrado»); en Resultados el resultado filtrado se rotula como parcial si faltan secciones.
-4. **¿Se agrega la columna, filtro y conteo de Segunda revisión en Facturas?** Recomendación: sí, porque el mes no cierra sin ella; las excluidas se muestran con su motivo en un aviso aparte.
-5. **¿Se muestran más columnas disponibles** (cliente/receptor, subtotal, IVA, método de pago, cuenta) y se dejan disponibles para activar, mostrando pocas al inicio?
-6. **¿«Excepción» en rojo o en amarillo, como hoy?** Recomendación: rojo si algo bloquea; amarillo si sólo es un aviso. En esta propuesta Excepción va en rojo.
-7. **¿El menú se queda a la izquierda con los mismos grupos y en celular se abre con botón como cajón?** Recomendación: sí; se declara el cambio de tira horizontal a cajón en móvil.
-8. **¿«Excepciones» y «Fuente de verdad» siguen como secciones aparte?** Recomendación: sí por ahora; revisar después si sobran; el expediente de Facturas conserva sus puertas, botones, ajustes, conceptos, impuestos, retenciones y trazabilidad.
-9. **¿Quién puede descargar a Excel?** Recomendación: administrador, fiscalista y auditor, con registro en bitácora de cada descarga (sin RFC/nombres) y límite de 50,000 filas.
-10. **¿En celular se ven pocas columnas y el resto al tocar la fila?** Recomendación: sí, con **Bloqueos y Aviso siempre visibles en Facturas**; en Monitoreo y Resultados se conservan las columnas principales indicadas en 5.2.
-11. **¿El estatus SAT debe mostrar la fecha de consulta y distinguir «No encontrada» de «Cancelada» y de «Sin consultar»?** Recomendación: sí, con la última consulta de `sat_estatus_cfdi` y etiqueta visible que sirve de filtro.
-12. **¿Se acepta el formato de importes en MXN con dos decimales y fechas `dd/mm/aaaa` y horas locales `dd/mm/aaaa HH:MM`?** Recomendación: sí; el huso del navegador se envía a la consulta para que filtro y pantalla coincidan.
+1. **¿Quieres una sola cifra final de dinero al pie de Facturas, o cifras separadas?** Separadas quiere decir: lo que emitiste, lo que recibiste, notas de crédito, canceladas y no encontradas, cada bloque con su nombre, más «Sin lado identificado» si alguna factura no tiene lado; otra moneda aparte. *Recomendación: separadas.* Si quieres una sola cifra, hay que decir si las notas restan y si las canceladas quedan fuera. Esto sólo cambia lo que se ve; no toca IVA, impuestos ni criterios del fiscalista.
+2. **¿Las facturas con problema se marcan en rojo?** Hoy salen en amarillo. *Recomendación: rojo cuando algo impide darlas por buenas y amarillo cuando sólo es un aviso.*
+3. **¿Quién puede descargar a Excel?** El archivo lleva nombres y RFC. *Recomendación: administrador, fiscalista y auditor, y que quede registrado quién descargó, con límite de 50,000 filas.*
+4. **¿Qué datos extra quieres poder ver en Facturas?** Opciones: cliente, subtotal, IVA, método de pago y cuenta contable. *Recomendación: tenerlos disponibles pero ocultos al inicio.*
+5. **¿«Excepciones» y «Fuente de verdad» siguen como secciones aparte en el menú?** *Recomendación: sí por ahora.*
 
-La pregunta 2 es sólo sobre lo que muestra la pantalla; no cambia IVA, impuestos ni criterios del fiscalista.
+**Así quedará, salvo que digas otra cosa:**
+- Se verán el total del mes y los subtotales de lo filtrado, con nombres distintos; en Resultados nunca se suman ingresos con costos y gastos.
+- Se agrega la columna, filtro y conteo de **Segunda revisión** (Sí, No, Pendiente, Excluida con motivo), porque el mes no cierra sin ella; las excluidas se muestran con su motivo en un aviso aparte.
+- El menú se queda a la izquierda con los mismos grupos; en celular se abre con botón como cajón.
+- En celular se ven pocas columnas (en Facturas, Bloqueos y Aviso siempre visibles) y el resto sale al tocar la fila.
+
+**Al final, con las cinco capturas sintéticas a la vista (Monitoreo, Resultados, Facturas, expediente abierto y Facturas en celular): ¿apruebas cómo se ven las pantallas?**
+
+Las reglas de estatus SAT, formato de importes y fechas, y columnas calculadas ya quedaron definidas en este documento porque sin ellas la pantalla informaría mal; no se someten a votación.
+
+**Para tener presente al aprobar:** una factura marcada como cancelada sólo en la copia local (por ejemplo desde Excel), sin consulta al SAT, aparece «Sin consultar» en Estatus SAT, queda en Excepción y su importe suma en Ingresos; manda la última consulta al SAT y coincide con lo que muestra el expediente. La columna Lado, la columna Segunda revisión y sus filtros forman parte de H4-F2 (ver secciones 5.1 y 7).
