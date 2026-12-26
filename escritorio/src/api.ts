@@ -163,6 +163,8 @@ export interface Factura {
   estado_automatico?: "LISTO" | "EXCEPCION" | "SIN_AUDITORIA";
   cuenta_automatica?: string | null;
   fuente_estado?: "manual" | "automatico" | "revision" | "sin_auditoria";
+  verdad_veredicto?: "verificado" | "parcial" | "con_contradicciones" | "no_verificable" | "sin_verificar";
+  verdad_calculado_en?: string | null;
   ajuste_manual?: null | {
     id: string;
     valor_anterior: string | null;

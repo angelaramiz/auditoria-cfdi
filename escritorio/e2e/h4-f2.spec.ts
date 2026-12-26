@@ -25,10 +25,11 @@ const COL = {
   estatusSat: 13,
   estado: 14,
   fuente: 15,
-  bloqueos: 16,
-  hallazgos: 17,
-  segundaRevision: 18,
-  aviso: 19,
+  verdad: 16,
+  bloqueos: 17,
+  hallazgos: 18,
+  segundaRevision: 19,
+  aviso: 20,
 } as const;
 const SERVIDOR = process.env.AUDITORIA_E2E_SERVIDOR || "http://127.0.0.1:8080";
 const PYTHON =
@@ -290,7 +291,7 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
       await page.waitForTimeout(200);
       await expect(page.locator("section.facturas-panel thead tr.hoja-etiquetas")).toContainText("Lado");
       await expect(page.locator("section.facturas-panel thead tr.hoja-etiquetas")).toContainText("Segunda revisión");
-      for (const visible of ["Cliente", "Subtotal", "IVA", "Método de pago", "Cuenta"]) {
+      for (const visible of ["Cliente", "Subtotal", "IVA", "Método de pago", "Cuenta", "Fuente de verdad"]) {
         await expect(page.locator("section.facturas-panel thead tr.hoja-etiquetas")).toContainText(visible);
       }
       const filaBaseColumnas = filasFacturas.filter({ hasText: "NUBE DIGITAL SA DE CV" }).first();
@@ -496,6 +497,19 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
       await respuestaClienteLimpio;
       await expect(filasFacturas).toHaveCount(19, { timeout: 20_000 });
 
+      const respuestaVerdadParcial = page.waitForResponse((respuesta) => respuesta.url().includes("/api/v1/facturas?") && respuesta.url().includes("col_verdad=Parcial"));
+      await page.getByLabel("Filtrar por Fuente de verdad").selectOption("Parcial");
+      await respuestaVerdadParcial;
+      await expect(filasFacturas).toHaveCount(1, { timeout: 20_000 });
+      await expect(filasFacturas.first()).toContainText("NUBE DIGITAL SA DE CV");
+      await expect(filasFacturas.first().locator("td").nth(COL.verdad).locator(".chip")).toContainText("Parcial");
+      const respuestaVerdadContrad = page.waitForResponse((respuesta) => respuesta.url().includes("/api/v1/facturas?") && respuesta.url().includes("col_verdad=Con"));
+      await page.getByLabel("Filtrar por Fuente de verdad").selectOption("Con contradicciones");
+      await respuestaVerdadContrad;
+      await expect(page.locator("section.facturas-panel tbody tr.hoja-vacia")).toContainText("No hay facturas con Fuente de verdad «Con contradicciones»", { timeout: 20_000 });
+      await page.getByRole("button", { name: "Limpiar filtros", exact: true }).click();
+      await expect(filasFacturas).toHaveCount(19, { timeout: 20_000 });
+
       await page.getByLabel("Filtrar por Lado").selectOption("Recibida");
       await expect(filasFacturas).toHaveCount(19, { timeout: 20_000 });
       await expect(filasFacturas.first().locator("td").nth(COL.lado)).toHaveText("Recibida");
@@ -595,6 +609,42 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
       await expect(page.locator(".drawer")).toContainText(sembradas.find((fila) => fila.emisor === "EMISOR HOJA 01 SA DE CV")!.uuid);
       await page.getByRole("button", { name: "Cerrar detalle" }).click();
       await expect(page.locator(".drawer")).toHaveCount(0);
+    });
+
+    await test.step("M-1: Regresó a revisión pinta Estado, Fuente y Aviso en rojo en la lista", async () => {
+      const manejador = async (route: any) => {
+        const respuesta = await route.fetch();
+        const json = await respuesta.json();
+        const fila = (json.facturas || []).find((f: any) => f.nombre_emisor === "EMISOR HOJA 01 SA DE CV");
+        if (fila) {
+          fila.estado_auditoria = "EXCEPCION";
+          fila.fuente_estado = "revision";
+          fila.en_revision_por_bloqueo = true;
+          fila.regreso_revision = {
+            id: "regreso-prueba",
+            origen: "automatico",
+            desde: "2026-12-26T12:00:00+00:00",
+            estado_anterior: "LISTO",
+            bloqueos_detalle: [{ gate: "G3", codigo: "PRUEBA", mensaje: "Bloqueo posterior al LISTO" }],
+            aviso: "Regresó a revisión (EXCEPCION) por 1 bloqueo posterior al LISTO.",
+          };
+        }
+        await route.fulfill({ response: respuesta, json });
+      };
+      await page.route("**/api/v1/facturas?*", manejador);
+      await page.getByLabel("Filtrar por Emisor / Proveedor").fill("EMISOR HOJA 01");
+      const filaRegreso = filasFacturas.filter({ hasText: "EMISOR HOJA 01 SA DE CV" });
+      await expect(filaRegreso).toHaveCount(1, { timeout: 20_000 });
+      for (const clave of ["estado", "fuente", "aviso"] as const) {
+        const chip = filaRegreso.locator("td").nth(COL[clave]).locator(".chip");
+        await expect(chip).toHaveAttribute("data-tono", "peligro");
+      }
+      await expect(filaRegreso.locator("td").nth(COL.estado)).toContainText("Excepción");
+      await expect(filaRegreso.locator("td").nth(COL.fuente)).toContainText("Revisión");
+      await expect(filaRegreso.locator("td").nth(COL.aviso)).toContainText("Regresó a revisión");
+      await page.unroute("**/api/v1/facturas?*", manejador);
+      await page.getByRole("button", { name: "Limpiar filtros", exact: true }).click();
+      await expect(filasFacturas).toHaveCount(19, { timeout: 20_000 });
     });
 
     await test.step("responsive 1280 y 430/390 px sin desbordar y con al menos la mitad de la hoja libre", async () => {

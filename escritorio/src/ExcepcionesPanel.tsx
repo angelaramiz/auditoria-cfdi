@@ -33,8 +33,12 @@ export default function ExcepcionesPanel({
   const [filtroEstado, setFiltroEstado] = useState("abierto");
   const [filtroCausante, setFiltroCausante] = useState("");
   const [excepciones, setExcepciones] = useState<Excepcion[]>([]);
+  const [totalLista, setTotalLista] = useState(0);
+  const [totalAbiertas, setTotalAbiertas] = useState<number | null>(null);
+  const [errorAbiertas, setErrorAbiertas] = useState(false);
   const [cargando, setCargando] = useState(false);
   const [error, setError] = useState("");
+  const [avisoOk, setAvisoOk] = useState("");
   const [version, setVersion] = useState(0);
   const [notas, setNotas] = useState<Record<number, string>>({});
   const [guardando, setGuardando] = useState<number | null>(null);
@@ -47,11 +51,16 @@ export default function ExcepcionesPanel({
     const params = new URLSearchParams();
     if (filtroEstado !== "todos") params.set("estado", filtroEstado);
     if (filtroCausante) params.set("causante", filtroCausante);
-    pedir<{ excepciones: Excepcion[] }>(servidor, token, `/api/v1/excepciones?${params.toString()}`)
-      .then((datos) => activo && setExcepciones(datos.excepciones))
+    pedir<{ excepciones: Excepcion[]; total?: number }>(servidor, token, `/api/v1/excepciones?${params.toString()}`)
+      .then((datos) => {
+        if (!activo) return;
+        setExcepciones(datos.excepciones);
+        setTotalLista(typeof datos.total === "number" ? datos.total : datos.excepciones.length);
+      })
       .catch((fallo) => {
         if (!activo) return;
         setExcepciones([]);
+        setTotalLista(0);
         setError(mensajeDe(fallo));
       })
       .finally(() => activo && setCargando(false));
@@ -60,15 +69,37 @@ export default function ExcepcionesPanel({
     };
   }, [servidor, token, filtroEstado, filtroCausante, recarga, version]);
 
+  useEffect(() => {
+    // El contador del botón siempre cuenta las abiertas con el total del
+    // servidor, sin depender del filtro que esté viendo el panel.
+    let activo = true;
+    pedir<{ excepciones: Excepcion[]; total?: number }>(servidor, token, "/api/v1/excepciones?estado=abierto&limite=1")
+      .then((datos) => {
+        if (!activo) return;
+        setTotalAbiertas(typeof datos.total === "number" ? datos.total : datos.excepciones.length);
+        setErrorAbiertas(false);
+      })
+      .catch(() => {
+        if (!activo) return;
+        setTotalAbiertas(null);
+        setErrorAbiertas(true);
+      });
+    return () => {
+      activo = false;
+    };
+  }, [servidor, token, recarga, version]);
+
   async function actualizarExcepcion(id: number, estado: string) {
     setGuardando(id);
     setError("");
+    setAvisoOk("");
     try {
       const nota = (notas[id] || "").trim();
       await pedir(servidor, token, `/api/v1/excepciones/${id}`, {
         method: "PATCH",
         body: JSON.stringify(nota ? { estado, nota } : { estado }),
       });
+      setAvisoOk("Excepción actualizada.");
       setVersion((valor) => valor + 1);
       alActualizar?.();
     } catch (fallo) {
@@ -77,6 +108,10 @@ export default function ExcepcionesPanel({
       setGuardando(null);
     }
   }
+
+  const etiquetaContador = errorAbiertas
+    ? "Excepciones: no se pudo consultar"
+    : `Excepciones por atender (${totalAbiertas === null ? "…" : totalAbiertas})`;
 
   return (
     <section className={`panel excepciones-embebidas${abierto ? " abierto" : ""}`} aria-label="Excepciones integradas en Facturas">
@@ -92,12 +127,13 @@ export default function ExcepcionesPanel({
           aria-label="Excepciones por atender"
           onClick={() => setAbierto((valor) => !valor)}
         >
-          {abierto ? "Ocultar excepciones" : `Excepciones por atender${cargando ? "" : ` (${excepciones.length})`}`}
+          {abierto ? "Ocultar excepciones" : etiquetaContador}
         </button>
       </div>
 
       {abierto && (
         <div className="integrada-cuerpo">
+          {avisoOk && <div className="aviso aviso-info" role="status">{avisoOk}</div>}
           <div className="filtros excepciones-filtros">
             <div className="grupo-chips">
               {[
@@ -131,6 +167,11 @@ export default function ExcepcionesPanel({
             </select>
           </div>
           {error && <div className="aviso aviso-error" role="alert">{error}</div>}
+          {totalLista > excepciones.length && (
+            <p className="subtexto">
+              Mostrando {excepciones.length} de {totalLista} excepción(es); acota con los filtros o el responsable.
+            </p>
+          )}
           {cargando && excepciones.length === 0 && !error && (
             <div className="vacio"><strong>Consultando excepciones…</strong></div>
           )}

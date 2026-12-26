@@ -1465,18 +1465,21 @@ function DetalleDrawer({
   const [notas, setNotas] = useState<Record<number, string>>({});
   const [guardando, setGuardando] = useState<number | null>(null);
   const [error, setError] = useState("");
+  const [avisoOk, setAvisoOk] = useState("");
   const puedeEditar = rol === "administrador" || rol === "fiscalista";
   const f = detalle.factura;
 
   async function cambiarEstado(id: number, estado: string) {
     setGuardando(id);
     setError("");
+    setAvisoOk("");
     try {
       const nota = (notas[id] || "").trim();
       await pedir(servidor, token, `/api/v1/excepciones/${id}`, {
         method: "PATCH",
         body: JSON.stringify(nota ? { estado, nota } : { estado }),
       });
+      setAvisoOk("Excepción actualizada.");
       alActualizar();
     } catch (e) {
       setError(mensajeDe(e));
@@ -1533,7 +1536,7 @@ function DetalleDrawer({
           )}
 
           {f.cambio_despues_ajuste && !f.regreso_revision && (
-            <div className="aviso aviso-error" role="alert">
+            <div className="aviso aviso-warn" role="status">
               <strong>Cambio después del ajuste.</strong>{" "}
               {f.aviso_cambio_ajuste || `Hay ${f.bloqueos_nuevos_despues_ajuste || 0} bloqueo(s) nuevo(s) después del LISTO manual.`}
               {(f.bloqueos_nuevos_detalle || []).length > 0 && (
@@ -1621,6 +1624,7 @@ function DetalleDrawer({
                   </div>
                 ))}
               </div>
+              {avisoOk && <div className="aviso aviso-info" role="status">{avisoOk}</div>}
               {error && <div className="aviso aviso-error">{error}</div>}
             </section>
           ) : (

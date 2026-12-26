@@ -261,6 +261,37 @@ def main() -> int:
             and sum(grupo["facturas"] for grupo in totales["grupos"].values()) == totales["facturas"] == 8,
             "la bandeja trae Lado visible y la suma de grupos por lado iguala las facturas filtradas",
         )
+        veredictos_verdad = {"verificado": "Verificado", "parcial": "Parcial", "con_contradicciones": "Con contradicciones", "no_verificable": "No verificable", "sin_verificar": "Sin verificar"}
+        resumen_verdad = cliente.get(
+            "/api/v1/verdad/resumen", headers=cabecera(token_admin), params={"anio": 2026, "mes": 11}
+        ).json()
+        revisar(
+            all(f.get("verdad_veredicto") in veredictos_verdad for f in base["facturas"])
+            and sum(resumen_verdad["veredictos"].values()) == 8,
+            "cada factura expone su veredicto de Fuente de verdad persistido y el resumen suma las 8 del mes",
+        )
+        for codigo, etiqueta in veredictos_verdad.items():
+            por_param = leer(token_admin, {"verdad": codigo, "anio": 2026, "mes": 11, "limite": 100})
+            por_col = leer(token_admin, {"col_verdad": etiqueta, "anio": 2026, "mes": 11, "limite": 100})
+            revisar(
+                por_param["total"] == resumen_verdad["veredictos"].get(codigo, 0)
+                and por_col["total"] == por_param["total"]
+                and all(f["verdad_veredicto"] == codigo for f in por_param["facturas"])
+                and all(f["verdad_veredicto"] == codigo for f in por_col["facturas"]),
+                f"M-2: Fuente de verdad «{etiqueta}» filtra por parámetro y por columna exactamente el conteo del resumen ({por_param['total']})",
+            )
+        abiertas_totales = cliente.get(
+            "/api/v1/excepciones", headers=cabecera(token_admin), params={"estado": "abierto", "limite": 1000}
+        ).json()
+        abiertas_una = cliente.get(
+            "/api/v1/excepciones", headers=cabecera(token_admin), params={"estado": "abierto", "limite": 1}
+        ).json()
+        revisar(
+            isinstance(abiertas_una.get("total"), int)
+            and abiertas_una["total"] == len(abiertas_totales["excepciones"]) == abiertas_totales.get("total")
+            and len(abiertas_una["excepciones"]) == (1 if abiertas_una["total"] > 0 else 0),
+            "B-1: /api/v1/excepciones devuelve el total de abiertas aunque la lista se limite a una",
+        )
         segunda = totales["por_segunda_revision"]
         revisar(
             set(segunda) == {"si", "no", "pendiente", "excluida"}
@@ -494,10 +525,10 @@ def main() -> int:
         filtrado_paginado = leer(token_admin, {"col_estado": "Excepción", "limite": 1})
         filtrado_completo = leer(token_admin, {"col_estado": "Excepción", "limite": 100})
         revisar(len(filtrado_paginado["facturas"]) == 1 and filtrado_paginado["totales"] == filtrado_completo["totales"], "los totales del filtro se calculan sobre todo el resultado y no sobre la página")
-        for clave in ("fecha", "tipo", "emisor", "cliente", "rfc_emisor", "lado", "uuid", "subtotal", "iva", "total", "moneda", "metodo_pago", "cuenta", "estatus_sat", "estado", "fuente", "bloqueos", "hallazgos", "segunda_revision", "aviso"):
+        for clave in ("fecha", "tipo", "emisor", "cliente", "rfc_emisor", "lado", "uuid", "subtotal", "iva", "total", "moneda", "metodo_pago", "cuenta", "estatus_sat", "estado", "fuente", "verdad", "bloqueos", "hallazgos", "segunda_revision", "aviso"):
             respuesta = cliente.get("/api/v1/facturas", headers=cabecera(token_admin), params={"orden": clave, "direccion": "asc", "limite": 2})
             revisar(respuesta.status_code == 200, f"la bandeja acepta ordenar por {clave}")
-        for clave in ("estado_auditoria", "nombre_emisor", "nombre_receptor", "rfc_receptor", "uuid_cfdi", "iva_trasladado", "fuente_estado", "bloqueos_abiertos", "tipo_cfdi"):
+        for clave in ("estado_auditoria", "nombre_emisor", "nombre_receptor", "rfc_receptor", "uuid_cfdi", "iva_trasladado", "fuente_estado", "verdad_veredicto", "bloqueos_abiertos", "tipo_cfdi"):
             respuesta = cliente.get("/api/v1/facturas", headers=cabecera(token_admin), params={"orden": clave})
             revisar(respuesta.status_code == 200, f"la bandeja acepta el alias de orden {clave}")
         for params, nombre in (
@@ -510,6 +541,7 @@ def main() -> int:
             ({"fuente": "inventada"}, "fuente"),
             ({"lado": "lateral"}, "lado"),
             ({"segunda_revision": "quizas"}, "segunda revisión"),
+            ({"verdad": "inventada"}, "Fuente de verdad"),
             ({"huso": "No/Existe"}, "huso horario"),
             ({"col_estado": "x\x00y"}, "NUL en filtro de columna"),
             ({"texto": "x\x00y"}, "NUL en texto"),

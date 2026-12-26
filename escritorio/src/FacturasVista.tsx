@@ -63,10 +63,29 @@ function etiquetaEstadoFactura(estado: string): string {
   return estado;
 }
 
-function tonoFuente(fuente: string | undefined): "info" | "neutro" | "alerta" {
+function tonoFuente(fuente: string | undefined): "info" | "neutro" | "alerta" | "peligro" {
   if (fuente === "manual") return "info";
-  if (fuente === "revision") return "alerta";
+  if (fuente === "revision") return "peligro";
   return "neutro";
+}
+
+function etiquetaVerdad(valor: string | undefined): string {
+  if (valor === "verificado") return "Verificado";
+  if (valor === "parcial") return "Parcial";
+  if (valor === "con_contradicciones") return "Con contradicciones";
+  if (valor === "no_verificable") return "No verificable";
+  return "Sin verificar";
+}
+
+function tonoVerdad(valor: string | undefined): "ok" | "alerta" | "peligro" | "neutro" {
+  if (valor === "verificado") return "ok";
+  if (valor === "parcial") return "alerta";
+  if (valor === "con_contradicciones") return "peligro";
+  return "neutro";
+}
+
+function textoMetodoPago(valor: string | undefined): string {
+  return (valor || "").trim() || "—";
 }
 
 function etiquetaEstatusSat(estatusVisible: string | null | undefined): string {
@@ -334,8 +353,8 @@ export default function FacturasVista({ servidor, token, rol, recarga, alAbrirDe
     },
     {
       clave: "iva",
-      etiqueta: "IVA",
-      ancho: 100,
+      etiqueta: "IVA trasladado",
+      ancho: 124,
       alinear: "der",
       tipo: "numero",
       ordenarValor: (f) => Number(f.iva_trasladado ?? 0),
@@ -358,20 +377,26 @@ export default function FacturasVista({ servidor, token, rol, recarga, alAbrirDe
       etiqueta: "Método de pago",
       ancho: 118,
       alinear: "centro",
-      opcionesFiltro: ["PUE", "PPD"],
-      ordenarValor: (f) => (f.metodo_pago || "").toUpperCase(),
-      filtrarValor: (f) => f.metodo_pago || "",
-      valor: (f) => f.metodo_pago || "",
-      render: (f) => (
-        <span title={f.metodo_pago === "PUE" ? "Pago en una sola exhibición" : f.metodo_pago === "PPD" ? "Pago en parcialidades o diferido" : undefined}>
-          {f.metodo_pago || "—"}
-        </span>
-      ),
+      opcionesFiltro: ["PUE", "PPD", "—"],
+      ordenarValor: (f) => {
+        const metodo = textoMetodoPago(f.metodo_pago);
+        return metodo === "—" ? "" : metodo.toUpperCase();
+      },
+      filtrarValor: (f) => textoMetodoPago(f.metodo_pago),
+      valor: (f) => textoMetodoPago(f.metodo_pago),
+      render: (f) => {
+        const metodo = textoMetodoPago(f.metodo_pago);
+        return (
+          <span title={metodo === "PUE" ? "Pago en una sola exhibición" : metodo === "PPD" ? "Pago en parcialidades o diferido" : undefined}>
+            {metodo}
+          </span>
+        );
+      },
     },
     {
       clave: "cuenta",
-      etiqueta: "Cuenta",
-      ancho: 150,
+      etiqueta: "Cuenta (auditoría)",
+      ancho: 168,
       envolver: true,
       filtrarValor: (f) => f.cuenta || "Sin asignar",
       valor: (f) => f.cuenta || "Sin asignar",
@@ -426,6 +451,24 @@ export default function FacturasVista({ servidor, token, rol, recarga, alAbrirDe
           tono={tonoFuente(f.fuente_estado)}
           etiqueta={etiquetaFuente(f.fuente_estado)}
           titulo={tituloManual(f) || (f.fuente_estado === "revision" ? f.regreso_revision?.aviso : undefined)}
+        />
+      ),
+    },
+    {
+      clave: "verdad",
+      etiqueta: "Fuente de verdad",
+      ancho: 168,
+      envolver: true,
+      opcionesFiltro: ["Verificado", "Parcial", "Con contradicciones", "No verificable", "Sin verificar"],
+      ordenarValor: (f) => etiquetaVerdad(f.verdad_veredicto),
+      filtrarValor: (f) => etiquetaVerdad(f.verdad_veredicto),
+      valor: (f) => etiquetaVerdad(f.verdad_veredicto),
+      render: (f) => (
+        <EtiquetaEstado
+          valor={`VERDAD_${f.verdad_veredicto || "sin_verificar"}`}
+          tono={tonoVerdad(f.verdad_veredicto)}
+          etiqueta={etiquetaVerdad(f.verdad_veredicto)}
+          titulo={f.verdad_calculado_en ? `Última verificación: ${fechaHoraConsulta(f.verdad_calculado_en)}` : "Sin expediente de Fuente de verdad guardado"}
         />
       ),
     },
@@ -503,7 +546,7 @@ export default function FacturasVista({ servidor, token, rol, recarga, alAbrirDe
           return (
             <EtiquetaEstado
               valor="REVISION"
-              tono="alerta"
+              tono="peligro"
               etiqueta="Regresó a revisión"
               titulo={f.regreso_revision.aviso || "Regresó a revisión por un bloqueo posterior"}
             />
@@ -644,7 +687,23 @@ export default function FacturasVista({ servidor, token, rol, recarga, alAbrirDe
           alAbrirFactura={alAbrirDetalle}
           alActualizar={alActualizar}
         />
-        <FuenteVerdadPeriodo servidor={servidor} token={token} rol={rol} recarga={recarga} alActualizar={alActualizar} />
+        <FuenteVerdadPeriodo
+          servidor={servidor}
+          token={token}
+          rol={rol}
+          recarga={recarga}
+          alActualizar={alActualizar}
+          anio={anio}
+          mes={mes}
+          filtroVerdad={filtrosColumna.verdad || ""}
+          alElegirVerdad={(etiqueta) => {
+            setOffset(0);
+            setFiltrosColumna((actuales) => ({
+              ...actuales,
+              verdad: actuales.verdad === etiqueta ? "" : etiqueta,
+            }));
+          }}
+        />
       </div>
 
       <HojaCalculo
@@ -669,7 +728,11 @@ export default function FacturasVista({ servidor, token, rol, recarga, alAbrirDe
         pie={pie}
         alturaMaxima={520}
         congelarPrimeraColumna
-        textoVacio="No hay facturas con este filtro."
+        textoVacio={
+          (filtrosColumna.verdad || "").trim()
+            ? `No hay facturas con Fuente de verdad «${filtrosColumna.verdad.trim()}» en este filtro.`
+            : "No hay facturas con este filtro."
+        }
         alAbrirFila={(fila) => alAbrirDetalle(String(fila.uuid_cfdi))}
       />
 

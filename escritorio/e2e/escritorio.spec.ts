@@ -146,10 +146,11 @@ async function irAFuenteDeVerdad(page: Page, anio: number, mes: number): Promise
   if (!(await panel.evaluate((elemento) => (elemento as HTMLDetailsElement).open))) {
     await panel.locator(":scope > summary").click();
   }
-  await panel.locator(".filtro-periodo input[type='number']").fill(String(anio));
-  await panel.locator(".filtro-periodo select").selectOption(String(mes));
+  const filtros = page.locator("section.facturas-panel .facturas-filtros");
+  await filtros.getByLabel("Mes").selectOption(String(mes));
+  await filtros.getByLabel("Año").fill(String(anio));
   const periodo = `${String(mes).padStart(2, "0")}/${anio}`;
-  await expect(panel.locator(".nota").filter({ hasText: `Periodo ${periodo}` })).toBeVisible({ timeout: 20_000 });
+  await expect(panel.locator(".integrada-cuerpo").filter({ hasText: `Periodo ${periodo}` })).toBeVisible({ timeout: 20_000 });
 }
 
 async function abrirFacturaEnBandeja(page: Page): Promise<void> {
@@ -450,6 +451,7 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
     const guardado = page.waitForResponse((respuesta) => respuesta.url().includes("/api/v1/excepciones/") && respuesta.request().method() === "PATCH");
     await tarjeta.getByRole("button", { name: "En revisión", exact: true }).click();
     expect((await guardado).status()).toBe(200);
+    await expect(panel.locator(".aviso-info").filter({ hasText: "Excepción actualizada." })).toBeVisible();
     const respuestaRevision = page.waitForResponse((respuesta) => respuesta.url().includes("/api/v1/excepciones?") && respuesta.url().includes("estado=en_revision"));
     await panel.locator(".excepciones-filtros").getByRole("button", { name: "En revisión", exact: true }).click();
     await respuestaRevision;
@@ -462,12 +464,67 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
     await cerrarDetalleFactura(page);
     await panel.getByRole("button", { name: "Excepciones por atender" }).click();
     await expect(panel.locator("article.excepcion-card")).toHaveCount(0);
+    const botonContador = page.getByRole("button", { name: "Excepciones por atender" });
+    await expect(botonContador).toContainText(/Excepciones por atender \(\d+\)/);
+    const falloContador = (ruta: { request: () => { url: () => string }; fulfill: (args: any) => Promise<void>; continue: () => Promise<void> }) => {
+      const url = ruta.request().url();
+      if (url.includes("estado=abierto") && url.includes("limite=1")) {
+        return ruta.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ detail: "Fallo sintético del contador" }) });
+      }
+      return ruta.continue();
+    };
+    await page.route("**/api/v1/excepciones?**", falloContador);
+    await page.locator(".principal header").getByRole("button", { name: "Actualizar" }).click();
+    await expect(botonContador).toContainText("no se pudo consultar");
+    await page.unroute("**/api/v1/excepciones?**", falloContador);
+    await page.locator(".principal header").getByRole("button", { name: "Actualizar" }).click();
+    await expect(botonContador).toContainText(/Excepciones por atender \(\d+\)/);
   });
 
   await test.step("fuente de verdad integrada muestra el resumen del periodo y las comprobaciones del expediente", async () => {
     await irAFuenteDeVerdad(page, datos.fixture.anio, datos.fixture.mes);
     await expect(tarjetaResumen(page, "Facturas del mes")).toHaveText("1", { timeout: 20_000 });
-    await expect(page.locator(".fuente-verdad-periodo .chip").filter({ hasText: "Parciales 1" })).toBeVisible();
+    const chipParcial = page.locator(".fuente-verdad-periodo .fuente-verdad-chip").filter({ hasText: "Parcial 1" });
+    await expect(chipParcial).toBeVisible({ timeout: 20_000 });
+    const filasFacturas = page.locator("section.facturas-panel tbody tr.fila-click");
+    await expect(filasFacturas).toHaveCount(1, { timeout: 20_000 });
+
+    const urlFacturas = (url: string, texto: string) => {
+      try {
+        return url.includes("/api/v1/facturas?") && decodeURIComponent(url.replace(/\+/g, " ")).includes(texto);
+      } catch {
+        return false;
+      }
+    };
+    // M-2: los conteos filtran la hoja por el mismo veredicto; con 0 lo dice la hoja.
+    const respuestaParcial = page.waitForResponse((respuesta) => urlFacturas(respuesta.url(), "col_verdad=Parcial"));
+    await chipParcial.click();
+    await respuestaParcial;
+    await expect(filasFacturas).toHaveCount(1, { timeout: 20_000 });
+    await expect(page.locator("section.facturas-panel .hoja-resumen-totales")).toContainText("de 1");
+    const chipContradicciones = page.locator(".fuente-verdad-periodo .fuente-verdad-chip").filter({ hasText: "Con contradicciones 0" });
+    await expect(chipContradicciones).toBeVisible();
+    const respuestaContrad = page.waitForResponse((respuesta) => urlFacturas(respuesta.url(), "col_verdad=Con contradicciones"));
+    await chipContradicciones.click();
+    await respuestaContrad;
+    await expect(filasFacturas).toHaveCount(0, { timeout: 20_000 });
+    await expect(page.locator("section.facturas-panel tbody tr.hoja-vacia")).toContainText("No hay facturas con Fuente de verdad «Con contradicciones»");
+    const respuestaParcialOtraVez = page.waitForResponse((respuesta) => urlFacturas(respuesta.url(), "col_verdad=Parcial"));
+    await chipParcial.click();
+    await respuestaParcialOtraVez;
+    await expect(filasFacturas).toHaveCount(1, { timeout: 20_000 });
+    const respuestaSinVerdad = page.waitForResponse((respuesta) => {
+      try {
+        return respuesta.url().includes("/api/v1/facturas?") && !decodeURIComponent(respuesta.url().replace(/\+/g, " ")).includes("col_verdad=");
+      } catch {
+        return false;
+      }
+    });
+    await chipParcial.click();
+    await respuestaSinVerdad;
+    await expect(page.getByLabel("Filtrar por Fuente de verdad")).toHaveValue("");
+    await expect(filasFacturas).toHaveCount(1, { timeout: 20_000 });
+
     await abrirFacturaEnBandeja(page);
     await expect(page.getByRole("heading", { name: new RegExp(`Expediente\\s*${datos.fixture.uuid}`) })).toBeVisible({ timeout: 20_000 });
     const hechos = page.locator(".comprobaciones-verdad article.hecho-verdad");

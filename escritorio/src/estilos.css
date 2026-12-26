@@ -3752,3 +3752,19 @@ select:focus {
     min-width: 0;
   }
 }
+
+/* M-2: los conteos de Fuente de verdad filtran la hoja de Facturas. */
+.fuente-verdad-chip {
+  border: 0;
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.fuente-verdad-chip.activo {
+  box-shadow: 0 0 0 2px var(--tinta);
+}
+
+.fuente-verdad-chip:focus-visible {
+  outline: 2px solid var(--acento);
+  outline-offset: 2px;
+}

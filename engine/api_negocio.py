@@ -79,6 +79,15 @@ _ETIQUETAS_FUENTE_FACTURA = {
     "revision": "Revisión",
     "sin_auditoria": "Sin auditoría",
 }
+_VEREDICTOS_VERDAD = ("verificado", "parcial", "con_contradicciones", "no_verificable", "sin_verificar")
+_ETIQUETAS_VERDAD = {
+    "verificado": "Verificado",
+    "parcial": "Parcial",
+    "con_contradicciones": "Con contradicciones",
+    "no_verificable": "No verificable",
+    "sin_verificar": "Sin verificar",
+}
+_ORDEN_VERDAD = {clave: indice for indice, clave in enumerate(_VEREDICTOS_VERDAD)}
 _ETIQUETAS_ESTATUS_SAT = ETIQUETAS_ESTATUS_SAT_COMPARTIDAS
 
 _COLUMNAS_FILTRO_FACTURA = (
@@ -98,6 +107,7 @@ _COLUMNAS_FILTRO_FACTURA = (
     "estatus_sat",
     "estado",
     "fuente",
+    "verdad",
     "bloqueos",
     "hallazgos",
     "segunda_revision",
@@ -111,6 +121,7 @@ _ALIAS_ORDEN_FACTURA = {
     "iva_trasladado": "iva",
     "estado_auditoria": "estado",
     "fuente_estado": "fuente",
+    "verdad_veredicto": "verdad",
     "bloqueos_abiertos": "bloqueos",
     "tipo_cfdi": "tipo",
     "lado_etiqueta": "lado",
@@ -216,6 +227,36 @@ def _normalizar_filtro_segunda(valor: str | None) -> str | None:
     return mapa[normalizado]
 
 
+def _normalizar_filtro_verdad(valor: str | None, *, estricto: bool = True) -> str | None:
+    if not valor or not str(valor).strip():
+        return None
+    normalizado = _normalizar_filtro(valor).replace(" ", "_")
+    mapa = {
+        "verificado": "verificado",
+        "verificada": "verificado",
+        "verificadas": "verificado",
+        "parcial": "parcial",
+        "parciales": "parcial",
+        "con_contradicciones": "con_contradicciones",
+        "con_contradiccion": "con_contradicciones",
+        "con_contradicciones_abiertas": "con_contradicciones",
+        "contradicciones": "con_contradicciones",
+        "contradicho": "con_contradicciones",
+        "no_verificable": "no_verificable",
+        "no_verificables": "no_verificable",
+        "sin_verificar": "sin_verificar",
+        "sin_verificacion": "sin_verificar",
+    }
+    if normalizado not in mapa:
+        if estricto:
+            raise HTTPException(
+                status_code=422,
+                detail="La Fuente de verdad debe ser verificado, parcial, con_contradicciones, no_verificable o sin_verificar.",
+            )
+        return None
+    return mapa[normalizado]
+
+
 def _normalizar_filtro(valor: Any) -> str:
     texto = unicodedata.normalize("NFD", str(valor or ""))
     return "".join(c for c in texto if not unicodedata.combining(c)).casefold().strip()
@@ -279,6 +320,8 @@ def _presentacion_factura(fila: dict, zona: ZoneInfo | None = None) -> dict[str,
         fila.get("sat_consultado_en"), fila.get("sat_estado")
     )
     estatus_label = _ETIQUETAS_ESTATUS_SAT.get(estatus_code, estatus_code)
+    verdad_codigo = str(fila.get("verdad_veredicto") or "sin_verificar")
+    verdad_etiqueta = _ETIQUETAS_VERDAD.get(verdad_codigo, verdad_codigo)
     consulta = _fecha_hora_local(fila.get("sat_consultado_en"), zona)
     segunda_codigo = str(fila.get("segunda_revision_estado") or "no")
     segunda_etiqueta = _ETIQUETAS_SEGUNDA_REVISION.get(segunda_codigo, segunda_codigo)
@@ -299,11 +342,12 @@ def _presentacion_factura(fila: dict, zona: ZoneInfo | None = None) -> dict[str,
         "iva": str(fila.get("iva_trasladado") or "0.00"),
         "total": str(fila.get("total") or "0.00"),
         "moneda": str(fila.get("moneda") or ""),
-        "metodo_pago": str(fila.get("metodo_pago") or ""),
+        "metodo_pago": str(fila.get("metodo_pago") or "").strip(),
         "cuenta": str(fila.get("cuenta") or "Sin asignar"),
         "estatus_sat": f"{estatus_label} {consulta}".strip(),
         "estado": _ETIQUETAS_ESTADO_FACTURA.get(estado, estado),
         "fuente": _ETIQUETAS_FUENTE_FACTURA.get(fuente, fuente),
+        "verdad": verdad_etiqueta,
         "bloqueos": str(int(fila.get("bloqueos_abiertos") or 0)),
         "hallazgos": str(int(fila.get("hallazgos") or 0)),
         "segunda_revision": f"{segunda_etiqueta} · {segunda_motivo}" if segunda_motivo else segunda_etiqueta,
@@ -345,6 +389,8 @@ def _clave_orden_factura(fila: dict, presentacion: dict[str, str], clave: str) -
         return presentacion["estado"].casefold()
     if clave == "fuente":
         return presentacion["fuente"].casefold()
+    if clave == "verdad":
+        return _ORDEN_VERDAD.get(str(fila.get("verdad_veredicto") or "sin_verificar"))
     if clave == "bloqueos":
         return int(fila.get("bloqueos_abiertos") or 0)
     if clave == "hallazgos":
@@ -598,6 +644,8 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
             ORDER BY sc.consultado_en DESC, sc.id DESC
             LIMIT 1
         ) sc ON TRUE
+        LEFT JOIN verdad_expedientes ve
+               ON ve.tenant_id = f.tenant_id AND ve.factura_id = f.id
         LEFT JOIN usuarios u ON u.id = aj.creado_por
     """
     _ESTADO_EFECTIVO_SQL = ESTADO_EFECTIVO_SQL
@@ -621,6 +669,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
                r.auditoria_id AS regreso_auditoria_id, r.estado_anterior AS regreso_estado_anterior,
                r.bloqueos_detalle AS regreso_bloqueos_detalle, r.desde AS regreso_desde,
                sc.estado AS sat_estado, sc.consultado_en AS sat_consultado_en,
+               ve.veredicto AS verdad_veredicto, ve.calculado_en AS verdad_calculado_en,
                (SELECT count(*) FROM hallazgos h WHERE h.auditoria_id = a.id) AS total_hallazgos,
                (SELECT count(*) FROM hallazgos h WHERE h.auditoria_id = a.id AND h.gravedad = 'BLOQUEO') AS bloqueos,
                (SELECT count(*) FROM hallazgos h WHERE h.auditoria_id = a.id AND h.gravedad = 'ALERTA') AS alertas,
@@ -753,7 +802,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
             "fecha": f["fecha"].isoformat(),
             "moneda": f["moneda"],
             "tipo_cambio": _texto(f["tipo_cambio"]),
-            "metodo_pago": f["metodo_pago"],
+            "metodo_pago": str(f["metodo_pago"] or "").strip(),
             "forma_pago": f["forma_pago"],
             "subtotal": _texto(f["subtotal"]),
             "descuento": _texto(f["descuento"]),
@@ -770,6 +819,8 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
             "estado_automatico": estado_auto,
             "cuenta_automatica": f.get("cuenta_automatica"),
             "fuente_estado": fuente_estado,
+            "verdad_veredicto": f.get("verdad_veredicto") or "sin_verificar",
+            "verdad_calculado_en": _iso(f.get("verdad_calculado_en")),
             "ajuste_manual": ajuste_manual,
             "cuenta": f["cuenta"],
             "ejecutada_en": _iso(f["ejecutada_en"]),
@@ -798,6 +849,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
         tipo: str | None = None,
         moneda: str | None = None,
         fuente: str | None = None,
+        verdad: str | None = None,
         lado: str | None = None,
         segunda_revision: str | None = None,
         huso: str | None = None,
@@ -821,6 +873,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
         col_estatus_sat: str | None = None,
         col_estado: str | None = None,
         col_fuente: str | None = None,
+        col_verdad: str | None = None,
         col_bloqueos: str | None = None,
         col_hallazgos: str | None = None,
         col_segunda_revision: str | None = None,
@@ -862,6 +915,9 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
             fuente = fuente.lower()
             if fuente not in _FUENTES_FACTURA:
                 raise HTTPException(status_code=422, detail="La fuente debe ser manual, automatico, revision o sin_auditoria.")
+        verdad = _normalizar_filtro_verdad(
+            validar_texto(verdad, "La Fuente de verdad", 40)
+        )
         lado = _normalizar_filtro_lado(validar_texto(lado, "El lado", 32))
         segunda_revision = _normalizar_filtro_segunda(
             validar_texto(segunda_revision, "La segunda revisión", 24)
@@ -923,6 +979,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
                 ("estatus_sat", col_estatus_sat),
                 ("estado", col_estado),
                 ("fuente", col_fuente),
+                ("verdad", col_verdad),
                 ("bloqueos", col_bloqueos),
                 ("hallazgos", col_hallazgos),
                 ("segunda_revision", col_segunda_revision),
@@ -958,6 +1015,13 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
             conservar = [i for i, fila in enumerate(facturas) if fila.get("fuente_estado") == fuente]
             facturas = [facturas[i] for i in conservar]
             presentaciones = [presentaciones[i] for i in conservar]
+        if verdad:
+            conservar = [
+                i for i, fila in enumerate(facturas)
+                if (fila.get("verdad_veredicto") or "sin_verificar") == verdad
+            ]
+            facturas = [facturas[i] for i in conservar]
+            presentaciones = [presentaciones[i] for i in conservar]
         if lado:
             conservar = [i for i, fila in enumerate(facturas) if fila.get("lado") == lado]
             facturas = [facturas[i] for i in conservar]
@@ -983,6 +1047,15 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
                 coincide = True
                 for clave, filtro in filtros_columna.items():
                     valor = presentacion.get(clave, "")
+                    if clave == "verdad":
+                        verdad_filtro = _normalizar_filtro_verdad(filtro, estricto=False)
+                        if verdad_filtro is not None:
+                            coincide = (
+                                str(facturas[i].get("verdad_veredicto") or "sin_verificar") == verdad_filtro
+                            )
+                            if not coincide:
+                                break
+                            continue
                     if clave == "segunda_revision":
                         estado_filtro = _FILTRO_SEGUNDA_POR_ETIQUETA.get(_normalizar_filtro(filtro))
                         if estado_filtro is not None:
@@ -1377,10 +1450,11 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
         if causante:
             condiciones.append("h.causante = %s")
             valores.append(causante.strip())
-        sql = _SQL_HALLAZGO + " AND " + " AND ".join(condiciones) + " ORDER BY h.gravedad, f.fecha DESC, h.id DESC LIMIT %s"
+        base = _SQL_HALLAZGO + " AND " + " AND ".join(condiciones)
         with conexion(sesion["tenant_id"]) as con:
-            filas = con.execute(sql, (*valores, limite)).fetchall()
-        return {"excepciones": [_hallazgo_publico(h) for h in filas]}
+            total = con.execute(f"SELECT count(*) AS total FROM ({base}) AS coincidencias", valores).fetchone()["total"]
+            filas = con.execute(base + " ORDER BY h.gravedad, f.fecha DESC, h.id DESC LIMIT %s", (*valores, limite)).fetchall()
+        return {"excepciones": [_hallazgo_publico(h) for h in filas], "total": int(total or 0)}
 
     @router_excepciones.patch("/api/v1/excepciones/{hallazgo_id}")
     def actualizar_excepcion(hallazgo_id: int, entrada: ExcepcionEntrada, sesion: dict = Depends(sesion_actual)) -> dict:
