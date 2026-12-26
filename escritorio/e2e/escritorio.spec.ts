@@ -498,8 +498,9 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
     await expect(tarjetaResumen(page, "Contradicciones abiertas")).toHaveText("0", { timeout: 20_000 });
     await expect(tarjetaResumen(page, "Descartados (falsos positivos)")).toHaveText("0", { timeout: 20_000 });
     await expect(page.locator(".expediente-item")).toContainText("Parcial");
-    // La PUE recibida sin pago conciliado queda con IVA pendiente de comprobar (caso 14), no confirmada.
+    // Sin movimientos bancarios cargados el IVA sigue acreditable, con aviso: consistente y no el caso 14.
     await expect(tarjetaIva).toHaveClass(/hecho-consistente/);
+    await expect(tarjetaIva).toContainText("no se puede comprobar el pago");
   });
 
   await test.step("banco: crea cuenta, importa un estado y muestra la comparación del movimiento conciliado", async () => {
