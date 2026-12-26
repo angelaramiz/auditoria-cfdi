@@ -1168,6 +1168,64 @@ def probar_con_base() -> None:
             "la copia de hoja contable queda registrada con usuario, hoja, periodo y filas",
         )
 
+        print("F4-3: CSV de Banco en Contabilidad con permisos, registro y bitácora sin datos sensibles")
+        import json as _json_f43
+        ruta_banco_csv = "/api/v1/contabilidad/banco/conciliacion/exportacion"
+        cuerpo_banco = {
+            "anio": 2026,
+            "mes": 11,
+            "filas": 8,
+            "columnas": 18,
+            "estado": "sin_conciliar",
+            "moneda": "USD",
+            "con_busqueda": True,
+            "buscar": "NDI150203K21 NUBE DIGITAL 11111111-1111-1111-1111-111111111111 cuenta 0123456789",
+            "nombre": "NUBE DIGITAL",
+        }
+        revisar(post_json(ruta_banco_csv, None, cuerpo_banco).status_code == 401, "sin sesión, el registro CSV de Banco responde 401")
+        r_banco_capt = post_json(ruta_banco_csv, tok_captura, cuerpo_banco)
+        revisar(r_banco_capt.status_code == 403, "el capturista no puede descargar CSV de Banco (403)")
+        for tok, email in ((tok_admin, "admin@gha.mx"), (tok_fiscal, "fiscal@gha.mx"), (tok_auditor, "auditor@gha.mx")):
+            respuesta = post_json(ruta_banco_csv, tok, cuerpo_banco)
+            revisar(respuesta.status_code == 201 and respuesta.json().get("ok") is True, f"{email} registra y descarga CSV de Banco")
+        bit_banco = json_ok(get_json("/api/v1/bitacora", tok_admin, {"limite": 200}))["eventos"]
+        eventos_banco = [
+            e for e in bit_banco
+            if e["evento"] == "exportacion_csv" and e["detalle"].get("hoja") == "banco_conciliacion"
+        ]
+        revisar(
+            len(eventos_banco) == 3
+            and {e["usuario"] for e in eventos_banco} == {"admin@gha.mx", "fiscal@gha.mx", "auditor@gha.mx"}
+            and all(
+                e["detalle"].get("periodo") == "2026-11"
+                and e["detalle"].get("filas") == 8
+                and e["detalle"].get("columnas") == 18
+                and e["detalle"].get("formato") == "csv"
+                and e["detalle"].get("filtros") == {"estado": "sin_conciliar", "moneda": "USD", "buscar": "<omitido>"}
+                for e in eventos_banco
+            ),
+            "cada descarga de CSV de Banco deja un registro con usuario, periodo, filtros de catálogo y filas",
+        )
+        revisar(
+            "NDI150203K21" not in _json_f43.dumps(eventos_banco, ensure_ascii=False)
+            and "NUBE DIGITAL" not in _json_f43.dumps(eventos_banco, ensure_ascii=False)
+            and "11111111-1111-1111-1111-111111111111" not in _json_f43.dumps(eventos_banco, ensure_ascii=False)
+            and "0123456789" not in _json_f43.dumps(eventos_banco, ensure_ascii=False)
+            and not any(e["evento"] == "exportacion_csv" and e["detalle"].get("hoja") == "banco_conciliacion" and e["usuario"] == "captura@gha.mx" for e in bit_banco),
+            "la bitácora del CSV de Banco no guarda RFC, nombres, UUID, cuenta ni búsqueda libre",
+        )
+        revisar(
+            post_json(ruta_banco_csv, tok_admin, {**cuerpo_banco, "estado": "inventado"}).status_code == 422
+            and post_json(ruta_banco_csv, tok_admin, {**cuerpo_banco, "moneda": "NUBE"}).status_code == 422
+            and post_json(ruta_banco_csv, tok_admin, {**cuerpo_banco, "mes": 13}).status_code == 422,
+            "el registro CSV de Banco rechaza filtros fuera de catálogo y periodos inválidos",
+        )
+        bit_ajena = json_ok(get_json("/api/v1/bitacora", tok_b, {"limite": 200}))["eventos"]
+        revisar(
+            not any(e["evento"] == "exportacion_csv" and e["detalle"].get("hoja") == "banco_conciliacion" for e in bit_ajena),
+            "la bitácora del CSV de Banco de GHA no se mezcla con la de otra empresa",
+        )
+
         avisos = alertas_de(tok_auditor)
         revisar(avisos["resumen"]["total"] == 5 and avisos["resumen"]["por_tipo"] == {"presupuesto_excedido": 1, "fuera_de_horario": 4} and avisos["resumen"]["por_gravedad"] == {"ALERTA": 1, "REVISAR": 4} and avisos["estado_clasificacion"]["cola_en_cero"] is True, "alertas finales de noviembre: 1 de presupuesto y 4 de horario; el auditor las lee y la cola está en cero")
 

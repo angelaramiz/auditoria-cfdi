@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { pedir } from "./api";
+import { pedir, registrarDescargaCsvBanco } from "./api";
 import { dosDigitos, mensajeDe, periodoAnterior } from "./comun";
 
 type PeriodoBanco = {
@@ -404,10 +404,12 @@ function claseCuadre(estado: ExtractoBanco): { texto: string; clase: string } {
 export default function BancoContabilidadVista({
   servidor,
   token,
+  rol,
   recarga,
 }: {
   servidor: string;
   token: string;
+  rol: string;
   recarga: number;
 }) {
   const inicial = periodoAnterior();
@@ -419,6 +421,9 @@ export default function BancoContabilidadVista({
   const [buscar, setBuscar] = useState("");
   const [estadoFiltro, setEstadoFiltro] = useState<"todos" | "conciliado" | "sin_conciliar">("todos");
   const [monedaFiltro, setMonedaFiltro] = useState("todas");
+  const [descargandoCsv, setDescargandoCsv] = useState(false);
+  const [errorCsv, setErrorCsv] = useState("");
+  const puedeExportar = ["administrador", "fiscalista", "auditor"].includes(rol);
 
   useEffect(() => {
     let activo = true;
@@ -448,6 +453,7 @@ export default function BancoContabilidadVista({
     if (nuevoAnio === anio && nuevoMes === mes) return;
     setDatos(null);
     setNoDisponible("");
+    setErrorCsv("");
     setBuscar("");
     setEstadoFiltro("todos");
     setMonedaFiltro("todas");
@@ -485,17 +491,35 @@ export default function BancoContabilidadVista({
         ? "Pendiente de conciliar"
         : "Todo conciliado";
 
-  function descargarCsv() {
-    const csv = construirCsvBanco(filasFiltradas);
-    const blob = new Blob(["\ufeff", csv], { type: "text/csv;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const enlace = document.createElement("a");
-    enlace.href = url;
-    enlace.download = `conciliacion_banco_${anio}_${dosDigitos(mes)}.csv`;
-    document.body.appendChild(enlace);
-    enlace.click();
-    enlace.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  async function descargarCsv() {
+    if (!puedeExportar || descargandoCsv) return;
+    setDescargandoCsv(true);
+    setErrorCsv("");
+    try {
+      await registrarDescargaCsvBanco(servidor, token, {
+        anio,
+        mes,
+        filas: filasFiltradas.length,
+        columnas: 18,
+        estado: estadoFiltro,
+        moneda: monedaFiltro,
+        con_busqueda: buscar.trim() !== "",
+      });
+      const csv = construirCsvBanco(filasFiltradas);
+      const blob = new Blob(["\ufeff", csv], { type: "text/csv;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const enlace = document.createElement("a");
+      enlace.href = url;
+      enlace.download = `conciliacion_banco_${anio}_${dosDigitos(mes)}.csv`;
+      document.body.appendChild(enlace);
+      enlace.click();
+      enlace.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (error) {
+      setErrorCsv(`No se pudo descargar el CSV: ${mensajeDe(error)}`);
+    } finally {
+      setDescargandoCsv(false);
+    }
   }
 
   return (
@@ -657,9 +681,24 @@ export default function BancoContabilidadVista({
               </div>
               <div className="acciones-fila">
                 <span className="chip chip-muted">{filasFiltradas.length} de {filasDetalle.length} movimiento(s)</span>
-                <button type="button" className="boton boton-secundario" onClick={descargarCsv}>Descargar CSV</button>
+                <button
+                  type="button"
+                  className="boton boton-secundario"
+                  onClick={() => void descargarCsv()}
+                  disabled={!puedeExportar || descargandoCsv}
+                  title={
+                    puedeExportar
+                      ? "Descarga las filas filtradas en CSV; la descarga queda registrada en bitácora"
+                      : "Solo administrador, fiscalista o auditor pueden descargar el CSV de Banco"
+                  }
+                >
+                  {descargandoCsv ? "Descargando…" : "Descargar CSV"}
+                </button>
               </div>
             </div>
+            {errorCsv && (
+              <div className="aviso aviso-error" role="alert">{errorCsv}</div>
+            )}
             {filasFiltradas.length === 0 ? (
               <div className="vacio">
                 <strong>Sin movimientos que coincidan con los filtros.</strong>

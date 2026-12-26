@@ -96,7 +96,7 @@ def _borrar_empresa(rfc: str) -> None:
         con.execute("DELETE FROM tenants WHERE rfc = %s", (rfc,))
 
 
-def _borrar_cuentas() -> None:
+def _borrar_cuentas(extras: list[tuple[str, str, str, str]] | None = None) -> None:
     sys.path.insert(0, str(MOTOR))
     os.environ["DATABASE_URL"] = _dsn()
     os.environ["AUDITORIA_SERVICIO"] = _servicio()
@@ -104,7 +104,7 @@ def _borrar_cuentas() -> None:
     import identidad
 
     with identidad.conexion() as ic:
-        for _, email, _, _ in USUARIOS:
+        for _, email, _, _ in list(USUARIOS) + list(extras or []):
             ic.execute("DELETE FROM cuentas WHERE email = %s", (email,))
 
 
@@ -142,14 +142,20 @@ def preparar(args: argparse.Namespace) -> dict:
     import seguridad
 
     rfc = args.rfc.strip().upper()
+    extras = {
+        "fiscalista": ("fiscalista", "fiscalista@e2e.mx", "Fiscalista E2E", "fiscalista"),
+        "auditor": ("auditor", "auditor@e2e.mx", "Auditor E2E", "auditor"),
+    }
+    roles_extra = [r.strip().lower() for r in (getattr(args, "roles_extra", "") or "").split(",") if r.strip()]
+    usuarios = list(USUARIOS) + [extras[rol] for rol in roles_extra]
     _borrar_empresa(rfc)
-    _borrar_cuentas()
+    _borrar_cuentas(usuarios)
     nombre = args.nombre or f"Prueba E2E {rfc}"
     tenant_id = api_cli.crear_empresa(nombre, rfc)
 
     correos: dict[str, str] = {}
     mfa: dict[str, str] = {}
-    for rol, email, nombre_usuario, rol_local in USUARIOS:
+    for rol, email, nombre_usuario, rol_local in usuarios:
         with identidad.conexion() as ic:
             cuenta = identidad.crear_cuenta(ic, email, nombre_usuario, PASSWORD)
             cid = str(cuenta["id"])
@@ -463,6 +469,32 @@ def sembrar_facturas_hoja(args: argparse.Namespace) -> dict:
     }
 
 
+def ajustar_factura_e2e(args: argparse.Namespace) -> dict:
+    """Ajusta emisor/total de una factura E2E para probar fórmulas y negativos."""
+    rfc = args.rfc.strip().upper()
+    cambios: list[str] = []
+    valores: list[object] = []
+    if args.emisor is not None:
+        cambios.append("nombre_emisor = %s")
+        valores.append(args.emisor)
+    if args.total is not None:
+        cambios.append("total = %s")
+        valores.append(args.total)
+    if not cambios:
+        raise SystemExit("Indica --emisor o --total.")
+    with _conectar() as con:
+        tenant_id = _tenant_id(con, rfc)
+        con.execute("SET ROLE rol_app")
+        con.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
+        fila = con.execute(
+            f"UPDATE facturas SET {', '.join(cambios)} WHERE tenant_id = %s AND lower(uuid_cfdi) = lower(%s) RETURNING id",
+            (*valores, tenant_id, args.uuid.strip()),
+        ).fetchone()
+        if not fila:
+            raise SystemExit(f"No existe la factura {args.uuid} para {rfc}.")
+    return {"ok": True, "rfc": rfc, "uuid": args.uuid, "emisor": args.emisor, "total": args.total}
+
+
 def limpiar(args: argparse.Namespace) -> dict:
     rfc = args.rfc.strip().upper()
     _borrar_empresa(rfc)
@@ -563,6 +595,7 @@ def main(argv: list[str] | None = None) -> int:
     p_prep.add_argument("--rfc", required=True)
     p_prep.add_argument("--nombre")
     p_prep.add_argument("--fixture", required=True)
+    p_prep.add_argument("--roles-extra", default="", help="Roles adicionales separados por coma: fiscalista,auditor")
 
     for nombre in ("alterar", "restaurar"):
         p_iva = ordenes.add_parser(nombre)
@@ -577,6 +610,12 @@ def main(argv: list[str] | None = None) -> int:
     p_hoja.add_argument("--rfc", required=True)
     p_hoja.add_argument("--base-uuid", required=True)
     p_hoja.add_argument("--cantidad", type=int, default=18)
+
+    p_ajuste = ordenes.add_parser("ajustar-factura")
+    p_ajuste.add_argument("--rfc", required=True)
+    p_ajuste.add_argument("--uuid", required=True)
+    p_ajuste.add_argument("--emisor", default=None)
+    p_ajuste.add_argument("--total", default=None)
 
     p_limpiar = ordenes.add_parser("limpiar")
     p_limpiar.add_argument("--rfc", required=True)
@@ -621,6 +660,8 @@ def main(argv: list[str] | None = None) -> int:
             datos = preparar_segunda_revision(args)
         elif args.orden == "sembrar-hoja":
             datos = sembrar_facturas_hoja(args)
+        elif args.orden == "ajustar-factura":
+            datos = ajustar_factura_e2e(args)
         elif args.orden == "alterar":
             datos = cambiar_iva(args, "160.01")
         elif args.orden == "restaurar":

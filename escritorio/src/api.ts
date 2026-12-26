@@ -488,6 +488,25 @@ export async function registrarCopiaHoja(
   });
 }
 
+export async function registrarDescargaCsvBanco(
+  servidor: string,
+  token: string | null,
+  datos: {
+    anio: number;
+    mes: number;
+    filas: number;
+    columnas: number;
+    estado: "todos" | "conciliado" | "sin_conciliar";
+    moneda: string;
+    con_busqueda: boolean;
+  },
+): Promise<{ ok: boolean }> {
+  return pedir<{ ok: boolean }>(servidor, token, "/api/v1/contabilidad/banco/conciliacion/exportacion", {
+    method: "POST",
+    body: JSON.stringify(datos),
+  });
+}
+
 export async function descargarArchivo(
   servidor: string,
   token: string | null,

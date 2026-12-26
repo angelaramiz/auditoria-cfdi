@@ -1017,8 +1017,8 @@ export default function ContabilidadVista({
       valor: (f) => `${f.factura_uuid} ${f.descripcion}`.trim(),
       render: (f) => (<><span className="mono" title={f.factura_uuid}>{f.factura_uuid ? `${f.factura_uuid.slice(0, 8)}.` : "-"}</span><span className="subtexto">{f.descripcion || "-"}</span></>),
     },
-    { clave: "debe", etiqueta: "Debe", ancho: 104, alinear: "der" },
-    { clave: "haber", etiqueta: "Haber", ancho: 104, alinear: "der" },
+    { clave: "debe", etiqueta: "Debe", ancho: 104, alinear: "der", tipo: "numero" },
+    { clave: "haber", etiqueta: "Haber", ancho: 104, alinear: "der", tipo: "numero" },
     {
       clave: "origen_clasificacion", etiqueta: "Origen", ancho: 104,
       valor: (f) => etiquetaOrigenPoliza(f.origen_clasificacion),

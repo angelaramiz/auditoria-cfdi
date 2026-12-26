@@ -255,7 +255,7 @@ function construirFilasConciliacion(reporte: ReporteBanco): FilaHoja[] {
 const COLUMNAS_CONCILIACION: ColumnaHoja[] = [
   { clave: "fecha", etiqueta: "Fecha mov.", ancho: 96 },
   { clave: "tipo", etiqueta: "Tipo", ancho: 104 },
-  { clave: "importe_mov", etiqueta: "Importe mov.", ancho: 108, alinear: "der" },
+  { clave: "importe_mov", etiqueta: "Importe mov.", ancho: 108, alinear: "der", tipo: "numero" },
   { clave: "moneda", etiqueta: "Moneda", ancho: 66, alinear: "centro" },
   { clave: "banco", etiqueta: "Banco", ancho: 110 },
   { clave: "cuenta", etiqueta: "Cuenta", ancho: 190, envolver: true },
@@ -273,8 +273,8 @@ const COLUMNAS_CONCILIACION: ColumnaHoja[] = [
   },
   { clave: "contraparte", etiqueta: "Contraparte", ancho: 220, envolver: true },
   { clave: "fecha_doc", etiqueta: "Fecha doc.", ancho: 94 },
-  { clave: "importe_doc", etiqueta: "Importe doc.", ancho: 108, alinear: "der" },
-  { clave: "diferencia", etiqueta: "Diferencia", ancho: 104, alinear: "der" },
+  { clave: "importe_doc", etiqueta: "Importe doc.", ancho: 108, alinear: "der", tipo: "numero" },
+  { clave: "diferencia", etiqueta: "Diferencia", ancho: 104, alinear: "der", tipo: "numero" },
   {
     clave: "coincide", etiqueta: "Coincide", ancho: 82, alinear: "centro",
     render: (f) => (f.coincide ? <span className={f.coincide === "Sí" ? "chip chip-ok" : "chip chip-warn"}>{f.coincide}</span> : null),

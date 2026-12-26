@@ -7,6 +7,7 @@ Datos sintéticos sobre PostgreSQL local desechable. Servicio Auditoría.
 
 from __future__ import annotations
 
+import csv
 import io
 import json
 import os
@@ -384,6 +385,53 @@ def main() -> int:
             cliente.post("/api/v1/exportaciones/copia-hoja", headers=cab(tok_admin), json={"hoja": "x/y", "periodo": "2026-11", "filas": 1, "columnas": 2}).status_code == 422,
             "una hoja con caracteres inválidos se rechaza",
         )
+
+        print("F4-2: fórmulas neutralizadas en CSV de pólizas y balanza")
+        import resultados
+        inicios_peligrosos = (
+            '=HYPERLINK("http://ejemplo.invalid","Ver")',
+            "+SUMA(1,1)",
+            "-RESTA",
+            "@ARROBA",
+            "\tTABULADOR",
+            "\rRETORNO",
+        )
+        for valor in inicios_peligrosos:
+            fila_poliza = {columna: "" for columna in resultados.COLUMNAS_POLIZAS}
+            fila_poliza.update({
+                "cuenta_codigo": "601-001",
+                "cuenta_nombre": valor,
+                "contraparte_nombre": valor,
+                "descripcion": valor,
+                "debe": "-150.00",
+                "haber": "10.00",
+            })
+            csv_poliza = resultados.filas_a_csv([fila_poliza], resultados.COLUMNAS_POLIZAS)
+            leida_poliza = list(csv.DictReader(io.StringIO(csv_poliza.lstrip("\ufeff"), newline="")))[0]
+            revisar(
+                leida_poliza["contraparte_nombre"] == "'" + valor
+                and leida_poliza["cuenta_nombre"] == "'" + valor
+                and leida_poliza["descripcion"] == "'" + valor
+                and leida_poliza["debe"] == "-150.00",
+                f"CSV de pólizas neutraliza texto peligroso {valor[:6]!r} y conserva importe negativo numérico",
+            )
+            fila_balanza = {
+                "cuenta_codigo": "601-001",
+                "cuenta_nombre": valor,
+                "tipo_cuenta": "gasto",
+                "debe": "-150.00",
+                "haber": "10.00",
+                "saldo_deudor": "0.00",
+                "saldo_acreedor": "160.00",
+            }
+            csv_balanza = resultados.filas_a_csv([fila_balanza], resultados.COLUMNAS_BALANZA)
+            leida_balanza = list(csv.DictReader(io.StringIO(csv_balanza.lstrip("\ufeff"), newline="")))[0]
+            revisar(
+                leida_balanza["cuenta_nombre"] == "'" + valor
+                and leida_balanza["debe"] == "-150.00"
+                and leida_balanza["haber"] == "10.00",
+                f"CSV de balanza neutraliza cuenta peligrosa {valor[:6]!r} y conserva importe negativo numérico",
+            )
 
         print("Monitoreo: CFDI en etapa y Etapas con filtros y orden")
         params_cfdi = {"anio": 2026, "mes": 11, "orden": "total", "direccion": "asc", "limite": 500}

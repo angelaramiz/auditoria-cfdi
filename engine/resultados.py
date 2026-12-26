@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import csv
 import io
+import re
 from datetime import date, timedelta
 from decimal import Decimal
 
@@ -544,11 +545,36 @@ def totales_balanza(filas: list[dict]) -> dict:
     }
 
 
-def filas_a_csv(filas: list[dict], columnas: list[str]) -> str:
-    """CSV con BOM (para Excel en español), comillas mínimas y saltos ``\\n``."""
+_COLUMNAS_IMPORTE_CSV = frozenset({"debe", "haber", "saldo_deudor", "saldo_acreedor"})
+_NUMERO_CSV = re.compile(r"^-?\d+(?:\.\d+)?$")
+_INICIO_FORMULA = re.compile(r"^(?:\s*[=+\-@]|[\t\r\n])")
+
+
+def _valor_csv_seguro(columna: str, valor, numericas: frozenset[str]) -> object:
+    """Neutraliza fórmulas en texto; los importes negativos siguen numéricos."""
+    if not isinstance(valor, str):
+        return valor
+    if columna in numericas and _NUMERO_CSV.fullmatch(valor.strip()):
+        return valor
+    if _INICIO_FORMULA.match(valor):
+        return "'" + valor
+    return valor
+
+
+def filas_a_csv(filas: list[dict], columnas: list[str], columnas_numericas: frozenset[str] | None = None) -> str:
+    """CSV con BOM (para Excel en español), comillas mínimas y saltos ``\\n``.
+
+    Los textos que empiezan con =, +, -, @, tabulador o retorno se escriben
+    como texto anteponiendo un apóstrofo; las columnas de importe conservan
+    los números negativos sin prefijo para que Excel los trate como números.
+    """
+    numericas = _COLUMNAS_IMPORTE_CSV if columnas_numericas is None else frozenset(columnas_numericas)
     buffer = io.StringIO(newline="")
     escritor = csv.DictWriter(buffer, fieldnames=columnas, lineterminator="\n", extrasaction="ignore")
     escritor.writeheader()
     for fila in filas:
-        escritor.writerow(fila)
+        escritor.writerow({
+            columna: _valor_csv_seguro(columna, fila.get(columna), numericas)
+            for columna in columnas
+        })
     return "\ufeff" + buffer.getvalue()

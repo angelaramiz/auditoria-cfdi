@@ -2317,7 +2317,7 @@ export default function App() {
           : <IvaContabilidadVista servidor={config.servidor} token={sesion.token} recarga={recarga} />)}
         {vista === "banco" && (ES_AUDITORIA
           ? <BancoVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />
-          : <BancoContabilidadVista servidor={config.servidor} token={sesion.token} recarga={recarga} />)}
+          : <BancoContabilidadVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />)}
         {vista === "contabilidad" && <ContabilidadVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />}
         {vista === "puente" && <PuenteVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />}
         {vista === "correo" && ES_AUDITORIA && (

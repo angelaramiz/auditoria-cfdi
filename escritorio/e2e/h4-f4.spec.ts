@@ -152,6 +152,7 @@ test.beforeAll(async () => {
     "--rfc", rfc,
     "--nombre", `Prueba E2E H4-F4 ${rfc}`,
     "--fixture", path.join(perfilTemporal, "pue_h4f4.xml"),
+    "--roles-extra", "fiscalista,auditor",
   ]);
 });
 
@@ -177,6 +178,12 @@ test("H4-F4 administrador: descarga .xlsx de Facturas y Monitoreo y copia hoja c
     await expect(tarjeta.getByText("terminado", { exact: true })).toBeVisible({ timeout: 90_000 });
     await tarjeta.getByRole("button", { name: /Ver en bandeja/ }).click();
     await expect(page.locator("section.facturas-panel table.hoja-calculo tbody tr.fila-click")).toHaveCount(1, { timeout: 20_000 });
+    python("ajustar-factura", [
+      "--rfc", datos.rfc,
+      "--uuid", datos.fixture.uuid,
+      "--emisor", "=1+1",
+      "--total", "-150.00",
+    ]);
     python("sembrar-hoja", ["--rfc", datos.rfc, "--base-uuid", datos.fixture.uuid, "--cantidad", "18"]);
     await page.locator(".principal header").getByRole("button", { name: "Actualizar" }).click();
     const filas = page.locator("section.facturas-panel table.hoja-calculo tbody tr.fila-click");
@@ -229,6 +236,152 @@ test("H4-F4 administrador: descarga .xlsx de Facturas y Monitoreo y copia hoja c
   }
 });
 
+test("H4-F4 F4-1 administrador: Ctrl+A/C fuera, menú, arrastre, celda y filtro", async () => {
+  const erroresPagina: string[] = [];
+  const { app, page } = await abrirApp("admin-f41");
+  page.on("pageerror", (error) => erroresPagina.push(String(error)));
+  try {
+    await entrar(page, datos.usuarios.administrador);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const filas = page.locator("section.facturas-panel table.hoja-calculo tbody tr.fila-click");
+    await expect(filas).toHaveCount(19, { timeout: 20_000 });
+    const copias: number[] = [];
+    page.on("response", (respuesta) => {
+      if (respuesta.url().includes("/api/v1/exportaciones/copia-hoja")) copias.push(respuesta.status());
+    });
+    const escribirPortapapeles = (texto: string) => app.evaluate(({ clipboard }, valor) => clipboard.writeText(valor), texto);
+    const leerPortapapeles = () => app.evaluate(({ clipboard }) => clipboard.readText());
+    const estadoHoja = page.locator("section.facturas-panel .hoja-barra-estado");
+
+    // F4-1: Ctrl+A/C con el foco fuera de la hoja.
+    await page.locator(".principal header h1").click();
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+    await escribirPortapapeles("SENTINELA");
+    await page.keyboard.press("Control+A");
+    await page.keyboard.press("Control+C");
+    await expect.poll(() => copias.length, { timeout: 5_000 }).toBe(1);
+    const copiaSeleccion = await leerPortapapeles();
+    expect(copiaSeleccion).toContain("'=1+1");
+    expect(copias).toEqual([201]);
+
+    // Menú Copiar con la selección sobre la hoja.
+    await escribirPortapapeles("SENTINELA");
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.copy());
+    await expect.poll(() => copias.length, { timeout: 5_000 }).toBe(2);
+    expect(await leerPortapapeles()).toContain("'=1+1");
+    expect(copias).toEqual([201, 201]);
+
+    // Arrastre que empieza fuera de la hoja y termina dentro.
+    await page.evaluate(() => window.getSelection()?.removeAllRanges());
+    const filtrosF41 = page.locator("section.facturas-panel .facturas-filtros");
+    await filtrosF41.getByLabel("Mes").selectOption(String(datos.fixture.mes));
+    await filtrosF41.getByLabel("Año").fill(String(datos.fixture.anio));
+    await expect(filas).toHaveCount(1, { timeout: 20_000 });
+    await page.locator("section.facturas-panel .hoja-bloque").first().scrollIntoViewIfNeeded();
+    await page.waitForTimeout(450);
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+    const celdaDrag = page.locator("section.facturas-panel td[data-celda]").filter({ hasText: "=1+1" }).first();
+    const cabeceraHoja = await page.locator(".principal header h1").boundingBox();
+    const celdaDestino = await celdaDrag.boundingBox();
+    expect(cabeceraHoja).not.toBeNull();
+    expect(celdaDestino).not.toBeNull();
+    await page.mouse.move(cabeceraHoja!.x + 2, cabeceraHoja!.y + cabeceraHoja!.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(celdaDestino!.x + celdaDestino!.width / 2, celdaDestino!.y + celdaDestino!.height / 2, { steps: 8 });
+    await page.mouse.up();
+    await escribirPortapapeles("SENTINELA");
+    await page.keyboard.press("Control+C");
+    await expect.poll(() => copias.length, { timeout: 5_000 }).toBe(3);
+    expect(await leerPortapapeles()).toContain("'=1+1");
+    expect(copias).toEqual([201, 201, 201]);
+
+    // Una celda copiada con Ctrl+C también registra y neutraliza.
+    const celdaEmisor = page.locator("section.facturas-panel td[data-celda]").filter({ hasText: "=1+1" }).first();
+    await celdaEmisor.click();
+    await expect(page.locator(".drawer")).toBeVisible({ timeout: 10_000 });
+    await expect(page.locator(".drawer")).toBeFocused({ timeout: 5_000 });
+    await page.keyboard.press("Escape");
+    await expect(page.locator(".drawer")).toHaveCount(0);
+    await expect(page.locator("section.facturas-panel .hoja-envoltura")).toBeFocused();
+    await expect(page.locator("section.facturas-panel .hoja-celda-sel")).toHaveAttribute("data-celda", "C1");
+    await escribirPortapapeles("SENTINELA");
+    await page.keyboard.press("Control+C");
+    await expect.poll(() => copias.length, { timeout: 5_000 }).toBe(4);
+    expect(await leerPortapapeles()).toBe("'=1+1");
+    expect(copias).toEqual([201, 201, 201, 201]);
+
+    // Si falla el registro de una celda, el portapapeles no cambia.
+    await page.route("**/api/v1/exportaciones/copia-hoja", (ruta) =>
+      ruta.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ detail: "Fallo simulado de bitácora" }) }),
+    );
+    await escribirPortapapeles("SENTINELA-FALLO");
+    await page.keyboard.press("Control+C");
+    await expect(estadoHoja).toContainText("No se pudo registrar la copia en la bitácora", { timeout: 10_000 });
+    expect(await leerPortapapeles()).toBe("SENTINELA-FALLO");
+    await page.unroute("**/api/v1/exportaciones/copia-hoja");
+
+    // Copiar texto dentro de un campo de filtro sigue funcionando y no registra hoja.
+    const antesFiltro = copias.length;
+    const filtroHoja = page.locator("section.facturas-panel input.hoja-filtro-control").first();
+    await escribirPortapapeles("SENTINELA-FILTRO");
+    await filtroHoja.fill("COPIA-FILTRO");
+    await filtroHoja.press("Control+A");
+    await filtroHoja.press("Control+C");
+    await expect.poll(leerPortapapeles, { timeout: 5_000 }).toBe("COPIA-FILTRO");
+    expect(copias.length).toBe(antesFiltro);
+    expect(erroresPagina, "sin errores no capturados en la interfaz").toEqual([]);
+  } finally {
+    await app.close().catch(() => undefined);
+  }
+});
+
+test("H4-F4 F4-2: «Copiar hoja» y celda neutralizan fórmulas y conservan negativos", async () => {
+  const { app, page } = await abrirApp("admin-f42");
+  try {
+    await entrar(page, datos.usuarios.administrador);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const filas = page.locator("section.facturas-panel table.hoja-calculo tbody tr.fila-click");
+    await expect(filas).toHaveCount(19, { timeout: 20_000 });
+    const filtros = page.locator("section.facturas-panel .facturas-filtros");
+    await filtros.getByLabel("Mes").selectOption(String(datos.fixture.mes));
+    await filtros.getByLabel("Año").fill(String(datos.fixture.anio));
+    await expect(filas).toHaveCount(1, { timeout: 20_000 });
+    const copias: number[] = [];
+    page.on("response", (respuesta) => {
+      if (respuesta.url().includes("/api/v1/exportaciones/copia-hoja")) copias.push(respuesta.status());
+    });
+    const escribirPortapapeles = (texto: string) => app.evaluate(({ clipboard }, valor) => clipboard.writeText(valor), texto);
+    const leerPortapapeles = () => app.evaluate(({ clipboard }) => clipboard.readText());
+    const copiar = page.locator("section.facturas-panel").getByRole("button", { name: "Copiar hoja", exact: true });
+    await escribirPortapapeles("SENTINELA");
+    await copiar.click();
+    await expect(page.locator("section.facturas-panel .hoja-barra-estado")).toContainText("Hoja copiada: 1 fila(s) × 21 columna(s)");
+    await expect.poll(() => copias.length, { timeout: 10_000 }).toBe(1);
+    expect(copias).toEqual([201]);
+    const tsv = (await leerPortapapeles()).split(/\r?\n/);
+    const encabezados = tsv[0].split("\t");
+    const celdas = tsv[1].split("\t");
+    expect(celdas[encabezados.indexOf("Emisor / Proveedor")], "texto con = sale neutralizado en «Copiar hoja»").toBe("'=1+1");
+    expect(celdas[encabezados.indexOf("Total")], "importe negativo sigue numérico en «Copiar hoja»").toBe("-150.00");
+
+    const celdaEmisor = page.locator("section.facturas-panel td[data-celda]").filter({ hasText: "=1+1" }).first();
+    await celdaEmisor.click();
+    await expect(page.locator(".drawer")).toBeVisible({ timeout: 10_000 });
+    await expect(page.locator(".drawer")).toBeFocused({ timeout: 5_000 });
+    await page.keyboard.press("Escape");
+    await expect(page.locator(".drawer")).toHaveCount(0);
+    await expect(page.locator("section.facturas-panel .hoja-envoltura")).toBeFocused();
+    await expect(page.locator("section.facturas-panel .hoja-celda-sel")).toHaveAttribute("data-celda", "C1");
+    await escribirPortapapeles("SENTINELA");
+    await page.keyboard.press("Control+C");
+    await expect.poll(() => copias.length, { timeout: 5_000 }).toBe(2);
+    expect(await leerPortapapeles()).toBe("'=1+1");
+    expect(copias).toEqual([201, 201]);
+  } finally {
+    await app.close().catch(() => undefined);
+  }
+});
+
 test("H4-F4 capturista: Copiar hoja y Excel deshabilitados en Facturas y Monitoreo", async () => {
   const erroresPagina: string[] = [];
   const { app, page } = await abrirApp("capturista");
@@ -241,9 +394,81 @@ test("H4-F4 capturista: Copiar hoja y Excel deshabilitados en Facturas y Monitor
     await expect(page.locator("section.facturas-panel").getByRole("button", { name: "Descargar Excel", exact: true })).toBeDisabled();
     const copiar = page.locator("section.facturas-panel").getByRole("button", { name: "Copiar hoja", exact: true });
     await expect(copiar).toBeDisabled();
+    const copias: number[] = [];
+    page.on("response", (respuesta) => {
+      if (respuesta.url().includes("/api/v1/exportaciones/copia-hoja")) copias.push(respuesta.status());
+    });
+    const escribirPortapapeles = (texto: string) => app.evaluate(({ clipboard }, valor) => clipboard.writeText(valor), texto);
+    const leerPortapapeles = () => app.evaluate(({ clipboard }) => clipboard.readText());
+    const estadoHoja = page.locator("section.facturas-panel .hoja-barra-estado");
+
+    // F4-1: con el foco fuera de la hoja, Ctrl+A y Ctrl+C no sacan datos.
+    await page.locator(".principal header h1").click();
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+    await escribirPortapapeles("SENTINELA");
+    await page.keyboard.press("Control+A");
+    await page.keyboard.press("Control+C");
+    await expect(estadoHoja).toContainText("Tu rol no puede copiar datos de la hoja.");
+    expect(await leerPortapapeles()).toBe("SENTINELA");
+
+    // Menú Copiar con la selección sobre la hoja.
+    await escribirPortapapeles("SENTINELA-MENU");
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.copy());
+    await page.waitForTimeout(300);
+    expect(await leerPortapapeles()).toBe("SENTINELA-MENU");
+
+    // Arrastrar desde fuera de la hoja hasta dentro de una celda.
+    await page.evaluate(() => window.getSelection()?.removeAllRanges());
+    const filtrosCapt = page.locator("section.facturas-panel .facturas-filtros");
+    await filtrosCapt.getByLabel("Mes").selectOption(String(datos.fixture.mes));
+    await filtrosCapt.getByLabel("Año").fill(String(datos.fixture.anio));
+    await expect(filas).toHaveCount(1, { timeout: 20_000 });
+    await page.locator("section.facturas-panel .hoja-bloque").first().scrollIntoViewIfNeeded();
+    await page.waitForTimeout(450);
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+    const celdaArrastre = page.locator("section.facturas-panel td[data-celda]").filter({ hasText: "=1+1" }).first();
+    const cabeceraHoja = await page.locator(".principal header h1").boundingBox();
+    const celdaDestino = await celdaArrastre.boundingBox();
+    expect(cabeceraHoja).not.toBeNull();
+    expect(celdaDestino).not.toBeNull();
+    await page.mouse.move(cabeceraHoja!.x + 2, cabeceraHoja!.y + cabeceraHoja!.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(celdaDestino!.x + celdaDestino!.width / 2, celdaDestino!.y + celdaDestino!.height / 2, { steps: 10 });
+    await page.mouse.up();
+    await escribirPortapapeles("SENTINELA-ARRASTRE");
+    await page.keyboard.press("Control+C");
+    await expect(estadoHoja).toContainText("Tu rol no puede copiar datos de la hoja.");
+    const trasArrastre = await leerPortapapeles();
+    expect(trasArrastre).not.toContain("EMISOR HOJA");
+    expect(trasArrastre).not.toContain("=1+1");
+    expect(trasArrastre).toBe("SENTINELA-ARRASTRE");
+
+    // Ctrl+C con una celda seleccionada.
+    await page.evaluate(() => window.getSelection()?.removeAllRanges());
+    const celdaEmisor = page.locator("section.facturas-panel td[data-celda]").filter({ hasText: "=1+1" }).first();
+    await celdaEmisor.click();
+    await expect(page.locator(".drawer")).toBeVisible({ timeout: 10_000 });
+    await expect(page.locator(".drawer")).toBeFocused({ timeout: 5_000 });
+    await page.keyboard.press("Escape");
+    await expect(page.locator(".drawer")).toHaveCount(0);
+    await expect(page.locator("section.facturas-panel .hoja-envoltura")).toBeFocused();
+    await expect(page.locator("section.facturas-panel .hoja-celda-sel")).toHaveAttribute("data-celda", "C1");
+    await escribirPortapapeles("SENTINELA-CELDA");
+    await page.keyboard.press("Control+C");
+    await expect(estadoHoja).toContainText("Tu rol no puede copiar datos de la hoja.");
+    expect(await leerPortapapeles()).toBe("SENTINELA-CELDA");
+
+    // Copiar texto dentro de un campo de filtro sí funciona para el capturista.
+    const filtroHoja = page.locator("section.facturas-panel input.hoja-filtro-control").first();
+    await filtroHoja.fill("COPIA-CAPTURISTA");
+    await filtroHoja.press("Control+A");
+    await filtroHoja.press("Control+C");
+    await expect.poll(leerPortapapeles, { timeout: 5_000 }).toBe("COPIA-CAPTURISTA");
+    expect(copias).toEqual([]);
+    await filtroHoja.fill("");
     await page.locator("section.facturas-panel .hoja-envoltura").focus();
     await page.keyboard.press("Control+C");
-    await expect(page.locator("section.facturas-panel .hoja-barra-estado")).toContainText("Tu rol no puede copiar datos de la hoja.");
+    await expect(estadoHoja).toContainText("Tu rol no puede copiar datos de la hoja.");
     await page.locator("nav.nav button.nav-item", { hasText: "Monitoreo por etapa" }).click();
     await expect(page.locator(".principal header h1")).toHaveText("Monitoreo por etapa");
     await expect(page.locator(".monitoreo-vista").getByRole("button", { name: "Descargar Excel", exact: true }).first()).toBeDisabled();
@@ -251,5 +476,63 @@ test("H4-F4 capturista: Copiar hoja y Excel deshabilitados en Facturas y Monitor
     expect(erroresPagina, "sin errores no capturados en la interfaz").toEqual([]);
   } finally {
     await app.close().catch(() => undefined);
+  }
+});
+
+test("H4-F4 F4-1 fiscalista y auditor: Ctrl+A/C, celda y filtro registran cada copia", async () => {
+  for (const rol of ["fiscalista", "auditor"] as const) {
+    const erroresPagina: string[] = [];
+    const { app, page } = await abrirApp(rol);
+    page.on("pageerror", (error) => erroresPagina.push(String(error)));
+    try {
+      await entrar(page, datos.usuarios[rol]);
+      await page.setViewportSize({ width: 1440, height: 900 });
+      const filas = page.locator("section.facturas-panel table.hoja-calculo tbody tr.fila-click");
+      await expect(filas).toHaveCount(19, { timeout: 20_000 });
+      const copias: number[] = [];
+      page.on("response", (respuesta) => {
+        if (respuesta.url().includes("/api/v1/exportaciones/copia-hoja")) copias.push(respuesta.status());
+      });
+      const escribirPortapapeles = (texto: string) => app.evaluate(({ clipboard }, valor) => clipboard.writeText(valor), texto);
+      const leerPortapapeles = () => app.evaluate(({ clipboard }) => clipboard.readText());
+      await page.locator(".principal header h1").click();
+      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+      await escribirPortapapeles("SENTINELA");
+      await page.keyboard.press("Control+A");
+      await page.keyboard.press("Control+C");
+      await expect.poll(() => copias.length, { timeout: 5_000 }).toBe(1);
+      expect(copias).toEqual([201]);
+      expect(await leerPortapapeles()).toContain("'=1+1");
+
+      await page.evaluate(() => window.getSelection()?.removeAllRanges());
+      const filtrosRol = page.locator("section.facturas-panel .facturas-filtros");
+      await filtrosRol.getByLabel("Mes").selectOption(String(datos.fixture.mes));
+      await filtrosRol.getByLabel("Año").fill(String(datos.fixture.anio));
+      await expect(filas).toHaveCount(1, { timeout: 20_000 });
+      const celdaEmisor = page.locator("section.facturas-panel td[data-celda]").filter({ hasText: "=1+1" }).first();
+      await celdaEmisor.click();
+      await expect(page.locator(".drawer")).toBeVisible({ timeout: 10_000 });
+      await expect(page.locator(".drawer")).toBeFocused({ timeout: 5_000 });
+      await page.keyboard.press("Escape");
+      await expect(page.locator(".drawer")).toHaveCount(0);
+      await expect(page.locator("section.facturas-panel .hoja-envoltura")).toBeFocused();
+      await expect(page.locator("section.facturas-panel .hoja-celda-sel")).toHaveAttribute("data-celda", "C1");
+      await escribirPortapapeles("SENTINELA-CELDA");
+      await page.keyboard.press("Control+C");
+      await expect.poll(() => copias.length, { timeout: 5_000 }).toBe(2);
+      expect(copias).toEqual([201, 201]);
+      expect(await leerPortapapeles()).toBe("'=1+1");
+
+      const filtroHoja = page.locator("section.facturas-panel input.hoja-filtro-control").first();
+      await filtroHoja.fill(`COPIA-${rol}`);
+      await filtroHoja.press("Control+A");
+      await filtroHoja.press("Control+C");
+      await expect.poll(leerPortapapeles, { timeout: 5_000 }).toBe(`COPIA-${rol}`);
+      expect(copias).toEqual([201, 201]);
+      await filtroHoja.fill("");
+      expect(erroresPagina, `sin errores no capturados como ${rol}`).toEqual([]);
+    } finally {
+      await app.close().catch(() => undefined);
+    }
   }
 });

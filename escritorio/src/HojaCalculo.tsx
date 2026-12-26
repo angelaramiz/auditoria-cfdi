@@ -33,6 +33,82 @@ export type PieHoja = CeldaPie[] | ((filasVisibles: FilaHoja[]) => CeldaPie[]);
 
 export type OrdenHoja = { clave: string; direccion: "asc" | "desc" };
 
+const INICIO_FORMULA = /^(?:\s*[=+\-@]|[\t\r\n])/;
+const NUMERO_SIMPLE = /^-?\d+(?:\.\d+)?$/;
+
+function neutralizarFormula(texto: string): string {
+  return INICIO_FORMULA.test(texto) ? `'${texto}` : texto;
+}
+
+function neutralizarCelda(columna: ColumnaHoja, texto: string): string {
+  const cadena = String(texto ?? "");
+  if (columna.tipo === "numero" && NUMERO_SIMPLE.test(cadena.trim())) return cadena;
+  return neutralizarFormula(cadena);
+}
+
+function celdaTsv(columna: ColumnaHoja, texto: string): string {
+  return neutralizarCelda(columna, String(texto ?? "")).replace(/[\t\r\n]+/g, " ");
+}
+
+function neutralizarTextoSeleccion(texto: string): string {
+  return texto
+    .split("\n")
+    .map((linea) =>
+      linea
+        .split("\t")
+        .map((celda) => {
+          const sinRetorno = celda.replace(/\r$/, "");
+          if (NUMERO_SIMPLE.test(sinRetorno.trim())) return sinRetorno;
+          return neutralizarFormula(sinRetorno);
+        })
+        .join("\t"),
+    )
+    .join("\n");
+}
+
+function elementoDe(nodo: EventTarget | Node | null): Element | null {
+  if (!nodo) return null;
+  if ("nodeType" in nodo) {
+    const comoNodo = nodo as Node;
+    return comoNodo.nodeType === 1 ? (comoNodo as Element) : comoNodo.parentElement;
+  }
+  return nodo instanceof Element ? nodo : null;
+}
+
+function esEditable(nodo: EventTarget | Node | null): boolean {
+  const elemento = elementoDe(nodo);
+  return Boolean(elemento?.closest("input, textarea, select, [contenteditable='true']"));
+}
+
+function seleccionIntersecta(seleccion: Selection, raiz: HTMLElement): boolean {
+  for (let i = 0; i < seleccion.rangeCount; i += 1) {
+    const rango = seleccion.getRangeAt(i);
+    if (!rango.collapsed && rango.intersectsNode(raiz)) return true;
+  }
+  return false;
+}
+
+function dimensionesSeleccion(seleccion: Selection, raiz: HTMLElement): { filas: number; columnas: number } {
+  const filas = new Set<string>();
+  const columnas = new Set<string>();
+  raiz.querySelectorAll<HTMLElement>("td[data-celda]").forEach((celda) => {
+    let toca = false;
+    for (let i = 0; i < seleccion.rangeCount; i += 1) {
+      if (seleccion.getRangeAt(i).intersectsNode(celda)) {
+        toca = true;
+        break;
+      }
+    }
+    if (!toca) return;
+    const coincidencia = /^([A-Z]+)(\d+)$/.exec(celda.getAttribute("data-celda") || "");
+    if (coincidencia) {
+      columnas.add(coincidencia[1]);
+      filas.add(coincidencia[2]);
+    }
+  });
+  return { filas: filas.size, columnas: columnas.size };
+}
+
 export type EstadoExportacionHoja = {
   busqueda: string;
   filtros: Record<string, string>;
@@ -87,6 +163,32 @@ type Props = {
   /** Descarga el .xlsx con el estado visible de filtros, búsqueda y orden. */
   alExportar?: (estado: EstadoExportacionHoja) => Promise<void> | void;
 };
+
+type DatosCopiaHoja = {
+  puedeCopiar: boolean;
+  alCopiarHoja?: (filasVisibles: number, columnas: number) => Promise<void> | void;
+  sel: { f: number; c: number } | null;
+  filaSel: { fila: FilaHoja; i: number } | null;
+  columnas: ColumnaHoja[];
+  avisar: (texto: string) => void;
+};
+
+async function registrarYCopiar(
+  datos: DatosCopiaHoja,
+  filas: number,
+  columnas: number,
+  texto: string,
+  avisoOk: string,
+): Promise<void> {
+  try {
+    if (datos.alCopiarHoja) await datos.alCopiarHoja(filas, columnas);
+    const ok = await copiarTexto(texto);
+    datos.avisar(ok ? avisoOk : "No se pudo copiar.");
+  } catch (error) {
+    const detalle = error instanceof Error && error.message ? `: ${error.message}` : "";
+    datos.avisar(`No se pudo registrar la copia en la bitácora${detalle}`);
+  }
+}
 
 function letraColumna(indice: number): string {
   let n = indice;
@@ -160,6 +262,7 @@ async function copiarTexto(texto: string): Promise<boolean> {
     area.style.top = "-1000px";
     area.style.opacity = "0";
     document.body.appendChild(area);
+    area.focus();
     area.select();
     const ok = document.execCommand("copy");
     document.body.removeChild(area);
@@ -213,6 +316,7 @@ export default function HojaCalculo({
   const [esMovil, setEsMovil] = useState(false);
   const seleccionRef = useRef<{ f: number; c: number } | null>(null);
   const punteroEnGrillaRef = useRef(false);
+  const copiaRef = useRef<DatosCopiaHoja | null>(null);
   const [aviso, setAviso] = useState("");
   const [ordenInterno, setOrdenInterno] = useState<OrdenHoja | null>(ordenInicial);
   const [filtrosInternos, setFiltrosInternos] = useState<Record<string, string>>({});
@@ -303,6 +407,64 @@ export default function HojaCalculo({
   const sel = seleccion && seleccion.f < visibles.length && seleccion.c < columnas.length ? seleccion : null;
   const filaSel = sel ? visibles[sel.f] : null;
   const pieResuelto = typeof pie === "function" ? pie(visibles.map((v) => v.fila)) : pie;
+  copiaRef.current = {
+    puedeCopiar,
+    alCopiarHoja,
+    sel,
+    filaSel,
+    columnas,
+    avisar: setAviso,
+  };
+
+  // F4-1: toda copia que toque la hoja pasa por permiso y registro, también
+  // Ctrl+A/C con el foco fuera, el menú Copiar, arrastrar o copiar una celda.
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const alCopiarDocumento = (evento: ClipboardEvent) => {
+      const envoltura = envolturaRef.current;
+      const datos = copiaRef.current;
+      if (!envoltura || !datos) return;
+      if (esEditable(evento.target) || esEditable(document.activeElement)) return;
+      const seleccion = window.getSelection();
+      if (seleccion && (esEditable(seleccion.anchorNode) || esEditable(seleccion.focusNode))) return;
+      const activo = document.activeElement;
+      const activoEnHoja = Boolean(activo && (activo === envoltura || envoltura.contains(activo)));
+      const seleccionEnHoja = seleccion ? seleccionIntersecta(seleccion, envoltura) : false;
+      const celdaActiva = Boolean(datos.sel && datos.filaSel && activoEnHoja);
+      if (!seleccionEnHoja && !celdaActiva) return;
+
+      evento.preventDefault();
+      evento.stopImmediatePropagation();
+      if (!datos.puedeCopiar) {
+        datos.avisar("Tu rol no puede copiar datos de la hoja.");
+        return;
+      }
+      const textoSeleccion = seleccion ? seleccion.toString() : "";
+      if (seleccionEnHoja && textoSeleccion.trim() !== "") {
+        const dimensiones = dimensionesSeleccion(seleccion!, envoltura);
+        const filas = Math.max(1, dimensiones.filas);
+        const columnasSeleccion = Math.max(1, dimensiones.columnas);
+        void registrarYCopiar(
+          datos,
+          filas,
+          columnasSeleccion,
+          neutralizarTextoSeleccion(textoSeleccion),
+          `Selección copiada: ${filas} fila(s) × ${columnasSeleccion} columna(s).`,
+        );
+        return;
+      }
+      const seleccionActual = datos.sel;
+      const filaActual = datos.filaSel;
+      if (!seleccionActual || !filaActual) return;
+      const columna = datos.columnas[seleccionActual.c];
+      if (!columna) return;
+      const texto = neutralizarCelda(columna, valorCelda(columna, filaActual.fila, filaActual.i));
+      const referencia = `${letraColumna(seleccionActual.c)}${seleccionActual.f + 1}`;
+      void registrarYCopiar(datos, 1, 1, texto, `Celda ${referencia} copiada.`);
+    };
+    document.addEventListener("copy", alCopiarDocumento, true);
+    return () => document.removeEventListener("copy", alCopiarDocumento, true);
+  }, []);
 
   // F-2: al mover la celda activa con teclado o clic, mantenerla completa a la
   // vista dentro de la hoja (encabezado y pie fijos, columnas congeladas y
@@ -448,9 +610,11 @@ export default function HojaCalculo({
     setCopiando(true);
     try {
       if (alCopiarHoja) await alCopiarHoja(visibles.length, columnas.length);
-      const encabezado = columnas.map((c) => c.etiqueta.replace(/[\t\n]+/g, " ")).join("\t");
+      const encabezado = columnas
+        .map((c) => neutralizarFormula(c.etiqueta.replace(/[\t\r\n]+/g, " ")))
+        .join("\t");
       const lineas = visibles.map(({ fila, i }) =>
-        columnas.map((c) => valorCelda(c, fila, i).replace(/[\t\n]+/g, " ")).join("\t"),
+        columnas.map((c) => celdaTsv(c, valorCelda(c, fila, i))).join("\t"),
       );
       const ok = await copiarTexto([encabezado, ...lineas].join("\n"));
       setAviso(ok ? `Hoja copiada: ${visibles.length} fila(s) × ${columnas.length} columna(s) en TSV.` : "No se pudo copiar la hoja.");
@@ -484,18 +648,6 @@ export default function HojaCalculo({
       objetivo && objetivo !== envolturaRef.current
       && objetivo.closest("button, summary, a, input, select, textarea, [contenteditable='true']")
     ) {
-      return;
-    }
-    if ((evento.ctrlKey || evento.metaKey) && evento.key.toLowerCase() === "c") {
-      if (!puedeCopiar) {
-        evento.preventDefault();
-        setAviso("Tu rol no puede copiar datos de la hoja.");
-        return;
-      }
-      if (!sel || !filaSel) return;
-      evento.preventDefault();
-      const valor = valorCelda(columnas[sel.c], filaSel.fila, filaSel.i);
-      void copiarTexto(valor).then((ok) => setAviso(ok ? `Celda ${letras[sel.c]}${sel.f + 1} copiada.` : "No se pudo copiar la celda."));
       return;
     }
     if (!sel) return;
@@ -619,7 +771,7 @@ export default function HojaCalculo({
       </div>
 
       <div
-        className="hoja-envoltura"
+        className={`hoja-envoltura${puedeCopiar ? "" : " hoja-sin-copia"}`}
         ref={envolturaRef}
         tabIndex={0}
         onFocus={alEnfocarGrilla}

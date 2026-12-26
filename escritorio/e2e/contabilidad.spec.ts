@@ -243,6 +243,7 @@ test.beforeAll(async () => {
     "--rfc", rfc,
     "--nombre", `Prueba Contable E2E ${rfc}`,
     "--fixture", path.join(perfilTemporal, "pue_contabilidad_e2e.xml"),
+    "--roles-extra", "fiscalista,auditor",
   ]);
   datos = config as DatosPrueba;
   console.log(`Empresa contable E2E ${datos.rfc}; CFDI ${datos.fixture.uuid}; periodo ${datos.fixture.mes}/${datos.fixture.anio}`);
@@ -1382,6 +1383,188 @@ test("pantalla de cierre: cambio de mes limpia acciones y avisos, sin IVA solo t
   }
 });
 
+test("F4-3: CSV de Banco solo para administrador, fiscalista y auditor, con registro y sin archivo si falla", async () => {
+  const anio = datos.fixture.anio;
+  const mes = datos.fixture.mes;
+  const mm = String(mes).padStart(2, "0");
+  const ultimo = new Date(anio, mes, 0).getDate();
+
+  function reporteF43() {
+    const periodo = {
+      anio, mes, desde: `${anio}-${mm}-01`, hasta: `${anio}-${mm}-${String(ultimo).padStart(2, "0")}`,
+      empresa_rfc: datos.rfc, empresa_nombre: "Prueba F4-3",
+    };
+    const movimiento = (id: string, descripcion: string, referencia: string) => ({
+      id, cuenta_id: "cta-f43", banco: "Banco Prueba", cuenta: "****3456", cuenta_nombre: "Operativa",
+      fecha: `${anio}-${mm}-20`, fecha_valor: null, tipo: "cargo", importe: "150.00", moneda: "MXN",
+      descripcion, referencia, saldo: null,
+    });
+    const sinConciliar = [
+      ["m1", '=HYPERLINK("http://ejemplo.invalid","Ver") NUBE', "REF-1"],
+      ["m2", "+SUMA NUBE", "+REF-2"],
+      ["m3", "-RESTA NUBE", "-REF-3"],
+      ["m4", "@ARROBA NUBE", "@REF-4"],
+      ["m5", "PAGO NUBE DIGITAL", "REF-5"],
+    ].map(([id, descripcion, referencia]) => ({
+      movimiento: movimiento(id, descripcion, referencia),
+      sugerencias: [],
+      repartos_sugeridos: [],
+    }));
+    const reporte = {
+      periodo,
+      cuentas: [{ id: "cta-f43", banco: "Banco Prueba", nombre: "Operativa", cuenta: "****3456", moneda: "MXN" }],
+      resumen: {
+        movimientos: 5, conciliados: 0, sin_conciliar: 5,
+        por_moneda: {
+          MXN: {
+            abonos: { count: 0, importe: "0.00" }, cargos: { count: 5, importe: "750.00" },
+            conciliados: 0, sin_conciliar: 5, conciliados_importe: "0.00",
+            sin_conciliar_importe: "750.00", diferencia_absoluta: "0.00", conciliado_al_centavo: true,
+          },
+        },
+      },
+      conciliados: [],
+      sin_conciliar: sinConciliar,
+      rep_sin_respaldo: [],
+      facturas_pue_sin_respaldo: [],
+      estados: [{
+        id: "estado-f43", cuenta_id: "cta-f43", archivo: "estado_f43.csv", moneda: "MXN",
+        periodo_desde: periodo.desde, periodo_hasta: periodo.hasta, saldo_inicial: "1000.00",
+        saldo_final: "250.00", total_abonos: "0.00", total_cargos: "750.00",
+        cuadre_saldo: { verificable: true, cuadra: true }, importado_en: "2026-11-30T18:00:00+00:00",
+        banco: "Banco Prueba", cuenta: "****3456", cuenta_nombre: "Operativa",
+      }],
+      estados_con_diferencia_saldo: [],
+    };
+    return {
+      disponible: true, servicio: "contabilidad", version: 1,
+      empresa: { rfc: datos.rfc, nombre: "Prueba F4-3" }, periodo,
+      generado_en: "2026-12-01T10:00:00+00:00", consultado_en: "2026-12-01T10:00:05+00:00",
+      se_concilia_en: "Auditoría", texto_fijo: "Se concilia en Auditoría",
+      mes_cerrado: false, aviso_cierre: null, reporte,
+    };
+  }
+
+  async function abrirBanco(perfil: string, email: string) {
+    const carpeta = fs.mkdtempSync(path.join(perfilTemporal, `f43-${perfil}-`));
+    const { app, page } = await abrirApp(perfil);
+    await app.evaluate(({ session }, destino) => {
+      const g = globalThis as unknown as { __descargasF43?: Array<{ nombre: string; ruta: string }> };
+      g.__descargasF43 = [];
+      session.defaultSession.on("will-download", (_evento: any, item: any) => {
+        const nombre = item.getFilename();
+        const ruta = `${destino}/${nombre}`;
+        g.__descargasF43!.push({ nombre, ruta });
+        item.setSavePath(ruta);
+      });
+    }, carpeta);
+    const estado = { fallarExport: false };
+    await page.route("**/api/v1/contabilidad/banco/conciliacion**", async (route) => {
+      const url = new URL(route.request().url());
+      if (url.pathname.endsWith("/exportacion")) {
+        if (estado.fallarExport) {
+          await route.fulfill({
+            status: 500,
+            contentType: "application/json",
+            body: JSON.stringify({ detail: "Fallo simulado de bitácora" }),
+          });
+        } else {
+          await route.continue();
+        }
+        return;
+      }
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(reporteF43()) });
+    });
+    await entrar(page, email, datos.password);
+    await irASeccion(page, "Banco", "Conciliación bancaria");
+    const boton = page.getByRole("button", { name: "Descargar CSV", exact: true });
+    await expect(boton).toBeVisible({ timeout: 15_000 });
+    return { app, page, boton, carpeta, estado };
+  }
+
+  try {
+    // Capturista: el botón queda deshabilitado en pantalla.
+    const cap = await abrirBanco("capturista-f43", datos.usuarios.capturista);
+    try {
+      await expect(cap.boton).toBeDisabled();
+      await expect(cap.page.locator("table.tabla-detalle-banco tbody tr")).toHaveCount(5);
+    } finally {
+      await cap.app.close().catch(() => undefined);
+    }
+
+    // Fiscalista y auditor: descargan, registran (201) y el archivo conserva filas, orden, importes y textos seguros.
+    for (const rol of ["fiscalista", "auditor"] as const) {
+      const abierta = await abrirBanco(`${rol}-f43`, datos.usuarios[rol]);
+      try {
+        const { app, page, boton } = abierta;
+        const cuerpos: Array<Record<string, unknown>> = [];
+        const respuestas: number[] = [];
+        page.on("request", (peticion) => {
+          if (peticion.method() === "POST" && peticion.url().includes("/banco/conciliacion/exportacion")) {
+            cuerpos.push(JSON.parse(peticion.postData() || "{}"));
+          }
+        });
+        page.on("response", (respuesta) => {
+          if (respuesta.url().includes("/banco/conciliacion/exportacion")) respuestas.push(respuesta.status());
+        });
+        await page.getByLabel("Buscar").fill("NUBE");
+        const filasTabla = page.locator("table.tabla-detalle-banco tbody tr");
+        await expect(filasTabla).toHaveCount(5);
+        const ordenPantalla = await filasTabla.evaluateAll((filas) =>
+          filas.map((fila) => (fila.querySelectorAll("td")[5]?.querySelector("div")?.textContent || "").trim()),
+        );
+        expect(ordenPantalla).toHaveLength(5);
+        await boton.click();
+        await expect.poll(() => respuestas.length, { timeout: 15_000 }).toBe(1);
+        expect(respuestas).toEqual([201]);
+        await expect.poll(() => app.evaluate(() => (globalThis as unknown as { __descargasF43?: unknown[] }).__descargasF43?.length || 0), { timeout: 15_000 }).toBe(1);
+        const descargas = await app.evaluate(() => (globalThis as unknown as { __descargasF43: Array<{ nombre: string; ruta: string }> }).__descargasF43);
+        expect(descargas[0].nombre).toBe(`conciliacion_banco_${anio}_${mm}.csv`);
+        await expect.poll(() => fs.existsSync(descargas[0].ruta) && fs.statSync(descargas[0].ruta).size > 0, { timeout: 10_000 }).toBe(true);
+        const csv = fs.readFileSync(descargas[0].ruta, "utf8");
+        const posiciones = ordenPantalla.map((texto) => csv.indexOf(texto.replace(/"/g, '""')));
+        expect(posiciones.every((posicion) => posicion >= 0), "el CSV conserva las filas y sus textos").toBe(true);
+        expect([...posiciones].sort((a, b) => a - b)).toEqual(posiciones);
+        expect(csv).toContain("'+SUMA NUBE");
+        expect(csv).toContain("'-RESTA NUBE");
+        expect(csv).toContain("\"'=HYPERLINK");
+        expect(csv).toContain("'@ARROBA NUBE");
+        expect(csv).not.toMatch(/(^|\n|,)"?[=+\-@]/);
+        expect((csv.match(/150\.00/g) || []).length).toBe(5);
+        expect(cuerpos).toHaveLength(1);
+        expect(cuerpos[0]).toMatchObject({
+          anio, mes, filas: 5, estado: "todos", moneda: "todas", con_busqueda: true,
+        });
+        const cuerpoTxt = JSON.stringify(cuerpos[0]);
+        for (const sensible of ["NUBE", "NDI", "0123456789", "11111111-1111-1111-1111-111111111111", datos.rfc]) {
+          expect(cuerpoTxt).not.toContain(sensible);
+        }
+      } finally {
+        await abierta.app.close().catch(() => undefined);
+      }
+    }
+
+    // Si falla el registro, no se entrega archivo; al reintentar sí descarga.
+    const fallo = await abrirBanco("admin-f43-fallo", datos.usuarios.administrador);
+    try {
+      const { app, page, boton, estado } = fallo;
+      estado.fallarExport = true;
+      await boton.click();
+      await expect(page.locator(".aviso-error")).toContainText("No se pudo descargar el CSV", { timeout: 10_000 });
+      await page.waitForTimeout(500);
+      expect(await app.evaluate(() => (globalThis as unknown as { __descargasF43?: unknown[] }).__descargasF43?.length || 0)).toBe(0);
+      estado.fallarExport = false;
+      await boton.click();
+      await expect.poll(() => app.evaluate(() => (globalThis as unknown as { __descargasF43?: unknown[] }).__descargasF43?.length || 0), { timeout: 15_000 }).toBe(1);
+      expect(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length)).toBeGreaterThan(0);
+    } finally {
+      await fallo.app.close().catch(() => undefined);
+    }
+  } finally {
+    // Las aplicaciones se cierran en cada bloque; no se toca «Copiar plantilla».
+  }
+});
+
 test("banco en Contabilidad: consulta de solo lectura, estados, CSV seguro, no disponible y responsive 1280/430", async () => {
   const erroresPagina: string[] = [];
   const { app, page } = await abrirApp("admin-banco");
@@ -1574,6 +1757,10 @@ test("banco en Contabilidad: consulta de solo lectura, estados, CSV seguro, no d
     await entrar(page, datos.usuarios.administrador, datos.password);
     await page.route("**/api/v1/contabilidad/banco/conciliacion*", async (route) => {
       const url = new URL(route.request().url());
+      if (url.pathname.endsWith("/exportacion")) {
+        await route.continue();
+        return;
+      }
       const anio = Number(url.searchParams.get("anio") || 2026);
       const mes = Number(url.searchParams.get("mes") || 11);
       if (escenario === "no_disponible") {
@@ -1685,7 +1872,12 @@ test("banco en Contabilidad: consulta de solo lectura, estados, CSV seguro, no d
           });
         });
       }, rutaDescarga);
+      const promesaRespuestaCsv = page.waitForResponse(
+        (respuesta) => respuesta.url().includes("/api/v1/contabilidad/banco/conciliacion/exportacion"),
+        { timeout: 15_000 },
+      );
       await page.getByRole("button", { name: "Descargar CSV", exact: true }).click();
+      expect((await promesaRespuestaCsv).status()).toBe(201);
       const estadoDescarga = await app.evaluate(
         () => (globalThis as unknown as { __descargaCsv?: Promise<string> }).__descargaCsv,
       );

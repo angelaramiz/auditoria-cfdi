@@ -76,6 +76,22 @@
   box-shadow: 0 0 0 2px rgba(15, 102, 108, 0.28);
 }
 
+/* Sin permiso de copiar, el texto de la hoja no se puede seleccionar; los
+   campos de filtro conservan la selección para editar o copiar su texto. */
+.hoja-envoltura.hoja-sin-copia,
+.hoja-envoltura.hoja-sin-copia .hoja-calculo,
+.hoja-envoltura.hoja-sin-copia .hoja-calculo * {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.hoja-envoltura.hoja-sin-copia .hoja-calculo input,
+.hoja-envoltura.hoja-sin-copia .hoja-calculo select,
+.hoja-envoltura.hoja-sin-copia .hoja-calculo textarea {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
 .hoja-calculo {
   border-collapse: separate;
   border-spacing: 0;

@@ -120,6 +120,16 @@ class ReabrirEntrada(BaseModel):
     motivo: str = Field(min_length=1, max_length=500)
 
 
+class RegistroCsvBancoEntrada(BaseModel):
+    anio: int = Field(ge=2000, le=2100)
+    mes: int = Field(ge=1, le=12)
+    filas: int = Field(ge=0, le=500000)
+    columnas: int = Field(ge=0, le=100)
+    estado: Literal["todos", "conciliado", "sin_conciliar"] = "todos"
+    moneda: str = Field(default="todas", pattern=r"^(todas|[A-Z]{3})$")
+    con_busqueda: bool = False
+
+
 def _error_cierre(error: cierre_mes.ErrorCierre) -> JSONResponse:
     if isinstance(error, cierre_mes.NoEncontradoCierre):
         codigo_http = 404
@@ -1205,6 +1215,34 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                     anio, mes, "No se pudo consultar la conciliación bancaria en Auditoría."
                 ),
             )
+
+    @router.post("/banco/conciliacion/exportacion", status_code=201)
+    def registrar_exportacion_csv_banco(
+        entrada: RegistroCsvBancoEntrada,
+        sesion: dict = Depends(sesion_actual),
+    ) -> dict:
+        exportacion.exigir_exportacion(sesion)
+        periodo = exportacion.periodo_exportacion(entrada.anio, entrada.mes)
+        with conexion(sesion["tenant_id"]) as con:
+            bitacora(
+                con,
+                sesion["tenant_id"],
+                sesion["usuario_id"],
+                "exportacion_csv",
+                {
+                    "hoja": "banco_conciliacion",
+                    "periodo": periodo,
+                    "filtros": {
+                        "estado": entrada.estado,
+                        "moneda": entrada.moneda,
+                        "buscar": "<omitido>" if entrada.con_busqueda else "",
+                    },
+                    "filas": int(entrada.filas),
+                    "columnas": int(entrada.columnas),
+                    "formato": "csv",
+                },
+            )
+        return {"ok": True, "periodo": periodo, "filas": int(entrada.filas)}
 
     @router.get("/alertas")
     def obtener_alertas(
