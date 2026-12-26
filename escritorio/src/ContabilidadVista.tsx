@@ -1363,6 +1363,7 @@ export default function ContabilidadVista({
                 filaClave={(f) => f.clave}
                 claseFila={(f) => (f.resumen ? "hoja-fila-total" : "")}
                 congelarPrimeraColumna
+                clavesMovil={["grupo", "nombre", "importe"]}
                 pie={(visibles) => {
                   const cuentas = visibles.filter((fila) => !fila.resumen);
                   const subtotales = subtotalesPorSeccion(cuentas, "grupo");
@@ -1409,6 +1410,7 @@ export default function ContabilidadVista({
             filas={filasDetalleEstado}
             filaClave={(_f, i) => `detalle-${i}`}
             congelarPrimeraColumna
+            clavesMovil={["seccion", "cuenta_codigo", "importe", "origen"]}
             pie={(visibles) => {
               const subtotales = subtotalesPorSeccion(visibles, "seccion");
               const clasificados = visibles.filter((fila) => fila.seccion !== "Pendiente");

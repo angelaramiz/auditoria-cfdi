@@ -237,8 +237,28 @@ export type HallazgoFactura = {
 
 export type Gate = { codigo: string; nombre: string; estado: "PASA" | "FALLA" | "SIN_VERIFICAR"; hallazgos: HallazgoFactura[] };
 
+export type ExplicacionEstadoItem = {
+  tipo: string;
+  titulo: string;
+  texto: string;
+  desde?: string | null;
+  gate?: string | null;
+  codigo?: string | null;
+  estado?: string;
+  detalles?: Record<string, string>;
+  bloqueos?: Array<{ gate?: string | null; codigo?: string | null; mensaje?: string | null }>;
+};
+
+export type ExplicacionEstado = {
+  estado: string;
+  estado_etiqueta: string;
+  items: ExplicacionEstadoItem[];
+  texto: string;
+};
+
 export type DetalleFactura = {
   factura: Factura;
+  explicacion_estado?: ExplicacionEstado;
   conceptos: Array<{
     clave_prod_serv: string;
     descripcion: string;

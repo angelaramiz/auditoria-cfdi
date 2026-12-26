@@ -26,6 +26,7 @@ from pydantic import BaseModel, Field
 
 import almacen
 import verdad
+from explicacion_estado import construir_explicacion
 from facturas_totales import (
     ETIQUETAS_ESTATUS_SAT as ETIQUETAS_ESTATUS_SAT_COMPARTIDAS,
     ETIQUETAS_LADO,
@@ -1136,11 +1137,16 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
         }
 
     @router.get("/api/v1/facturas/{uuid_cfdi}")
-    def detalle_factura(uuid_cfdi: str, sesion: dict = Depends(sesion_actual)) -> dict:
+    def detalle_factura(uuid_cfdi: str, huso: str | None = None, sesion: dict = Depends(sesion_actual)) -> dict:
         try:
             uuid_buscado = validar_uuid(uuid_cfdi, "la factura")
         except ErrorPanel as error:
             raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+        nombre_huso = (huso or "America/Mexico_City").strip()
+        try:
+            zona_detalle = ZoneInfo(nombre_huso)
+        except (ZoneInfoNotFoundError, ValueError) as error:
+            raise HTTPException(status_code=422, detail=f"El huso horario no es válido: {nombre_huso}.") from error
         with conexion(sesion["tenant_id"]) as con:
             f = con.execute(
                 _SQL_FACTURA + " WHERE f.tenant_id = %s AND lower(f.uuid_cfdi) = %s LIMIT 1",
@@ -1293,8 +1299,10 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
             ).fetchall()
         factura_publica = _factura_lista(f)
         _anotar_factura(factura_publica, evaluado_detalle, sesion.get("empresa_rfc"))
+        explicacion_estado = construir_explicacion(factura_publica, auditoria, zona_detalle)
         return {
             "factura": factura_publica,
+            "explicacion_estado": explicacion_estado,
             "conceptos": [
                 {
                     "id": str(c["id"]),

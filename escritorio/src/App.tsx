@@ -1,4 +1,4 @@
-import { FormEvent, Fragment, ReactElement, useEffect, useState } from "react";
+import { FormEvent, Fragment, ReactElement, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   Config,
   DetalleFactura,
@@ -21,6 +21,7 @@ import BancoVista from "./BancoVista";
 import BancoContabilidadVista from "./BancoContabilidadVista";
 import ContabilidadVista from "./ContabilidadVista";
 import ComprobacionesVerdad from "./ComprobacionesVerdad";
+import ExplicacionEstadoBloque from "./ExplicacionEstado";
 import PuenteVista from "./PuenteVista";
 import FlujoVista from "./FlujoVista";
 import CorreoEntranteVista from "./CorreoEntranteVista";
@@ -1453,6 +1454,7 @@ function DetalleDrawer({
   recarga,
   alCerrar,
   alActualizar,
+  alAvisar,
 }: {
   servidor: string;
   token: string;
@@ -1461,6 +1463,7 @@ function DetalleDrawer({
   recarga: number;
   alCerrar: () => void;
   alActualizar: () => void;
+  alAvisar?: (texto: string) => void;
 }) {
   const [notas, setNotas] = useState<Record<number, string>>({});
   const [guardando, setGuardando] = useState<number | null>(null);
@@ -1468,6 +1471,21 @@ function DetalleDrawer({
   const [avisoOk, setAvisoOk] = useState("");
   const puedeEditar = rol === "administrador" || rol === "fiscalista";
   const f = detalle.factura;
+  const drawerRef = useRef<HTMLElement | null>(null);
+  const alCerrarRef = useRef(alCerrar);
+  alCerrarRef.current = alCerrar;
+
+  useEffect(() => {
+    drawerRef.current?.focus({ preventScroll: true });
+    const alTeclear = (evento: KeyboardEvent) => {
+      if (evento.key === "Escape" && !document.querySelector(".ota-modal")) {
+        evento.preventDefault();
+        alCerrarRef.current();
+      }
+    };
+    window.addEventListener("keydown", alTeclear);
+    return () => window.removeEventListener("keydown", alTeclear);
+  }, []);
 
   async function cambiarEstado(id: number, estado: string) {
     setGuardando(id);
@@ -1490,7 +1508,7 @@ function DetalleDrawer({
 
   return (
     <div className="drawer-fondo" onClick={alCerrar}>
-      <aside className="drawer" onClick={(e) => e.stopPropagation()}>
+      <aside ref={drawerRef} tabIndex={-1} className="drawer" role="dialog" aria-modal="true" aria-label={`Expediente de la factura ${f.uuid_cfdi}`} onClick={(e) => e.stopPropagation()}>
         <div className="drawer-cabecera">
           <div>
             <div className="etiqueta-seccion">Detalle trazable</div>
@@ -1502,6 +1520,19 @@ function DetalleDrawer({
           </button>
         </div>
         <div className="drawer-cuerpo">
+          <ExplicacionEstadoBloque explicacion={detalle.explicacion_estado} />
+
+          <ComprobacionesVerdad
+            servidor={servidor}
+            token={token}
+            rol={rol}
+            uuid={f.uuid_cfdi}
+            recarga={recarga}
+            alActualizar={alActualizar}
+            veredictoLista={f.verdad_veredicto}
+            alAvisar={alAvisar}
+          />
+
           <div className="resumen-factura">
             <div>
               <span>Estado</span>
@@ -1535,19 +1566,23 @@ function DetalleDrawer({
             </div>
           )}
 
-          {f.cambio_despues_ajuste && !f.regreso_revision && (
-            <div className="aviso aviso-warn" role="status">
-              <strong>Cambio después del ajuste.</strong>{" "}
-              {f.aviso_cambio_ajuste || `Hay ${f.bloqueos_nuevos_despues_ajuste || 0} bloqueo(s) nuevo(s) después del LISTO manual.`}
-              {(f.bloqueos_nuevos_detalle || []).length > 0 && (
-                <ul>
-                  {(f.bloqueos_nuevos_detalle || []).map((h, i) => (
-                    <li key={`${h.codigo}-${i}`}>{h.gate} · {h.codigo}: {h.mensaje}</li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          )}
+          {f.cambio_despues_ajuste && !f.regreso_revision && (() => {
+            const cambioBloquea =
+              Number(f.bloqueos_nuevos_despues_ajuste || 0) > 0 || f.estado_auditoria === "EXCEPCION";
+            return (
+              <div className={`aviso ${cambioBloquea ? "aviso-error" : "aviso-warn"}`} role={cambioBloquea ? "alert" : "status"}>
+                <strong>Cambio después del ajuste.</strong>{" "}
+                {f.aviso_cambio_ajuste || `Hay ${f.bloqueos_nuevos_despues_ajuste || 0} bloqueo(s) nuevo(s) después del LISTO manual.`}
+                {(f.bloqueos_nuevos_detalle || []).length > 0 && (
+                  <ul>
+                    {(f.bloqueos_nuevos_detalle || []).map((h, i) => (
+                      <li key={`${h.codigo}-${i}`}>{h.gate} · {h.codigo}: {h.mensaje}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            );
+          })()}
 
           {f.ajuste_manual && (
             <div className="aviso" role="status">
@@ -1557,15 +1592,6 @@ function DetalleDrawer({
               El resultado automático se conserva ({f.estado_automatico}) y el XML no se modifica.
             </div>
           )}
-
-          <ComprobacionesVerdad
-            servidor={servidor}
-            token={token}
-            rol={rol}
-            uuid={f.uuid_cfdi}
-            recarga={recarga}
-            alActualizar={alActualizar}
-          />
 
           {detalle.auditoria ? (
             <section>
@@ -1726,13 +1752,34 @@ export default function App() {
   const [totalFacturas, setTotalFacturas] = useState(0);
   const [trabajos, setTrabajos] = useState<Trabajo[]>([]);
   const [detalle, setDetalle] = useState<DetalleFactura | null>(null);
+  const focoPrevioDetalle = useRef<HTMLElement | null>(null);
+  const solicitudDetalleRef = useRef(0);
   const [recarga, setRecarga] = useState(0);
+
+  useLayoutEffect(() => {
+    if (detalle) return;
+    const previo = focoPrevioDetalle.current;
+    if (previo && previo.isConnected) {
+      previo.focus({ preventScroll: true });
+    }
+    focoPrevioDetalle.current = null;
+  }, [detalle]);
   const [recargaTrabajos, setRecargaTrabajos] = useState(0);
   const [aviso, setAviso] = useState("");
   const [cargando, setCargando] = useState(false);
   const [subiendo, setSubiendo] = useState(false);
   const [menuColapsado, setMenuColapsado] = useState(false);
+  const [menuMovilAbierto, setMenuMovilAbierto] = useState(false);
   const [cuentaAbierta, setCuentaAbierta] = useState(false);
+
+  useEffect(() => {
+    if (!menuMovilAbierto) return;
+    const alTeclear = (evento: KeyboardEvent) => {
+      if (evento.key === "Escape" && !document.querySelector(".ota-modal")) setMenuMovilAbierto(false);
+    };
+    window.addEventListener("keydown", alTeclear);
+    return () => window.removeEventListener("keydown", alTeclear);
+  }, [menuMovilAbierto]);
 
   useEffect(() => {
     try {
@@ -1880,10 +1927,18 @@ export default function App() {
 
   async function abrirDetalle(uuid: string) {
     if (!sesion) return;
+    const solicitud = solicitudDetalleRef.current + 1;
+    solicitudDetalleRef.current = solicitud;
+    if (!detalle && document.activeElement instanceof HTMLElement) {
+      focoPrevioDetalle.current = document.activeElement;
+    }
     try {
-      const datos = await pedir<DetalleFactura>(config.servidor, sesion.token, `/api/v1/facturas/${uuid}`);
+      const huso = encodeURIComponent(Intl.DateTimeFormat().resolvedOptions().timeZone || "America/Mexico_City");
+      const datos = await pedir<DetalleFactura>(config.servidor, sesion.token, `/api/v1/facturas/${uuid}?huso=${huso}`);
+      if (solicitudDetalleRef.current !== solicitud) return;
       setDetalle(datos);
     } catch (e) {
+      if (solicitudDetalleRef.current !== solicitud) return;
       setAviso(mensajeDe(e));
     }
   }
@@ -1968,7 +2023,10 @@ export default function App() {
 
   return (
     <div className={menuColapsado ? "app menu-colapsado" : "app"}>
-      <aside className="lateral">
+      {menuMovilAbierto && (
+        <div className="menu-movil-fondo" role="presentation" onClick={() => setMenuMovilAbierto(false)} />
+      )}
+      <aside className={`lateral${menuMovilAbierto ? " lateral-movil-abierta" : ""}`} aria-label="Menú de secciones">
         <div className="lateral-cabecera">
           <div className="marca">
             <div className="logo">{MARCA.iniciales}</div>
@@ -1977,6 +2035,15 @@ export default function App() {
               <span>{MARCA.subtitulo}</span>
             </div>
           </div>
+          <button
+            type="button"
+            className="menu-movil-cerrar"
+            onClick={() => setMenuMovilAbierto(false)}
+            aria-label="Cerrar menú"
+            title="Cerrar menú"
+          >
+            ✕
+          </button>
           <button
             type="button"
             className="menu-toggle"
@@ -1998,7 +2065,10 @@ export default function App() {
               )}
               <button
                 className={vista === item.clave ? "nav-item activo" : "nav-item"}
-                onClick={() => setVista(item.clave)}
+                onClick={() => {
+                  setVista(item.clave);
+                  setMenuMovilAbierto(false);
+                }}
                 aria-label={item.etiqueta}
                 title={item.descripcion}
                 aria-current={vista === item.clave ? "page" : undefined}
@@ -2087,6 +2157,16 @@ export default function App() {
 
       <main className="principal">
         <header className="cabecera">
+          <button
+            type="button"
+            className="menu-movil-boton"
+            onClick={() => setMenuMovilAbierto(true)}
+            aria-label="Abrir menú"
+            aria-expanded={menuMovilAbierto}
+            title="Abrir menú de secciones"
+          >
+            <span aria-hidden="true">☰</span> Menú
+          </button>
           <div>
             <span className="migas">{MARCA.nombre} / {MARCA.subtitulo} / {titulos[vista].titulo}</span>
             <h1>{titulos[vista].titulo}</h1>
@@ -2256,6 +2336,7 @@ export default function App() {
           rol={sesion.usuario.rol}
           recarga={recarga}
           alCerrar={() => {
+            solicitudDetalleRef.current += 1;
             setDetalle(null);
             setRecarga((r) => r + 1);
           }}
@@ -2263,6 +2344,7 @@ export default function App() {
             setRecarga((r) => r + 1);
             void abrirDetalle(detalle.factura.uuid_cfdi);
           }}
+          alAvisar={setAviso}
         />
       )}
     </div>

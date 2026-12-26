@@ -553,10 +553,12 @@ export default function FacturasVista({ servidor, token, rol, recarga, alAbrirDe
           );
         }
         if (f.cambio_despues_ajuste) {
+          const cambioBloquea =
+            Number(f.bloqueos_nuevos_despues_ajuste || 0) > 0 || f.estado_auditoria === "EXCEPCION";
           return (
             <EtiquetaEstado
               valor="ALERTA"
-              tono="alerta"
+              tono={cambioBloquea ? "peligro" : "alerta"}
               etiqueta="Cambio después del ajuste"
               titulo={f.aviso_cambio_ajuste || "Cambió después del ajuste manual"}
             />
@@ -728,6 +730,7 @@ export default function FacturasVista({ servidor, token, rol, recarga, alAbrirDe
         pie={pie}
         alturaMaxima={520}
         congelarPrimeraColumna
+        clavesMovil={["fecha", "emisor", "total", "estado", "bloqueos", "aviso"]}
         textoVacio={
           (filtrosColumna.verdad || "").trim()
             ? `No hay facturas con Fuente de verdad «${filtrosColumna.verdad.trim()}» en este filtro.`

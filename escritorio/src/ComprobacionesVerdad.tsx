@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { fechaHora, pedir } from "./api";
 import { mensajeDe } from "./comun";
 
@@ -72,6 +72,8 @@ export default function ComprobacionesVerdad({
   uuid,
   recarga,
   alActualizar,
+  veredictoLista,
+  alAvisar,
 }: {
   servidor: string;
   token: string;
@@ -79,6 +81,8 @@ export default function ComprobacionesVerdad({
   uuid: string;
   recarga: number;
   alActualizar?: () => void;
+  veredictoLista?: string;
+  alAvisar?: (texto: string) => void;
 }) {
   const puedeRevisar = rol === "administrador" || rol === "fiscalista";
   const puedeVerificar = puedeRevisar || rol === "auditor";
@@ -89,11 +93,20 @@ export default function ComprobacionesVerdad({
   const [motivos, setMotivos] = useState<Record<string, string>>({});
   const [mensaje, setMensaje] = useState("");
   const [mensajeTipo, setMensajeTipo] = useState<"info" | "error">("info");
+  const [avisoCambio, setAvisoCambio] = useState("");
   const [version, setVersion] = useState(0);
+  const avisosCambioRef = useRef<Set<string>>(new Set());
+  const alActualizarRef = useRef(alActualizar);
+  const alAvisarRef = useRef(alAvisar);
+  const veredictoListaRef = useRef(veredictoLista);
+  alActualizarRef.current = alActualizar;
+  alAvisarRef.current = alAvisar;
+  veredictoListaRef.current = veredictoLista;
 
   useEffect(() => {
     setMensaje("");
     setMensajeTipo("info");
+    setAvisoCambio("");
     setFiltro("");
     setMotivos({});
   }, [uuid]);
@@ -105,6 +118,19 @@ export default function ComprobacionesVerdad({
       .then((datos) => {
         if (!activo) return;
         setExpediente(datos);
+        const previo = veredictoListaRef.current || "sin_verificar";
+        if (datos.veredicto !== previo) {
+          const marca = `${uuid}:${previo}->${datos.veredicto}`;
+          if (!avisosCambioRef.current.has(marca)) {
+            avisosCambioRef.current.add(marca);
+            const etiquetaPrevia = NOMBRE_VEREDICTO[previo] || previo;
+            const etiquetaNueva = NOMBRE_VEREDICTO[datos.veredicto] || datos.veredicto;
+            const texto = `El resultado de Fuente de verdad cambió de ${etiquetaPrevia} a ${etiquetaNueva}. La lista y los conteos se actualizaron.`;
+            setAvisoCambio(texto);
+            alAvisarRef.current?.(`La factura ${uuid.slice(0, 8)}… cambió de resultado en Fuente de verdad; la lista y los conteos se actualizaron.`);
+            alActualizarRef.current?.();
+          }
+        }
       })
       .catch((fallo) => {
         if (!activo) return;
@@ -215,6 +241,7 @@ export default function ComprobacionesVerdad({
         )}
       </div>
 
+      {avisoCambio && <div className="aviso aviso-info" role="status">{avisoCambio}</div>}
       {mensaje && <div className={mensajeTipo === "error" ? "aviso aviso-error" : "aviso aviso-info"}>{mensaje}</div>}
 
       {cargando && !expediente && <div className="vacio"><strong>Cargando expediente de verdad…</strong></div>}

@@ -932,6 +932,7 @@ export default function MonitoreoVista({ servidor, token, rol, recarga }: Props)
             pie={pieCfdi}
             alturaMaxima={520}
             congelarPrimeraColumna
+            clavesMovil={["fecha", "emisor", "total", "etapa", "estado", "atraso"]}
             textoVacio="Sin CFDI con estos filtros."
             alAbrirFila={(fila) => void abrirFactura(String(fila.uuid_cfdi))}
           />

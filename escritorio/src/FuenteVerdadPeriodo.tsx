@@ -154,7 +154,7 @@ export default function FuenteVerdadPeriodo({
                   type="button"
                   className={`chip chip-${opcion.tono === "peligro" ? "bad" : opcion.tono === "alerta" ? "warn" : opcion.tono === "ok" ? "ok" : "muted"} fuente-verdad-chip${activo ? " activo" : ""}`}
                   aria-pressed={activo}
-                  title={`Filtrar la hoja por Fuente de verdad: ${opcion.etiqueta}`}
+                  title={`Conteo del mes completo; al pulsar filtra la hoja por Fuente de verdad: ${opcion.etiqueta}`}
                   onClick={(evento) => {
                     evento.preventDefault();
                     evento.stopPropagation();
@@ -198,7 +198,7 @@ export default function FuenteVerdadPeriodo({
                 </div>
                 <p className="nota">
                   Periodo {dosDigitos(resumen.periodo.mes)}/{resumen.periodo.anio} ({resumen.periodo.desde} a {resumen.periodo.hasta}).
-                  Los conteos de arriba filtran la hoja por el mismo veredicto; elige otro para cambiarlo o vuelve a pulsar el activo para quitarlo.
+                  Los conteos de arriba son del <strong>mes completo</strong> elegido en la hoja; al pulsar uno se suma a los demás filtros activos de la hoja, por eso lo visible puede ser menos que el conteo.
                   Un hecho «no verificable» significa que falta una fuente o no se pudo comprobar; no es una acusación.
                   Para revisar una factura, ábrela desde la hoja.
                 </p>

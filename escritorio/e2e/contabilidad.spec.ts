@@ -1847,7 +1847,21 @@ test("H4-F2: totales de Resultados separan subtotales por sección y no suman in
     for (const ancho of [430, 390]) {
       await page.setViewportSize({ width: ancho, height: 900 });
       await page.waitForTimeout(250);
-      for (const panel of [panelCuentas, panelDetalle]) {
+      for (const caso of [
+        {
+          panel: panelCuentas,
+          visibles: ["Sección", "Cuenta o concepto", "Importe"],
+          ocultas: ["Código", "Conceptos", "Facturas", "Atributos"],
+          detalle: ["Código", "Conceptos", "Facturas", "Atributos"],
+        },
+        {
+          panel: panelDetalle,
+          visibles: ["Sección", "Cuenta", "Importe", "Origen"],
+          ocultas: ["Fecha", "Contraparte", "Factura (UUID)", "Descripción"],
+          detalle: ["Fecha", "Contraparte", "Factura (UUID)", "Descripción", "Clave SAT"],
+        },
+      ]) {
+        const panel = caso.panel;
         const medidas = await panel.evaluate((seccion) => {
           const envoltura = seccion.querySelector(".hoja-envoltura") as HTMLElement;
           const numero = envoltura.querySelector("thead tr.hoja-etiquetas th.hoja-esquina") as HTMLElement;
@@ -1880,6 +1894,23 @@ test("H4-F2: totales de Resultados separan subtotales por sección y no suman in
         expect(medidas.pieFijo).toBe(false);
         expect(medidas.libreAlto).toBeGreaterThanOrEqual(medidas.alturaVisible / 2);
         esperarPieMovilLegible(await revisarPieMovilDePanel(panel));
+
+        const encabezados = (await panel.locator("thead tr.hoja-etiquetas th:visible").allTextContents())
+          .map((texto) => texto.trim().replace(/[↕↑↓]/g, "").trim());
+        for (const etiqueta of caso.visibles) {
+          expect(encabezados.some((texto) => texto.includes(etiqueta)), `${etiqueta} debe seguir visible en ${ancho}px`).toBe(true);
+        }
+        for (const etiqueta of caso.ocultas) {
+          expect(encabezados.some((texto) => texto.includes(etiqueta)), `${etiqueta} pasa al panel por fila en ${ancho}px`).toBe(false);
+        }
+        const panelFila = panel.locator("tr.hoja-fila-detalle-movil details.hoja-mas-datos").first();
+        const resumenFila = panelFila.locator("summary");
+        await expect(resumenFila).toBeVisible();
+        expect((await resumenFila.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+        await resumenFila.click();
+        for (const etiqueta of caso.detalle) {
+          await expect(panelFila).toContainText(etiqueta);
+        }
       }
     }
     await page.setViewportSize({ width: 1280, height: 900 });

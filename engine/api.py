@@ -208,6 +208,10 @@ def conexion(
     la instantánea, para serializar solo el periodo indicado.
     """
     with psycopg.connect(_dsn(), row_factory=dict_row) as con:
+        # O-6: sin JIT las consultas de bandeja/Análisis con miles de facturas
+        # se mantienen por debajo de 1 s y el rendimiento no depende de que
+        # PostgreSQL decida compilar al vuelo.
+        con.execute("SET jit = off")
         if bloqueo_sesion is not None:
             con.execute("SELECT pg_advisory_lock(%s)", (int(bloqueo_sesion),))
             con.commit()

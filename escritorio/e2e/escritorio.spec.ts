@@ -280,7 +280,7 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
     await expect(page.getByRole("button", { name: "Excepciones", exact: true })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Fuente de verdad", exact: true })).toHaveCount(0);
     await irASeccion(page, "Facturas", "Bandeja de facturas");
-    await expect(page.getByRole("button", { name: "Excepciones por atender" })).toBeVisible();
+    await expect(page.getByRole("button", { name: /^Excepciones por atender/ })).toBeVisible();
     await expect(page.locator("details.fuente-verdad-periodo > summary")).toContainText("Fuente de verdad del periodo");
 
     await page.getByRole("button", { name: "Expandir menú" }).click();
@@ -442,8 +442,11 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
   await test.step("Excepciones está integrada en Facturas y permite abrir la factura o marcarla en revisión", async () => {
     await irASeccion(page, "Facturas", "Bandeja de facturas");
     await expect(page.locator("nav.nav").getByRole("button", { name: "Excepciones", exact: true })).toHaveCount(0);
-    await page.getByRole("button", { name: "Excepciones por atender" }).click();
     const panel = page.locator("section.excepciones-embebidas");
+    const botonContador = panel.locator(".integrada-cabecera > button");
+    await expect(botonContador).toHaveText(/Excepciones por atender \(\d+\)/);
+    await expect(panel.locator(".solo-lectores")).toHaveText(/\d+ excepciones? abiertas?\./);
+    await botonContador.click();
     await expect(panel.locator("article.excepcion-card").first()).toBeVisible({ timeout: 20_000 });
     const tarjeta = panel.locator("article.excepcion-card").filter({ hasText: "NUBE DIGITAL SA DE CV" }).first();
     await expect(tarjeta).toBeVisible();
@@ -462,9 +465,8 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
     await expect(page.locator(".drawer")).toBeVisible({ timeout: 15_000 });
     await expect(page.locator(".drawer")).toContainText(datos.fixture.uuid);
     await cerrarDetalleFactura(page);
-    await panel.getByRole("button", { name: "Excepciones por atender" }).click();
+    await botonContador.click();
     await expect(panel.locator("article.excepcion-card")).toHaveCount(0);
-    const botonContador = page.getByRole("button", { name: "Excepciones por atender" });
     await expect(botonContador).toContainText(/Excepciones por atender \(\d+\)/);
     const falloContador = (ruta: { request: () => { url: () => string }; fulfill: (args: any) => Promise<void>; continue: () => Promise<void> }) => {
       const url = ruta.request().url();
@@ -475,7 +477,9 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
     };
     await page.route("**/api/v1/excepciones?**", falloContador);
     await page.locator(".principal header").getByRole("button", { name: "Actualizar" }).click();
-    await expect(botonContador).toContainText("no se pudo consultar");
+    await expect(botonContador).toContainText("Excepciones: no se pudo consultar");
+    await expect(botonContador).toHaveAccessibleName(/no se pudo consultar/);
+    await expect(panel.locator(".solo-lectores")).toHaveText("No se pudo consultar el número de excepciones abiertas.");
     await page.unroute("**/api/v1/excepciones?**", falloContador);
     await page.locator(".principal header").getByRole("button", { name: "Actualizar" }).click();
     await expect(botonContador).toContainText(/Excepciones por atender \(\d+\)/);
@@ -556,6 +560,7 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
 
     await verificarPeriodo(page);
     await expect(tarjetaResumen(page, "Facturas del mes")).toHaveText("1");
+    await expect(page.locator("details.fuente-verdad-periodo")).toContainText("mes completo");
   });
 
   await test.step("una copia local alterada se vuelve contradiccion del sistema y se descarta o reabre", async () => {

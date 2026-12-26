@@ -576,7 +576,7 @@ select.hoja-filtro-control {
   }
 
   /* Hasta 720 px el pie no se queda fijo: taparía la mayor parte del alto útil
-     para los renglones. Los totales completos siguen en el cuadro de arriba
+     para los renglones. Los totales completos se ven al pie de la hoja
      y el pie queda al final de la tabla; .hoja-pie-contenido conserva su
      ancho visible y solo se ancla en horizontal para no cortar los totales. */
   .hoja-calculo tfoot td,

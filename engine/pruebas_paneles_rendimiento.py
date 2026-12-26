@@ -112,21 +112,39 @@ def main() -> int:
                 """,
                 (tenant,),
             )
+            con.execute("ANALYZE facturas")
+            con.execute("ANALYZE sat_estatus_cfdi")
             total_f = con.execute("SELECT count(*) FROM facturas WHERE tenant_id = %s", (tenant,)).fetchone()[0]
             total_s = con.execute("SELECT count(*) FROM sat_estatus_cfdi WHERE tenant_id = %s", (tenant,)).fetchone()[0]
         revisar(total_f == 6000 and total_s == 6000, f"se preparan 6000 facturas y 6000 consultas SAT ({total_f}/{total_s})")
 
-        # Calentamiento mínimo y medición de la bandeja real (rol_app vía API).
+        # O-6: siete lecturas seguidas de bandeja y Análisis, con estadísticas
+        # al día y resultado guardado; todas deben quedar por debajo de 1 s.
         cliente.get("/api/v1/facturas?limite=100", headers=cabecera(token))
-        inicio = time.perf_counter()
-        r_band = cliente.get("/api/v1/facturas?limite=100", headers=cabecera(token))
-        dur_band = time.perf_counter() - inicio
-        revisar(r_band.status_code == 200 and r_band.json()["total"] == 6000 and dur_band < 1.0, f"bandeja con 6000 facturas y 6000 consultas SAT en menos de 1 s ({dur_band:.3f} s)")
-
-        inicio = time.perf_counter()
-        r_an = cliente.get("/api/v1/paneles/analisis?anio=2026&mes=11", headers=cabecera(token))
-        dur_an = time.perf_counter() - inicio
-        revisar(r_an.status_code == 200 and r_an.json()["volumen"] == 6000 and dur_an < 1.0, f"análisis con 6000 facturas y 6000 consultas SAT en menos de 1 s ({dur_an:.3f} s)")
+        cliente.get("/api/v1/paneles/analisis?anio=2026&mes=11", headers=cabecera(token))
+        tiempos_bandeja: list[float] = []
+        tiempos_analisis: list[float] = []
+        for _ in range(7):
+            inicio = time.perf_counter()
+            r_band = cliente.get("/api/v1/facturas?limite=100", headers=cabecera(token))
+            tiempos_bandeja.append(time.perf_counter() - inicio)
+            if r_band.status_code != 200 or r_band.json().get("total") != 6000:
+                revisar(False, f"bandeja respondió {r_band.status_code} con {r_band.json().get('total') if r_band.status_code == 200 else 'error'}")
+                break
+            inicio = time.perf_counter()
+            r_an = cliente.get("/api/v1/paneles/analisis?anio=2026&mes=11", headers=cabecera(token))
+            tiempos_analisis.append(time.perf_counter() - inicio)
+            if r_an.status_code != 200 or r_an.json().get("volumen") != 6000:
+                revisar(False, f"análisis respondió {r_an.status_code} con {r_an.json().get('volumen') if r_an.status_code == 200 else 'error'}")
+                break
+        revisar(
+            len(tiempos_bandeja) == 7 and all(t < 1.0 for t in tiempos_bandeja),
+            f"O-6: bandeja con 6000 facturas en siete lecturas seguidas, todas en menos de 1 s (máximo {max(tiempos_bandeja, default=0):.3f} s)",
+        )
+        revisar(
+            len(tiempos_analisis) == 7 and all(t < 1.0 for t in tiempos_analisis),
+            f"O-6: análisis con 6000 facturas en siete lecturas seguidas, todas en menos de 1 s (máximo {max(tiempos_analisis, default=0):.3f} s)",
+        )
     finally:
         with psycopg.connect(DSN, autocommit=True) as con:
             con.execute("DELETE FROM tenants WHERE rfc = %s", (RFC,))

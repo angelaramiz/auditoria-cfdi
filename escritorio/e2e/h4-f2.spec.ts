@@ -254,7 +254,7 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
       await expect(page.locator(".hoja-resumen-totales")).toContainText("Ingresos (I): 1160.00");
       await expect(page.locator("nav.nav").getByRole("button", { name: "Excepciones", exact: true })).toHaveCount(0);
       await expect(page.locator("nav.nav").getByRole("button", { name: "Fuente de verdad", exact: true })).toHaveCount(0);
-      await expect(page.getByRole("button", { name: "Excepciones por atender" })).toBeVisible();
+      await expect(page.getByRole("button", { name: /^Excepciones por atender/ })).toBeVisible();
       await expect(page.locator("details.fuente-verdad-periodo > summary")).toContainText("Fuente de verdad del periodo");
 
       const sembrar = python("sembrar-hoja", [
@@ -642,6 +642,36 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
       await expect(filaRegreso.locator("td").nth(COL.estado)).toContainText("Excepción");
       await expect(filaRegreso.locator("td").nth(COL.fuente)).toContainText("Revisión");
       await expect(filaRegreso.locator("td").nth(COL.aviso)).toContainText("Regresó a revisión");
+      await page.unroute("**/api/v1/facturas?*", manejador);
+      await page.getByRole("button", { name: "Limpiar filtros", exact: true }).click();
+      await expect(filasFacturas).toHaveCount(19, { timeout: 20_000 });
+    });
+
+    await test.step("O-1: Cambio después del ajuste con bloqueo nuevo y sin regreso sale en rojo en la lista", async () => {
+      const manejador = async (route: any) => {
+        const respuesta = await route.fetch();
+        const json = await respuesta.json();
+        const fila = (json.facturas || []).find((f: any) => f.nombre_emisor === "NUBE DIGITAL SA DE CV");
+        if (fila) {
+          fila.estado_auditoria = "LISTO";
+          fila.estado_automatico = "LISTO";
+          fila.fuente_estado = "manual";
+          fila.regreso_revision = null;
+          fila.en_revision_por_bloqueo = false;
+          fila.cambio_despues_ajuste = true;
+          fila.bloqueos_nuevos_despues_ajuste = 1;
+          fila.bloqueos_nuevos_detalle = [{ gate: "G3", codigo: "NUEVO", mensaje: "Bloqueo nuevo posterior al ajuste manual" }];
+          fila.aviso_cambio_ajuste = "Hay 1 bloqueo nuevo después del LISTO manual.";
+        }
+        await route.fulfill({ response: respuesta, json });
+      };
+      await page.route("**/api/v1/facturas?*", manejador);
+      await page.getByLabel("Filtrar por Emisor / Proveedor").fill("NUBE DIGITAL");
+      const filaAjuste = filasFacturas.filter({ hasText: "NUBE DIGITAL SA DE CV" });
+      await expect(filaAjuste).toHaveCount(1, { timeout: 20_000 });
+      const chipAviso = filaAjuste.locator("td").nth(COL.aviso).locator(".chip");
+      await expect(chipAviso).toHaveAttribute("data-tono", "peligro");
+      await expect(chipAviso).toContainText("Cambio después del ajuste");
       await page.unroute("**/api/v1/facturas?*", manejador);
       await page.getByRole("button", { name: "Limpiar filtros", exact: true }).click();
       await expect(filasFacturas).toHaveCount(19, { timeout: 20_000 });

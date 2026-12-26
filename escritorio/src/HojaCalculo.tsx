@@ -1,4 +1,4 @@
-import { CSSProperties, KeyboardEvent, ReactNode, useEffect, useRef, useState } from "react";
+import { CSSProperties, FocusEvent, Fragment, KeyboardEvent, ReactNode, useEffect, useRef, useState } from "react";
 import "./hoja.css";
 
 export type FilaHoja = Record<string, any>;
@@ -63,6 +63,11 @@ type Props = {
   textoDimensiones?: string;
   /** Mantiene fija la primera columna de datos al desplazarse en horizontal. */
   congelarPrimeraColumna?: boolean;
+  /**
+   * Columnas que se conservan visibles hasta 720 px. Las demás se ocultan en
+   * celular y se muestran en un panel desplegable por fila.
+   */
+  clavesMovil?: string[];
   alAbrirFila?: (fila: FilaHoja, indice: number) => void;
 };
 
@@ -177,16 +182,28 @@ export default function HojaCalculo({
   numeracionInicio = 0,
   textoDimensiones,
   congelarPrimeraColumna = false,
+  clavesMovil,
   alAbrirFila,
 }: Props) {
   const [busquedaInterna, setBusquedaInterna] = useState("");
   const [seleccion, setSeleccion] = useState<{ f: number; c: number } | null>(null);
+  const [esMovil, setEsMovil] = useState(false);
+  const seleccionRef = useRef<{ f: number; c: number } | null>(null);
   const [aviso, setAviso] = useState("");
   const [ordenInterno, setOrdenInterno] = useState<OrdenHoja | null>(ordenInicial);
   const [filtrosInternos, setFiltrosInternos] = useState<Record<string, string>>({});
   const envolturaRef = useRef<HTMLDivElement | null>(null);
   const [anchoNumero, setAnchoNumero] = useState(40);
   const [anchoVisible, setAnchoVisible] = useState(0);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const consulta = window.matchMedia("(max-width: 720px)");
+    const actualizar = () => setEsMovil(consulta.matches);
+    actualizar();
+    consulta.addEventListener?.("change", actualizar);
+    return () => consulta.removeEventListener?.("change", actualizar);
+  }, []);
 
   useEffect(() => {
     const envoltura = envolturaRef.current;
@@ -221,6 +238,14 @@ export default function HojaCalculo({
   const consulta = normalizarTexto(busqueda.trim());
 
   const letras = columnas.map((_, i) => letraColumna(i));
+  const usaColumnasMovil = Boolean(clavesMovil && clavesMovil.length > 0);
+  const esSecundariaMovil = (columna: ColumnaHoja) =>
+    usaColumnasMovil && !clavesMovil!.includes(columna.clave);
+  const ocultarMovil = esMovil && usaColumnasMovil;
+  const indicesNavegables = columnas
+    .map((_, indice) => indice)
+    .filter((indice) => !ocultarMovil || clavesMovil!.includes(columnas[indice].clave));
+  const columnasSecundarias = columnas.filter(esSecundariaMovil);
   const filtrosActivos = Object.entries(filtrosActuales).filter(([, valor]) => (valor || "").trim() !== "");
 
   let visibles = filas.map((fila, i) => ({ fila, i }));
@@ -259,8 +284,13 @@ export default function HojaCalculo({
     !filtroExternoActivo &&
     (busquedaInterna.trim() !== "" || Object.values(filtrosInternos).some((valor) => (valor || "").trim() !== ""));
 
+  function aplicarSeleccion(valor: { f: number; c: number } | null) {
+    seleccionRef.current = valor;
+    setSeleccion(valor);
+  }
+
   function seleccionar(f: number, c: number) {
-    setSeleccion({ f, c });
+    aplicarSeleccion({ f, c });
     setAviso("");
     envolturaRef.current?.focus({ preventScroll: true });
   }
@@ -269,20 +299,20 @@ export default function HojaCalculo({
     if (columna.ordenable === false) return;
     const direccion = ordenActual?.clave === columna.clave && ordenActual.direccion === "asc" ? "desc" : "asc";
     const nuevo: OrdenHoja = { clave: columna.clave, direccion };
-    setSeleccion(null);
+    aplicarSeleccion(null);
     if (alCambiarOrden) alCambiarOrden(nuevo);
     else setOrdenInterno(nuevo);
   }
 
   function cambiarFiltroColumna(clave: string, valor: string) {
-    setSeleccion(null);
+    aplicarSeleccion(null);
     setAviso("");
     if (alCambiarFiltroColumna) alCambiarFiltroColumna(clave, valor);
     else setFiltrosInternos((actuales) => ({ ...actuales, [clave]: valor }));
   }
 
   function cambiarBusqueda(valor: string) {
-    setSeleccion(null);
+    aplicarSeleccion(null);
     setAviso("");
     if (alCambiarBusquedaExterna) alCambiarBusquedaExterna(valor);
     else setBusquedaInterna(valor);
@@ -291,7 +321,7 @@ export default function HojaCalculo({
   function quitarFiltrosLocales() {
     setBusquedaInterna("");
     setFiltrosInternos({});
-    setSeleccion(null);
+    aplicarSeleccion(null);
     setAviso("");
   }
 
@@ -321,24 +351,38 @@ export default function HojaCalculo({
       return;
     }
     if (evento.key === "Escape") {
-      setSeleccion(null);
+      aplicarSeleccion(null);
       return;
     }
-    const movimiento: Record<string, [number, number]> = {
-      ArrowUp: [-1, 0],
-      ArrowDown: [1, 0],
-      ArrowLeft: [0, -1],
-      ArrowRight: [0, 1],
-      Home: [0, -sel.c],
-      End: [0, columnas.length - 1 - sel.c],
-    };
-    const paso = movimiento[evento.key];
-    if (!paso) return;
+    const movimientoVertical: Record<string, number> = { ArrowUp: -1, ArrowDown: 1 };
+    if (evento.key in movimientoVertical) {
+      evento.preventDefault();
+      const f = Math.min(visibles.length - 1, Math.max(0, sel.f + movimientoVertical[evento.key]));
+      const c = indicesNavegables.includes(sel.c) ? sel.c : (indicesNavegables[0] ?? sel.c);
+      aplicarSeleccion({ f, c });
+      setAviso("");
+      return;
+    }
+    if (indicesNavegables.length === 0) return;
+    const posicion = Math.max(0, indicesNavegables.indexOf(sel.c));
+    let destinoColumna: number | null = null;
+    if (evento.key === "ArrowLeft") destinoColumna = indicesNavegables[Math.max(0, posicion - 1)];
+    else if (evento.key === "ArrowRight") destinoColumna = indicesNavegables[Math.min(indicesNavegables.length - 1, posicion + 1)];
+    else if (evento.key === "Home") destinoColumna = indicesNavegables[0];
+    else if (evento.key === "End") destinoColumna = indicesNavegables[indicesNavegables.length - 1];
+    if (destinoColumna === null) return;
     evento.preventDefault();
-    const f = Math.min(visibles.length - 1, Math.max(0, sel.f + paso[0]));
-    const c = Math.min(columnas.length - 1, Math.max(0, sel.c + paso[1]));
-    setSeleccion({ f, c });
+    aplicarSeleccion({ f: sel.f, c: destinoColumna });
     setAviso("");
+  }
+
+  function alEnfocarGrilla(evento: FocusEvent<HTMLDivElement>) {
+    // Tab entra a la cuadrícula y deja activa la primera celda; si el foco
+    // viene de seleccionar una celda o de un control interno, no lo pisa.
+    if (evento.target !== evento.currentTarget) return;
+    if (seleccionRef.current) return;
+    if (visibles.length === 0 || indicesNavegables.length === 0) return;
+    aplicarSeleccion({ f: 0, c: indicesNavegables[0] });
   }
 
   const variablesHoja = {
@@ -403,6 +447,7 @@ export default function HojaCalculo({
         className="hoja-envoltura"
         ref={envolturaRef}
         tabIndex={0}
+        onFocus={alEnfocarGrilla}
         onKeyDown={alTeclado}
         role="region"
         aria-label={titulo || "Hoja de cálculo"}
@@ -417,8 +462,16 @@ export default function HojaCalculo({
           <thead>
             <tr className="hoja-letras" aria-hidden="true">
               <th className="hoja-esquina"></th>
-              {letras.map((letra, indice) => (
-                <th key={letra} className={congelarPrimeraColumna && indice === 0 ? "hoja-col-fija" : undefined}>{letra}</th>
+              {columnas.map((columna, indice) => (
+                <th
+                  key={letraColumna(indice)}
+                  className={[
+                    congelarPrimeraColumna && indice === 0 ? "hoja-col-fija" : "",
+                    esSecundariaMovil(columna) ? "hoja-col-secundaria" : "",
+                  ].filter(Boolean).join(" ") || undefined}
+                >
+                  {letraColumna(indice)}
+                </th>
               ))}
             </tr>
             <tr className="hoja-etiquetas">
@@ -435,6 +488,7 @@ export default function HojaCalculo({
                     className={[
                       columna.alinear === "der" ? "der" : columna.alinear === "centro" ? "centro" : "",
                       congelarPrimeraColumna && indice === 0 ? "hoja-col-fija" : "",
+                      esSecundariaMovil(columna) ? "hoja-col-secundaria" : "",
                     ].filter(Boolean).join(" ") || undefined}
                     style={estiloAncho(columna, congelarPrimeraColumna && indice === 0)}
                     title={columna.etiqueta}
@@ -465,7 +519,10 @@ export default function HojaCalculo({
                 <th className="hoja-esquina" aria-hidden="true"></th>
                 {columnas.map((columna, indiceColumna) => {
                   const valor = filtrosActuales[columna.clave] || "";
-                  const claseFija = congelarPrimeraColumna && indiceColumna === 0 ? "hoja-col-fija" : undefined;
+                  const claseFija = [
+                    congelarPrimeraColumna && indiceColumna === 0 ? "hoja-col-fija" : "",
+                    esSecundariaMovil(columna) ? "hoja-col-secundaria" : "",
+                  ].filter(Boolean).join(" ") || undefined;
                   if (columna.filtrable === false) {
                     return <th key={columna.clave} className={claseFija} />;
                   }
@@ -520,8 +577,8 @@ export default function HojaCalculo({
                 const clase = claseFila ? claseFila(fila, i) : "";
                 const clasesFila = [clase, alAbrirFila ? "fila-click" : ""].filter(Boolean).join(" ");
                 return (
+                  <Fragment key={filaClave(fila, i)}>
                   <tr
-                    key={filaClave(fila, i)}
                     className={clasesFila || undefined}
                     onClick={(evento) => {
                       if (!alAbrirFila) return;
@@ -539,6 +596,7 @@ export default function HojaCalculo({
                         columna.alinear === "der" ? "der" : columna.alinear === "centro" ? "centro" : "",
                         columna.envolver ? "hoja-envuelve" : "",
                         congelarPrimeraColumna && ci === 0 ? "hoja-col-fija" : "",
+                        esSecundariaMovil(columna) ? "hoja-col-secundaria" : "",
                         esSel ? "hoja-celda-sel" : "",
                       ]
                         .filter(Boolean)
@@ -549,6 +607,7 @@ export default function HojaCalculo({
                           className={clases || undefined}
                           style={estiloAncho(columna, congelarPrimeraColumna && ci === 0)}
                           data-celda={`${letras[ci]}${fv + 1}`}
+                          aria-selected={esSel || undefined}
                           onClick={() => seleccionar(fv, ci)}
                         >
                           {contenido === null || contenido === undefined || contenido === "" ? null : contenido}
@@ -556,6 +615,27 @@ export default function HojaCalculo({
                       );
                     })}
                   </tr>
+                  {esMovil && usaColumnasMovil && columnasSecundarias.length > 0 && (
+                    <tr className="hoja-fila-detalle-movil">
+                      <td colSpan={columnas.length + 1}>
+                        <details className="hoja-mas-datos">
+                          <summary>Más datos de la fila</summary>
+                          <dl>
+                            {columnasSecundarias.map((columna) => {
+                              const contenido = columna.render ? columna.render(fila, i) : valorCelda(columna, fila, i);
+                              return (
+                                <div key={columna.clave}>
+                                  <dt>{columna.etiqueta}</dt>
+                                  <dd>{contenido === null || contenido === undefined || contenido === "" ? "—" : contenido}</dd>
+                                </div>
+                              );
+                            })}
+                          </dl>
+                        </details>
+                      </td>
+                    </tr>
+                  )}
+                  </Fragment>
                 );
               })
             )}

@@ -112,6 +112,11 @@ export default function ExcepcionesPanel({
   const etiquetaContador = errorAbiertas
     ? "Excepciones: no se pudo consultar"
     : `Excepciones por atender (${totalAbiertas === null ? "…" : totalAbiertas})`;
+  const textoLectura = errorAbiertas
+    ? "No se pudo consultar el número de excepciones abiertas."
+    : totalAbiertas === null
+      ? "Consultando el número de excepciones abiertas."
+      : `${totalAbiertas} ${totalAbiertas === 1 ? "excepción abierta" : "excepciones abiertas"}.`;
 
   return (
     <section className={`panel excepciones-embebidas${abierto ? " abierto" : ""}`} aria-label="Excepciones integradas en Facturas">
@@ -124,12 +129,13 @@ export default function ExcepcionesPanel({
           type="button"
           className="boton boton-secundario boton-pequeno"
           aria-expanded={abierto}
-          aria-label="Excepciones por atender"
+          title={etiquetaContador}
           onClick={() => setAbierto((valor) => !valor)}
         >
           {abierto ? "Ocultar excepciones" : etiquetaContador}
         </button>
       </div>
+      <span className="solo-lectores" role="status" aria-live="polite">{textoLectura}</span>
 
       {abierto && (
         <div className="integrada-cuerpo">
