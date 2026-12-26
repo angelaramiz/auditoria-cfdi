@@ -5,8 +5,16 @@ export function textoError(error: unknown): string {
   return "No se pudo completar la operación.";
 }
 
+const SOLO_FECHA = /^(\d{4})-(\d{2})-(\d{2})$/;
+
 export function horaLocal(valor?: string | null): string {
   if (!valor) return "—";
+  const soloFecha = SOLO_FECHA.exec(valor);
+  if (soloFecha) {
+    const fecha = new Date(Number(soloFecha[1]), Number(soloFecha[2]) - 1, Number(soloFecha[3]), 12);
+    if (Number.isNaN(fecha.getTime())) return "—";
+    return fecha.toLocaleDateString("es-MX", { day: "2-digit", month: "short" });
+  }
   const fecha = new Date(valor);
   if (Number.isNaN(fecha.getTime())) return "—";
   return fecha.toLocaleString("es-MX", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit", hour12: false });

@@ -230,6 +230,10 @@
 .campo input:focus, .campo select:focus, .panel-fila-form input:focus { outline: 2px solid var(--acento-suave); border-color: var(--acento); }
 .panel-fila-form { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .panel-fila-form input { flex: 1; min-width: 200px; }
+.panel-calendario-form { align-items: flex-end; }
+.panel-calendario-form .campo { flex: 1 1 200px; min-width: 0; }
+.panel-calendario-form .campo input { min-width: 0; width: 100%; flex: none; box-sizing: border-box; }
+.panel-calendario-form .boton { flex: 0 0 auto; align-self: flex-end; }
 .panel-filtros { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; }
 .panel-filtros .campo { max-width: 130px; }
 

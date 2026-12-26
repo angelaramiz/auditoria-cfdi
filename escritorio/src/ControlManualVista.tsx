@@ -420,7 +420,7 @@ export default function ControlManualVista({ servidor, token, recarga }: Props) 
               <strong>Calendario de cierre</strong>
               <p className="panel-nota">
                 Fecha prevista: {progresoRevision.calendario.fecha_prevista} · inicia segunda revisión: {progresoRevision.calendario.inicio_segunda_revision} ·
-                {" "}faltan {progresoRevision.dias_restantes} día(s) · {progresoRevision.calendario.segunda_revision_iniciada ? "ventana abierta" : "ventana aún no abierta"}
+                {" "}{Number(progresoRevision.dias_restantes) < 0 ? `venció hace ${Math.abs(Number(progresoRevision.dias_restantes))} día(s)` : `faltan ${progresoRevision.dias_restantes} día(s)`} · {progresoRevision.calendario.segunda_revision_iniciada ? "ventana abierta" : "ventana aún no abierta"}
                 {progresoRevision.calendario.cierre_vencido ? " · cierre vencido con faltantes" : ""}
               </p>
               <p className="panel-nota">
@@ -431,7 +431,7 @@ export default function ControlManualVista({ servidor, token, recarga }: Props) 
             {puede && (
               <form className="panel-tarjeta" onSubmit={(e) => void guardarCalendario(e)}>
                 <strong>Ajustar calendario de este mes</strong>
-                <div className="panel-fila-form">
+                <div className="panel-fila-form panel-calendario-form">
                   <label className="campo">
                     <span>Fecha prevista de cierre</span>
                     <input type="date" value={fechaPrevista} onChange={(e) => setFechaPrevista(e.target.value)} disabled={ocupado} />

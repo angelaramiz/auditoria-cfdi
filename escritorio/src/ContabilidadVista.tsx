@@ -499,15 +499,21 @@ export default function ContabilidadVista({
       ) {
         setPuedeCerrarSinIva(true);
       }
+      let faltantesDelCierre = 0;
       if (e instanceof ErrorApi && e.detalles && Array.isArray(e.detalles.faltantes)) {
-        setFaltantesSegunda(
-          (e.detalles.faltantes as Array<{ uuid_cfdi?: unknown; motivo?: unknown }>).map((f) => ({
-            uuid_cfdi: String(f.uuid_cfdi || ""),
-            motivo: String(f.motivo || ""),
-          })),
-        );
+        const faltantes = (e.detalles.faltantes as Array<{ uuid_cfdi?: unknown; motivo?: unknown }>).map((f) => ({
+          uuid_cfdi: String(f.uuid_cfdi || ""),
+          motivo: String(f.motivo || ""),
+        }));
+        faltantesDelCierre = faltantes.length;
+        setFaltantesSegunda(faltantes);
       }
-      informar(mensajeDe(e), "error");
+      informar(
+        faltantesDelCierre > 0
+          ? "No se puede cerrar el mes: faltan revisiones por completar. Revisa la lista de abajo."
+          : mensajeDe(e),
+        "error",
+      );
     } finally {
       setConfirmarSinIva(false);
       setMotivoSinIva("");
@@ -1111,7 +1117,7 @@ export default function ContabilidadVista({
             <strong>Estas facturas impiden cerrar el mes por su segunda revisión:</strong>
             <ul>
               {faltantesSegunda.map((f) => (
-                <li key={f.uuid_cfdi}><span className="mono">{f.uuid_cfdi}</span> · {f.motivo === "sin_segunda_revision" ? "falta su segundo LISTO" : f.motivo === "excepcion" ? "está en EXCEPCION" : f.motivo === "en_revision" ? "está en revisión por bloqueo posterior" : f.motivo === "sin_auditoria" ? "sin auditoría o sin terminar" : f.motivo}</li>
+                <li key={f.uuid_cfdi}><span className="mono">{f.uuid_cfdi}</span> · {f.motivo === "sin_segunda_revision" ? "falta su segunda revisión completa" : f.motivo === "sin_auditoria_sistema" ? "falta la nueva auditoría del sistema" : f.motivo === "sin_confirmacion" ? "falta la confirmación de otra persona" : f.motivo === "excepcion" ? "está en excepción" : f.motivo === "en_revision" ? "está en revisión por un bloqueo posterior" : f.motivo === "sin_auditoria" ? "sin auditoría o sin terminar" : "requiere revisión"}</li>
               ))}
             </ul>
           </div>
