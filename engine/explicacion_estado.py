@@ -290,18 +290,53 @@ def construir_explicacion(
             if factura.get("cambio_version_factura"):
                 agregar_cambio_version(regreso.get("desde"))
             elif not sat_explicado:
-                items.append({
-                    "tipo": "regreso",
-                    "titulo": "Regresó a revisión",
-                    "texto": (
-                        f"Regresó a revisión{cuando_texto(regreso.get('desde'))}: la factura había quedado {estado_anterior} "
-                        "y ahora está en Excepción. Falta el detalle de los cambios que lo motivaron; "
-                        "no se inventa una causa. Un rol autorizado puede volver a marcarla Listo con motivo."
-                    ),
-                    "desde": regreso.get("desde"),
-                    "estado_anterior": estado_anterior,
-                    "bloqueos": [],
-                })
+                if otros:
+                    detalle = [
+                        {
+                            "gate": b.get("gate"),
+                            "codigo": b.get("codigo"),
+                            "mensaje": b.get("mensaje"),
+                        }
+                        for b in otros
+                    ]
+                    lista = "; ".join(
+                        f"{b['gate'] or 'puerta'} · {b['codigo'] or 'bloqueo'}: "
+                        f"{str(b['mensaje'] or 'bloqueo').strip().rstrip('.')}"
+                        for b in detalle
+                    )
+                    texto = (
+                        f"Regresó a revisión{cuando_texto(regreso.get('desde'))} por "
+                        f"{len(detalle)} bloqueo(s): {lista}. "
+                        + (
+                            "Ese bloqueo ya no está abierto; falta que un rol autorizado la revise "
+                            "y la marque Lista."
+                            if len(detalle) == 1
+                            else "Esos bloqueos ya no están abiertos; falta que un rol autorizado la revise "
+                            "y la marque Lista."
+                        )
+                    )
+                    items.append({
+                        "tipo": "regreso",
+                        "titulo": "Regresó a revisión",
+                        "texto": texto,
+                        "desde": regreso.get("desde"),
+                        "estado_anterior": estado_anterior,
+                        "bloqueos": detalle,
+                        "bloqueos_ya_no_abiertos": True,
+                    })
+                else:
+                    items.append({
+                        "tipo": "regreso",
+                        "titulo": "Regresó a revisión",
+                        "texto": (
+                            f"Regresó a revisión{cuando_texto(regreso.get('desde'))}: la factura había quedado {estado_anterior} "
+                            "y ahora está en Excepción. Falta el detalle de los cambios que lo motivaron; "
+                            "no se inventa una causa. Un rol autorizado puede volver a marcarla Listo con motivo."
+                        ),
+                        "desde": regreso.get("desde"),
+                        "estado_anterior": estado_anterior,
+                        "bloqueos": [],
+                    })
 
     if estado == ESTADO_EXCEPCION and not regreso and factura.get("cambio_version_factura") and ajuste:
         agregar_cambio_version(None)

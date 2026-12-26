@@ -640,11 +640,176 @@ def pruebas_api_r2_cancelacion_sobre_regreso() -> None:
             con.execute("DELETE FROM tenants WHERE rfc = %s", (rfc,))
 
 
+def pruebas_api_r3_regreso_resuelto() -> None:
+    """R-3: si el regreso guardó bloqueos ya resueltos, nombrarlos en pasado."""
+    print("R-3: motivo del regreso ya resuelto se nombra en pasado")
+    from datetime import datetime as _dt
+
+    rfc = "H4F3261226R31"
+    with psycopg.connect(DSN, autocommit=True) as con:
+        con.execute("DELETE FROM tenants WHERE rfc = %s", (rfc,))
+    empresa = str(api_cli.crear_empresa("H4-F3 R3", rfc))
+    api_cli.crear_usuario(rfc, "fiscal.r3@prueba.mx", "Fiscal R3", "fiscalista", PWD)
+    pac_anterior = (os.environ.get("AUDITORIA_PAC_MODO"), os.environ.get("AUDITORIA_PAC_SIMULADO_DIR"))
+    temporal = tempfile.TemporaryDirectory(prefix="h4f3-r3-pac-")
+    pacdir = pathlib.Path(temporal.name)
+    (pacdir / "estatus.json").write_text("{}", encoding="utf-8")
+    os.environ["AUDITORIA_PAC_MODO"] = "simulado"
+    os.environ["AUDITORIA_PAC_SIMULADO_DIR"] = str(pacdir)
+
+    def cab(t: str) -> dict:
+        return {"Authorization": f"Bearer {t}"}
+
+    def subir(uuid_cfdi: str) -> None:
+        texto = (FIX / "01_pue_correcta.xml").read_text(encoding="utf-8")
+        texto = texto.replace(UUID_01, uuid_cfdi).replace("GHA180912Q34", rfc)
+        texto = texto.replace('Folio="1001"', 'Folio="9001"')
+        r = cliente.post(
+            "/api/v1/archivos", headers=cab(tok_fiscal),
+            files={"archivo": (f"{uuid_cfdi}.xml", texto.encode("utf-8"), "application/xml")},
+        )
+        revisar(r.status_code == 202, f"se sube XML sintético R-3 ({r.status_code})")
+
+    def procesar() -> None:
+        salida = worker.procesar_siguiente(tenant_id=empresa)
+        revisar(bool(salida and salida.get("estado") == "terminado"), "el worker procesa el XML de R-3")
+
+    def con_oc(uuid_cfdi: str) -> None:
+        with psycopg.connect(DSN, autocommit=True) as con:
+            con.execute(
+                "DELETE FROM cotizaciones WHERE tenant_id = %s AND lower(uuid_factura) = lower(%s)",
+                (empresa, uuid_cfdi),
+            )
+            con.execute(
+                "INSERT INTO cotizaciones (tenant_id, uuid_factura, folio, rfc_proveedor, monto, aprobada) "
+                "VALUES (%s, %s, 'OC-R3', 'NDI150203K21', 1160.00, true)",
+                (empresa, uuid_cfdi),
+            )
+
+    def sin_oc(uuid_cfdi: str) -> None:
+        with psycopg.connect(DSN, autocommit=True) as con:
+            con.execute(
+                "DELETE FROM cotizaciones WHERE tenant_id = %s AND lower(uuid_factura) = lower(%s)",
+                (empresa, uuid_cfdi),
+            )
+
+    def reprocesar(uuid_cfdi: str, motivo: str) -> None:
+        r = cliente.post(
+            f"/api/v1/paneles/control/facturas/{uuid_cfdi}/reprocesar",
+            headers=cab(tok_fiscal), json={"desde_etapa": "recepcion", "motivo": motivo},
+        )
+        revisar(r.status_code == 202, f"reprocesar R-3 responde 202 ({r.status_code})")
+        procesar()
+
+    def detalle(uuid_cfdi: str) -> dict:
+        r = cliente.get(f"/api/v1/facturas/{uuid_cfdi}", headers=cab(tok_fiscal))
+        revisar(r.status_code == 200, "GET detalle R-3 responde 200")
+        return r.json()
+
+    try:
+        sesion_f = cliente.post(
+            "/api/v1/sesiones", json={"empresa": rfc, "email": "fiscal.r3@prueba.mx", "password": PWD}
+        )
+        revisar(sesion_f.status_code == 201, "se crea la sesión de R-3")
+        tok_fiscal = sesion_f.json()["token"]
+
+        # Caso 1: Lista automática -> pierde OC -> regresa; repone OC y reprocesa (sin ajuste manual).
+        uuid_1 = "c0000001-0000-4000-8000-000000000001"
+        con_oc(uuid_1)
+        subir(uuid_1)
+        procesar()
+        inicial = detalle(uuid_1)
+        revisar(inicial["factura"]["estado_auditoria"] == "LISTO", "R-3 caso 1 parte de Lista automática")
+        sin_oc(uuid_1)
+        reprocesar(uuid_1, "quitar orden de compra")
+        con_oc(uuid_1)
+        reprocesar(uuid_1, "repone la orden de compra")
+        datos_1 = detalle(uuid_1)
+        texto_1 = datos_1["explicacion_estado"]["texto"]
+        revisar(
+            datos_1["factura"]["estado_auditoria"] == "EXCEPCION"
+            and "CONC_SIN_OC" in texto_1
+            and "ya no está abierto" in texto_1
+            and "Falta el detalle" not in texto_1
+            and "Regresó a revisión" in texto_1,
+            "R-3 caso 1: al reponer la OC y reprocesar, nombra CONC_SIN_OC en pasado y no dice «Falta el detalle»",
+        )
+        revisar(
+            bool(datos_1["factura"].get("regreso_revision"))
+            and any(h.get("codigo") == "CONC_SIN_OC" for h in (datos_1["factura"]["regreso_revision"].get("bloqueos_detalle") or []))
+            and not (datos_1["factura"].get("ajuste_manual")),
+            "R-3 caso 1: es Lista automática sin ajuste manual y el regreso conserva CONC_SIN_OC",
+        )
+
+        # Caso 2: pierde OC y se marca resuelto el bloqueo (sin reponer la OC).
+        uuid_2 = "c0000002-0000-4000-8000-000000000001"
+        con_oc(uuid_2)
+        subir(uuid_2)
+        procesar()
+        sin_oc(uuid_2)
+        reprocesar(uuid_2, "quitar orden de compra para caso resuelto")
+        excepciones = cliente.get(
+            "/api/v1/excepciones", headers=cab(tok_fiscal), params={"estado": "abierto", "limite": 500}
+        )
+        revisar(excepciones.status_code == 200, "se listan las excepciones abiertas de R-3")
+        hallazgo = next(
+            (
+                h for h in excepciones.json().get("excepciones", [])
+                if (h.get("factura") or {}).get("uuid_cfdi") == uuid_2 and h.get("codigo") == "CONC_SIN_OC"
+            ),
+            None,
+        )
+        revisar(hallazgo is not None, "existe el hallazgo abierto CONC_SIN_OC de R-3 caso 2")
+        if hallazgo is not None:
+            r_res = cliente.patch(
+                f"/api/v1/excepciones/{hallazgo['id']}",
+                headers=cab(tok_fiscal),
+                json={"estado": "resuelto", "nota": "Orden de compra repuesta en el sistema"},
+            )
+            revisar(r_res.status_code == 200 and r_res.json().get("estado") == "resuelto", "se marca resuelto CONC_SIN_OC por API")
+        datos_2 = detalle(uuid_2)
+        texto_2 = datos_2["explicacion_estado"]["texto"]
+        revisar(
+            datos_2["factura"]["estado_auditoria"] == "EXCEPCION"
+            and "CONC_SIN_OC" in texto_2
+            and "ya no está abierto" in texto_2
+            and "Falta el detalle" not in texto_2,
+            "R-3 caso 2: con el bloqueo marcado resuelto, nombra CONC_SIN_OC en pasado y no dice «Falta el detalle»",
+        )
+
+        # Caso 3: tras el caso 1, una consulta SAT cancelada manda; no se atribuye el estado a la OC.
+        (pacdir / "estatus.json").write_text(json.dumps({uuid_1: "cancelado"}), encoding="utf-8")
+        consulta = cliente.post(f"/api/v1/sat/estatus/{uuid_1}", headers=cab(tok_fiscal))
+        revisar(consulta.status_code == 200, "la consulta SAT simulada de R-3 responde 200")
+        fecha_sat = _dt.fromisoformat(consulta.json()["consultado_en"]).astimezone(MEXICO).strftime("%d/%m/%Y %H:%M")
+        datos_3 = detalle(uuid_1)
+        texto_3 = datos_3["explicacion_estado"]["texto"]
+        revisar(
+            "El SAT ya no la reporta vigente" in texto_3
+            and fecha_sat in texto_3
+            and "ahora está en Excepción por" not in texto_3,
+            "R-3 caso 3: tras reponer la OC, si el SAT la cancela sale la frase del SAT con su fecha y no atribuye el estado a la OC",
+        )
+    finally:
+        if pac_anterior[0] is None:
+            os.environ.pop("AUDITORIA_PAC_MODO", None)
+        else:
+            os.environ["AUDITORIA_PAC_MODO"] = pac_anterior[0]
+        if pac_anterior[1] is None:
+            os.environ.pop("AUDITORIA_PAC_SIMULADO_DIR", None)
+        else:
+            os.environ["AUDITORIA_PAC_SIMULADO_DIR"] = pac_anterior[1]
+        temporal.cleanup()
+        with psycopg.connect(DSN, autocommit=True) as con:
+            con.execute("DELETE FROM tenants WHERE rfc = %s", (rfc,))
+
+
 def main() -> int:
     pruebas_unitarias()
     pruebas_api()
     pruebas_api_casos_reales()
     pruebas_api_r2_cancelacion_sobre_regreso()
+    pruebas_api_r3_regreso_resuelto()
     if FALLOS:
         print(f"\nH4-F3: {len(FALLOS)} comprobación(es) fallaron.")
         return 1
