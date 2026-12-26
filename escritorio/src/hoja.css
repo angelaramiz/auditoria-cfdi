@@ -574,6 +574,22 @@ select.hoja-filtro-control {
     left: auto;
     box-shadow: none;
   }
+
+  /* En celular el pie no se queda fijo: taparía la mayor parte del alto útil
+     para los renglones. Los totales completos siguen en el cuadro de arriba
+     y el pie queda al final de la tabla. */
+  .hoja-calculo tfoot td,
+  .hoja-calculo tfoot th,
+  .hoja-calculo tfoot th.hoja-num {
+    position: static;
+  }
+
+  .hoja-pie-contenido {
+    position: static;
+    left: auto;
+    width: auto;
+    max-width: none;
+  }
 }
 
 /* Filtros de la bandeja y totales siempre visibles de la hoja. */

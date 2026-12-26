@@ -1806,8 +1806,15 @@ test("H4-F2: totales de Resultados separan subtotales por sección y no suman in
           const envoltura = seccion.querySelector(".hoja-envoltura") as HTMLElement;
           const numero = envoltura.querySelector("thead tr.hoja-etiquetas th.hoja-esquina") as HTMLElement;
           const fija = envoltura.querySelector("tbody td.hoja-col-fija") as HTMLElement;
+          const cabecera = envoltura.querySelector("thead") as HTMLElement;
+          const pie = envoltura.querySelector("tfoot") as HTMLElement;
           const marco = envoltura.getBoundingClientRect();
           const numeroMarco = numero.getBoundingClientRect();
+          const pieFijo = Array.from(pie.querySelectorAll("td, th")).some(
+            (celda) => getComputedStyle(celda as HTMLElement).position === "sticky",
+          );
+          const alturaVisible = envoltura.clientHeight;
+          const libreAlto = alturaVisible - cabecera.getBoundingClientRect().height - (pieFijo ? pie.getBoundingClientRect().height : 0);
           return {
             documento: document.documentElement.scrollWidth,
             vista: window.innerWidth,
@@ -1815,12 +1822,17 @@ test("H4-F2: totales de Resultados separan subtotales por sección y no suman in
             scroll: envoltura.scrollWidth,
             numeroAncho: numeroMarco.right - marco.left,
             posicionFija: getComputedStyle(fija).position,
+            pieFijo,
+            alturaVisible,
+            libreAlto,
           };
         });
         expect(medidas.documento).toBeLessThanOrEqual(medidas.vista + 1);
         expect(medidas.scroll).toBeGreaterThan(medidas.visible);
         expect(medidas.visible - medidas.numeroAncho).toBeGreaterThanOrEqual(medidas.visible / 2);
         expect(medidas.posicionFija).toBe("static");
+        expect(medidas.pieFijo).toBe(false);
+        expect(medidas.libreAlto).toBeGreaterThanOrEqual(medidas.alturaVisible / 2);
       }
     }
     await page.setViewportSize({ width: 1280, height: 900 });

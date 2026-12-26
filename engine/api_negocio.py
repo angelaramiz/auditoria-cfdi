@@ -115,6 +115,12 @@ _ETIQUETAS_SEGUNDA_REVISION = {
     "excluida": "Excluida",
 }
 _ORDEN_SEGUNDA_REVISION = {clave: indice for indice, clave in enumerate(("si", "no", "pendiente", "excluida"))}
+_FILTRO_SEGUNDA_POR_ETIQUETA = {
+    "si": "si",
+    "no": "no",
+    "pendiente": "pendiente",
+    "excluida": "excluida",
+}
 _MOTIVOS_SEGUNDA_REVISION = {
     "sin_segunda_revision": "Falta su segunda revisión completa",
     "sin_auditoria_sistema": "Falta la nueva auditoría del sistema",
@@ -937,6 +943,15 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
                 coincide = True
                 for clave, filtro in filtros_columna.items():
                     valor = presentacion.get(clave, "")
+                    if clave == "segunda_revision":
+                        estado_filtro = _FILTRO_SEGUNDA_POR_ETIQUETA.get(_normalizar_filtro(filtro))
+                        if estado_filtro is not None:
+                            coincide = (
+                                str(facturas[i].get("segunda_revision_estado") or "no") == estado_filtro
+                            )
+                            if not coincide:
+                                break
+                            continue
                     if clave in ("bloqueos", "hallazgos") and filtro.isdigit():
                         coincide = str(int(valor or 0)) == str(int(filtro))
                     elif clave == "total":

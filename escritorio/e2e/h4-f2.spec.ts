@@ -503,8 +503,15 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
           const numero = envoltura.querySelector("thead tr.hoja-etiquetas th.hoja-esquina") as HTMLElement;
           const fija = envoltura.querySelector("tbody td.hoja-col-fija") as HTMLElement;
           const encabezadoFecha = envoltura.querySelector("thead tr.hoja-etiquetas th.hoja-col-fija") as HTMLElement;
+          const cabecera = envoltura.querySelector("thead") as HTMLElement;
+          const pie = envoltura.querySelector("tfoot") as HTMLElement;
           const marco = envoltura.getBoundingClientRect();
           const numeroMarco = numero.getBoundingClientRect();
+          const pieFijo = Array.from(pie.querySelectorAll("td, th")).some(
+            (celda) => getComputedStyle(celda as HTMLElement).position === "sticky",
+          );
+          const alturaVisible = envoltura.clientHeight;
+          const libreAlto = alturaVisible - cabecera.getBoundingClientRect().height - (pieFijo ? pie.getBoundingClientRect().height : 0);
           return {
             documento: document.documentElement.scrollWidth,
             vista: window.innerWidth,
@@ -513,6 +520,9 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
             numeroAncho: numeroMarco.right - marco.left,
             posicionFija: getComputedStyle(fija).position,
             leftCabeceraFecha: getComputedStyle(encabezadoFecha).left,
+            pieFijo,
+            alturaVisible,
+            libreAlto,
           };
         });
         expect(medidas.documento).toBeLessThanOrEqual(medidas.vista + 1);
@@ -520,6 +530,8 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
         expect(medidas.tablaVisible - medidas.numeroAncho).toBeGreaterThanOrEqual(medidas.tablaVisible / 2);
         expect(medidas.posicionFija).toBe("static");
         expect(medidas.leftCabeceraFecha).toBe("auto");
+        expect(medidas.pieFijo).toBe(false);
+        expect(medidas.libreAlto).toBeGreaterThanOrEqual(medidas.alturaVisible / 2);
         await expect(page.locator("section.facturas-panel .hoja-filtros input").first()).toBeVisible();
       }
       await page.setViewportSize({ width: 1280, height: 900 });
@@ -589,8 +601,15 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
           const envoltura = document.querySelector(".monitoreo-vista .hoja-envoltura") as HTMLElement;
           const numero = envoltura.querySelector("thead tr.hoja-etiquetas th.hoja-esquina") as HTMLElement;
           const fija = envoltura.querySelector("tbody td.hoja-col-fija") as HTMLElement;
+          const cabecera = envoltura.querySelector("thead") as HTMLElement;
+          const pie = envoltura.querySelector("tfoot") as HTMLElement;
           const marco = envoltura.getBoundingClientRect();
           const numeroMarco = numero.getBoundingClientRect();
+          const pieFijo = Array.from(pie.querySelectorAll("td, th")).some(
+            (celda) => getComputedStyle(celda as HTMLElement).position === "sticky",
+          );
+          const alturaVisible = envoltura.clientHeight;
+          const libreAlto = alturaVisible - cabecera.getBoundingClientRect().height - (pieFijo ? pie.getBoundingClientRect().height : 0);
           return {
             documento: document.documentElement.scrollWidth,
             vista: window.innerWidth,
@@ -598,12 +617,17 @@ test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con 
             tablaVisible: envoltura.clientWidth,
             numeroAncho: numeroMarco.right - marco.left,
             posicionFija: getComputedStyle(fija).position,
+            pieFijo,
+            alturaVisible,
+            libreAlto,
           };
         });
         expect(movil.documento).toBeLessThanOrEqual(movil.vista + 1);
         expect(movil.tablaScroll).toBeGreaterThan(movil.tablaVisible);
         expect(movil.tablaVisible - movil.numeroAncho).toBeGreaterThanOrEqual(movil.tablaVisible / 2);
         expect(movil.posicionFija).toBe("static");
+        expect(movil.pieFijo).toBe(false);
+        expect(movil.libreAlto).toBeGreaterThanOrEqual(movil.alturaVisible / 2);
       }
       await page.setViewportSize({ width: 1280, height: 900 });
     });

@@ -651,6 +651,159 @@ def main() -> int:
             and mon_consulta_local["cfdi"][0]["uuid_cfdi"] == UUID_04,
             "la consulta SAT del 20/12 20:00 en México se filtra como 20/12/2026 en Facturas y Monitoreo, no como 21/12",
         )
+
+        print("P-1: filtro de columna Segunda revisión exacto con cuatro estados y sus motivos")
+        import json as _json
+        from psycopg.rows import dict_row as _dict_row
+        import segunda_revision
+
+        with psycopg.connect(DSN, row_factory=_dict_row) as con:
+            ids_control = {
+                uuid_cfdi: str(con.execute(
+                    "SELECT id FROM facturas WHERE tenant_id = %s AND uuid_cfdi = %s",
+                    (empresa_a, uuid_cfdi),
+                ).fetchone()["id"])
+                for uuid_cfdi in (UUID_04, UUID_09, UUID_USD, UUID_14)
+            }
+            for fid in ids_control.values():
+                for tabla in (
+                    "flujo_segunda_revision", "flujo_segunda_revision_auditoria",
+                    "flujo_regresos_revision", "flujo_ajustes_manuales",
+                ):
+                    con.execute(f"DELETE FROM {tabla} WHERE tenant_id = %s AND factura_id = %s", (empresa_a, fid))
+                con.execute(
+                    "DELETE FROM hallazgos WHERE tenant_id = %s AND auditoria_id IN "
+                    "(SELECT id FROM auditorias WHERE tenant_id = %s AND factura_id = %s)",
+                    (empresa_a, empresa_a, fid),
+                )
+                con.execute(
+                    "DELETE FROM auditorias WHERE tenant_id = %s AND factura_id = %s", (empresa_a, fid)
+                )
+            for uuid_cfdi in (UUID_04, UUID_09, UUID_14):
+                fid = ids_control[uuid_cfdi]
+                total = con.execute(
+                    "SELECT total FROM facturas WHERE tenant_id = %s AND id = %s", (empresa_a, fid)
+                ).fetchone()["total"]
+                con.execute(
+                    "INSERT INTO auditorias (tenant_id, factura_id, estado, cuenta, total, ejecutada_en) "
+                    "VALUES (%s, %s, 'LISTO', '401-001 Ventas', %s, now())",
+                    (empresa_a, fid, total),
+                )
+            # UUID_USD queda SIN_AUDITORIA (No · «Sin auditoría o sin terminar»).
+            con.execute(
+                "INSERT INTO flujo_regresos_revision "
+                "(tenant_id, factura_id, factura_uuid, origen, estado_anterior, bloqueos_detalle, estado) "
+                "VALUES (%s, %s, %s, 'automatico', 'LISTO', %s::jsonb, 'vigente')",
+                (
+                    empresa_a, ids_control[UUID_14], UUID_14,
+                    _json.dumps([{"gate": "G6", "codigo": "REGRESO_PRUEBA", "mensaje": "Regreso sintético P-1"}]),
+                ),
+            )
+            con.commit()
+
+        # Con 0 revisadas: hay Pendiente/No con motivos que contienen «si» y Excluida;
+        # «Sí» debe devolver exactamente 0, no coincidencias por texto.
+        sin_revisadas = leer(token_admin, {"limite": 100})
+        por_uuid = {f["uuid_cfdi"]: f for f in sin_revisadas["facturas"]}
+        revisar(
+            por_uuid[UUID_09]["segunda_revision_estado"] == "pendiente"
+            and por_uuid[UUID_09]["segunda_revision_motivo"] == "Falta la nueva auditoría del sistema"
+            and por_uuid[UUID_USD]["segunda_revision_estado"] == "no"
+            and por_uuid[UUID_USD]["segunda_revision_motivo"] == "Sin auditoría o sin terminar"
+            and por_uuid[UUID_14]["segunda_revision_estado"] == "no"
+            and por_uuid[UUID_14]["segunda_revision_motivo"] == "Está en revisión por un bloqueo posterior"
+            and any(f["segunda_revision_estado"] == "excluida" for f in sin_revisadas["facturas"]),
+            "los datos de prueba incluyen los motivos con «si» y una Excluida además de Pendiente y No",
+        )
+        for codigo, etiqueta in (("si", "Sí"), ("no", "No"), ("pendiente", "Pendiente"), ("excluida", "Excluida")):
+            por_param = leer(token_admin, {"segunda_revision": codigo, "limite": 100})
+            por_columna = leer(token_admin, {"col_segunda_revision": etiqueta, "limite": 100})
+            revisar(
+                por_columna["total"] == sin_revisadas["totales"]["por_segunda_revision"][codigo]
+                and por_param["total"] == por_columna["total"]
+                and sorted(f["uuid_cfdi"] for f in por_columna["facturas"])
+                == sorted(f["uuid_cfdi"] for f in por_param["facturas"])
+                and all(f["segunda_revision_estado"] == codigo for f in por_columna["facturas"]),
+                f"con 0 revisadas, el filtro de columna «{etiqueta}» devuelve exactamente lo mismo que el parámetro",
+            )
+        revisar(
+            sin_revisadas["totales"]["por_segunda_revision"]["si"] == 0
+            and leer(token_admin, {"col_segunda_revision": "Sí", "limite": 100})["total"] == 0
+            and leer(token_admin, {"segunda_revision": "si", "limite": 100})["total"] == 0,
+            "con 0 facturas revisadas, «Sí» devuelve 0 por parámetro y por columna",
+        )
+
+        # Ahora una revisión real: auditoría del sistema y confirmación de otra persona.
+        with psycopg.connect(DSN, row_factory=_dict_row) as con:
+            con.execute("SET ROLE rol_app")
+            con.execute("SELECT set_config('app.tenant_id', %s, true)", (empresa_a,))
+            factura = dict(con.execute(
+                "SELECT * FROM facturas WHERE tenant_id = %s AND id = %s",
+                (empresa_a, ids_control[UUID_04]),
+            ).fetchone())
+            auto = paneles.auditoria_automatica(con, empresa_a, factura["id"])
+            ajustes = paneles.ajustes_vigentes(con, empresa_a, factura["id"])
+            huella = segunda_revision.huella_efectiva(
+                con, empresa_a, factura, automatico=auto, ajustes=ajustes
+            )
+            huella_fact = segunda_revision.huella_factura(factura)
+            usuario = con.execute(
+                "SELECT id, email, nombre FROM usuarios WHERE tenant_id = %s AND email = %s",
+                (empresa_a, "admin.h4f2@prueba.mx"),
+            ).fetchone()
+            sistema_id = con.execute(
+                "INSERT INTO flujo_segunda_revision_auditoria "
+                "(tenant_id, factura_id, factura_uuid, auditoria_id, version_reglas, resultado, resultado_efectivo, "
+                " hallazgos, bloqueos, huella_resultado, huella_factura, estado) "
+                "VALUES (%s, %s, %s, %s, %s, 'LISTO', 'LISTO', '[]'::jsonb, '[]'::jsonb, %s, %s, 'vigente') RETURNING id",
+                (
+                    empresa_a, factura["id"], UUID_04, str(auto["auditoria_id"]),
+                    segunda_revision.VERSION_REGLAS, huella, huella_fact,
+                ),
+            ).fetchone()["id"]
+            con.execute(
+                "INSERT INTO flujo_segunda_revision "
+                "(tenant_id, factura_id, factura_uuid, origen, otorgado_por, otorgado_por_email, otorgado_por_nombre, "
+                " motivo, huella_resultado, huella_factura, auditoria_sistema_id, sistema_version_reglas, "
+                " sistema_ejecutada_en, sistema_resultado, estado) "
+                "VALUES (%s, %s, %s, 'usuario', %s, %s, %s, 'P-1 revisión sintética', %s, %s, %s, %s, now(), 'LISTO', 'vigente')",
+                (
+                    empresa_a, factura["id"], UUID_04, str(usuario["id"]), usuario["email"], usuario["nombre"],
+                    huella, huella_fact, str(sistema_id), segunda_revision.VERSION_REGLAS,
+                ),
+            )
+            con.commit()
+        con_revisada = leer(token_admin, {"limite": 100})
+        por_uuid = {f["uuid_cfdi"]: f for f in con_revisada["facturas"]}
+        revisar(
+            por_uuid[UUID_04]["segunda_revision_estado"] == "si"
+            and con_revisada["totales"]["por_segunda_revision"] == {
+                "si": 1,
+                "no": con_revisada["totales"]["por_segunda_revision"]["no"],
+                "pendiente": con_revisada["totales"]["por_segunda_revision"]["pendiente"],
+                "excluida": con_revisada["totales"]["por_segunda_revision"]["excluida"],
+            }
+            and con_revisada["totales"]["por_segunda_revision"]["no"] >= 2
+            and con_revisada["totales"]["por_segunda_revision"]["pendiente"] >= 1
+            and con_revisada["totales"]["por_segunda_revision"]["excluida"] >= 1,
+            "con una revisión real, los cuatro estados están presentes (Sí, No, Pendiente y Excluida)",
+        )
+        for codigo, etiqueta in (("si", "Sí"), ("no", "No"), ("pendiente", "Pendiente"), ("excluida", "Excluida")):
+            por_param = leer(token_admin, {"segunda_revision": codigo, "limite": 100})
+            por_columna = leer(token_admin, {"col_segunda_revision": etiqueta, "limite": 100})
+            revisar(
+                por_columna["total"] == con_revisada["totales"]["por_segunda_revision"][codigo]
+                and por_param["total"] == por_columna["total"]
+                and sorted(f["uuid_cfdi"] for f in por_columna["facturas"])
+                == sorted(f["uuid_cfdi"] for f in por_param["facturas"])
+                and all(f["segunda_revision_estado"] == codigo for f in por_columna["facturas"]),
+                f"con los cuatro estados, el filtro de columna «{etiqueta}» coincide con su parámetro",
+            )
+        revisar(
+            leer(token_admin, {"col_segunda_revision": "Sí", "limite": 100})["total"] == 1
+            and leer(token_admin, {"col_segunda_revision": "Sí", "limite": 100})["facturas"][0]["uuid_cfdi"] == UUID_04,
+            "el filtro de columna «Sí» devuelve sólo la factura realmente revisada",
+        )
     finally:
         limpiar()
 
