@@ -467,18 +467,23 @@ export default function ContabilidadVista({
 
   async function prepararPeriodo() {
     if (preparandoRef.current || cargando || !coincidePeriodo(estado, anio, mes)) return;
+    const anioPeticion = anio;
+    const mesPeticion = mes;
+    const periodoVigente = () => periodoRef.current.anio === anioPeticion && periodoRef.current.mes === mesPeticion;
     preparandoRef.current = true;
     setPreparando(true);
     setMensaje("");
     try {
       const datos = await pedir<{ resumen: { creadas: number; actualizadas: number; reabiertas: number; cerradas: number }; pendientes: number; cola_en_cero: boolean }>(
-        servidor, token, `/api/v1/contabilidad/periodos/${anio}/${mes}/preparar`, { method: "POST" },
+        servidor, token, `/api/v1/contabilidad/periodos/${anioPeticion}/${mesPeticion}/preparar`, { method: "POST" },
       );
+      if (!periodoVigente()) return;
       informar(
         `Periodo preparado: ${datos.resumen.creadas} pregunta(s) nueva(s), ${datos.resumen.actualizadas} actualizada(s), ${datos.resumen.reabiertas} reabierta(s), ${datos.resumen.cerradas} cerrada(s). ${datos.pendientes} pendiente(s).`,
       );
       setVersion((v) => v + 1);
     } catch (e) {
+      if (!periodoVigente()) return;
       informar(mensajeDe(e), "error");
     } finally {
       preparandoRef.current = false;
@@ -552,16 +557,20 @@ export default function ContabilidadVista({
       informar("Escribe el motivo de la reapertura.", "error");
       return;
     }
+    const anioPeticion = anio;
+    const mesPeticion = mes;
+    const periodoVigente = () => periodoRef.current.anio === anioPeticion && periodoRef.current.mes === mesPeticion;
     reabriendoRef.current = true;
     setReabriendo(true);
     setMensaje("");
     try {
       const datos = await pedir<{ version_reabierta?: number }>(
-        servidor, token, `/api/v1/contabilidad/periodos/${anio}/${mes}/reabrir`, {
+        servidor, token, `/api/v1/contabilidad/periodos/${anioPeticion}/${mesPeticion}/reabrir`, {
           method: "POST",
           body: JSON.stringify({ motivo }),
         },
       );
+      if (!periodoVigente()) return;
       const versionTexto = datos.version_reabierta ? ` la versión ${datos.version_reabierta} se conserva y` : "";
       informar(`Mes reabierto:${versionTexto} el periodo queda como borrador.`);
       setMotivoReapertura("");
@@ -569,6 +578,7 @@ export default function ContabilidadVista({
       setCargando(true);
       setVersion((v) => v + 1);
     } catch (e) {
+      if (!periodoVigente()) return;
       informar(mensajeDe(e), "error");
     } finally {
       reabriendoRef.current = false;

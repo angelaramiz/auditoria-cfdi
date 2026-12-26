@@ -952,7 +952,27 @@ test("cierre de mes: cerrar sin IVA confirmado, consultar desde la foto, reabrir
       await expect(page.locator(".chip").filter({ hasText: /^Borrador$/ })).toBeVisible();
     });
 
-    await test.step("confirmar cierre sin IVA crea la versión 1 y muestra la foto con su aviso", async () => {
+    await test.step("sin segundo LISTO completo el cierre sin IVA se rechaza y sigue en borrador", async () => {
+      await page.getByLabel("Confirmar cierre sin IVA si falta el Libro").check();
+      await page.getByRole("button", { name: "Cerrar mes", exact: true }).click();
+      const aviso = page.locator('[role="alert"]').filter({ hasText: "Estas facturas impiden cerrar el mes por su segunda revisión" });
+      await expect(aviso).toContainText(datos.fixture.uuid, { timeout: 20_000 });
+      await expect(aviso).toContainText("está en excepción");
+      await expect(page.locator(".aviso-info").filter({ hasText: "Mes cerrado" })).toHaveCount(0);
+      await expect(page.locator(".chip").filter({ hasText: /^Borrador$/ })).toBeVisible();
+      await expect(page.getByLabel("Confirmar cierre sin IVA si falta el Libro")).toHaveCount(0);
+    });
+
+    await test.step("con la segunda revisión completa (sistema y otra persona) el cierre sin IVA crea la versión 1", async () => {
+      const revision = python("segunda-revision", ["--rfc", datos.rfc, "--uuid", datos.fixture.uuid]);
+      expect(revision.segunda_revision_completa).toBe(true);
+      expect(revision.primer_listo_por).toBe(datos.usuarios.administrador);
+      expect(revision.confirmada_por).toBe("fiscalista@e2e.mx");
+      expect(revision.auditoria_sistema_id).toBeTruthy();
+      expect(revision.segunda_revision_id).toBeTruthy();
+
+      await page.getByRole("button", { name: "Cerrar mes", exact: true }).click();
+      await expect(page.locator(".aviso-error")).toContainText(/IVA/i, { timeout: 20_000 });
       await page.getByLabel("Confirmar cierre sin IVA si falta el Libro").check();
       await page.getByRole("button", { name: "Cerrar mes", exact: true }).click();
       await expect(page.locator(".aviso-info").filter({ hasText: "Mes cerrado" })).toContainText("versión 1", { timeout: 20_000 });
@@ -1003,6 +1023,151 @@ test("cierre de mes: cerrar sin IVA confirmado, consultar desde la foto, reabrir
         "La foto de este cierre no incluye el Libro de IVA.",
       );
       await expect(tarjetaResumen(page, "Resultado")).toHaveText("-1000.00");
+    });
+
+    expect(erroresPagina, "sin errores no capturados en la interfaz").toEqual([]);
+  } finally {
+    await app.close().catch(() => undefined);
+    appAdmin = null;
+    paginaActual = null;
+  }
+});
+
+test("O-3: respuestas tardías de Preparar periodo y Reabrir mes no pintan avisos en otro mes", async () => {
+  const erroresPagina: string[] = [];
+  const { app, page } = await abrirApp("admin-o3");
+  appAdmin = app;
+  paginaActual = page;
+  page.on("pageerror", (error) => erroresPagina.push(String(error)));
+  const anio = datos.fixture.anio;
+  const mesCierre = datos.fixture.mes;
+  const otroMes = mesCierre === 1 ? 12 : mesCierre - 1;
+  const periodoOtro = `${String(otroMes).padStart(2, "0")}/${anio}`;
+  const periodoCierre = `${String(mesCierre).padStart(2, "0")}/${anio}`;
+  type Simulada = { status: number; body: Record<string, unknown> };
+  let respuestaReabrir: Simulada | null = null;
+  let retrasoReabrir = 0;
+  let postsReabrir = 0;
+  let respuestaPreparar: Simulada | null = null;
+  let retrasoPreparar = 0;
+  let postsPreparar = 0;
+  await page.route("**/api/v1/contabilidad/periodos/*/*/reabrir", async (route) => {
+    postsReabrir += 1;
+    const simulada = respuestaReabrir;
+    await new Promise((resolve) => setTimeout(resolve, retrasoReabrir));
+    if (simulada) {
+      await route.fulfill({ status: simulada.status, contentType: "application/json", body: JSON.stringify(simulada.body) });
+      return;
+    }
+    await route.continue();
+  });
+  await page.route("**/api/v1/contabilidad/periodos/*/*/preparar", async (route) => {
+    postsPreparar += 1;
+    const simulada = respuestaPreparar;
+    await new Promise((resolve) => setTimeout(resolve, retrasoPreparar));
+    if (simulada) {
+      await route.fulfill({ status: simulada.status, contentType: "application/json", body: JSON.stringify(simulada.body) });
+      return;
+    }
+    await route.continue();
+  });
+  const filtroMes = () => page.locator(".filtro-periodo select").first();
+  const esperarPeriodo = async (periodo: string) => {
+    await expect(page.locator(".nota").filter({ hasText: `${periodo} (` }).first()).toBeVisible({ timeout: 20_000 });
+  };
+  try {
+    await entrar(page, datos.usuarios.administrador, datos.password);
+    await fijarPeriodo(page, anio, mesCierre);
+    await expect(page.locator(".chip").filter({ hasText: "Cerrado v2" })).toBeVisible({ timeout: 20_000 });
+    const reabrir = page.getByRole("button", { name: "Reabrir mes", exact: true });
+    const motivo = page.getByLabel("Motivo de reapertura");
+
+    await test.step("Reabrir mes: éxito retrasado y cambio de mes no pinta el aviso en el mes nuevo", async () => {
+      respuestaReabrir = { status: 200, body: { version_reabierta: 99 } };
+      retrasoReabrir = 2500;
+      await motivo.fill("O-3 reabrir");
+      await reabrir.click();
+      await filtroMes().selectOption(String(otroMes));
+      await esperarPeriodo(periodoOtro);
+      await page.waitForTimeout(2800);
+      await expect(page.locator(".aviso-info").filter({ hasText: "Mes reabierto" })).toHaveCount(0);
+      await expect(page.getByText("versión 99")).toHaveCount(0);
+      await expect(page.locator(".aviso-error")).toHaveCount(0);
+      await expect(page.locator(".chip").filter({ hasText: /^Borrador$/ })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Reabrir mes", exact: true })).toHaveCount(0);
+      expect(postsReabrir).toBe(1);
+    });
+
+    await test.step("Reabrir mes: error retrasado y cambio de mes no pinta el error en el mes nuevo", async () => {
+      await fijarPeriodo(page, anio, mesCierre);
+      await expect(page.locator(".chip").filter({ hasText: "Cerrado v2" })).toBeVisible({ timeout: 20_000 });
+      respuestaReabrir = { status: 409, body: { detail: "No se puede reabrir el periodo de prueba." } };
+      await motivo.fill("O-3 reabrir con error");
+      await reabrir.click();
+      await filtroMes().selectOption(String(otroMes));
+      await esperarPeriodo(periodoOtro);
+      await page.waitForTimeout(2800);
+      await expect(page.locator(".aviso-error")).toHaveCount(0);
+      await expect(page.getByText("No se puede reabrir el periodo de prueba.")).toHaveCount(0);
+      await expect(page.locator(".aviso-info").filter({ hasText: "Mes reabierto" })).toHaveCount(0);
+      expect(postsReabrir).toBe(2);
+    });
+
+    await test.step("Reabrir mes: sin cambio de mes el aviso sí llega a su mes", async () => {
+      await fijarPeriodo(page, anio, mesCierre);
+      await expect(page.locator(".chip").filter({ hasText: "Cerrado v2" })).toBeVisible({ timeout: 20_000 });
+      respuestaReabrir = { status: 409, body: { detail: "No se puede reabrir el periodo de prueba." } };
+      retrasoReabrir = 300;
+      await motivo.fill("O-3 reabrir mismo mes");
+      await reabrir.click();
+      await expect(page.locator(".aviso-error")).toContainText("No se puede reabrir el periodo de prueba.", { timeout: 20_000 });
+      expect(postsReabrir).toBe(3);
+    });
+
+    await test.step("Preparar periodo: éxito y error retrasados con cambio de mes no dejan avisos ajenos", async () => {
+      await fijarPeriodo(page, anio, otroMes);
+      await expect(page.locator(".chip").filter({ hasText: /^Borrador$/ })).toBeVisible({ timeout: 20_000 });
+      const preparar = page.getByRole("button", { name: "Preparar periodo", exact: true });
+      respuestaPreparar = {
+        status: 200,
+        body: { resumen: { creadas: 2, actualizadas: 1, reabiertas: 0, cerradas: 0 }, pendientes: 3, cola_en_cero: true },
+      };
+      retrasoPreparar = 2500;
+      await preparar.click();
+      await filtroMes().selectOption(String(mesCierre));
+      await esperarPeriodo(periodoCierre);
+      await expect(page.locator(".chip").filter({ hasText: "Cerrado v2" })).toBeVisible({ timeout: 20_000 });
+      await page.waitForTimeout(2800);
+      await expect(page.locator(".aviso-info").filter({ hasText: "Periodo preparado" })).toHaveCount(0);
+      await expect(page.locator(".aviso-error")).toHaveCount(0);
+      await expect(page.locator(".chip").filter({ hasText: "Cerrado v2" })).toBeVisible();
+      expect(postsPreparar).toBe(1);
+
+      await fijarPeriodo(page, anio, otroMes);
+      await expect(page.locator(".chip").filter({ hasText: /^Borrador$/ })).toBeVisible({ timeout: 20_000 });
+      respuestaPreparar = { status: 500, body: { detail: "Fallo de prueba al preparar el periodo." } };
+      await preparar.click();
+      await filtroMes().selectOption(String(mesCierre));
+      await esperarPeriodo(periodoCierre);
+      await page.waitForTimeout(2800);
+      await expect(page.locator(".aviso-error")).toHaveCount(0);
+      await expect(page.getByText("Fallo de prueba al preparar el periodo.")).toHaveCount(0);
+      await expect(page.locator(".aviso-info").filter({ hasText: "Periodo preparado" })).toHaveCount(0);
+      await expect(page.locator(".chip").filter({ hasText: "Cerrado v2" })).toBeVisible();
+      expect(postsPreparar).toBe(2);
+    });
+
+    await test.step("Preparar periodo: sin cambio de mes el aviso sí llega a su mes", async () => {
+      await fijarPeriodo(page, anio, otroMes);
+      await expect(page.locator(".chip").filter({ hasText: /^Borrador$/ })).toBeVisible({ timeout: 20_000 });
+      respuestaPreparar = {
+        status: 200,
+        body: { resumen: { creadas: 2, actualizadas: 1, reabiertas: 0, cerradas: 0 }, pendientes: 3, cola_en_cero: true },
+      };
+      retrasoPreparar = 300;
+      await page.getByRole("button", { name: "Preparar periodo", exact: true }).click();
+      await expect(page.locator(".aviso-info").filter({ hasText: "Periodo preparado" })).toContainText("2 pregunta(s) nueva(s)", { timeout: 20_000 });
+      expect(postsPreparar).toBe(3);
     });
 
     expect(erroresPagina, "sin errores no capturados en la interfaz").toEqual([]);
