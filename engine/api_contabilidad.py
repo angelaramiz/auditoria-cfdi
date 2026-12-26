@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 from decimal import Decimal
 from typing import Literal
 
@@ -14,6 +15,7 @@ import banco_puente
 import cierre_mes
 import cola_contable
 import contabilidad
+import contabilidad_base
 import iva_contabilidad
 import resultados
 
@@ -22,9 +24,13 @@ class CuentaEntrada(BaseModel):
     codigo: str = Field(min_length=1, max_length=20)
     nombre: str = Field(min_length=1, max_length=120)
     tipo: str = Field(min_length=1, max_length=10)
+    naturaleza: str | None = Field(default=None, max_length=20)
     deducible: bool = True
     contexto: str | None = Field(default=None, max_length=30)
     presupuesto_mensual: Decimal | None = None
+    padre_id: str | None = Field(default=None, max_length=64)
+    codigo_agrupador_sat: str | None = Field(default=None, max_length=20)
+    es_agrupacion: bool = False
     activa: bool = True
 
 
@@ -32,10 +38,40 @@ class CuentaEdicion(BaseModel):
     codigo: str | None = Field(default=None, max_length=20)
     nombre: str | None = Field(default=None, max_length=120)
     tipo: str | None = Field(default=None, max_length=10)
+    naturaleza: str | None = Field(default=None, max_length=20)
     deducible: bool | None = None
     contexto: str | None = Field(default=None, max_length=30)
     presupuesto_mensual: Decimal | None = None
+    padre_id: str | None = Field(default=None, max_length=64)
+    codigo_agrupador_sat: str | None = Field(default=None, max_length=20)
+    es_agrupacion: bool | None = None
     activa: bool | None = None
+
+
+class ConfiguracionContableEntrada(BaseModel):
+    fecha_arranque: date
+    motivo: str = Field(min_length=1, max_length=500)
+    cuenta_transito_id: str | None = Field(default=None, max_length=64)
+
+
+class TerceroEntrada(BaseModel):
+    rfc: str = Field(min_length=1, max_length=20)
+    nombre: str = Field(min_length=1, max_length=200)
+    regimen_fiscal: str | None = Field(default=None, max_length=20)
+    es_cliente: bool = False
+    es_proveedor: bool = False
+    es_otro: bool = False
+    activo: bool = True
+
+
+class TerceroEdicion(BaseModel):
+    rfc: str | None = Field(default=None, max_length=20)
+    nombre: str | None = Field(default=None, max_length=200)
+    regimen_fiscal: str | None = Field(default=None, max_length=20)
+    es_cliente: bool | None = None
+    es_proveedor: bool | None = None
+    es_otro: bool | None = None
+    activo: bool | None = None
 
 
 class ReglaEntrada(BaseModel):
@@ -261,6 +297,112 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
         except contabilidad.ErrorContabilidad as error:
             raise _cortar(error) from error
         return {"cuenta": cuenta}
+
+    # --- configuración contable y terceros (H7-F1.5) --------------------------
+    def _estado_tercero_bitacora(tercero: dict) -> dict:
+        return {
+            "es_cliente": bool(tercero["es_cliente"]),
+            "es_proveedor": bool(tercero["es_proveedor"]),
+            "es_otro": bool(tercero["es_otro"]),
+            "es_generico": bool(tercero["es_generico"]),
+            "activo": bool(tercero["activo"]),
+        }
+
+    @router.get("/configuracion")
+    def obtener_configuracion(sesion: dict = Depends(sesion_actual)) -> dict:
+        with conexion(sesion["tenant_id"]) as con:
+            return {"configuracion": contabilidad_base.obtener_configuracion(con, sesion["tenant_id"])}
+
+    @router.put("/configuracion")
+    def guardar_configuracion(entrada: ConfiguracionContableEntrada, sesion: dict = Depends(sesion_actual)) -> dict:
+        _exigir_edicion(sesion, "Solo administrador o fiscalista fijan la configuración contable.")
+        datos = entrada.model_dump(exclude_unset=True)
+        datos["fecha_arranque"] = entrada.fecha_arranque.isoformat()
+        try:
+            with conexion(
+                sesion["tenant_id"], usuario_id=sesion["usuario_id"], rol=sesion["rol"]
+            ) as con:
+                anterior = contabilidad_base.obtener_configuracion(con, sesion["tenant_id"])
+                configuracion = contabilidad_base.guardar_configuracion(
+                    con, sesion["tenant_id"], sesion["usuario_id"], datos
+                )
+                bitacora(
+                    con, sesion["tenant_id"], sesion["usuario_id"], "contabilidad_configuracion_guardada",
+                    {
+                        "fecha_arranque_anterior": anterior["fecha_arranque"] if anterior else None,
+                        "fecha_arranque": configuracion["fecha_arranque"],
+                        "cuenta_transito_anterior": anterior["cuenta_transito_id"] if anterior else None,
+                        "cuenta_transito_id": configuracion["cuenta_transito_id"],
+                        "motivo": datos["motivo"],
+                    },
+                )
+        except contabilidad.ErrorContabilidad as error:
+            raise _cortar(error) from error
+        return {"configuracion": configuracion}
+
+    @router.get("/terceros")
+    def listar_terceros(
+        solo_activos: bool = False,
+        pagina: int = Query(1, ge=1),
+        limite: int = Query(100, ge=1, le=500),
+        sesion: dict = Depends(sesion_actual),
+    ) -> dict:
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                return contabilidad_base.listar_terceros(
+                    con, solo_activos=solo_activos, pagina=pagina, limite=limite
+                )
+        except contabilidad.ErrorContabilidad as error:
+            raise _cortar(error) from error
+
+    @router.post("/terceros", status_code=201)
+    def crear_tercero(entrada: TerceroEntrada, sesion: dict = Depends(sesion_actual)) -> dict:
+        _exigir_edicion(sesion, "Solo administrador o fiscalista modifican los terceros.")
+        cambios = entrada.model_dump()
+        try:
+            with conexion(
+                sesion["tenant_id"], usuario_id=sesion["usuario_id"], rol=sesion["rol"]
+            ) as con:
+                tercero = contabilidad_base.crear_tercero(con, sesion["tenant_id"], cambios)
+                bitacora(
+                    con, sesion["tenant_id"], sesion["usuario_id"], "contabilidad_tercero_creado",
+                    {
+                        "tercero_id": tercero["id"],
+                        "campos": sorted(cambios.keys()),
+                        "antes": None,
+                        "despues": _estado_tercero_bitacora(tercero),
+                    },
+                )
+        except contabilidad.ErrorContabilidad as error:
+            raise _cortar(error) from error
+        return {"tercero": tercero}
+
+    @router.put("/terceros/{tercero_id}")
+    def actualizar_tercero(
+        tercero_id: str, entrada: TerceroEdicion, sesion: dict = Depends(sesion_actual)
+    ) -> dict:
+        _exigir_edicion(sesion, "Solo administrador o fiscalista modifican los terceros.")
+        cambios = entrada.model_dump(exclude_unset=True)
+        if not cambios:
+            raise HTTPException(status_code=400, detail="No se indicó ningún cambio para el tercero.")
+        try:
+            with conexion(
+                sesion["tenant_id"], usuario_id=sesion["usuario_id"], rol=sesion["rol"]
+            ) as con:
+                anterior = contabilidad_base.obtener_tercero(con, tercero_id)
+                tercero = contabilidad_base.actualizar_tercero(con, tercero_id, cambios)
+                bitacora(
+                    con, sesion["tenant_id"], sesion["usuario_id"], "contabilidad_tercero_editado",
+                    {
+                        "tercero_id": tercero["id"],
+                        "campos": sorted(cambios.keys()),
+                        "antes": _estado_tercero_bitacora(anterior),
+                        "despues": _estado_tercero_bitacora(tercero),
+                    },
+                )
+        except contabilidad.ErrorContabilidad as error:
+            raise _cortar(error) from error
+        return {"tercero": tercero}
 
     # --- reglas contables ----------------------------------------------------
     @router.get("/reglas")

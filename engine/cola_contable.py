@@ -592,6 +592,8 @@ def _cuenta_para_ambito(con, cuenta_id, ambito: str | None) -> dict:
     cuenta = obtener_cuenta(con, str(cuenta_id).strip())
     if not cuenta["activa"]:
         raise ErrorContabilidad(f"La cuenta {cuenta['codigo']} está inactiva; elige una cuenta activa.")
+    if cuenta.get("es_agrupacion"):
+        raise ErrorContabilidad(f"La cuenta {cuenta['codigo']} es de agrupación y no recibe asientos ni clasificaciones.")
     if ambito == "emitida" and cuenta["tipo"] != "ingreso":
         raise ErrorContabilidad("Una factura emitida (ingreso) solo se clasifica en cuentas de tipo ingreso.")
     if ambito == "recibida" and cuenta["tipo"] not in ("costo", "gasto"):

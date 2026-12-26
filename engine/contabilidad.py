@@ -100,21 +100,35 @@ def _buscar_por_id(con, tabla: str, fila_id, mensaje: str) -> dict:
 
 def _cuenta_publica(fila: dict) -> dict:
     presupuesto = fila.get("presupuesto_mensual")
+    padre = fila.get("padre_id")
     return {
         "id": str(fila["id"]),
         "codigo": fila["codigo"],
         "nombre": fila["nombre"],
         "tipo": fila["tipo"],
+        "naturaleza": fila.get("naturaleza"),
         "deducible": bool(fila["deducible"]),
         "contexto": fila.get("contexto"),
         "presupuesto_mensual": fmt_centavos(a_centavos(presupuesto)) if presupuesto is not None else None,
+        "padre_id": str(padre) if padre else None,
+        "nivel": int(fila.get("nivel") or 1),
+        "codigo_agrupador_sat": fila.get("codigo_agrupador_sat"),
+        "es_agrupacion": bool(fila.get("es_agrupacion", False)),
         "activa": bool(fila["activa"]),
         "creado_en": fila["creado_en"].isoformat(),
         "actualizado_en": fila["actualizado_en"].isoformat(),
     }
 
 
-def _normalizar_cuenta(datos: dict) -> dict:
+TIPOS_CUENTA = ("ingreso", "costo", "gasto", "activo", "pasivo", "capital")
+NATURALEZAS_CUENTA = ("deudora", "acreedora")
+
+
+def _naturaleza_por_tipo(tipo: str) -> str:
+    return "acreedora" if tipo in ("ingreso", "pasivo", "capital") else "deudora"
+
+
+def _normalizar_cuenta(datos: dict, con=None, cuenta_actual: dict | None = None) -> dict:
     codigo = str(datos.get("codigo") or "").strip().upper()
     if not _CODIGO_RE.match(codigo):
         raise ErrorContabilidad(
@@ -125,12 +139,23 @@ def _normalizar_cuenta(datos: dict) -> dict:
     if len(nombre) < 2:
         raise ErrorContabilidad("Indica el nombre de la cuenta (de 2 a 120 caracteres).")
     tipo = str(datos.get("tipo") or "").strip().lower()
-    if tipo not in ("ingreso", "costo", "gasto"):
-        raise ErrorContabilidad("El tipo de cuenta debe ser ingreso, costo o gasto.")
+    if tipo not in TIPOS_CUENTA:
+        raise ErrorContabilidad(
+            "El tipo de cuenta debe ser ingreso, costo, gasto, activo, pasivo o capital."
+        )
+
+    naturaleza = str(datos.get("naturaleza") or "").strip().lower()
+    if not naturaleza:
+        naturaleza = _naturaleza_por_tipo(tipo)
+    if naturaleza not in NATURALEZAS_CUENTA:
+        raise ErrorContabilidad("La naturaleza de la cuenta debe ser deudora o acreedora.")
+
     deducible = bool(datos.get("deducible", True))
     if tipo == "ingreso" and not deducible:
         raise ErrorContabilidad("Las cuentas de ingreso no llevan marca de deducible; solo aplica a costos y gastos.")
-    if tipo == "ingreso":
+    if tipo not in ("costo", "gasto"):
+        if not deducible:
+            raise ErrorContabilidad("La marca deducible solo aplica a cuentas de costo o gasto.")
         deducible = True
 
     contexto = datos.get("contexto")
@@ -155,40 +180,85 @@ def _normalizar_cuenta(datos: dict) -> dict:
         if presupuesto_dec > Decimal("9999999999999999.99"):
             raise ErrorContabilidad("El presupuesto mensual es demasiado grande.")
         presupuesto_dec = presupuesto_dec.quantize(CENTAVO, rounding=ROUND_HALF_UP)
-    if tipo == "ingreso":
+    if tipo not in ("costo", "gasto"):
         if presupuesto_dec is not None and presupuesto_dec > 0:
             raise ErrorContabilidad("El presupuesto mensual solo aplica a cuentas de costo o gasto.")
         presupuesto_dec = None
+
+    padre_id = datos.get("padre_id")
+    padre_id = str(padre_id).strip() if padre_id not in (None, "") else None
+    nivel = 1
+    if padre_id:
+        if cuenta_actual is not None and padre_id == str(cuenta_actual["id"]):
+            raise ErrorContabilidad("Una cuenta no puede ser su propia cuenta padre.")
+        if con is None:
+            raise ErrorContabilidad("La cuenta padre debe existir en la empresa.")
+        try:
+            padre = con.execute(
+                "SELECT * FROM cuentas_contables WHERE id = %s AND tenant_id = %s",
+                (padre_id, str(datos.get("tenant_id") or "")),
+            ).fetchone() if datos.get("tenant_id") else con.execute(
+                "SELECT * FROM cuentas_contables WHERE id = %s", (padre_id,)
+            ).fetchone()
+        except psycopg.errors.DataError as error:
+            raise ErrorContabilidad("La cuenta padre no existe en la empresa.") from error
+        if not padre:
+            raise ErrorContabilidad("La cuenta padre no existe en la empresa.")
+        if cuenta_actual is not None and str(padre["id"]) == str(cuenta_actual["id"]):
+            raise ErrorContabilidad("Una cuenta no puede ser su propia cuenta padre.")
+        nivel = int(padre.get("nivel") or 1) + 1
+        if nivel > 32:
+            raise ErrorContabilidad("La jerarquía de cuentas supera el nivel máximo (32).")
+
+    codigo_agrupador = datos.get("codigo_agrupador_sat")
+    codigo_agrupador = str(codigo_agrupador).strip() if codigo_agrupador is not None else None
+    if codigo_agrupador == "":
+        codigo_agrupador = None
+    if codigo_agrupador is not None:
+        if len(codigo_agrupador) > 20 or any(ch.isspace() for ch in codigo_agrupador):
+            raise ErrorContabilidad("El código agrupador del SAT debe tener de 1 a 20 caracteres sin espacios.")
 
     return {
         "codigo": codigo,
         "nombre": nombre,
         "tipo": tipo,
+        "naturaleza": naturaleza,
         "deducible": deducible,
         "contexto": contexto,
         "presupuesto_mensual": presupuesto_dec,
+        "padre_id": padre_id,
+        "nivel": nivel,
+        "codigo_agrupador_sat": codigo_agrupador,
+        "es_agrupacion": bool(datos.get("es_agrupacion", False)),
         "activa": bool(datos.get("activa", True)),
     }
 
 
 def crear_cuenta(con, tenant_id, datos: dict) -> dict:
-    normalizado = _normalizar_cuenta(datos)
+    normalizado = _normalizar_cuenta({**datos, "tenant_id": str(tenant_id)}, con=con)
     try:
         fila = con.execute(
             """
             INSERT INTO cuentas_contables
-                (tenant_id, codigo, nombre, tipo, deducible, contexto, presupuesto_mensual, activa)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                (tenant_id, codigo, nombre, tipo, naturaleza, deducible, contexto,
+                 presupuesto_mensual, padre_id, nivel, codigo_agrupador_sat,
+                 es_agrupacion, activa)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             RETURNING *
             """,
             (
                 str(tenant_id), normalizado["codigo"], normalizado["nombre"], normalizado["tipo"],
-                normalizado["deducible"], normalizado["contexto"], normalizado["presupuesto_mensual"],
-                normalizado["activa"],
+                normalizado["naturaleza"], normalizado["deducible"], normalizado["contexto"],
+                normalizado["presupuesto_mensual"], normalizado["padre_id"], normalizado["nivel"],
+                normalizado["codigo_agrupador_sat"], normalizado["es_agrupacion"], normalizado["activa"],
             ),
         ).fetchone()
     except psycopg.errors.UniqueViolation as error:
         raise ConflictoContable(f"Ya existe una cuenta con el código {normalizado['codigo']}.") from error
+    except psycopg.errors.CheckViolation as error:
+        raise ErrorContabilidad(getattr(error.diag, "message_primary", None) or "La cuenta no cumple las reglas del catálogo.") from error
+    except psycopg.errors.ForeignKeyViolation as error:
+        raise ErrorContabilidad("La cuenta padre no existe en la empresa.") from error
     return _cuenta_publica(fila)
 
 
@@ -204,12 +274,24 @@ def actualizar_cuenta(con, cuenta_id, cambios: dict) -> dict:
     actual = obtener_cuenta(con, cuenta_id)
     fusion = {
         "codigo": actual["codigo"], "nombre": actual["nombre"], "tipo": actual["tipo"],
-        "deducible": actual["deducible"], "contexto": actual["contexto"],
-        "presupuesto_mensual": actual["presupuesto_mensual"], "activa": actual["activa"],
+        "naturaleza": actual.get("naturaleza"), "deducible": actual["deducible"],
+        "contexto": actual["contexto"], "presupuesto_mensual": actual["presupuesto_mensual"],
+        "padre_id": actual.get("padre_id"), "codigo_agrupador_sat": actual.get("codigo_agrupador_sat"),
+        "es_agrupacion": bool(actual.get("es_agrupacion", False)), "activa": actual["activa"],
     }
     fusion.update({clave: valor for clave, valor in cambios.items() if clave in fusion})
-    normalizado = _normalizar_cuenta(fusion)
-    if normalizado["tipo"] != actual["tipo"]:
+    if "tipo" in cambios and "naturaleza" not in cambios and cambios.get("tipo") != actual["tipo"]:
+        fusion["naturaleza"] = _naturaleza_por_tipo(str(cambios.get("tipo") or "").strip().lower())
+    normalizado = _normalizar_cuenta(
+        {**fusion, "tenant_id": str(actual["tenant_id"])}, con=con, cuenta_actual=actual
+    )
+    cambio_estructural = (
+        normalizado["tipo"] != actual["tipo"]
+        or normalizado["naturaleza"] != actual.get("naturaleza")
+        or normalizado["padre_id"] != (str(actual["padre_id"]) if actual.get("padre_id") else None)
+        or normalizado["es_agrupacion"] != bool(actual.get("es_agrupacion", False))
+    )
+    if cambio_estructural:
         usada = con.execute(
             """
             SELECT 1 FROM reglas_contables WHERE cuenta_id = %s
@@ -221,26 +303,41 @@ def actualizar_cuenta(con, cuenta_id, cambios: dict) -> dict:
         ).fetchone()
         if usada:
             raise ConflictoContable(
-                "La cuenta ya tiene reglas o clasificaciones manuales; no se puede cambiar su tipo. "
-                "Crea otra cuenta para el nuevo tipo y desactiva esta si ya no se usa."
+                "La cuenta ya tiene reglas o clasificaciones manuales; no se puede cambiar su tipo, "
+                "naturaleza, padre ni marca de agrupación. Crea otra cuenta para el nuevo uso y desactiva esta."
             )
+        if normalizado["padre_id"] != (str(actual["padre_id"]) if actual.get("padre_id") else None):
+            hijos = con.execute(
+                "SELECT 1 FROM cuentas_contables WHERE tenant_id = %s AND padre_id = %s LIMIT 1",
+                (str(actual["tenant_id"]), str(actual["id"])),
+            ).fetchone()
+            if hijos:
+                raise ConflictoContable("La cuenta tiene subcuentas; no se puede cambiar de padre.")
     try:
         fila = con.execute(
             """
             UPDATE cuentas_contables
-               SET codigo = %s, nombre = %s, tipo = %s, deducible = %s, contexto = %s,
-                   presupuesto_mensual = %s, activa = %s, actualizado_en = now()
+               SET codigo = %s, nombre = %s, tipo = %s, naturaleza = %s, deducible = %s,
+                   contexto = %s, presupuesto_mensual = %s, padre_id = %s, nivel = %s,
+                   codigo_agrupador_sat = %s, es_agrupacion = %s, activa = %s,
+                   actualizado_en = now()
              WHERE id = %s
             RETURNING *
             """,
             (
-                normalizado["codigo"], normalizado["nombre"], normalizado["tipo"], normalizado["deducible"],
-                normalizado["contexto"], normalizado["presupuesto_mensual"], normalizado["activa"],
+                normalizado["codigo"], normalizado["nombre"], normalizado["tipo"],
+                normalizado["naturaleza"], normalizado["deducible"], normalizado["contexto"],
+                normalizado["presupuesto_mensual"], normalizado["padre_id"], normalizado["nivel"],
+                normalizado["codigo_agrupador_sat"], normalizado["es_agrupacion"], normalizado["activa"],
                 str(actual["id"]),
             ),
         ).fetchone()
     except psycopg.errors.UniqueViolation as error:
         raise ConflictoContable(f"Ya existe otra cuenta con el código {normalizado['codigo']}.") from error
+    except psycopg.errors.CheckViolation as error:
+        raise ErrorContabilidad(getattr(error.diag, "message_primary", None) or "La cuenta no cumple las reglas del catálogo.") from error
+    except psycopg.errors.ForeignKeyViolation as error:
+        raise ErrorContabilidad("La cuenta padre no existe en la empresa.") from error
     return _cuenta_publica(fila)
 
 
@@ -332,6 +429,8 @@ def _normalizar_regla(con, datos: dict, regla_id=None) -> dict:
         raise NoEncontrado("Cuenta contable no encontrada.")
     if not cuenta["activa"]:
         raise ErrorContabilidad(f"La cuenta {cuenta['codigo']} está inactiva; elige una cuenta activa.")
+    if cuenta.get("es_agrupacion"):
+        raise ErrorContabilidad(f"La cuenta {cuenta['codigo']} es de agrupación y no recibe asientos ni clasificaciones.")
     if ambito == "emitida" and cuenta["tipo"] != "ingreso":
         raise ErrorContabilidad("Una regla de facturas emitidas (ingresos) debe apuntar a una cuenta de tipo ingreso.")
     if ambito == "recibida" and cuenta["tipo"] not in ("costo", "gasto"):

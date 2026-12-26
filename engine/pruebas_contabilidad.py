@@ -398,7 +398,7 @@ def probar_unidad() -> None:
     for datos_invalidos, descripcion in [
         ({"codigo": "con espacio", "nombre": "X SA", "tipo": "gasto"}, "código con espacio"),
         ({"codigo": "601", "nombre": "X", "tipo": "gasto"}, "nombre demasiado corto"),
-        ({"codigo": "601", "nombre": "Cuenta", "tipo": "activo"}, "tipo inventado"),
+        ({"codigo": "601", "nombre": "Cuenta", "tipo": "inventado"}, "tipo inventado"),
         ({"codigo": "601", "nombre": "Cuenta", "tipo": "ingreso", "deducible": False}, "ingreso no deducible"),
         ({"codigo": "601", "nombre": "Cuenta", "tipo": "gasto", "deducible": False, "presupuesto_mensual": "-1"}, "presupuesto negativo"),
         ({"codigo": "601", "nombre": "Cuenta", "tipo": "gasto", "contexto": "oficina"}, "contexto inventado"),
@@ -675,7 +675,7 @@ def probar_con_base() -> None:
         cuentas = {c["codigo"]: c for c in json_ok(get_json("/api/v1/contabilidad/cuentas", tok_auditor))["cuentas"]}
         revisar(cuentas["608-001"]["contexto"] == "vehiculo" and cuentas["609-001"]["deducible"] is False and cuentas["401-001"]["tipo"] == "ingreso", "el catálogo sugerido marca gasolina con contexto vehículo y gastos no deducibles")
         revisar(post_json("/api/v1/contabilidad/cuentas", tok_admin, {"codigo": "401-001", "nombre": "Otra", "tipo": "ingreso"}).status_code == 409, "un código de cuenta duplicado da 409")
-        revisar(post_json("/api/v1/contabilidad/cuentas", tok_admin, {"codigo": "698-001", "nombre": "Mala", "tipo": "activo"}).status_code == 400, "un tipo de cuenta inventado da 400")
+        revisar(post_json("/api/v1/contabilidad/cuentas", tok_admin, {"codigo": "698-001", "nombre": "Mala", "tipo": "inventado"}).status_code == 400, "un tipo de cuenta inventado da 400")
         revisar(post_json("/api/v1/contabilidad/cuentas", tok_admin, {"codigo": "698-001", "nombre": "Mala", "tipo": "ingreso", "deducible": False}).status_code == 400, "una cuenta de ingreso no puede ser no deducible")
         revisar(post_json("/api/v1/contabilidad/cuentas", tok_admin, {"codigo": "698-001", "nombre": "Mala", "tipo": "gasto", "presupuesto_mensual": "-5"}).status_code == 400, "un presupuesto negativo se rechaza")
         revisar(post_json("/api/v1/contabilidad/cuentas", tok_admin, {"codigo": "698 001", "nombre": "Mala", "tipo": "gasto"}).status_code == 400, "un código con espacio se rechaza")
