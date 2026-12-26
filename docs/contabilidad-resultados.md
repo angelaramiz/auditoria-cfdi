@@ -34,9 +34,10 @@ el renglón queda pendiente con su pregunta. El sistema nunca adivina una cuenta
 | `PUT /api/v1/contabilidad/clasificaciones` | administrador, fiscalista | Fija a mano la cuenta y justificación de un renglón de una factura, con regla recordada opcional |
 | `DELETE /api/v1/contabilidad/clasificaciones?factura_uuid=…&item_clave=…` | administrador, fiscalista | Borra la clasificación manual de un renglón |
 | `GET /api/v1/contabilidad/estado-resultados?anio=…&mes=…` | cualquier sesión de la empresa | Estado de resultados del mes con detalle, pendientes, cuadre y contexto |
-| `GET /api/v1/contabilidad/exportacion?anio=…&mes=…&tipo=polizas\|balanza&formato=csv\|json` | cualquier sesión de la empresa | Descarga pólizas o balanza de cuentas de resultados |
+| `GET /api/v1/contabilidad/exportacion?anio=…&mes=…&tipo=polizas\|balanza&formato=csv\|json\|xlsx` | administrador, fiscalista o auditor para CSV/XLSX; cualquier sesión para JSON | Descarga pólizas o balanza de cuentas de resultados; CSV y Excel quedan en bitácora. El capturista conserva la lectura JSON de pólizas para la pantalla de solo lectura. |
 | `GET /api/v1/contabilidad/alertas?anio=…&mes=…` | cualquier sesión de la empresa | Alertas fiscales del mes con evidencia y resumen |
 | `GET /api/v1/contabilidad/banco/conciliacion?anio=…&mes=…` | cualquier sesión de la empresa | Consulta de solo lectura de la conciliación bancaria calculada en Auditoría, con estados «En Contabilidad» por factura enlazada. No copia datos bancarios ni escribe en la base; responde `503` con `disponible: false` y motivo si Auditoría no está disponible. |
+| `POST /api/v1/contabilidad/banco/conciliacion/exportacion` | administrador, fiscalista o auditor | Registra en bitácora (`exportacion_csv`, hoja `banco_conciliacion`) cada descarga del CSV de Banco antes de que la app genere el archivo; el capturista recibe 403. No guarda RFC, nombres, UUID, cuenta ni búsqueda libre. |
 
 Los errores de negocio responden `400` con el motivo en español; un recurso
 inexistente o de otra empresa responde `404`; un duplicado o una pregunta ya
@@ -474,7 +475,13 @@ renglón; su diferencia neta es el resultado del mes.
 - `formato=csv` (por omisión): descarga `text/csv; charset=utf-8` con BOM para
   Excel, comillas mínimas, saltos `\n` y nombre
   `polizas_AAAA_MM.csv` o `balanza_AAAA_MM.csv`. Con pendientes o sin cuadre
-  contra facturas responde 409 y no descarga.
+  contra facturas responde 409 y no descarga. Solo administrador, fiscalista y
+  auditor pueden descargarlo; cada descarga queda en bitácora y los textos que
+  empiezan con `=`, `+`, `-`, `@`, tabulador o retorno se neutralizan con
+  apóstrofo, sin tocar los importes negativos.
+- `formato=xlsx`: libro real con hojas «Pólizas» y «Balanza», importes
+  numéricos, totales al centavo y textos de terceros como cadenas; el capturista
+  recibe 403 y cada descarga se registra.
 - `formato=json`: `{"tipo", "periodo", "completo", "polizas", "cola_en_cero", "cuadre",
   "columnas", "filas", "totales", "pendientes": {"importe", "filas"}}`. En
   pólizas, `totales` trae `filas`, `debe` y `haber`; en balanza, `cuentas`,

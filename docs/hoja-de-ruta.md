@@ -1,6 +1,15 @@
 # Hoja de ruta: hitos y fases
 
 **Fecha de partida:** 16 de diciembre de 2026.
+**Avance al 26 de diciembre de 2026 (rama, sin merge ni deploy):** H4-F1
+v4 aprobada; H4-F2 y H4-F3 en corrección auditada (H4-F3 con dictamen APTA
+con observaciones no bloqueantes en `ead94ef`); H4-F4 en corrección por
+F4-1 (copia con permiso y registro incluso con foco fuera, menú o arrastre),
+F4-2 (fórmulas neutralizadas en CSV de pólizas/balanza y «Copiar hoja») y F4-3
+(por decisión de Ángel D-1, «Descargar CSV» de Banco en Contabilidad solo para
+administrador, fiscalista y auditor, con registro por descarga y sin archivo si
+el registro falla; «Copiar plantilla» de Conciliación manual queda como está).
+Solo Aqua cierra fases; nada se publica sin orden expresa de Ángel.
 **Avance al 18 de diciembre de 2026 (dos servicios):** el producto se separó en
 **Auditoría CFDI** y **Contabilidad CFDI**, dos servicios independientes con la
 misma imagen y código: cada uno con su base PostgreSQL, su API (filtrada por

@@ -448,6 +448,7 @@ el mismo orden y las mismas reglas de conciliación.
 |---|---|---|
 | `GET /api/v1/puente/banco/conciliacion?anio=&mes=` | token de enlace de Auditoría (`Authorization: Bearer`) | Devuelve `servicio`, `empresa`, `periodo`, `generado_en` y `reporte` de `banco.reporte_conciliacion`, ya saneado. Solo se monta en Auditoría. |
 | `GET /api/v1/contabilidad/banco/conciliacion?anio=&mes=` | cualquier sesión de la empresa en Contabilidad | Consulta la ruta anterior con la conexión cifrada del puente y devuelve el reporte con `disponible: true`, o `503` con `disponible: false` y `motivo`. |
+| `POST /api/v1/contabilidad/banco/conciliacion/exportacion` | administrador, fiscalista o auditor en Contabilidad | Registra una descarga del CSV de Banco (`exportacion_csv`, hoja `banco_conciliacion`, periodo, filtros de catálogo, filas y columnas) antes de que la pantalla genere el archivo; el capturista recibe 403. La bitácora no guarda RFC, nombres, UUID, número de cuenta ni búsqueda libre. Si el registro falla, la pantalla no descarga. |
 
 - **Saneo en Auditoría:** todas las cuentas salen como `****` + últimos 4
   dígitos, nunca `clabe` ni su valor; el reemplazo cubre también descripciones,
@@ -497,6 +498,17 @@ el mismo orden y las mismas reglas de conciliación.
   Es solo un aviso de lectura; no modifica facturas ni la conciliación. Los
   enlaces a REP dejan `en_contabilidad: null` y la pantalla indica «No aplica
   (REP)». La comparación de UUID ignora mayúsculas/minúsculas.
+- **Descarga CSV desde la pantalla de Contabilidad (D-1, 26-dic-2026):** por
+  decisión de Ángel, «Descargar CSV» sigue la regla de permisos y registro de
+  H4-F4: solo administrador, fiscalista y auditor; el capturista ve el botón
+  deshabilitado y el registro responde 403. La pantalla arma el archivo con las
+  filas y filtros visibles (textos con `=`, `+`, `-`, `@` o tabulador
+  neutralizados y los importes numéricos intactos), pero primero llama a
+  `POST /api/v1/contabilidad/banco/conciliacion/exportacion`; si esa llamada
+  falla no se entrega archivo y se muestra el error. El nombre
+  `conciliacion_banco_AAAA_MM.csv` y la bitácora no llevan RFC, nombres, UUID
+  ni cuenta. «Copiar plantilla» de Conciliación manual queda expresamente sin
+  esa restricción.
 - **Mes cerrado:** la respuesta trae `mes_cerrado: true` y `aviso_cierre`
   indicando que el banco es información actual de Auditoría y no forma parte de
   la foto ni del hash del cierre.
