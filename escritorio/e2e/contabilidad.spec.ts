@@ -438,6 +438,20 @@ test("contabilidad: login, carga con e.firma/XML, cola de dudas, clasificación,
     await expect(hojaDetalle.locator("tbody tr")).toHaveCount(1);
     await buscarHoja.fill("");
     await expect(panelDetalle.locator(".hoja-dimensiones")).toContainText("1 fila(s) × 13 columna(s)");
+    // H4-F2: filtros por columna, orden y totales fijos en las hojas de resultados.
+    await expect(hojaCuentas.locator("tfoot")).toContainText("Totales visibles (1 cuenta(s))");
+    await expect(hojaCuentas.locator("tfoot")).toContainText("1000.00");
+    await expect(hojaDetalle.locator("tfoot")).toContainText("Totales visibles (1 renglón(es) clasificados)");
+    await expect(hojaDetalle.locator("tfoot")).toContainText("1000.00");
+    expect(await hojaDetalle.locator("thead tr.hoja-etiquetas th").nth(1).evaluate((el) => getComputedStyle(el).position)).toBe("sticky");
+    expect(await hojaDetalle.locator("tfoot td").first().evaluate((el) => getComputedStyle(el).position)).toBe("sticky");
+    await panelDetalle.getByLabel("Filtrar por Cuenta").fill("no-existe-xyz");
+    await expect(hojaDetalle).toContainText("Ningún renglón coincide con la búsqueda.");
+    await expect(panelDetalle.getByRole("button", { name: "Quitar filtros", exact: true })).toBeVisible();
+    await panelDetalle.getByRole("button", { name: "Quitar filtros", exact: true }).click();
+    await expect(hojaDetalle.locator("tbody tr")).toHaveCount(1);
+    await panelDetalle.getByRole("button", { name: "Ordenar por Importe", exact: true }).click();
+    await expect(hojaDetalle.locator("thead th[aria-sort='ascending']")).toContainText("Importe");
     await expect(page.locator("section.panel").filter({ hasText: "Cola de dudas para el fiscalista" })).toContainText("No hay preguntas abiertas en este periodo.");
     await expect(page.locator(".chip").filter({ hasText: "0 pregunta(s) abierta(s)" })).toHaveCount(0);
   });

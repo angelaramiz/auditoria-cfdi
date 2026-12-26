@@ -1,7 +1,16 @@
 import { useCallback, useEffect, useState } from "react";
 import { pedir } from "./api";
-import { ETIQUETAS_ESTADO, duracion, horaLocal, horasTexto, textoError } from "./panelesComun";
+import { EtiquetaEstado, mensajeDe } from "./comun";
+import { duracion, horaLocal, horasTexto, textoError } from "./panelesComun";
+import HojaCalculo, { type CeldaPie, type ColumnaHoja, type FilaHoja, type OrdenHoja } from "./HojaCalculo";
 import "./paneles.css";
+
+const MESES = [
+  "enero", "febrero", "marzo", "abril", "mayo", "junio",
+  "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre",
+];
+const LIMITE_CFDI = 100;
+const ETAPAS_ORDEN = ["recepcion", "lectura", "g1", "g2", "g3", "g4", "g5", "g6", "dictamen"];
 
 type EtapaMetrica = {
   etapa: string;
@@ -60,23 +69,48 @@ type Monitoreo = {
   };
 };
 
-type FacturaEtapa = {
+type CfdiMonitoreo = {
   uuid_cfdi: string;
-  estado_etapa: string;
-  etiqueta: string | null;
-  detalle: string | null;
-  etapa_actual: string;
-  estado_actual: string;
-  ultimo_evento_en: string | null;
-  es_etapa_actual: boolean;
+  fecha: string;
   nombre_emisor: string;
   rfc_emisor: string;
-  total_factura: string;
+  total: string;
   moneda: string;
-  fecha: string | null;
+  etapa_actual: string;
+  etapa_nombre: string;
+  estado_etapa: string;
+  estado_etiqueta: string;
+  etiqueta: string;
+  detalle: string;
+  ultimo_evento_en: string | null;
+  horas_atraso: number | null;
+  atrasada: boolean;
+  terminada: boolean;
 };
 
-type EtapaDetalle = { etapa: string; nombre: string; total: number; facturas: FacturaEtapa[] };
+type TotalesCfdi = {
+  cfdi: number;
+  importe_mxn: string;
+  facturas_mxn: number;
+  facturas_otra_moneda: number;
+  por_moneda: Record<string, number>;
+  por_estado: Record<string, number>;
+  por_etapa: Record<string, number>;
+  con_alerta: number;
+  con_error: number;
+  atrasadas: number;
+};
+
+type RespuestaCfdi = {
+  servidor_ahora: string;
+  cfdi: CfdiMonitoreo[];
+  total: number;
+  pagina: number;
+  limite: number;
+  paginas: number;
+  orden: OrdenHoja;
+  totales: TotalesCfdi;
+};
 
 type EventoRecorrido = {
   id: number;
@@ -121,18 +155,50 @@ const NOMBRES_ETAPA: Record<string, string> = {
   dictamen: "Dictamen",
 };
 
+function fechaDiaMesAnio(iso: string | null | undefined): string {
+  if (!iso) return "—";
+  const partes = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso);
+  if (!partes) return iso;
+  return `${partes[3]}/${partes[2]}/${partes[1]}`;
+}
+
+function tonoEstadoEtapa(estado: string): "ok" | "info" | "alerta" | "peligro" | "neutro" {
+  const valor = (estado || "").toLowerCase();
+  if (valor === "ok" || valor === "terminado" || valor === "terminada") return "ok";
+  if (valor === "error" || valor === "bloqueo" || valor === "excepcion") return "peligro";
+  if (valor === "alerta") return "alerta";
+  if (valor === "procesando" || valor === "en_proceso") return "info";
+  return "neutro";
+}
+
 type Props = { servidor: string; token: string; rol: string; recarga: number };
 
 export default function MonitoreoVista({ servidor, token, rol, recarga }: Props) {
   const [datos, setDatos] = useState<Monitoreo | null>(null);
   const [error, setError] = useState("");
   const [cargando, setCargando] = useState(false);
-  const [etapaAbierta, setEtapaAbierta] = useState<string | null>(null);
-  const [etapaDetalle, setEtapaDetalle] = useState<EtapaDetalle | null>(null);
-  const [cargandoEtapa, setCargandoEtapa] = useState(false);
+  const [pestana, setPestana] = useState<"etapas" | "cfdi">("etapas");
   const [uuidAbierto, setUuidAbierto] = useState<string | null>(null);
   const [recorrido, setRecorrido] = useState<Recorrido | null>(null);
   const [errorDetalle, setErrorDetalle] = useState("");
+
+  const [cfdi, setCfdi] = useState<CfdiMonitoreo[]>([]);
+  const [totalesCfdi, setTotalesCfdi] = useState<TotalesCfdi | null>(null);
+  const [totalCfdi, setTotalCfdi] = useState(0);
+  const [paginaCfdi, setPaginaCfdi] = useState(1);
+  const [paginasCfdi, setPaginasCfdi] = useState(1);
+  const [cargandoCfdi, setCargandoCfdi] = useState(false);
+  const [errorCfdi, setErrorCfdi] = useState("");
+  const [reintentoCfdi, setReintentoCfdi] = useState(0);
+  const [filtroEtapa, setFiltroEtapa] = useState("");
+  const [filtroEstado, setFiltroEstado] = useState("");
+  const [texto, setTexto] = useState("");
+  const [textoAplicado, setTextoAplicado] = useState("");
+  const [anioC, setAnioC] = useState("");
+  const [mesC, setMesC] = useState("");
+  const [soloAtrasadas, setSoloAtrasadas] = useState(false);
+  const [filtrosColumna, setFiltrosColumna] = useState<Record<string, string>>({});
+  const [ordenCfdi, setOrdenCfdi] = useState<OrdenHoja>({ clave: "ultimo_evento", direccion: "desc" });
 
   const cargar = useCallback(async () => {
     setCargando(true);
@@ -153,20 +219,68 @@ export default function MonitoreoVista({ servidor, token, rol, recarga }: Props)
     return () => window.clearInterval(timer);
   }, [cargar, recarga]);
 
-  async function abrirEtapa(etapa: string) {
-    setEtapaAbierta(etapa);
-    setEtapaDetalle(null);
-    setErrorDetalle("");
-    setCargandoEtapa(true);
-    try {
-      const respuesta = await pedir<EtapaDetalle>(servidor, token, `/api/v1/paneles/monitoreo/etapas/${etapa}/facturas`);
-      setEtapaDetalle(respuesta);
-    } catch (fallo) {
-      setErrorDetalle(textoError(fallo));
-    } finally {
-      setCargandoEtapa(false);
+  useEffect(() => {
+    if (pestana !== "cfdi") {
+      setCargandoCfdi(false);
+      return;
     }
-  }
+    let activo = true;
+    const anioLimpio = anioC.trim();
+    if (anioLimpio && !/^(19|20|21)\d{2}$/.test(anioLimpio)) {
+      setErrorCfdi("El año debe tener cuatro dígitos, por ejemplo 2026.");
+      setCargandoCfdi(false);
+      return () => {
+        activo = false;
+      };
+    }
+    setCargandoCfdi(true);
+    setErrorCfdi("");
+    const params = new URLSearchParams();
+    params.set("pagina", String(paginaCfdi));
+    params.set("limite", String(LIMITE_CFDI));
+    params.set("orden", ordenCfdi.clave);
+    params.set("direccion", ordenCfdi.direccion);
+    if (filtroEtapa) params.set("etapa", filtroEtapa);
+    if (filtroEstado) params.set("estado", filtroEstado);
+    if (textoAplicado.trim()) params.set("texto", textoAplicado.trim());
+    if (anioLimpio) params.set("anio", anioLimpio);
+    if (mesC) params.set("mes", mesC);
+    if (soloAtrasadas) params.set("solo_atrasadas", "true");
+    for (const [clave, valor] of Object.entries(filtrosColumna)) {
+      if (valor.trim() && clave !== "abrir") params.set(`col_${clave}`, valor.trim());
+    }
+    const control = new AbortController();
+    let vencido = false;
+    const temporizador = window.setTimeout(() => {
+      vencido = true;
+      control.abort();
+    }, 30000);
+    pedir<RespuestaCfdi>(servidor, token, `/api/v1/paneles/monitoreo/cfdi?${params.toString()}`, { signal: control.signal })
+      .then((respuesta) => {
+        if (!activo) return;
+        setCfdi(respuesta.cfdi);
+        setTotalesCfdi(respuesta.totales);
+        setTotalCfdi(respuesta.total);
+        setPaginasCfdi(respuesta.paginas || 1);
+      })
+      .catch((fallo) => {
+        if (!activo) return;
+        if (vencido) {
+          setErrorCfdi("La lista de CFDI tardó más de 30 segundos en responder. Revisa la conexión e inténtalo de nuevo.");
+        } else {
+          setErrorCfdi(mensajeDe(fallo));
+        }
+      })
+      .finally(() => {
+        window.clearTimeout(temporizador);
+        if (activo) setCargandoCfdi(false);
+      });
+    return () => {
+      activo = false;
+      window.clearTimeout(temporizador);
+      control.abort();
+    };
+  }, [pestana, servidor, token, recarga, reintentoCfdi, paginaCfdi, ordenCfdi, filtroEtapa, filtroEstado, textoAplicado, anioC, mesC, soloAtrasadas, filtrosColumna]);
 
   async function abrirFactura(uuid: string) {
     setUuidAbierto(uuid);
@@ -180,6 +294,31 @@ export default function MonitoreoVista({ servidor, token, rol, recarga }: Props)
     }
   }
 
+  function abrirEtapa(etapa: string) {
+    setFiltroEtapa(etapa);
+    setFiltroEstado("");
+    setTexto("");
+    setTextoAplicado("");
+    setAnioC("");
+    setMesC("");
+    setSoloAtrasadas(false);
+    setFiltrosColumna({});
+    setPaginaCfdi(1);
+    setPestana("cfdi");
+  }
+
+  function limpiarFiltrosCfdi() {
+    setPaginaCfdi(1);
+    setFiltroEtapa("");
+    setFiltroEstado("");
+    setTexto("");
+    setTextoAplicado("");
+    setAnioC("");
+    setMesC("");
+    setSoloAtrasadas(false);
+    setFiltrosColumna({});
+  }
+
   if (!datos) {
     return (
       <section className="panel-vista">
@@ -190,6 +329,257 @@ export default function MonitoreoVista({ servidor, token, rol, recarga }: Props)
   }
 
   const alertas = datos.alertas || [];
+  const hayFiltrosCfdi =
+    filtroEtapa !== "" ||
+    filtroEstado !== "" ||
+    texto !== "" ||
+    textoAplicado !== "" ||
+    anioC.trim() !== "" ||
+    mesC !== "" ||
+    soloAtrasadas ||
+    Object.values(filtrosColumna).some((valor) => valor.trim() !== "");
+
+  const columnasEtapas: ColumnaHoja[] = [
+    {
+      clave: "nombre",
+      etiqueta: "Etapa",
+      ancho: 160,
+      ordenarValor: (f) => ETAPAS_ORDEN.indexOf(f.etapa as string),
+      valor: (f) => f.nombre,
+      render: (f) => <strong>{f.nombre}</strong>,
+    },
+    { clave: "en_espera", etiqueta: "En espera", ancho: 88, alinear: "der", tipo: "numero" },
+    { clave: "en_proceso", etiqueta: "En proceso", ancho: 90, alinear: "der", tipo: "numero" },
+    { clave: "terminadas", etiqueta: "Terminadas", ancho: 96, alinear: "der", tipo: "numero" },
+    {
+      clave: "con_alerta",
+      etiqueta: "Con alerta",
+      ancho: 96,
+      alinear: "der",
+      tipo: "numero",
+      valor: (f) => String(f.con_alerta),
+      render: (f) =>
+        f.con_alerta > 0 ? (
+          <EtiquetaEstado valor="ALERTA" tono="alerta" etiqueta={String(f.con_alerta)} titulo={`${f.con_alerta} CFDI con alerta`} />
+        ) : (
+          "0"
+        ),
+    },
+    {
+      clave: "con_error",
+      etiqueta: "Con error",
+      ancho: 92,
+      alinear: "der",
+      tipo: "numero",
+      valor: (f) => String(f.con_error),
+      render: (f) =>
+        f.con_error > 0 ? (
+          <EtiquetaEstado valor="ERROR" tono="peligro" etiqueta={String(f.con_error)} titulo={`${f.con_error} CFDI con error`} />
+        ) : (
+          "0"
+        ),
+    },
+    {
+      clave: "tiempo_promedio_seg",
+      etiqueta: "Promedio",
+      ancho: 94,
+      alinear: "der",
+      tipo: "numero",
+      ordenarValor: (f) => f.tiempo_promedio_seg,
+      filtrarValor: (f) => duracion(f.tiempo_promedio_seg),
+      valor: (f) => duracion(f.tiempo_promedio_seg),
+    },
+    {
+      clave: "mas_atrasada",
+      etiqueta: "Más atrasada",
+      ancho: 250,
+      envolver: true,
+      tipo: "numero",
+      ordenarValor: (f) => f.mas_atrasada?.horas ?? null,
+      filtrarValor: (f) =>
+        f.mas_atrasada ? `${horasTexto(f.mas_atrasada.horas)} ${f.mas_atrasada.nombre_emisor} ${f.mas_atrasada.rfc_emisor}` : "Sin pendientes",
+      valor: (f) => (f.mas_atrasada ? `${horasTexto(f.mas_atrasada.horas)} · ${f.mas_atrasada.nombre_emisor || f.mas_atrasada.uuid_cfdi.slice(0, 8)}` : "Sin pendientes"),
+      render: (f) =>
+        f.mas_atrasada ? (
+          <>
+            <EtiquetaEstado valor="ATRASADA" tono="alerta" etiqueta={horasTexto(f.mas_atrasada.horas)} />
+            <span className="subtexto">{f.mas_atrasada.nombre_emisor || f.mas_atrasada.uuid_cfdi.slice(0, 8)}</span>
+          </>
+        ) : (
+          <span className="subtexto">Sin pendientes</span>
+        ),
+    },
+    {
+      clave: "abrir",
+      etiqueta: "Abrir CFDI",
+      ancho: 122,
+      ordenable: false,
+      filtrable: false,
+      valor: () => "",
+      render: (f) => (
+        <button
+          type="button"
+          className="enlace"
+          onClick={(evento) => {
+            evento.stopPropagation();
+            abrirEtapa(f.etapa as string);
+          }}
+        >
+          Ver CFDI →
+        </button>
+      ),
+    },
+  ];
+
+  const resumenServidor = datos.resumen;
+  const pieEtapas: CeldaPie[] = [
+    {
+      contenido: (
+        <span>
+          CFDI monitoreadas <strong>{resumenServidor.total_facturas}</strong> · Pendientes{" "}
+          <strong>{resumenServidor.en_proceso}</strong> (en espera + en proceso) · Terminadas{" "}
+          <strong>{resumenServidor.terminadas}</strong> · Con alerta <strong>{resumenServidor.con_alerta}</strong> · Con error{" "}
+          <strong>{resumenServidor.con_error}</strong> · Trabajos en cola <strong>{resumenServidor.trabajos_pendientes}</strong> ·
+          Procesando <strong>{resumenServidor.trabajos_procesando}</strong>
+        </span>
+      ),
+      colSpan: columnasEtapas.length,
+    },
+  ];
+
+  const columnasCfdi: ColumnaHoja[] = [
+    {
+      clave: "fecha",
+      etiqueta: "Fecha",
+      ancho: 100,
+      tipo: "fecha",
+      ordenarValor: (f) => f.fecha || "",
+      filtrarValor: (f) => `${fechaDiaMesAnio(f.fecha)} ${f.fecha || ""}`,
+      valor: (f) => fechaDiaMesAnio(f.fecha),
+      render: (f) => fechaDiaMesAnio(f.fecha),
+    },
+    {
+      clave: "emisor",
+      etiqueta: "Emisor",
+      ancho: 240,
+      envolver: true,
+      ordenarValor: (f) => f.nombre_emisor || "",
+      filtrarValor: (f) => f.nombre_emisor || "",
+      valor: (f) => f.nombre_emisor || "",
+      render: (f) => <strong>{f.nombre_emisor || "—"}</strong>,
+    },
+    { clave: "rfc_emisor", etiqueta: "RFC emisor", ancho: 124, ordenarValor: (f) => f.rfc_emisor || "", valor: (f) => f.rfc_emisor || "" },
+    {
+      clave: "uuid",
+      etiqueta: "UUID",
+      ancho: 142,
+      ordenarValor: (f) => f.uuid_cfdi || "",
+      valor: (f) => f.uuid_cfdi || "",
+      render: (f) => <span className="mono" title={f.uuid_cfdi}>{String(f.uuid_cfdi || "").slice(0, 8)}…</span>,
+    },
+    {
+      clave: "total",
+      etiqueta: "Total",
+      ancho: 118,
+      alinear: "der",
+      tipo: "numero",
+      ordenarValor: (f) => Number(f.total || 0),
+      valor: (f) => f.total || "0.00",
+      render: (f) => f.total || "0.00",
+    },
+    { clave: "moneda", etiqueta: "Moneda", ancho: 80, ordenarValor: (f) => f.moneda || "", valor: (f) => f.moneda || "" },
+    {
+      clave: "etapa",
+      etiqueta: "Etapa actual",
+      ancho: 140,
+      ordenarValor: (f) => ETAPAS_ORDEN.indexOf(f.etapa_actual as string),
+      valor: (f) => f.etapa_nombre || f.etapa_actual,
+    },
+    {
+      clave: "estado",
+      etiqueta: "Estado en etapa",
+      ancho: 124,
+      ordenarValor: (f) => f.estado_etiqueta || f.estado_etapa || "",
+      filtrarValor: (f) => `${f.estado_etapa || ""} ${f.estado_etiqueta || ""} ${f.detalle || ""}`,
+      valor: (f) => f.estado_etiqueta || f.estado_etapa,
+      render: (f) => (
+        <EtiquetaEstado
+          valor={f.estado_etiqueta || f.estado_etapa}
+          tono={tonoEstadoEtapa(f.estado_etapa)}
+          etiqueta={f.estado_etiqueta || f.estado_etapa}
+          titulo={f.detalle || f.etiqueta || undefined}
+        />
+      ),
+    },
+    {
+      clave: "ultimo_evento",
+      etiqueta: "Último evento",
+      ancho: 150,
+      tipo: "fecha",
+      ordenarValor: (f) => f.ultimo_evento_en || "",
+      filtrarValor: (f) => `${horaLocal(f.ultimo_evento_en)} ${f.ultimo_evento_en || ""}`,
+      valor: (f) => horaLocal(f.ultimo_evento_en),
+    },
+    {
+      clave: "atraso",
+      etiqueta: "Atraso",
+      ancho: 112,
+      alinear: "der",
+      tipo: "numero",
+      ordenarValor: (f) => f.horas_atraso,
+      filtrarValor: (f) => (f.horas_atraso === null || f.horas_atraso === undefined ? "—" : horasTexto(f.horas_atraso)),
+      valor: (f) => (f.horas_atraso === null || f.horas_atraso === undefined ? "—" : horasTexto(f.horas_atraso)),
+      render: (f) =>
+        f.atrasada ? (
+          <EtiquetaEstado valor="ATRASADA" tono="alerta" etiqueta={`Atrasada · ${horasTexto(f.horas_atraso)}`} />
+        ) : f.horas_atraso === null || f.horas_atraso === undefined ? (
+          <span className="subtexto">—</span>
+        ) : (
+          horasTexto(f.horas_atraso)
+        ),
+    },
+    {
+      clave: "abrir",
+      etiqueta: "Abrir",
+      ancho: 118,
+      ordenable: false,
+      filtrable: false,
+      valor: () => "",
+      render: (f) => (
+        <button
+          type="button"
+          className="enlace"
+          onClick={(evento) => {
+            evento.stopPropagation();
+            void abrirFactura(f.uuid_cfdi as string);
+          }}
+        >
+          Abrir recorrido →
+        </button>
+      ),
+    },
+  ];
+
+  const pieCfdi: CeldaPie[] = [
+    {
+      contenido: (
+        <span>
+          Totales filtrados: <strong>{totalesCfdi?.cfdi ?? totalCfdi} CFDI</strong> · Importe MXN{" "}
+          <strong>{totalesCfdi?.importe_mxn ?? "0.00"}</strong> · MXN <strong>{totalesCfdi?.facturas_mxn ?? 0}</strong>
+          {(totalesCfdi?.facturas_otra_moneda ?? 0) > 0
+            ? ` · ${totalesCfdi?.facturas_otra_moneda} en otra moneda (no suman en MXN)`
+            : ""}{" "}
+          · Con alerta <strong>{totalesCfdi?.con_alerta ?? 0}</strong> · Con error <strong>{totalesCfdi?.con_error ?? 0}</strong> ·
+          Atrasadas <strong>{totalesCfdi?.atrasadas ?? 0}</strong>
+        </span>
+      ),
+      colSpan: columnasCfdi.length,
+    },
+  ];
+
+  const inicioCfdi = totalCfdi === 0 ? 0 : (paginaCfdi - 1) * LIMITE_CFDI + 1;
+  const finCfdi = totalCfdi === 0 ? 0 : Math.min(totalCfdi, (paginaCfdi - 1) * LIMITE_CFDI + cfdi.length);
+
   return (
     <section className="panel-vista monitoreo-vista">
       <div className="panel-barra">
@@ -241,68 +631,208 @@ export default function MonitoreoVista({ servidor, token, rol, recarga }: Props)
         <div className="panel-kpi"><span>Trabajos en cola</span><strong>{datos.resumen.trabajos_pendientes + datos.resumen.trabajos_procesando}</strong></div>
       </div>
 
-      <div className="panel-titulo-fila">
-        <h3>Monitoreo por etapa</h3>
-        <span className="panel-nota">Abre una etapa para ver sus CFDI; abre un CFDI para ver su recorrido completo.</span>
-      </div>
-      <div className="monitoreo-etapas">
-        {datos.etapas.map((etapa) => (
-          <article
-            key={etapa.etapa}
-            className={`monitoreo-etapa${etapaAbierta === etapa.etapa ? " activa" : ""}${etapa.en_proceso > 0 ? " en-proceso" : ""}${etapa.con_error > 0 ? " con-error" : ""}`}
-          >
-            <button type="button" className="monitoreo-etapa-cabecera" onClick={() => void abrirEtapa(etapa.etapa)} aria-label={`Abrir etapa ${etapa.nombre}`}>
-              <strong>{etapa.nombre}</strong>
-              <span>{etapa.terminadas} terminadas · {etapa.en_proceso} en proceso · {etapa.en_espera} en espera</span>
-            </button>
-            <div className="monitoreo-etapa-cifras">
-              <span className={etapa.con_alerta > 0 ? "cifra-alerta" : ""}><b>{etapa.con_alerta}</b> alerta</span>
-              <span className={etapa.con_error > 0 ? "cifra-error" : ""}><b>{etapa.con_error}</b> error</span>
-              <span><b>{duracion(etapa.tiempo_promedio_seg)}</b> prom.</span>
-            </div>
-            <p className="monitoreo-atrasada">
-              {etapa.mas_atrasada
-                ? <>Más atrasada: <strong>{horasTexto(etapa.mas_atrasada.horas)}</strong> · {etapa.mas_atrasada.nombre_emisor || etapa.mas_atrasada.uuid_cfdi.slice(0, 8)}</>
-                : "Sin facturas pendientes en esta etapa."}
-            </p>
-            <button type="button" className="enlace" onClick={() => void abrirEtapa(etapa.etapa)}>Ver CFDI de la etapa →</button>
-          </article>
-        ))}
+      <div className="grupo-chips espacio-abajo" role="tablist" aria-label="Hojas de monitoreo">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={pestana === "etapas"}
+          className={pestana === "etapas" ? "chip-filtro activo" : "chip-filtro"}
+          onClick={() => setPestana("etapas")}
+        >
+          Etapas
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={pestana === "cfdi"}
+          className={pestana === "cfdi" ? "chip-filtro activo" : "chip-filtro"}
+          onClick={() => setPestana("cfdi")}
+        >
+          CFDI en etapa
+        </button>
       </div>
 
-      {etapaAbierta && (
-        <div className="panel-cajon">
+      {pestana === "etapas" ? (
+        <>
           <div className="panel-titulo-fila">
-            <h3>CFDI en {etapaDetalle?.nombre || NOMBRES_ETAPA[etapaAbierta] || etapaAbierta}</h3>
-            <button type="button" className="boton boton-secundario" onClick={() => { setEtapaAbierta(null); setEtapaDetalle(null); }}>Cerrar</button>
+            <h3>Monitoreo por etapa</h3>
+            <span className="panel-nota">Haz clic en una fila o en «Ver CFDI» para abrir la lista plana filtrada por esa etapa.</span>
           </div>
-          {cargandoEtapa && <div className="aviso">Cargando CFDI de la etapa…</div>}
-          {errorDetalle && <div className="aviso aviso-error" role="alert">{errorDetalle}</div>}
-          {etapaDetalle && etapaDetalle.facturas.length === 0 && <div className="aviso">Todavía no hay CFDI registrados en esta etapa.</div>}
-          {etapaDetalle && etapaDetalle.facturas.length > 0 && (
-            <div className="tabla-scroll">
-              <table className="tabla">
-                <thead>
-                  <tr><th>CFDI</th><th>Emisor</th><th>Resultado en la etapa</th><th>Motivo</th><th>Hora</th><th>Etapa actual</th></tr>
-                </thead>
-                <tbody>
-                  {etapaDetalle.facturas.map((f) => (
-                    <tr key={f.uuid_cfdi}>
-                      <td>
-                        <button type="button" className="enlace" onClick={() => void abrirFactura(f.uuid_cfdi)}>{f.uuid_cfdi.slice(0, 8)}…</button>
-                      </td>
-                      <td>{f.nombre_emisor || f.rfc_emisor}<br /><small>{f.rfc_emisor}</small></td>
-                      <td><span className={`panel-chip panel-chip-${f.estado_etapa === "ok" ? "ok" : f.estado_etapa === "error" ? "peligro" : "alerta"}`}>{ETIQUETAS_ESTADO[f.estado_etapa] || f.estado_etapa}</span></td>
-                      <td>{f.detalle || "Sin observaciones"}</td>
-                      <td>{horaLocal(f.ultimo_evento_en)}</td>
-                      <td>{NOMBRES_ETAPA[f.etapa_actual] || f.etapa_actual}{f.es_etapa_actual ? " (actual)" : ""}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+          <HojaCalculo
+            titulo="Etapas del flujo"
+            descripcion="Ordena y filtra por cualquier columna; los totales del servidor quedan fijos al pie."
+            columnas={columnasEtapas}
+            filas={datos.etapas as unknown as FilaHoja[]}
+            filaClave={(fila) => String(fila.etapa)}
+            pie={pieEtapas}
+            alturaMaxima={360}
+            alAbrirFila={(fila) => abrirEtapa(String(fila.etapa))}
+            textoVacio="Sin etapas de flujo registradas."
+          />
+          <div className="monitoreo-etapas">
+            {datos.etapas.map((etapa) => (
+              <article
+                key={etapa.etapa}
+                className={`monitoreo-etapa${etapa.en_proceso > 0 ? " en-proceso" : ""}${etapa.con_error > 0 ? " con-error" : ""}`}
+              >
+                <button type="button" className="monitoreo-etapa-cabecera" onClick={() => abrirEtapa(etapa.etapa)} aria-label={`Abrir etapa ${etapa.nombre}`}>
+                  <strong>{etapa.nombre}</strong>
+                  <span>{etapa.terminadas} terminadas · {etapa.en_proceso} en proceso · {etapa.en_espera} en espera</span>
+                </button>
+                <div className="monitoreo-etapa-cifras">
+                  <span className={etapa.con_alerta > 0 ? "cifra-alerta" : ""}><b>{etapa.con_alerta}</b> alerta</span>
+                  <span className={etapa.con_error > 0 ? "cifra-error" : ""}><b>{etapa.con_error}</b> error</span>
+                  <span><b>{duracion(etapa.tiempo_promedio_seg)}</b> prom.</span>
+                </div>
+                <p className="monitoreo-atrasada">
+                  {etapa.mas_atrasada
+                    ? <>Más atrasada: <strong>{horasTexto(etapa.mas_atrasada.horas)}</strong> · {etapa.mas_atrasada.nombre_emisor || etapa.mas_atrasada.uuid_cfdi.slice(0, 8)}</>
+                    : "Sin facturas pendientes en esta etapa."}
+                </p>
+                <button type="button" className="enlace" onClick={() => abrirEtapa(etapa.etapa)}>Ver CFDI de la etapa →</button>
+              </article>
+            ))}
+          </div>
+        </>
+      ) : (
+        <>
+          <div className="filtros facturas-filtros">
+            <label className="filtro-compacto">
+              Etapa
+              <select value={filtroEtapa} onChange={(evento) => { setPaginaCfdi(1); setFiltroEtapa(evento.target.value); }}>
+                <option value="">Todas</option>
+                {ETAPAS_ORDEN.map((etapa) => (
+                  <option key={etapa} value={etapa}>{NOMBRES_ETAPA[etapa] || etapa}</option>
+                ))}
+              </select>
+            </label>
+            <label className="filtro-compacto">
+              Estado en etapa
+              <select value={filtroEstado} onChange={(evento) => { setPaginaCfdi(1); setFiltroEstado(evento.target.value); }}>
+                <option value="">Todos</option>
+                <option value="ok">Terminada</option>
+                <option value="alerta">Con alerta</option>
+                <option value="error">Error</option>
+                <option value="bloqueo">Con bloqueo</option>
+                <option value="excepcion">Excepción</option>
+                <option value="procesando">En proceso</option>
+                <option value="pendiente">Pendiente</option>
+              </select>
+            </label>
+            <form
+              className="buscador"
+              onSubmit={(evento) => {
+                evento.preventDefault();
+                setPaginaCfdi(1);
+                setTextoAplicado(texto);
+              }}
+            >
+              <input
+                value={texto}
+                onChange={(evento) => setTexto(evento.target.value)}
+                placeholder="Buscar por emisor, RFC o UUID"
+                aria-label="Buscar CFDI por emisor, RFC o UUID"
+              />
+              <button className="boton boton-secundario" type="submit">Buscar</button>
+            </form>
+            <label className="filtro-compacto">
+              Mes
+              <select value={mesC} onChange={(evento) => { setPaginaCfdi(1); setMesC(evento.target.value); }}>
+                <option value="">Todos</option>
+                {MESES.map((nombre, indice) => (
+                  <option key={nombre} value={indice + 1}>{nombre}</option>
+                ))}
+              </select>
+            </label>
+            <label className="filtro-compacto">
+              Año
+              <input
+                type="number"
+                min={2000}
+                max={2100}
+                placeholder="Todos"
+                value={anioC}
+                onChange={(evento) => { setPaginaCfdi(1); setAnioC(evento.target.value); }}
+              />
+            </label>
+            <label className="check-filtro">
+              <input type="checkbox" checked={soloAtrasadas} onChange={(evento) => { setPaginaCfdi(1); setSoloAtrasadas(evento.target.checked); }} />
+              Sólo atrasadas
+            </label>
+            {hayFiltrosCfdi && (
+              <button type="button" className="boton boton-secundario boton-pequeno" onClick={limpiarFiltrosCfdi}>
+                Limpiar filtros
+              </button>
+            )}
+          </div>
+
+          {errorCfdi && (
+            <div className="aviso aviso-error" role="alert">
+              {errorCfdi}{" "}
+              <button type="button" className="boton boton-secundario" onClick={() => setReintentoCfdi((valor) => valor + 1)}>
+                Reintentar
+              </button>
             </div>
           )}
-        </div>
+
+          <div className="hoja-resumen-totales" role="status" aria-live="polite">
+            <span><strong>Total filtrado:</strong> {totalCfdi} CFDI</span>
+            <span><strong>Importe MXN:</strong> {totalesCfdi?.importe_mxn ?? "0.00"}</span>
+            <span><strong>Mostrando:</strong> {inicioCfdi}–{finCfdi}</span>
+            <span><strong>Con alerta:</strong> {totalesCfdi?.con_alerta ?? 0}</span>
+            <span><strong>Con error:</strong> {totalesCfdi?.con_error ?? 0}</span>
+            <span><strong>Atrasadas:</strong> {totalesCfdi?.atrasadas ?? 0}</span>
+            {(totalesCfdi?.facturas_otra_moneda ?? 0) > 0 && (
+              <span>{totalesCfdi?.facturas_otra_moneda} en otra moneda (no suman en MXN)</span>
+            )}
+            {cargandoCfdi && <span className="hoja-cargando">Actualizando…</span>}
+          </div>
+
+          <HojaCalculo
+            titulo="CFDI en etapa"
+            descripcion="Lista plana de CFDI monitoreados. Clic en un encabezado ordena en servidor; los filtros de columna y la búsqueda se aplican antes de paginar."
+            columnas={columnasCfdi}
+            filas={cfdi as unknown as FilaHoja[]}
+            filaClave={(fila) => String(fila.uuid_cfdi)}
+            ordenExterno={ordenCfdi}
+            alCambiarOrden={(nuevo) => {
+              setPaginaCfdi(1);
+              setOrdenCfdi(nuevo);
+            }}
+            filtrosExternos={filtrosColumna}
+            alCambiarFiltroColumna={(clave, valor) => {
+              setPaginaCfdi(1);
+              setFiltrosColumna((actuales) => ({ ...actuales, [clave]: valor }));
+            }}
+            numeracionInicio={(paginaCfdi - 1) * LIMITE_CFDI}
+            textoDimensiones={`${inicioCfdi}–${finCfdi} de ${totalCfdi} CFDI · ${columnasCfdi.length} columna(s)`}
+            buscador={false}
+            pie={pieCfdi}
+            alturaMaxima={520}
+            textoVacio="Sin CFDI con estos filtros."
+            alAbrirFila={(fila) => void abrirFactura(String(fila.uuid_cfdi))}
+          />
+
+          <div className="paginacion-hoja">
+            <button
+              type="button"
+              className="boton boton-secundario boton-pequeno"
+              disabled={paginaCfdi <= 1 || cargandoCfdi}
+              onClick={() => setPaginaCfdi((valor) => Math.max(1, valor - 1))}
+            >
+              Anterior
+            </button>
+            <span className="subtexto">Página {paginaCfdi} de {paginasCfdi || 1} · {totalCfdi} CFDI</span>
+            <button
+              type="button"
+              className="boton boton-secundario boton-pequeno"
+              disabled={paginaCfdi >= paginasCfdi || cargandoCfdi}
+              onClick={() => setPaginaCfdi((valor) => valor + 1)}
+            >
+              Siguiente
+            </button>
+          </div>
+        </>
       )}
 
       {uuidAbierto && (
@@ -319,15 +849,15 @@ export default function MonitoreoVista({ servidor, token, rol, recarga }: Props)
                 <div><small>UUID</small><strong>{recorrido.factura.uuid_cfdi}</strong></div>
                 <div><small>Emisor</small><strong>{recorrido.factura.nombre_emisor} · {recorrido.factura.rfc_emisor}</strong></div>
                 <div><small>Total</small><strong>{recorrido.factura.total} {recorrido.factura.moneda}</strong></div>
-                <div><small>Resultado vigente</small><strong>{ETIQUETAS_ESTADO[recorrido.resultado_efectivo.estado] || recorrido.resultado_efectivo.estado} ({recorrido.resultado_efectivo.fuente_estado})</strong></div>
-                <div><small>Resultado automático</small><strong>{recorrido.resultado_automatico ? (ETIQUETAS_ESTADO[recorrido.resultado_automatico.estado] || recorrido.resultado_automatico.estado) : "Sin auditoría"}</strong></div>
+                <div><small>Resultado vigente</small><strong>{recorrido.resultado_efectivo.estado} ({recorrido.resultado_efectivo.fuente_estado})</strong></div>
+                <div><small>Resultado automático</small><strong>{recorrido.resultado_automatico ? recorrido.resultado_automatico.estado : "Sin auditoría"}</strong></div>
               </div>
               <ol className="linea-tiempo">
                 {recorrido.recorrido.map((evento) => (
                   <li key={evento.id} className={`linea-evento linea-${evento.estado}`}>
                     <span className="linea-hora">{horaLocal(evento.hora)}</span>
                     <div>
-                      <strong>{NOMBRES_ETAPA[evento.etapa] || evento.etapa} · {ETIQUETAS_ESTADO[evento.resultado] || evento.resultado}</strong>
+                      <strong>{NOMBRES_ETAPA[evento.etapa] || evento.etapa} · {evento.etiqueta || evento.resultado}</strong>
                       <p>{evento.detalle || evento.motivo || "Sin motivo registrado"}</p>
                     </div>
                   </li>

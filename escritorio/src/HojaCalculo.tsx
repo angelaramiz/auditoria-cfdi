@@ -11,6 +11,16 @@ export type ColumnaHoja = {
   envolver?: boolean;
   render?: (fila: FilaHoja, indice: number) => ReactNode;
   valor?: (fila: FilaHoja, indice: number) => string;
+  /** Tipo de dato para ordenar; por omisión texto. */
+  tipo?: "texto" | "numero" | "fecha" | "booleano";
+  /** Valor numérico, fecha ISO o texto que se usa al ordenar. */
+  ordenarValor?: (fila: FilaHoja, indice: number) => string | number | null | undefined;
+  /** Texto sobre el que actúa el filtro de la columna. */
+  filtrarValor?: (fila: FilaHoja, indice: number) => string;
+  /** Opciones del filtro de la columna; si se omiten se usa texto libre. */
+  opcionesFiltro?: Array<string | { valor: string; etiqueta: string }>;
+  ordenable?: boolean;
+  filtrable?: boolean;
 };
 
 export type CeldaPie = {
@@ -19,6 +29,10 @@ export type CeldaPie = {
   alinear?: "izq" | "der" | "centro";
 } | null;
 
+export type PieHoja = CeldaPie[] | ((filasVisibles: FilaHoja[]) => CeldaPie[]);
+
+export type OrdenHoja = { clave: string; direccion: "asc" | "desc" };
+
 type Props = {
   columnas: ColumnaHoja[];
   filas: FilaHoja[];
@@ -26,11 +40,28 @@ type Props = {
   titulo?: string;
   descripcion?: ReactNode;
   className?: string;
-  pie?: CeldaPie[];
+  pie?: PieHoja;
   buscador?: boolean;
   textoVacio?: ReactNode;
   alturaMaxima?: number;
   claseFila?: (fila: FilaHoja, indice: number) => string;
+  /** Orden inicial en modo local. */
+  ordenInicial?: OrdenHoja | null;
+  /** Orden vigente cuando el orden lo controla el servidor. */
+  ordenExterno?: OrdenHoja | null;
+  alCambiarOrden?: (orden: OrdenHoja) => void;
+  /** Filtros por columna controlados por el servidor. */
+  filtrosExternos?: Record<string, string>;
+  alCambiarFiltroColumna?: (clave: string, valor: string) => void;
+  busquedaExterna?: string;
+  alCambiarBusquedaExterna?: (valor: string) => void;
+  /** Muestra u oculta la fila de filtros por columna (visible por omisión). */
+  filtrosColumna?: boolean;
+  /** Número que recibe la primera fila visible (paginación en servidor). */
+  numeracionInicio?: number;
+  /** Texto propio para el contador de dimensiones (paginación en servidor). */
+  textoDimensiones?: string;
+  alAbrirFila?: (fila: FilaHoja, indice: number) => void;
 };
 
 function letraColumna(indice: number): string {
@@ -52,6 +83,41 @@ function valorCelda(columna: ColumnaHoja, fila: FilaHoja, indice: number): strin
   const valor = fila[columna.clave];
   if (valor === null || valor === undefined) return "";
   return typeof valor === "string" ? valor : String(valor);
+}
+
+function valorFiltro(columna: ColumnaHoja, fila: FilaHoja, indice: number): string {
+  if (columna.filtrarValor) return columna.filtrarValor(fila, indice) || "";
+  return valorCelda(columna, fila, indice);
+}
+
+function numeroDeTexto(valor: unknown): number | null {
+  if (typeof valor === "number") return Number.isFinite(valor) ? valor : null;
+  if (valor === null || valor === undefined) return null;
+  const limpio = String(valor).replace(/[\s,$]/g, "").replace(/−/g, "-");
+  if (!limpio) return null;
+  const numero = Number(limpio);
+  return Number.isFinite(numero) ? numero : null;
+}
+
+function valorOrden(columna: ColumnaHoja, fila: FilaHoja, indice: number): string | number | null {
+  const bruto = columna.ordenarValor ? columna.ordenarValor(fila, indice) : valorCelda(columna, fila, indice);
+  if (columna.tipo === "numero") return numeroDeTexto(bruto);
+  if (bruto === null || bruto === undefined) return null;
+  return String(bruto);
+}
+
+function compararValores(a: string | number | null, b: string | number | null): number {
+  const vacioA = a === null || a === "";
+  const vacioB = b === null || b === "";
+  if (vacioA || vacioB) {
+    if (vacioA && vacioB) return 0;
+    return vacioA ? 1 : -1;
+  }
+  if (typeof a === "number" && typeof b === "number") return a - b;
+  const ta = normalizarTexto(String(a));
+  const tb = normalizarTexto(String(b));
+  if (ta === tb) return 0;
+  return ta < tb ? -1 : 1;
 }
 
 async function copiarTexto(texto: string): Promise<boolean> {
@@ -81,8 +147,10 @@ async function copiarTexto(texto: string): Promise<boolean> {
 
 /**
  * Hoja de cálculo ligera para mostrar tablas de detalle contable como una
- * cuadrícula tipo Excel: letras de columna, números de fila, encabezado fijo,
- * selección de celda con flechas, búsqueda y copia en TSV para pegar en Excel.
+ * cuadrícula tipo Excel: letras de columna, números de fila, encabezado y
+ * totales fijos, orden y filtro por columna, selección con flechas, búsqueda
+ * y copia en TSV para pegar en Excel. También acepta orden, filtros y
+ * búsqueda controlados por el servidor para listas paginadas.
  */
 export default function HojaCalculo({
   columnas,
@@ -96,27 +164,106 @@ export default function HojaCalculo({
   textoVacio,
   alturaMaxima = 520,
   claseFila,
+  ordenInicial = null,
+  ordenExterno = null,
+  alCambiarOrden,
+  filtrosExternos,
+  alCambiarFiltroColumna,
+  busquedaExterna,
+  alCambiarBusquedaExterna,
+  filtrosColumna = true,
+  numeracionInicio = 0,
+  textoDimensiones,
+  alAbrirFila,
 }: Props) {
-  const [busqueda, setBusqueda] = useState("");
+  const [busquedaInterna, setBusquedaInterna] = useState("");
   const [seleccion, setSeleccion] = useState<{ f: number; c: number } | null>(null);
   const [aviso, setAviso] = useState("");
+  const [ordenInterno, setOrdenInterno] = useState<OrdenHoja | null>(ordenInicial);
+  const [filtrosInternos, setFiltrosInternos] = useState<Record<string, string>>({});
   const envolturaRef = useRef<HTMLDivElement | null>(null);
 
-  const letras = columnas.map((_, i) => letraColumna(i));
+  const ordenExternoActivo = Boolean(alCambiarOrden);
+  const filtroExternoActivo = Boolean(alCambiarFiltroColumna);
+  const busquedaExternaActiva = Boolean(alCambiarBusquedaExterna);
+  const ordenActual = ordenExternoActivo ? ordenExterno : ordenInterno;
+  const filtrosActuales = filtroExternoActivo ? filtrosExternos || {} : filtrosInternos;
+  const busqueda = busquedaExternaActiva ? busquedaExterna || "" : busquedaInterna;
   const consulta = normalizarTexto(busqueda.trim());
-  const visibles = filas
-    .map((fila, i) => ({ fila, i }))
-    .filter(({ fila, i }) => {
-      if (!consulta) return true;
-      return columnas.some((columna) => normalizarTexto(valorCelda(columna, fila, i)).includes(consulta));
-    });
+
+  const letras = columnas.map((_, i) => letraColumna(i));
+  const filtrosActivos = Object.entries(filtrosActuales).filter(([, valor]) => (valor || "").trim() !== "");
+
+  let visibles = filas.map((fila, i) => ({ fila, i }));
+  if (!busquedaExternaActiva && consulta) {
+    visibles = visibles.filter(({ fila, i }) =>
+      columnas.some((columna) => normalizarTexto(valorCelda(columna, fila, i)).includes(consulta)),
+    );
+  }
+  if (!filtroExternoActivo && filtrosActivos.length > 0) {
+    const activos = filtrosActivos.map(([clave, valor]) => [clave, normalizarTexto(valor.trim())] as const);
+    visibles = visibles.filter(({ fila, i }) =>
+      activos.every(([clave, buscado]) => {
+        const columna = columnas.find((c) => c.clave === clave);
+        if (!columna || columna.filtrable === false) return true;
+        return normalizarTexto(valorFiltro(columna, fila, i)).includes(buscado);
+      }),
+    );
+  }
+  if (!ordenExternoActivo && ordenActual) {
+    const columnaOrden = columnas.find((c) => c.clave === ordenActual.clave);
+    if (columnaOrden) {
+      const factor = ordenActual.direccion === "desc" ? -1 : 1;
+      visibles = [...visibles].sort((a, b) => {
+        const va = valorOrden(columnaOrden, a.fila, a.i);
+        const vb = valorOrden(columnaOrden, b.fila, b.i);
+        return compararValores(va, vb) * factor;
+      });
+    }
+  }
+
   const sel = seleccion && seleccion.f < visibles.length && seleccion.c < columnas.length ? seleccion : null;
   const filaSel = sel ? visibles[sel.f] : null;
+  const pieResuelto = typeof pie === "function" ? pie(visibles.map((v) => v.fila)) : pie;
+  const hayFiltrosLocales =
+    !busquedaExternaActiva &&
+    !filtroExternoActivo &&
+    (busquedaInterna.trim() !== "" || Object.values(filtrosInternos).some((valor) => (valor || "").trim() !== ""));
 
   function seleccionar(f: number, c: number) {
     setSeleccion({ f, c });
     setAviso("");
     envolturaRef.current?.focus({ preventScroll: true });
+  }
+
+  function alternarOrden(columna: ColumnaHoja) {
+    if (columna.ordenable === false) return;
+    const direccion = ordenActual?.clave === columna.clave && ordenActual.direccion === "asc" ? "desc" : "asc";
+    const nuevo: OrdenHoja = { clave: columna.clave, direccion };
+    setSeleccion(null);
+    if (alCambiarOrden) alCambiarOrden(nuevo);
+    else setOrdenInterno(nuevo);
+  }
+
+  function cambiarFiltroColumna(clave: string, valor: string) {
+    setSeleccion(null);
+    setAviso("");
+    if (alCambiarFiltroColumna) alCambiarFiltroColumna(clave, valor);
+    else setFiltrosInternos((actuales) => ({ ...actuales, [clave]: valor }));
+  }
+
+  function cambiarBusqueda(valor: string) {
+    setSeleccion(null);
+    setAviso("");
+    if (alCambiarBusquedaExterna) alCambiarBusquedaExterna(valor);
+    else setBusquedaInterna(valor);
+  }
+
+  function quitarFiltrosLocales() {
+    setBusquedaInterna("");
+    setFiltrosInternos({});
+    setSeleccion(null);
+    setAviso("");
   }
 
   async function copiarHoja() {
@@ -129,6 +276,8 @@ export default function HojaCalculo({
   }
 
   function alTeclado(evento: KeyboardEvent<HTMLDivElement>) {
+    const objetivo = evento.target as HTMLElement | null;
+    if (objetivo && objetivo.closest("input, select, textarea")) return;
     if ((evento.ctrlKey || evento.metaKey) && evento.key.toLowerCase() === "c") {
       if (!sel || !filaSel) return;
       evento.preventDefault();
@@ -137,11 +286,22 @@ export default function HojaCalculo({
       return;
     }
     if (!sel) return;
+    if (evento.key === "Enter" && alAbrirFila && filaSel) {
+      evento.preventDefault();
+      alAbrirFila(filaSel.fila, filaSel.i);
+      return;
+    }
+    if (evento.key === "Escape") {
+      setSeleccion(null);
+      return;
+    }
     const movimiento: Record<string, [number, number]> = {
       ArrowUp: [-1, 0],
       ArrowDown: [1, 0],
       ArrowLeft: [0, -1],
       ArrowRight: [0, 1],
+      Home: [0, -sel.c],
+      End: [0, columnas.length - 1 - sel.c],
     };
     const paso = movimiento[evento.key];
     if (!paso) return;
@@ -164,19 +324,22 @@ export default function HojaCalculo({
             <input
               className="hoja-buscar"
               value={busqueda}
-              onChange={(evento) => {
-                setBusqueda(evento.target.value);
-                setSeleccion(null);
-                setAviso("");
-              }}
+              onChange={(evento) => cambiarBusqueda(evento.target.value)}
               placeholder="Buscar en la hoja…"
               aria-label="Buscar en la hoja"
             />
           )}
+          {hayFiltrosLocales && (
+            <button type="button" className="boton boton-secundario boton-pequeno" onClick={quitarFiltrosLocales}>
+              Quitar filtros
+            </button>
+          )}
           <span className="hoja-dimensiones" aria-live="polite">
-            {visibles.length === filas.length
-              ? `${filas.length} fila(s) × ${columnas.length} columna(s)`
-              : `${visibles.length} de ${filas.length} fila(s) × ${columnas.length} columna(s)`}
+            {textoDimensiones
+              ? textoDimensiones
+              : visibles.length === filas.length
+                ? `${filas.length} fila(s) × ${columnas.length} columna(s)`
+                : `${visibles.length} de ${filas.length} fila(s) × ${columnas.length} columna(s)`}
           </span>
           <button
             type="button"
@@ -211,18 +374,84 @@ export default function HojaCalculo({
               <th className="hoja-esquina" scope="col" title="Número de fila">
                 #
               </th>
-              {columnas.map((columna) => (
-                <th
-                  key={columna.clave}
-                  scope="col"
-                  className={columna.alinear === "der" ? "der" : columna.alinear === "centro" ? "centro" : undefined}
-                  style={columna.ancho ? { minWidth: `${columna.ancho}px` } : undefined}
-                  title={columna.etiqueta}
-                >
-                  {columna.etiqueta}
-                </th>
-              ))}
+              {columnas.map((columna) => {
+                const activo = ordenActual?.clave === columna.clave;
+                const direccion = activo ? ordenActual?.direccion : undefined;
+                return (
+                  <th
+                    key={columna.clave}
+                    scope="col"
+                    className={columna.alinear === "der" ? "der" : columna.alinear === "centro" ? "centro" : undefined}
+                    style={columna.ancho ? { minWidth: `${columna.ancho}px` } : undefined}
+                    title={columna.etiqueta}
+                    aria-sort={activo ? (direccion === "asc" ? "ascending" : "descending") : "none"}
+                  >
+                    {columna.ordenable === false ? (
+                      columna.etiqueta
+                    ) : (
+                      <button
+                        type="button"
+                        className={`hoja-orden${activo ? " activo" : ""}`}
+                        onClick={() => alternarOrden(columna)}
+                        aria-label={`Ordenar por ${columna.etiqueta}`}
+                        title={`Ordenar por ${columna.etiqueta}`}
+                      >
+                        <span>{columna.etiqueta}</span>
+                        <span className="hoja-orden-flecha" aria-hidden="true">
+                          {activo ? (direccion === "asc" ? "↑" : "↓") : "↕"}
+                        </span>
+                      </button>
+                    )}
+                  </th>
+                );
+              })}
             </tr>
+            {filtrosColumna && (
+              <tr className="hoja-filtros">
+                <th className="hoja-esquina" aria-hidden="true"></th>
+                {columnas.map((columna) => {
+                  const valor = filtrosActuales[columna.clave] || "";
+                  if (columna.filtrable === false) {
+                    return <th key={columna.clave} />;
+                  }
+                  if (columna.opcionesFiltro && columna.opcionesFiltro.length > 0) {
+                    const opciones = columna.opcionesFiltro.map((opcion) =>
+                      typeof opcion === "string" ? { valor: opcion, etiqueta: opcion } : opcion,
+                    );
+                    const faltaActual = valor && !opciones.some((opcion) => opcion.valor === valor);
+                    return (
+                      <th key={columna.clave}>
+                        <select
+                          className="hoja-filtro-control"
+                          aria-label={`Filtrar por ${columna.etiqueta}`}
+                          value={valor}
+                          onChange={(evento) => cambiarFiltroColumna(columna.clave, evento.target.value)}
+                        >
+                          <option value="">Todos</option>
+                          {faltaActual && <option value={valor}>{valor}</option>}
+                          {opciones.map((opcion) => (
+                            <option key={opcion.valor} value={opcion.valor}>
+                              {opcion.etiqueta}
+                            </option>
+                          ))}
+                        </select>
+                      </th>
+                    );
+                  }
+                  return (
+                    <th key={columna.clave}>
+                      <input
+                        className="hoja-filtro-control"
+                        aria-label={`Filtrar por ${columna.etiqueta}`}
+                        value={valor}
+                        onChange={(evento) => cambiarFiltroColumna(columna.clave, evento.target.value)}
+                        placeholder="Filtrar…"
+                      />
+                    </th>
+                  );
+                })}
+              </tr>
+            )}
           </thead>
           <tbody>
             {visibles.length === 0 ? (
@@ -234,10 +463,19 @@ export default function HojaCalculo({
             ) : (
               visibles.map(({ fila, i }, fv) => {
                 const clase = claseFila ? claseFila(fila, i) : "";
+                const clasesFila = [clase, alAbrirFila ? "fila-click" : ""].filter(Boolean).join(" ");
                 return (
-                  <tr key={filaClave(fila, i)} className={clase || undefined}>
+                  <tr
+                    key={filaClave(fila, i)}
+                    className={clasesFila || undefined}
+                    onClick={(evento) => {
+                      if (!alAbrirFila) return;
+                      if ((evento.target as HTMLElement).closest("button, a, input, select")) return;
+                      alAbrirFila(fila, i);
+                    }}
+                  >
                     <th scope="row" className="hoja-num">
-                      {fv + 1}
+                      {numeracionInicio + fv + 1}
                     </th>
                     {columnas.map((columna, ci) => {
                       const esSel = sel !== null && sel.f === fv && sel.c === ci;
@@ -266,11 +504,11 @@ export default function HojaCalculo({
               })
             )}
           </tbody>
-          {pie && pie.length > 0 && (
+          {pieResuelto && pieResuelto.length > 0 && (
             <tfoot>
-              <tr>
+              <tr className="hoja-totales">
                 <th className="hoja-num" aria-hidden="true"></th>
-                {pie.map((celda, i) =>
+                {pieResuelto.map((celda, i) =>
                   celda ? (
                     <td
                       key={`pie-${i}`}

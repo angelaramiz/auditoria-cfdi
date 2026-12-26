@@ -9,9 +9,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import time
-from decimal import Decimal
+import unicodedata
+from datetime import date
+from decimal import Decimal, InvalidOperation
+from functools import cmp_to_key
 from typing import Any
 from uuid import uuid4
 
@@ -49,6 +53,158 @@ def _texto(v: Any) -> str | None:
 
 def _iso(v: Any) -> str | None:
     return v.isoformat() if v is not None else None
+
+
+_RE_TIPO_CFDI = re.compile(r"^[A-Za-z]$")
+_RE_MONEDA = re.compile(r"^[A-Za-z]{3}$")
+_FUENTES_FACTURA = ("manual", "automatico", "revision", "sin_auditoria")
+_COLUMNAS_FILTRO_FACTURA = (
+    "fecha",
+    "tipo",
+    "emisor",
+    "rfc_emisor",
+    "uuid",
+    "total",
+    "moneda",
+    "estatus_sat",
+    "estado",
+    "fuente",
+    "bloqueos",
+    "hallazgos",
+    "aviso",
+)
+_ALIAS_ORDEN_FACTURA = {
+    "nombre_emisor": "emisor",
+    "uuid_cfdi": "uuid",
+    "estado_auditoria": "estado",
+    "fuente_estado": "fuente",
+    "bloqueos_abiertos": "bloqueos",
+    "tipo_cfdi": "tipo",
+}
+_ETIQUETAS_ESTADO_FACTURA = {
+    "LISTO": "Listo",
+    "EXCEPCION": "Excepción",
+    "SIN_AUDITORIA": "Sin auditoría",
+}
+_ETIQUETAS_FUENTE_FACTURA = {
+    "manual": "Manual",
+    "automatico": "Automático",
+    "revision": "Revisión",
+    "sin_auditoria": "Sin auditoría",
+}
+_ETIQUETAS_ESTATUS_SAT = {
+    "vigente": "Vigente",
+    "cancelado": "Cancelado",
+    "sin_consultar": "Sin consultar",
+}
+
+
+def _normalizar_filtro(valor: Any) -> str:
+    texto = unicodedata.normalize("NFD", str(valor or ""))
+    return "".join(c for c in texto if not unicodedata.combining(c)).casefold().strip()
+
+
+def _fecha_ddmmaaaa(valor: Any) -> str:
+    if not valor:
+        return ""
+    try:
+        return date.fromisoformat(str(valor)[:10]).strftime("%d/%m/%Y")
+    except ValueError:
+        return str(valor)
+
+
+def _importe_decimal(valor: Any) -> Decimal:
+    try:
+        return Decimal(str(valor))
+    except (InvalidOperation, ValueError, TypeError):
+        return Decimal("0")
+
+
+def _importe_texto(valor: Decimal) -> str:
+    return f"{valor.quantize(Decimal('0.01')):.2f}"
+
+
+def _aviso_factura(fila: dict) -> str:
+    if fila.get("regreso_revision"):
+        return "Regresó a revisión"
+    if fila.get("cambio_despues_ajuste"):
+        return "Cambio después del ajuste"
+    return "Sin aviso"
+
+
+def _presentacion_factura(fila: dict) -> dict[str, str]:
+    estado = fila.get("estado_auditoria") or "SIN_AUDITORIA"
+    fuente = fila.get("fuente_estado") or "sin_auditoria"
+    estatus = (fila.get("estatus_sat") or "sin_consultar").strip()
+    return {
+        "fecha": f"{_fecha_ddmmaaaa(fila.get('fecha'))} {fila.get('fecha') or ''}".strip(),
+        "tipo": str(fila.get("tipo") or ""),
+        "emisor": str(fila.get("nombre_emisor") or ""),
+        "rfc_emisor": str(fila.get("rfc_emisor") or ""),
+        "uuid": str(fila.get("uuid_cfdi") or ""),
+        "total": str(fila.get("total") or "0.00"),
+        "moneda": str(fila.get("moneda") or ""),
+        "estatus_sat": _ETIQUETAS_ESTATUS_SAT.get(estatus.lower(), estatus),
+        "estado": _ETIQUETAS_ESTADO_FACTURA.get(estado, estado),
+        "fuente": _ETIQUETAS_FUENTE_FACTURA.get(fuente, fuente),
+        "bloqueos": str(int(fila.get("bloqueos_abiertos") or 0)),
+        "hallazgos": str(int(fila.get("hallazgos") or 0)),
+        "aviso": _aviso_factura(fila),
+    }
+
+
+def _clave_orden_factura(fila: dict, presentacion: dict[str, str], clave: str) -> Any:
+    if clave == "fecha":
+        return str(fila.get("fecha") or "")
+    if clave == "tipo":
+        return presentacion["tipo"].upper()
+    if clave == "emisor":
+        return _normalizar_filtro(presentacion["emisor"])
+    if clave == "rfc_emisor":
+        return presentacion["rfc_emisor"].upper()
+    if clave == "uuid":
+        return presentacion["uuid"].lower()
+    if clave == "total":
+        return _importe_decimal(fila.get("total"))
+    if clave == "moneda":
+        return presentacion["moneda"].upper()
+    if clave == "estatus_sat":
+        return _normalizar_filtro(presentacion["estatus_sat"])
+    if clave == "estado":
+        return presentacion["estado"].casefold()
+    if clave == "fuente":
+        return presentacion["fuente"].casefold()
+    if clave == "bloqueos":
+        return int(fila.get("bloqueos_abiertos") or 0)
+    if clave == "hallazgos":
+        return int(fila.get("hallazgos") or 0)
+    if clave == "aviso":
+        return _normalizar_filtro(presentacion["aviso"])
+    return ""
+
+
+def _ordenar_facturas(filas: list[dict], presentacion: list[dict[str, str]], clave: str, direccion: str) -> None:
+    """Ordena en sitio; los vacíos van siempre al final y los empates conservan el orden base."""
+    valores = [_clave_orden_factura(fila, pres, clave) for fila, pres in zip(filas, presentacion)]
+
+    def comparar(i: int, j: int) -> int:
+        a, b = valores[i], valores[j]
+        vacio_a = a is None or a == ""
+        vacio_b = b is None or b == ""
+        if vacio_a or vacio_b:
+            if vacio_a and vacio_b:
+                return 0
+            return 1 if vacio_a else -1
+        try:
+            resultado = (a > b) - (a < b)
+        except TypeError:
+            a_txt, b_txt = str(a), str(b)
+            resultado = (a_txt > b_txt) - (a_txt < b_txt)
+        return -resultado if direccion == "desc" else resultado
+
+    ordenados = sorted(range(len(filas)), key=cmp_to_key(comparar))
+    filas[:] = [filas[i] for i in ordenados]
+    presentacion[:] = [presentacion[i] for i in ordenados]
 
 
 class ExcepcionEntrada(BaseModel):
@@ -460,45 +616,215 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
         texto: str | None = None,
         limite: int = 100,
         offset: int = 0,
+        anio: int | None = None,
+        mes: int | None = None,
+        tipo: str | None = None,
+        moneda: str | None = None,
+        fuente: str | None = None,
+        con_bloqueos: bool = False,
+        con_hallazgos: bool = False,
+        orden: str = "fecha",
+        direccion: str = "desc",
+        col_fecha: str | None = None,
+        col_tipo: str | None = None,
+        col_emisor: str | None = None,
+        col_rfc_emisor: str | None = None,
+        col_uuid: str | None = None,
+        col_total: str | None = None,
+        col_moneda: str | None = None,
+        col_estatus_sat: str | None = None,
+        col_estado: str | None = None,
+        col_fuente: str | None = None,
+        col_bloqueos: str | None = None,
+        col_hallazgos: str | None = None,
+        col_aviso: str | None = None,
     ) -> dict:
         limite = max(1, min(limite, 500))
         offset = max(0, offset)
+
+        def validar_texto(valor: str | None, nombre: str, max_largo: int = 200) -> str | None:
+            if valor is None:
+                return None
+            try:
+                rechazar_nulo(valor, nombre)
+            except ErrorPanel as error:
+                raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+            limpio = valor.strip()
+            if len(limpio) > max_largo:
+                raise HTTPException(status_code=422, detail=f"{nombre} es demasiado largo.")
+            return limpio
+
+        estado = validar_texto(estado, "El estado", 40)
+        texto = validar_texto(texto, "El texto", 200)
+        if anio is not None and not (2000 <= anio <= 2100):
+            raise HTTPException(status_code=422, detail="El año debe estar entre 2000 y 2100.")
+        if mes is not None and not (1 <= mes <= 12):
+            raise HTTPException(status_code=422, detail="El mes debe estar entre 1 y 12.")
+        tipo = validar_texto(tipo, "El tipo de comprobante", 8)
+        if tipo:
+            if not _RE_TIPO_CFDI.fullmatch(tipo):
+                raise HTTPException(status_code=422, detail="El tipo de comprobante debe ser una letra (I, E, P, N o T).")
+            tipo = tipo.upper()
+        moneda = validar_texto(moneda, "La moneda", 8)
+        if moneda:
+            if not _RE_MONEDA.fullmatch(moneda):
+                raise HTTPException(status_code=422, detail="La moneda debe tener tres letras, por ejemplo MXN o USD.")
+            moneda = moneda.upper()
+        fuente = validar_texto(fuente, "La fuente", 24)
+        if fuente:
+            fuente = fuente.lower()
+            if fuente not in _FUENTES_FACTURA:
+                raise HTTPException(status_code=422, detail="La fuente debe ser manual, automatico, revision o sin_auditoria.")
+        orden = (validar_texto(orden, "La columna de orden", 40) or "fecha").lower()
+        orden = _ALIAS_ORDEN_FACTURA.get(orden, orden)
+        if orden not in _COLUMNAS_FILTRO_FACTURA:
+            raise HTTPException(status_code=422, detail="La columna de orden no es válida.")
+        direccion = (validar_texto(direccion, "La dirección", 8) or "desc").lower()
+        if direccion not in ("asc", "desc"):
+            raise HTTPException(status_code=422, detail="La dirección debe ser asc o desc.")
+
         condiciones: list[str] = []
         valores: list[Any] = []
-        if estado is not None:
-            try:
-                rechazar_nulo(estado, "El estado")
-            except ErrorPanel as error:
-                raise HTTPException(status_code=error.status, detail=error.mensaje) from error
-            if estado:
-                condiciones.append(_ESTADO_EFECTIVO_SQL + " = %s")
-                valores.append(estado.strip().upper())
-        if texto is not None:
-            try:
-                rechazar_nulo(texto, "El texto")
-            except ErrorPanel as error:
-                raise HTTPException(status_code=error.status, detail=error.mensaje) from error
-        if texto and texto.strip():
-            patron = f"%{texto.strip()}%"
+        if estado:
+            condiciones.append(_ESTADO_EFECTIVO_SQL + " = %s")
+            valores.append(estado.upper())
+        if texto:
+            patron = f"%{texto}%"
             condiciones.append(
                 "(f.uuid_cfdi ILIKE %s OR f.nombre_emisor ILIKE %s OR f.rfc_emisor ILIKE %s OR f.rfc_receptor ILIKE %s)"
             )
             valores.extend([patron, patron, patron, patron])
+        if anio is not None:
+            condiciones.append("EXTRACT(YEAR FROM f.fecha) = %s")
+            valores.append(anio)
+        if mes is not None:
+            condiciones.append("EXTRACT(MONTH FROM f.fecha) = %s")
+            valores.append(mes)
+        if tipo:
+            condiciones.append("upper(f.tipo) = %s")
+            valores.append(tipo)
+        if moneda:
+            condiciones.append("upper(f.moneda) = %s")
+            valores.append(moneda)
+
+        filtros_columna = {
+            clave: validar_texto(valor, f"El filtro de la columna {clave}")
+            for clave, valor in (
+                ("fecha", col_fecha),
+                ("tipo", col_tipo),
+                ("emisor", col_emisor),
+                ("rfc_emisor", col_rfc_emisor),
+                ("uuid", col_uuid),
+                ("total", col_total),
+                ("moneda", col_moneda),
+                ("estatus_sat", col_estatus_sat),
+                ("estado", col_estado),
+                ("fuente", col_fuente),
+                ("bloqueos", col_bloqueos),
+                ("hallazgos", col_hallazgos),
+                ("aviso", col_aviso),
+            )
+            if valor and valor.strip()
+        }
+
         donde = (" WHERE " + " AND ".join(condiciones)) if condiciones else ""
-        sql = _SQL_FACTURA + donde + " ORDER BY f.fecha DESC, f.creado_en DESC LIMIT %s OFFSET %s"
+        sql = _SQL_FACTURA + donde + " ORDER BY f.fecha DESC, f.creado_en DESC, f.id DESC"
         inicio_log = time.perf_counter()
         with conexion(sesion["tenant_id"]) as con:
-            filas = con.execute(sql, (*valores, limite, offset)).fetchall()
-            total = con.execute(
-                "SELECT count(*) AS n " + _FROM_FACTURA + donde,
-                valores,
-            ).fetchone()["n"]
+            filas = con.execute(sql, valores).fetchall()
+
+        # Se filtra, ordena y pagina en servidor sobre el mismo cálculo de
+        # estado efectivo que usa la bandeja. Los filtros derivados (fuente,
+        # bloqueos abiertos, estatus SAT y columnas visibles) se aplican sobre
+        # la presentación, después de _factura_lista, para no duplicar reglas.
+        facturas = [_factura_lista(dict(fila)) for fila in filas]
+        presentaciones = [_presentacion_factura(fila) for fila in facturas]
+        if fuente:
+            conservar = [i for i, fila in enumerate(facturas) if fila.get("fuente_estado") == fuente]
+            facturas = [facturas[i] for i in conservar]
+            presentaciones = [presentaciones[i] for i in conservar]
+        if con_bloqueos:
+            conservar = [i for i, fila in enumerate(facturas) if int(fila.get("bloqueos_abiertos") or 0) > 0]
+            facturas = [facturas[i] for i in conservar]
+            presentaciones = [presentaciones[i] for i in conservar]
+        if con_hallazgos:
+            conservar = [i for i, fila in enumerate(facturas) if int(fila.get("hallazgos") or 0) > 0]
+            facturas = [facturas[i] for i in conservar]
+            presentaciones = [presentaciones[i] for i in conservar]
+        if filtros_columna:
+            conservar = []
+            for i, presentacion in enumerate(presentaciones):
+                coincide = True
+                for clave, filtro in filtros_columna.items():
+                    valor = presentacion.get(clave, "")
+                    if clave in ("bloqueos", "hallazgos") and filtro.isdigit():
+                        coincide = str(int(valor or 0)) == str(int(filtro))
+                    else:
+                        coincide = _normalizar_filtro(filtro) in _normalizar_filtro(valor)
+                    if not coincide:
+                        break
+                if coincide:
+                    conservar.append(i)
+            facturas = [facturas[i] for i in conservar]
+            presentaciones = [presentaciones[i] for i in conservar]
+
+        _ordenar_facturas(facturas, presentaciones, orden, direccion)
+
+        por_estado = {"LISTO": 0, "EXCEPCION": 0, "SIN_AUDITORIA": 0}
+        por_fuente = {clave: 0 for clave in _FUENTES_FACTURA}
+        por_moneda: dict[str, int] = {}
+        importe_mxn = Decimal("0")
+        bloqueos_totales = 0
+        hallazgos_totales = 0
+        con_bloqueos_total = 0
+        for fila in facturas:
+            estado_fila = fila.get("estado_auditoria") or "SIN_AUDITORIA"
+            por_estado[estado_fila] = por_estado.get(estado_fila, 0) + 1
+            fuente_fila = fila.get("fuente_estado") or "sin_auditoria"
+            por_fuente[fuente_fila] = por_fuente.get(fuente_fila, 0) + 1
+            moneda_fila = (fila.get("moneda") or "").upper()
+            por_moneda[moneda_fila] = por_moneda.get(moneda_fila, 0) + 1
+            if moneda_fila == "MXN":
+                importe_mxn += _importe_decimal(fila.get("total"))
+            bloqueos_fila = int(fila.get("bloqueos_abiertos") or 0)
+            bloqueos_totales += bloqueos_fila
+            if bloqueos_fila > 0:
+                con_bloqueos_total += 1
+            hallazgos_totales += int(fila.get("hallazgos") or 0)
+
+        total = len(facturas)
+        paginas = max(1, (total + limite - 1) // limite)
+        pagina = offset // limite + 1
+        visibles = facturas[offset : offset + limite]
+        totales = {
+            "facturas": total,
+            "importe_mxn": _importe_texto(importe_mxn),
+            "facturas_mxn": por_moneda.get("MXN", 0),
+            "facturas_otra_moneda": total - por_moneda.get("MXN", 0),
+            "por_moneda": {clave: por_moneda[clave] for clave in sorted(por_moneda)},
+            "por_estado": por_estado,
+            "por_fuente": por_fuente,
+            "con_bloqueos": con_bloqueos_total,
+            "bloqueos_abiertos": bloqueos_totales,
+            "hallazgos": hallazgos_totales,
+        }
         print(
-            f"GET /api/v1/facturas estado={estado or 'TODAS'} filas={len(filas)} total={total} "
-            f"limite={limite} offset={offset} duracion_ms={(time.perf_counter() - inicio_log) * 1000:.1f}",
-            file=sys.stderr, flush=True,
+            f"GET /api/v1/facturas estado={estado or 'TODAS'} filas={len(visibles)} total={total} "
+            f"limite={limite} offset={offset} orden={orden}/{direccion} "
+            f"duracion_ms={(time.perf_counter() - inicio_log) * 1000:.1f}",
+            file=sys.stderr,
+            flush=True,
         )
-        return {"facturas": [_factura_lista(f) for f in filas], "total": total, "limite": limite, "offset": offset}
+        return {
+            "facturas": visibles,
+            "total": total,
+            "limite": limite,
+            "offset": offset,
+            "paginas": paginas,
+            "pagina": pagina,
+            "totales": totales,
+            "orden": {"clave": orden, "direccion": direccion},
+        }
 
     @router.get("/api/v1/facturas/{uuid_cfdi}")
     def detalle_factura(uuid_cfdi: str, sesion: dict = Depends(sesion_actual)) -> dict:

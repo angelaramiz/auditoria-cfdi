@@ -349,6 +349,108 @@ def borrar_cuenta(args: argparse.Namespace) -> dict:
     return {"ok": True, "email": correo}
 
 
+def sembrar_facturas_hoja(args: argparse.Namespace) -> dict:
+    """Siembra facturas sintéticas clonadas para las hojas H4-F2 (solo E2E).
+
+    No sustituye el flujo real: parte de la factura ya cargada y le agrega
+    filas con fechas, tipos, monedas, importes y estados variados para probar
+    filtros, orden, totales y colores de la bandeja y de Monitoreo.
+    """
+    import uuid as uuidlib
+    from datetime import date, timedelta
+
+    rfc = args.rfc.strip().upper()
+    base_uuid = args.base_uuid.strip()
+    cantidad = max(1, min(int(args.cantidad), 60))
+    with _conectar() as con:
+        tenant_id = _tenant_id(con, rfc)
+        con.execute("SET ROLE rol_app")
+        con.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
+        base = con.execute(
+            "SELECT * FROM facturas WHERE tenant_id = %s AND lower(uuid_cfdi) = lower(%s)",
+            (tenant_id, base_uuid),
+        ).fetchone()
+        if not base:
+            raise SystemExit(f"No existe la factura base {base_uuid} para {rfc}.")
+        hoy = date.today()
+        filas: list[dict] = []
+        for i in range(cantidad):
+            uuid_cfdi = str(uuidlib.uuid5(uuidlib.NAMESPACE_URL, f"h4f2-{tenant_id}-{i}"))
+            fecha = date(hoy.year, hoy.month, 1) + timedelta(days=(i % 27))
+            emisor = f"EMISOR HOJA {i + 1:02d} SA DE CV"
+            rfc_emisor = f"HOF010101AB{i % 10}"
+            tipo = "E" if i % 7 == 0 else "I"
+            moneda = "USD" if i % 5 == 0 else "MXN"
+            total = f"{(i + 1) * 100}.00" if moneda == "MXN" else f"{(i + 1) * 10}.00"
+            estado = "LISTO" if i % 3 == 0 else ("EXCEPCION" if i % 3 == 1 else "SIN_AUDITORIA")
+            factura = con.execute(
+                """
+                INSERT INTO facturas (
+                    tenant_id, uuid_cfdi, tipo, rfc_emisor, nombre_emisor, rfc_receptor,
+                    nombre_receptor, fecha, moneda, tipo_cambio, metodo_pago, forma_pago,
+                    subtotal, descuento, total, iva_trasladado, iva_retenido, isr_retenido, ieps,
+                    estatus_sat, xml_hash, creado_en, fecha_hora, uso_cfdi, exportacion,
+                    regimen_emisor, regimen_receptor, desglose_impuestos, procedencia
+                )
+                SELECT tenant_id, %s, %s, %s, %s, rfc_receptor, nombre_receptor, %s, %s, 1,
+                       metodo_pago, forma_pago, %s, 0, %s, 0, 0, 0, 0, 'vigente', md5(%s),
+                       now(), NULL, uso_cfdi, exportacion, regimen_emisor, regimen_receptor,
+                       false, procedencia
+                  FROM facturas
+                 WHERE tenant_id = %s AND lower(uuid_cfdi) = lower(%s)
+                RETURNING id
+                """,
+                (uuid_cfdi, tipo, rfc_emisor, emisor, fecha, moneda, total, total, f"h4f2-{tenant_id}-{i}", tenant_id, base_uuid),
+            ).fetchone()
+            if not factura:
+                raise SystemExit("No se pudo clonar la factura base.")
+            factura_id = str(factura["id"])
+            if estado != "SIN_AUDITORIA":
+                con.execute(
+                    """
+                    INSERT INTO auditorias (tenant_id, factura_id, estado, cuenta, total, ejecutada_en)
+                    VALUES (%s, %s, %s, '610.01 Servicios', %s, now())
+                    """,
+                    (tenant_id, factura_id, estado, total),
+                )
+            if i % 6 == 0:
+                con.execute(
+                    """
+                    INSERT INTO flujo_eventos (tenant_id, uuid_cfdi, etapa, estado, etiqueta, detalle, datos, creado_en)
+                    VALUES (%s, %s, 'g2', 'alerta', 'Con alerta', 'Revisión pendiente', '{}'::jsonb, now() - interval '45 minutes')
+                    """,
+                    (tenant_id, uuid_cfdi),
+                )
+            else:
+                estado_etapa = "error" if i % 4 == 0 else "ok"
+                etiqueta = "Error" if estado_etapa == "error" else "Terminada"
+                detalle = "Revisión fallida" if estado_etapa == "error" else "CFDI procesado"
+                con.execute(
+                    """
+                    INSERT INTO flujo_eventos (tenant_id, uuid_cfdi, etapa, estado, etiqueta, detalle, datos, creado_en)
+                    VALUES (%s, %s, 'dictamen', %s, %s, %s, '{}'::jsonb, now())
+                    """,
+                    (tenant_id, uuid_cfdi, estado_etapa, etiqueta, detalle),
+                )
+            filas.append({
+                "uuid": uuid_cfdi,
+                "fecha": fecha.isoformat(),
+                "tipo": tipo,
+                "emisor": emisor,
+                "rfc_emisor": rfc_emisor,
+                "moneda": moneda,
+                "total": total,
+                "estado": estado,
+            })
+    return {
+        "ok": True,
+        "rfc": rfc,
+        "base_uuid": base_uuid,
+        "cantidad": cantidad,
+        "filas": filas,
+    }
+
+
 def limpiar(args: argparse.Namespace) -> dict:
     rfc = args.rfc.strip().upper()
     _borrar_empresa(rfc)
@@ -459,6 +561,11 @@ def main(argv: list[str] | None = None) -> int:
     p_seg.add_argument("--rfc", required=True)
     p_seg.add_argument("--uuid", required=True)
 
+    p_hoja = ordenes.add_parser("sembrar-hoja")
+    p_hoja.add_argument("--rfc", required=True)
+    p_hoja.add_argument("--base-uuid", required=True)
+    p_hoja.add_argument("--cantidad", type=int, default=18)
+
     p_limpiar = ordenes.add_parser("limpiar")
     p_limpiar.add_argument("--rfc", required=True)
 
@@ -500,6 +607,8 @@ def main(argv: list[str] | None = None) -> int:
             datos = preparar(args)
         elif args.orden == "segunda-revision":
             datos = preparar_segunda_revision(args)
+        elif args.orden == "sembrar-hoja":
+            datos = sembrar_facturas_hoja(args)
         elif args.orden == "alterar":
             datos = cambiar_iva(args, "160.01")
         elif args.orden == "restaurar":

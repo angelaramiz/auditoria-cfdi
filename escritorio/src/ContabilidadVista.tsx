@@ -1,6 +1,6 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { descargarArchivo, ErrorApi, pedir } from "./api";
-import { claseEstado, dosDigitos, mensajeDe, periodoAnterior } from "./comun";
+import { claseEstado, dosDigitos, EtiquetaEstado, mensajeDe, periodoAnterior } from "./comun";
 import ContabilidadConfig from "./ContabilidadConfig";
 import HojaCalculo, { type ColumnaHoja, type FilaHoja } from "./HojaCalculo";
 
@@ -299,6 +299,32 @@ function importeConMiles(centavos: number): string {
   const entero = Math.floor(absoluto / 100).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
   const decimales = String(absoluto % 100).padStart(2, "0");
   return `${negativo ? "-" : ""}${entero}.${decimales}`;
+}
+
+function centavosDeImporte(valor: unknown): number {
+  const limpio = String(valor ?? "").replace(/,/g, "").replace(/−/g, "-").trim();
+  if (!limpio) return 0;
+  const numero = Number(limpio);
+  return Number.isFinite(numero) ? Math.round(numero * 100) : 0;
+}
+
+function textoImportePlano(centavos: number): string {
+  const signo = centavos < 0 ? "-" : "";
+  const absoluto = Math.abs(centavos);
+  return `${signo}${Math.floor(absoluto / 100)}.${String(absoluto % 100).padStart(2, "0")}`;
+}
+
+function renderImporteResultado(valor: unknown) {
+  const texto = String(valor ?? "");
+  if (texto.startsWith("-") || texto.startsWith("−")) {
+    return (
+      <span className="importe-resultado">
+        <span className="importe-negativo">{texto}</span>
+        <span className="subtexto"> pérdida</span>
+      </span>
+    );
+  }
+  return <span className="importe-resultado">{texto}</span>;
 }
 
 const ETIQUETAS_TIPO_ALERTA: Record<string, string> = {
@@ -813,9 +839,9 @@ export default function ContabilidadVista({
     { clave: "grupo", etiqueta: "Sección", ancho: 92 },
     { clave: "codigo", etiqueta: "Código", ancho: 88 },
     { clave: "nombre", etiqueta: "Cuenta o concepto", ancho: 260, envolver: true },
-    { clave: "importe", etiqueta: "Importe", ancho: 112, alinear: "der" },
-    { clave: "conceptos", etiqueta: "Conceptos", ancho: 86, alinear: "der" },
-    { clave: "facturas", etiqueta: "Facturas", ancho: 80, alinear: "der" },
+    { clave: "importe", etiqueta: "Importe", ancho: 126, alinear: "der", tipo: "numero", render: (f) => renderImporteResultado(f.importe) },
+    { clave: "conceptos", etiqueta: "Conceptos", ancho: 86, alinear: "der", tipo: "numero" },
+    { clave: "facturas", etiqueta: "Facturas", ancho: 80, alinear: "der", tipo: "numero" },
     { clave: "atributos", etiqueta: "Atributos", ancho: 190, envolver: true },
   ];
 
@@ -826,7 +852,7 @@ export default function ContabilidadVista({
       valor: (f) => `${f.cuenta_codigo} ${f.cuenta_nombre}`,
       render: (f) => (<><strong className="mono">{f.cuenta_codigo}</strong><span className="subtexto">{f.cuenta_nombre}</span></>),
     },
-    { clave: "fecha", etiqueta: "Fecha", ancho: 92 },
+    { clave: "fecha", etiqueta: "Fecha", ancho: 92, tipo: "fecha" },
     { clave: "tipo_cfdi", etiqueta: "Tipo", ancho: 52, alinear: "centro" },
     { clave: "ambito", etiqueta: "Ámbito", ancho: 80 },
     {
@@ -841,10 +867,16 @@ export default function ContabilidadVista({
     { clave: "descripcion", etiqueta: "Descripción", ancho: 280, envolver: true },
     { clave: "clave_prod_serv", etiqueta: "Clave SAT", ancho: 86 },
     { clave: "item_clave", etiqueta: "Renglón", ancho: 120, envolver: true },
-    { clave: "importe", etiqueta: "Importe", ancho: 112, alinear: "der" },
+    { clave: "importe", etiqueta: "Importe", ancho: 126, alinear: "der", tipo: "numero", render: (f) => renderImporteResultado(f.importe) },
     {
-      clave: "origen", etiqueta: "Origen", ancho: 92,
-      render: (f) => <span className={f.origen === "Regla" ? "chip chip-ok" : f.origen === "Manual" ? "chip chip-muted" : "chip chip-warn"}>{f.origen}</span>,
+      clave: "origen", etiqueta: "Origen", ancho: 108,
+      render: (f) => (
+        <EtiquetaEstado
+          valor={f.origen}
+          tono={f.origen === "Manual" ? "info" : f.origen === "Regla" ? "neutro" : "alerta"}
+          etiqueta={f.origen}
+        />
+      ),
     },
     {
       clave: "evidencia", etiqueta: "Regla o justificación", ancho: 300, envolver: true,
@@ -1250,6 +1282,19 @@ export default function ContabilidadVista({
                 filas={filasEstadoCuentas as unknown as FilaHoja[]}
                 filaClave={(f) => f.clave}
                 claseFila={(f) => (f.resumen ? "hoja-fila-total" : "")}
+                pie={(visibles) => {
+                  const cuentas = visibles.filter((fila) => !fila.resumen);
+                  const total = cuentas.reduce((suma, fila) => suma + centavosDeImporte(fila.importe), 0);
+                  const conceptos = cuentas.reduce((suma, fila) => suma + Number(fila.conceptos || 0), 0);
+                  const facturas = cuentas.reduce((suma, fila) => suma + Number(fila.facturas || 0), 0);
+                  return [
+                    { contenido: <strong>Totales visibles ({cuentas.length} cuenta(s))</strong>, colSpan: 3 },
+                    { contenido: <strong>{textoImportePlano(total)}</strong>, alinear: "der" },
+                    { contenido: <strong>{conceptos}</strong>, alinear: "der" },
+                    { contenido: <strong>{facturas}</strong>, alinear: "der" },
+                    { contenido: "" },
+                  ];
+                }}
                 alturaMaxima={380}
                 textoVacio="Sin cuentas con movimiento en el mes."
               />
@@ -1274,10 +1319,22 @@ export default function ContabilidadVista({
           </p>
           <HojaCalculo
             titulo="Detalle del estado de resultados"
-            descripcion="Escribe en Buscar para filtrar por cuenta, contraparte, UUID, concepto o regla. Copia la hoja en TSV para pegarla en Excel."
+            descripcion="Escribe en Buscar o usa la fila de filtros para acotar por cuenta, contraparte, UUID, concepto o regla; haz clic en un encabezado para ordenar. Copia la hoja en TSV para pegarla en Excel."
             columnas={columnasDetalleEstado}
             filas={filasDetalleEstado}
             filaClave={(_f, i) => `detalle-${i}`}
+            pie={(visibles) => {
+              const clasificados = visibles.filter((fila) => fila.seccion !== "Pendiente");
+              const total = clasificados.reduce((suma, fila) => suma + centavosDeImporte(fila.importe), 0);
+              const manuales = clasificados.filter((fila) => fila.origen === "Manual").length;
+              const reglas = clasificados.filter((fila) => fila.origen === "Regla").length;
+              return [
+                { contenido: <strong>Totales visibles ({clasificados.length} renglón(es) clasificados)</strong>, colSpan: 10 },
+                { contenido: <strong>{textoImportePlano(total)}</strong>, alinear: "der" },
+                { contenido: <span className="subtexto">Manual {manuales} · Regla {reglas}</span> },
+                { contenido: "" },
+              ];
+            }}
             alturaMaxima={480}
             textoVacio="Sin renglones clasificados en el periodo."
           />

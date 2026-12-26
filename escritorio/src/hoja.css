@@ -4,6 +4,7 @@
   display: grid;
   gap: 8px;
   min-width: 0;
+  max-width: 100%;
 }
 
 .hoja-barra {
@@ -109,13 +110,14 @@
   top: 0;
   z-index: 3;
   height: 22px;
-  padding: 2px 8px;
+  padding: 0 8px;
   background: #ece5da;
   color: #857b87;
   font-size: 10.5px;
   font-weight: 650;
   text-align: center;
   letter-spacing: 0.02em;
+  line-height: 22px;
   user-select: none;
 }
 
@@ -123,12 +125,25 @@
   position: sticky;
   top: 22px;
   z-index: 2;
+  height: 32px;
+  padding: 0 6px 0 9px;
   background: #f7f3ec;
   color: #5f5866;
   font-size: 11.5px;
   font-weight: 650;
   letter-spacing: 0.01em;
   white-space: nowrap;
+}
+
+.hoja-calculo thead tr.hoja-filtros th {
+  position: sticky;
+  top: 54px;
+  z-index: 2;
+  height: 38px;
+  min-width: 70px;
+  padding: 4px 6px;
+  background: #fffdf9;
+  border-bottom: 2px solid #cfc7b8;
 }
 
 .hoja-calculo thead tr.hoja-letras .hoja-esquina {
@@ -139,6 +154,84 @@
 .hoja-calculo thead tr.hoja-etiquetas .hoja-esquina {
   top: 22px;
   z-index: 5;
+}
+
+.hoja-calculo thead tr.hoja-filtros .hoja-esquina {
+  top: 54px;
+  z-index: 5;
+  background: #f1ece4;
+}
+
+.hoja-orden {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  min-height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: 650;
+  letter-spacing: inherit;
+  text-align: inherit;
+  cursor: pointer;
+}
+
+.hoja-orden:hover {
+  color: var(--acento);
+}
+
+.hoja-orden:focus-visible {
+  outline: 2px solid var(--acento);
+  outline-offset: 1px;
+}
+
+.hoja-orden.activo {
+  color: var(--acento-fuerte);
+}
+
+.hoja-orden-flecha {
+  font-size: 11px;
+  color: #8b8390;
+  opacity: 0.78;
+}
+
+.hoja-orden.activo .hoja-orden-flecha {
+  color: var(--acento);
+  opacity: 1;
+}
+
+.hoja-calculo thead th.der .hoja-orden {
+  justify-content: flex-end;
+}
+
+.hoja-calculo thead th.centro .hoja-orden {
+  justify-content: center;
+}
+
+.hoja-filtro-control {
+  width: 100%;
+  min-width: 0;
+  height: 26px;
+  padding: 2px 6px;
+  border: 1px solid #d8cfc0;
+  border-radius: 6px;
+  background: #fff;
+  color: var(--tinta);
+  font-size: 11.5px;
+}
+
+.hoja-filtro-control:focus {
+  outline: none;
+  border-color: var(--acento);
+  box-shadow: 0 0 0 2px rgba(15, 102, 108, 0.14);
+}
+
+select.hoja-filtro-control {
+  padding-right: 2px;
 }
 
 .hoja-calculo .hoja-esquina {
@@ -286,6 +379,10 @@
 }
 
 @media (max-width: 720px) {
+  .hoja-barra {
+    align-items: stretch;
+  }
+
   .hoja-acciones {
     width: 100%;
   }
@@ -293,5 +390,145 @@
   .hoja-buscar {
     flex: 1 1 160px;
     min-width: 0;
+  }
+
+  .hoja-filtro-control {
+    height: 30px;
+    font-size: 12px;
+  }
+}
+
+.hoja-calculo tbody tr.fila-click {
+  cursor: pointer;
+}
+
+.hoja-calculo .importe-negativo {
+  color: var(--rojo);
+  font-weight: 700;
+}
+
+.hoja-calculo .importe-resultado .subtexto {
+  display: inline;
+  margin-top: 0;
+  margin-left: 3px;
+  color: var(--rojo);
+  font-weight: 600;
+}
+
+.hoja-calculo tfoot td {
+  white-space: normal;
+}
+
+/* Filtros de la bandeja y totales siempre visibles de la hoja. */
+.facturas-panel {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.facturas-filtros {
+  align-items: flex-end;
+  gap: 10px;
+}
+
+.facturas-filtros .buscador {
+  min-width: 0;
+  flex: 1 1 260px;
+}
+
+.filtro-compacto {
+  display: grid;
+  gap: 3px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--tinta-suave);
+  min-width: 0;
+}
+
+.filtro-compacto select,
+.filtro-compacto input {
+  height: 34px;
+  border: 1px solid #d8cfc0;
+  border-radius: 8px;
+  padding: 4px 8px;
+  background: #fff;
+  color: var(--tinta);
+  min-width: 90px;
+}
+
+.filtro-compacto input[type="number"] {
+  width: 100px;
+}
+
+.filtro-compacto select:focus,
+.filtro-compacto input:focus {
+  outline: none;
+  border-color: var(--acento);
+  box-shadow: 0 0 0 2px rgba(15, 102, 108, 0.14);
+}
+
+.check-filtro {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 34px;
+  font-size: 12px;
+  color: var(--tinta-suave);
+  white-space: nowrap;
+}
+
+.hoja-resumen-totales {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  margin: 10px 0;
+  padding: 8px 10px;
+  border: 1px solid #d8cfc0;
+  border-radius: 8px;
+  background: #faf7f1;
+  font-size: 12px;
+  color: var(--tinta);
+}
+
+.hoja-resumen-totales strong {
+  color: var(--morado-oscuro);
+}
+
+.hoja-cargando {
+  color: var(--acento-fuerte);
+  font-weight: 700;
+}
+
+.paginacion-hoja {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+@media (max-width: 760px) {
+  .facturas-filtros {
+    align-items: stretch;
+  }
+
+  .facturas-filtros .buscador {
+    flex: 1 1 100%;
+  }
+
+  .filtro-compacto {
+    flex: 1 1 120px;
+  }
+
+  .filtro-compacto select,
+  .filtro-compacto input,
+  .filtro-compacto input[type="number"] {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .check-filtro {
+    min-height: 32px;
   }
 }

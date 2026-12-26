@@ -5,7 +5,6 @@ import {
   Empresa,
   ErrorApi,
   Excepcion,
-  Factura,
   Recordado,
   Trabajo,
   Usuario,
@@ -30,6 +29,7 @@ import WebhooksVista from "./WebhooksVista";
 import MonitoreoVista from "./MonitoreoVista";
 import ControlManualVista from "./ControlManualVista";
 import AnalisisVista from "./AnalisisVista";
+import FacturasVista from "./FacturasVista";
 import OtaActualizacion from "./OtaActualizacion";
 import { ES_AUDITORIA, MARCA } from "./producto";
 
@@ -1712,11 +1712,7 @@ export default function App() {
   const [listo, setListo] = useState(false);
   const [sesion, setSesion] = useState<{ token: string; usuario: Usuario; empresa: Empresa } | null>(null);
   const [vista, setVista] = useState<Vista>(VISTA_INICIAL);
-  const [facturas, setFacturas] = useState<Factura[]>([]);
   const [totalFacturas, setTotalFacturas] = useState(0);
-  const [filtroEstado, setFiltroEstado] = useState("");
-  const [texto, setTexto] = useState("");
-  const [textoAplicado, setTextoAplicado] = useState("");
   const [excepciones, setExcepciones] = useState<Excepcion[]>([]);
   const [filtroExcEstado, setFiltroExcEstado] = useState("abierto");
   const [filtroCausante, setFiltroCausante] = useState("");
@@ -1725,7 +1721,6 @@ export default function App() {
   const [recarga, setRecarga] = useState(0);
   const [recargaTrabajos, setRecargaTrabajos] = useState(0);
   const [aviso, setAviso] = useState("");
-  const [errorBandeja, setErrorBandeja] = useState("");
   const [cargando, setCargando] = useState(false);
   const [subiendo, setSubiendo] = useState(false);
   const [notas, setNotas] = useState<Record<number, string>>({});
@@ -1857,9 +1852,7 @@ export default function App() {
     await guardarConfig(nueva);
     setSesion(null);
     setDetalle(null);
-    setFacturas([]);
     setTotalFacturas(0);
-    setErrorBandeja("");
     setExcepciones([]);
     setTrabajos([]);
   }
@@ -1868,52 +1861,7 @@ export default function App() {
     if (!sesion) return;
     let activo = true;
     setAviso("");
-    if (vista === "facturas") {
-      setCargando(true);
-      setAviso("");
-      setErrorBandeja("");
-      // Al cambiar de filtro no se muestran las filas del filtro anterior:
-      // se limpia la tabla y se muestra «Cargando…» hasta que llegue la respuesta.
-      setFacturas([]);
-      setTotalFacturas(0);
-      const control = new AbortController();
-      let vencido = false;
-      const limite = window.setTimeout(() => {
-        vencido = true;
-        control.abort();
-      }, 30000);
-      const params = new URLSearchParams();
-      if (filtroEstado) params.set("estado", filtroEstado);
-      if (textoAplicado.trim()) params.set("texto", textoAplicado.trim());
-      pedir<{ facturas: Factura[]; total: number }>(
-        config.servidor,
-        sesion.token,
-        `/api/v1/facturas?${params.toString()}`,
-        { signal: control.signal },
-      )
-        .then((datos) => {
-          if (!activo) return;
-          setFacturas(datos.facturas);
-          setTotalFacturas(datos.total);
-        })
-        .catch((e) => {
-          if (!activo) return;
-          if (vencido) {
-            setErrorBandeja("La bandeja de facturas tardó más de 30 segundos en responder. Revisa la conexión e inténtalo de nuevo.");
-          } else {
-            setErrorBandeja(mensajeDe(e));
-          }
-        })
-        .finally(() => {
-          window.clearTimeout(limite);
-          if (activo) setCargando(false);
-        });
-      return () => {
-        activo = false;
-        window.clearTimeout(limite);
-        control.abort();
-      };
-    } else if (vista === "excepciones") {
+    if (vista === "excepciones") {
       setCargando(true);
       const params = new URLSearchParams();
       if (filtroExcEstado !== "todos") params.set("estado", filtroExcEstado);
@@ -1926,7 +1874,7 @@ export default function App() {
     return () => {
       activo = false;
     };
-  }, [sesion, vista, filtroEstado, textoAplicado, filtroExcEstado, filtroCausante, recarga, config.servidor]);
+  }, [sesion, vista, filtroExcEstado, filtroCausante, recarga, config.servidor]);
 
   useEffect(() => {
     if (!sesion || vista !== "carga") return;
@@ -2188,94 +2136,13 @@ export default function App() {
         {aviso && <div className="aviso aviso-info">{aviso}</div>}
 
         {vista === "facturas" && (
-          <section className="panel">
-            <div className="filtros">
-              <div className="grupo-chips">
-                {[
-                  ["", "Todas"],
-                  ["EXCEPCION", "Con excepción"],
-                  ["LISTO", "Listas"],
-                  ["SIN_AUDITORIA", "Sin auditar"],
-                ].map(([valor, etiqueta]) => (
-                  <button key={valor} className={filtroEstado === valor ? "chip-filtro activo" : "chip-filtro"} onClick={() => setFiltroEstado(valor)}>
-                    {etiqueta}
-                  </button>
-                ))}
-              </div>
-              <form
-                className="buscador"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  setTextoAplicado(texto);
-                }}
-              >
-                <input value={texto} onChange={(e) => setTexto(e.target.value)} placeholder="Buscar por emisor, RFC o UUID" />
-                <button className="boton boton-secundario" type="submit">Buscar</button>
-              </form>
-            </div>
-            {errorBandeja && (
-              <div className="aviso aviso-error espacio-arriba" role="alert">
-                {errorBandeja}{" "}
-                <button type="button" className="boton boton-secundario" onClick={() => setRecarga((r) => r + 1)}>
-                  Reintentar
-                </button>
-              </div>
-            )}
-            <div className="tabla-envoltura">
-              <table className="tabla">
-                <thead>
-                  <tr>
-                    <th>Fecha</th>
-                    <th>Proveedor</th>
-                    <th>UUID</th>
-                    <th className="der">Total</th>
-                    <th>Estado</th>
-                    <th className="der">Bloqueos</th>
-                    <th className="der">Hallazgos</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {facturas.map((f) => (
-                    <tr key={f.uuid_cfdi} className="fila-click" onClick={() => abrirDetalle(f.uuid_cfdi)}>
-                      <td>{fechaCorta(f.fecha)}</td>
-                      <td>
-                        <strong>{f.nombre_emisor}</strong>
-                        <div className="mono subtexto">{f.rfc_emisor}</div>
-                      </td>
-                      <td className="mono">{f.uuid_cfdi.slice(0, 8)}…</td>
-                      <td className="der"><Importe valor={f.total} moneda={f.moneda} /></td>
-                      <td>
-                        <span className={claseEstado(f.estado_auditoria)}>{f.estado_auditoria.replace("_", " ")}</span>
-                        {f.fuente_estado === "manual" && (
-                          <> <span className="chip chip-warn" title={f.ajuste_manual ? `Manual: ${f.ajuste_manual.motivo} · ${f.ajuste_manual.creado_por?.email || "usuario"} · ${fechaHora(f.ajuste_manual.creado_en)}` : "Resultado manual"}>manual</span></>
-                        )}
-                        {f.regreso_revision && (
-                          <> <span className="chip chip-bad" title={f.regreso_revision.aviso || "Regresó a revisión por un bloqueo posterior"}>revisión</span></>
-                        )}
-                        {f.cambio_despues_ajuste && !f.regreso_revision && (
-                          <> <span className="chip chip-bad" title={f.aviso_cambio_ajuste || "Cambio después del ajuste manual"}>cambio tras ajuste</span></>
-                        )}
-                      </td>
-                      <td className="der">{f.bloqueos_abiertos > 0 ? <span className="chip chip-bad">{f.bloqueos_abiertos}</span> : <span className="chip chip-ok">0</span>}</td>
-                      <td className="der">{f.hallazgos}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-              {cargando && facturas.length === 0 && !errorBandeja && (
-                <div className="vacio">
-                  <strong>Cargando…</strong>
-                  <span>Consultando las facturas de este filtro.</span>
-                </div>
-              )}
-              {!cargando && !errorBandeja && facturas.length === 0 && (
-                <div className="vacio">
-                  <strong>No hay facturas con este filtro.</strong>
-                  <span>Sube un XML o ZIP desde «Cargar archivo» para empezar.</span>
-                </div>
-              )}
-            </div>
-          </section>
+          <FacturasVista
+            servidor={config.servidor}
+            token={sesion.token}
+            recarga={recarga}
+            alAbrirDetalle={(uuid) => void abrirDetalle(uuid)}
+            alCambiarTotal={setTotalFacturas}
+          />
         )}
 
         {vista === "excepciones" && (

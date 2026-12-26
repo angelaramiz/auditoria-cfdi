@@ -80,6 +80,67 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
         with conexion(sesion["tenant_id"]) as con:
             return paneles_monitoreo.monitoreo(con, sesion["tenant_id"], "auditoria")
 
+    @router.get("/monitoreo/cfdi")
+    def monitoreo_cfdi(
+        sesion: dict = Depends(sesion_actual),
+        etapa: str | None = None,
+        estado: str | None = None,
+        texto: str | None = None,
+        anio: int | None = None,
+        mes: int | None = None,
+        moneda: str | None = None,
+        solo_atrasadas: bool = False,
+        orden: str = "ultimo_evento",
+        direccion: str = "desc",
+        pagina: int = 1,
+        limite: int = 100,
+        col_fecha: str | None = None,
+        col_emisor: str | None = None,
+        col_rfc_emisor: str | None = None,
+        col_uuid: str | None = None,
+        col_total: str | None = None,
+        col_moneda: str | None = None,
+        col_etapa: str | None = None,
+        col_estado: str | None = None,
+        col_ultimo_evento: str | None = None,
+        col_atraso: str | None = None,
+        col_detalle: str | None = None,
+    ) -> dict:
+        _exigir_lectura(sesion)
+        filtros = {
+            "fecha": col_fecha,
+            "emisor": col_emisor,
+            "rfc_emisor": col_rfc_emisor,
+            "uuid": col_uuid,
+            "total": col_total,
+            "moneda": col_moneda,
+            "etapa": col_etapa,
+            "estado": col_estado,
+            "ultimo_evento": col_ultimo_evento,
+            "atraso": col_atraso,
+            "detalle": col_detalle,
+        }
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                return paneles_monitoreo.listar_cfdi_monitoreo(
+                    con,
+                    sesion["tenant_id"],
+                    etapa=etapa,
+                    estado=estado,
+                    texto=texto,
+                    anio=anio,
+                    mes=mes,
+                    moneda=moneda,
+                    solo_atrasadas=solo_atrasadas,
+                    col_filtros={k: v for k, v in filtros.items() if v is not None},
+                    orden=orden,
+                    direccion=direccion,
+                    pagina=pagina,
+                    limite=limite,
+                )
+        except ErrorPanel as error:
+            raise _error(error) from error
+
     @router.get("/monitoreo/etapas/{etapa}/facturas")
     def monitoreo_etapa(etapa: str, sesion: dict = Depends(sesion_actual)) -> dict:
         _exigir_lectura(sesion)

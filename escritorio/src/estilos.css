@@ -700,9 +700,16 @@ select:focus {
 }
 
 .chip-ok { background: var(--acento-suave); color: #0a5e56; }
+.chip-info { background: var(--acento-suave); color: #0b5459; }
 .chip-warn { background: var(--ambar-suave); color: var(--ambar); }
 .chip-bad { background: var(--rojo-suave); color: var(--rojo); }
 .chip-muted { background: #ece8df; color: #5d686b; }
+
+.chip-simbolo {
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 1;
+}
 
 .chip-cierre {
   white-space: normal;
@@ -1990,6 +1997,12 @@ select:focus {
   background: #e7f2ec;
   color: #17654a;
   border-color: #c7e1d3;
+}
+
+.chip-info {
+  background: #e4f0ef;
+  color: #0b5459;
+  border-color: #bfdcd9;
 }
 
 .chip-warn {

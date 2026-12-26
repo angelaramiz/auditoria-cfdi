@@ -157,7 +157,7 @@ export interface Factura {
   estado_auditoria: "LISTO" | "EXCEPCION" | "SIN_AUDITORIA";
   estado_automatico?: "LISTO" | "EXCEPCION" | "SIN_AUDITORIA";
   cuenta_automatica?: string | null;
-  fuente_estado?: "manual" | "automatico" | "sin_auditoria";
+  fuente_estado?: "manual" | "automatico" | "revision" | "sin_auditoria";
   ajuste_manual?: null | {
     id: string;
     valor_anterior: string | null;

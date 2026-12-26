@@ -1,0 +1,424 @@
+import { test, expect } from "@playwright/test";
+import { _electron as electron, type ElectronApplication, type Page } from "playwright";
+import { spawnSync } from "node:child_process";
+import { createHmac } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const ESCRITORIO = path.resolve(__dirname, "..");
+const REPO = path.resolve(ESCRITORIO, "..");
+const SERVIDOR = process.env.AUDITORIA_E2E_SERVIDOR || "http://127.0.0.1:8080";
+const PYTHON =
+  process.env.AUDITORIA_PYTHON ||
+  (process.platform === "win32"
+    ? path.join(REPO, ".venv", "Scripts", "python.exe")
+    : path.join(REPO, ".venv", "bin", "python"));
+
+type FilaSembrada = {
+  uuid: string;
+  fecha: string;
+  tipo: string;
+  emisor: string;
+  rfc_emisor: string;
+  moneda: string;
+  total: string;
+  estado: string;
+};
+
+type DatosPrueba = {
+  rfc: string;
+  empresa: string;
+  password: string;
+  usuarios: Record<string, string>;
+  mfa: Record<string, string>;
+  fixture: { ruta: string; nombre: string; uuid: string; anio: number; mes: number; dia: number };
+};
+
+function codigoTotp(secretoBase32: string): string {
+  const alfabeto = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  const limpio = secretoBase32.replace(/=+$/g, "").replace(/\s+/g, "").toUpperCase();
+  let bits = "";
+  for (const caracter of limpio) {
+    const valor = alfabeto.indexOf(caracter);
+    if (valor < 0) throw new Error("Secreto TOTP inválido en los datos E2E");
+    bits += valor.toString(2).padStart(5, "0");
+  }
+  const bytes: number[] = [];
+  for (let i = 0; i + 8 <= bits.length; i += 8) bytes.push(parseInt(bits.slice(i, i + 8), 2));
+  const contador = Math.floor(Date.now() / 1000 / 30);
+  const mensaje = Buffer.alloc(8);
+  mensaje.writeUInt32BE(Math.floor(contador / 0x100000000), 0);
+  mensaje.writeUInt32BE(contador >>> 0, 4);
+  const digest = createHmac("sha1", Buffer.from(bytes)).update(mensaje).digest();
+  const desplazamiento = digest[digest.length - 1] & 0x0f;
+  const numero = (digest.readUInt32BE(desplazamiento) & 0x7fffffff) % 1_000_000;
+  return String(numero).padStart(6, "0");
+}
+
+function secretoMfa(email: string): string {
+  const rol = Object.keys(datos.usuarios).find((clave) => datos.usuarios[clave] === email);
+  const secreto = rol ? datos.mfa?.[rol] : "";
+  if (!secreto) throw new Error(`No hay secreto MFA de prueba para ${email}`);
+  return secreto;
+}
+
+let datos: DatosPrueba;
+let perfilTemporal: string;
+
+function python(orden: string, args: string[]): any {
+  const resultado = spawnSync(PYTHON, [path.join(ESCRITORIO, "e2e", "preparar.py"), orden, ...args], {
+    cwd: REPO,
+    encoding: "utf8",
+    env: { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONUTF8: "1" },
+  });
+  if (resultado.error) throw new Error(`No se pudo ejecutar Python (${PYTHON}): ${resultado.error.message}`);
+  if (resultado.status !== 0) {
+    throw new Error(`preparar.py ${orden} fallo (codigo ${resultado.status}): ${resultado.stderr || resultado.stdout}`);
+  }
+  const lineas = (resultado.stdout || "").trim().split(/\r?\n/).filter(Boolean);
+  return JSON.parse(lineas[lineas.length - 1] || "{}");
+}
+
+function rfcUnico(): string {
+  const hoy = new Date();
+  const aa = String(hoy.getFullYear()).slice(-2);
+  const mm = String(hoy.getMonth() + 1).padStart(2, "0");
+  const dd = String(hoy.getDate()).padStart(2, "0");
+  const alfabeto = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  let sufijo = "";
+  for (let i = 0; i < 2; i += 1) sufijo += alfabeto[Math.floor(Math.random() * alfabeto.length)];
+  sufijo += String(Math.floor(Math.random() * 10));
+  return `ZZA${aa}${mm}${dd}${sufijo}`;
+}
+
+function centavos(valor: string): number {
+  return Math.round(Number(valor) * 100);
+}
+
+function sumaCentavos(valores: string[]): number {
+  return valores.reduce((total, valor) => total + centavos(valor), 0);
+}
+
+function formatearCentavos(valor: number): string {
+  const signo = valor < 0 ? "-" : "";
+  const absoluto = Math.abs(valor);
+  return `${signo}${Math.floor(absoluto / 100)}.${String(absoluto % 100).padStart(2, "0")}`;
+}
+
+async function entrar(page: Page, email: string, password: string): Promise<void> {
+  await expect(page.getByRole("button", { name: "Entrar", exact: true })).toBeVisible({ timeout: 20_000 });
+  const campoServidor = page.getByLabel("Servidor");
+  if (!(await campoServidor.isVisible())) {
+    await page.locator("summary", { hasText: "Soporte técnico" }).click();
+  }
+  await campoServidor.fill(SERVIDOR);
+  await page.getByLabel("Correo de tu cuenta base").fill(email);
+  await page.getByLabel("Contraseña").fill(password);
+  await page.getByLabel("Código MFA").fill(codigoTotp(secretoMfa(email)));
+  await page.getByRole("button", { name: "Entrar", exact: true }).click();
+  await expect(page.locator("h1")).toHaveText("Bandeja de facturas", { timeout: 20_000 });
+}
+
+async function irASeccion(page: Page, etiquetaNav: string, titulo: string): Promise<void> {
+  await page.locator("nav.nav button.nav-item", { hasText: etiquetaNav }).click();
+  await expect(page.locator(".principal header h1")).toHaveText(titulo, { timeout: 15_000 });
+}
+
+test.describe.configure({ mode: "serial" });
+
+test.beforeAll(async () => {
+  const salud = await fetch(`${SERVIDOR}/salud`).catch(() => null);
+  if (!salud || !salud.ok) {
+    throw new Error(`La API no responde en ${SERVIDOR}. Levanta los servicios locales antes de las E2E.`);
+  }
+  if (!fs.existsSync(PYTHON)) {
+    throw new Error(`No se encontro el Python del proyecto en ${PYTHON}. Configura AUDITORIA_PYTHON.`);
+  }
+  perfilTemporal = fs.mkdtempSync(path.join(os.tmpdir(), "auditoria-h4f2-e2e-"));
+  const rfc = rfcUnico();
+  datos = python("preparar", [
+    "--rfc", rfc,
+    "--nombre", `Prueba E2E H4-F2 ${rfc}`,
+    "--fixture", path.join(perfilTemporal, "pue_h4f2.xml"),
+  ]) as DatosPrueba;
+});
+
+test.afterAll(async () => {
+  try {
+    if (datos?.rfc) python("limpiar", ["--rfc", datos.rfc]);
+  } catch (error) {
+    console.error(`No se pudo limpiar la empresa E2E ${datos?.rfc}: ${String(error)}`);
+  }
+  if (perfilTemporal) fs.rmSync(perfilTemporal, { recursive: true, force: true });
+});
+
+test("H4-F2: hojas con encabezado y totales fijos, filtros, orden y colores con texto", async () => {
+  const erroresPagina: string[] = [];
+  const perfil = path.join(perfilTemporal, "admin");
+  fs.mkdirSync(perfil, { recursive: true });
+  let app: ElectronApplication | null = null;
+  let page: Page | null = null;
+  try {
+    app = await electron.launch({
+      args: [`--user-data-dir=${perfil}`, "electron/main.cjs"],
+      cwd: ESCRITORIO,
+      env: { ...process.env, AUDITORIA_E2E: "1", AUDITORIA_PRODUCTO: "auditoria" },
+      timeout: 60_000,
+    });
+    page = await app.firstWindow({ timeout: 30_000 });
+    page.on("pageerror", (error) => erroresPagina.push(String(error)));
+    await entrar(page, datos.usuarios.administrador, datos.password);
+
+    let sembradas: FilaSembrada[] = [];
+    await test.step("carga la factura base y siembra filas sintéticas variadas", async () => {
+      await irASeccion(page, "Cargar archivo", "Cargar archivos");
+      await page.locator('input[type="file"]').setInputFiles(datos.fixture.ruta);
+      await expect(page.locator(".aviso-info").filter({ hasText: "1 archivo(s) en cola" })).toBeVisible({ timeout: 15_000 });
+      const tarjeta = page.locator(".trabajo-card").filter({ hasText: datos.fixture.nombre });
+      await expect(tarjeta).toBeVisible({ timeout: 15_000 });
+      await expect(tarjeta.getByText("terminado", { exact: true })).toBeVisible({ timeout: 90_000 });
+      await tarjeta.getByRole("button", { name: /Ver en bandeja/ }).click();
+      await expect(page.locator(".principal header h1")).toHaveText("Bandeja de facturas");
+      const filas = page.locator("section.facturas-panel table.hoja-calculo tbody tr");
+      await expect(filas.filter({ hasText: "NUBE DIGITAL SA DE CV" })).toBeVisible({ timeout: 20_000 });
+      await expect(page.locator(".hoja-resumen-totales")).toContainText("Total MXN: 1160.00");
+
+      const sembrar = python("sembrar-hoja", [
+        "--rfc", datos.rfc,
+        "--base-uuid", datos.fixture.uuid,
+        "--cantidad", "18",
+      ]);
+      sembradas = sembrar.filas as FilaSembrada[];
+      await page.locator(".principal header").getByRole("button", { name: "Actualizar" }).click();
+      await expect(filas).toHaveCount(19, { timeout: 20_000 });
+    });
+
+    const totalMxnEsperado = (estado?: string, moneda?: string) => {
+      const incluirBase = (!estado || estado === "EXCEPCION") && (!moneda || moneda === "MXN");
+      const clones = sembradas
+        .filter((fila) => (!estado || fila.estado === estado) && (moneda ? fila.moneda === moneda : fila.moneda === "MXN"))
+        .map((fila) => fila.total);
+      return formatearCentavos(sumaCentavos([...(incluirBase ? ["1160.00"] : []), ...clones]));
+    };
+
+    const filasFacturas = page.locator("section.facturas-panel table.hoja-calculo tbody tr");
+    const totalesResumen = page.locator("section.facturas-panel .hoja-resumen-totales");
+
+    await test.step("encabezado, filtros y totales quedan fijos al hacer scroll", async () => {
+      await expect(totalesResumen).toContainText(`Total MXN: ${totalMxnEsperado()}`);
+      const pegado = await page.evaluate(() => {
+        const envoltura = document.querySelector("section.facturas-panel .hoja-envoltura") as HTMLElement;
+        const etiqueta = envoltura.querySelector("thead tr.hoja-etiquetas th:nth-child(2)") as HTMLElement;
+        const filtro = envoltura.querySelector("thead tr.hoja-filtros input") as HTMLElement;
+        const pie = envoltura.querySelector("tfoot td") as HTMLElement;
+        envoltura.scrollTop = envoltura.scrollHeight;
+        const marco = envoltura.getBoundingClientRect();
+        const cabecera = etiqueta.getBoundingClientRect();
+        const control = filtro.getBoundingClientRect();
+        const totales = pie.getBoundingClientRect();
+        return {
+          desplazado: envoltura.scrollTop,
+          recorrible: envoltura.scrollHeight > envoltura.clientHeight,
+          marcoArriba: marco.top,
+          marcoAbajo: marco.bottom,
+          cabeceraArriba: cabecera.top,
+          cabeceraAbajo: cabecera.bottom,
+          controlArriba: control.top,
+          controlAbajo: control.bottom,
+          totalesArriba: totales.top,
+          totalesAbajo: totales.bottom,
+          posicionCabecera: getComputedStyle(etiqueta).position,
+          posicionFiltro: getComputedStyle(filtro.closest("th") as HTMLElement).position,
+          posicionTotales: getComputedStyle(pie).position,
+        };
+      });
+      expect(pegado.recorrible).toBe(true);
+      expect(pegado.desplazado).toBeGreaterThan(0);
+      expect(pegado.posicionCabecera).toBe("sticky");
+      expect(pegado.posicionFiltro).toBe("sticky");
+      expect(pegado.posicionTotales).toBe("sticky");
+      expect(pegado.cabeceraArriba).toBeGreaterThanOrEqual(pegado.marcoArriba - 1);
+      expect(pegado.cabeceraAbajo).toBeLessThanOrEqual(pegado.marcoAbajo);
+      expect(pegado.controlArriba).toBeGreaterThanOrEqual(pegado.marcoArriba - 1);
+      expect(pegado.controlAbajo).toBeLessThanOrEqual(pegado.marcoAbajo);
+      expect(pegado.totalesArriba).toBeGreaterThanOrEqual(pegado.marcoArriba - 1);
+      expect(pegado.totalesAbajo).toBeLessThanOrEqual(pegado.marcoAbajo + 1);
+      await page.evaluate(() => {
+        (document.querySelector("section.facturas-panel .hoja-envoltura") as HTMLElement).scrollTop = 0;
+      });
+    });
+
+    await test.step("los estados llevan símbolo y palabra, no solo color", async () => {
+      const filaBase = filasFacturas.filter({ hasText: "NUBE DIGITAL SA DE CV" }).first();
+      const chipBase = filaBase.locator("td").nth(8).locator(".chip");
+      await expect(chipBase).toHaveAttribute("data-tono", "peligro");
+      await expect(chipBase.locator(".chip-simbolo")).toHaveText("×");
+      await expect(chipBase).toContainText("Excepción");
+
+      const filaLista = filasFacturas.filter({ hasText: "EMISOR HOJA 01 SA DE CV" });
+      const chipLista = filaLista.locator("td").nth(8).locator(".chip");
+      await expect(chipLista).toHaveAttribute("data-tono", "ok");
+      await expect(chipLista.locator(".chip-simbolo")).toHaveText("✓");
+      await expect(chipLista).toContainText("Listo");
+
+      const filaSin = filasFacturas.filter({ hasText: "EMISOR HOJA 03 SA DE CV" });
+      const chipSin = filaSin.locator("td").nth(8).locator(".chip");
+      await expect(chipSin).toHaveAttribute("data-tono", "neutro");
+      await expect(chipSin.locator(".chip-simbolo")).toHaveText("–");
+      await expect(chipSin).toContainText("Sin auditoría");
+    });
+
+    await test.step("filtrar por columna recalcula filas y totales del servidor", async () => {
+      await page.getByLabel("Filtrar por Estado").fill("Listo");
+      await expect(filasFacturas).toHaveCount(6, { timeout: 20_000 });
+      await expect(totalesResumen).toContainText(`Total MXN: ${totalMxnEsperado("LISTO", "MXN")}`);
+      await expect(filasFacturas.first().locator("td").nth(8).locator(".chip")).toContainText("Listo");
+
+      await page.getByRole("button", { name: "Limpiar filtros", exact: true }).click();
+      await expect(filasFacturas).toHaveCount(19, { timeout: 20_000 });
+
+      await page.getByLabel("Filtrar por Moneda").selectOption("USD");
+      await expect(filasFacturas).toHaveCount(4, { timeout: 20_000 });
+      await expect(totalesResumen).toContainText("Total MXN: 0.00");
+      await expect(totalesResumen).toContainText("4 en otra moneda (no suman en MXN)");
+      await expect(filasFacturas.first().locator("td").nth(6)).toHaveText("USD");
+
+      await page.getByRole("button", { name: "Limpiar filtros", exact: true }).click();
+      await expect(filasFacturas).toHaveCount(19, { timeout: 20_000 });
+
+      await page.getByLabel("Filtrar por Emisor / Proveedor").fill("EMISOR HOJA 07");
+      await expect(filasFacturas).toHaveCount(1, { timeout: 20_000 });
+      await expect(filasFacturas.first()).toContainText("EMISOR HOJA 07 SA DE CV");
+      await page.getByRole("button", { name: "Limpiar filtros", exact: true }).click();
+      await expect(filasFacturas).toHaveCount(19, { timeout: 20_000 });
+    });
+
+    await test.step("la búsqueda y los chips de estado filtran y conservan totales", async () => {
+      await page.locator("section.facturas-panel .buscador input").fill("NUBE");
+      await page.locator("section.facturas-panel .buscador").getByRole("button", { name: "Buscar", exact: true }).click();
+      await expect(filasFacturas).toHaveCount(1, { timeout: 20_000 });
+      await expect(filasFacturas.first()).toContainText("NUBE DIGITAL SA DE CV");
+      await page.getByRole("button", { name: "Limpiar filtros", exact: true }).click();
+      await expect(filasFacturas).toHaveCount(19, { timeout: 20_000 });
+
+      await page.locator("section.facturas-panel .facturas-filtros").getByRole("button", { name: "Con excepción", exact: true }).click();
+      await expect(filasFacturas).toHaveCount(7, { timeout: 20_000 });
+      await expect(totalesResumen).toContainText(`Total MXN: ${totalMxnEsperado("EXCEPCION", "MXN")}`);
+      await page.getByRole("button", { name: "Limpiar filtros", exact: true }).click();
+      await expect(filasFacturas).toHaveCount(19, { timeout: 20_000 });
+    });
+
+    await test.step("ordenar por cualquier encabezado cambia el orden en servidor", async () => {
+      await page.getByRole("button", { name: "Ordenar por Total", exact: true }).click();
+      await expect(filasFacturas.first().locator("td").nth(5)).toHaveText("10.00", { timeout: 20_000 });
+      const importesAsc = await filasFacturas.locator("td:nth-child(7)").allTextContents();
+      const numerosAsc = importesAsc.map((valor) => Number(valor.replace(/,/g, "")));
+      expect([...numerosAsc].sort((a, b) => a - b)).toEqual(numerosAsc);
+
+      await page.getByRole("button", { name: "Ordenar por Total", exact: true }).click();
+      await expect(filasFacturas.first().locator("td").nth(5)).toHaveText("1800.00", { timeout: 20_000 });
+      const importesDesc = await filasFacturas.locator("td:nth-child(7)").allTextContents();
+      const numerosDesc = importesDesc.map((valor) => Number(valor.replace(/,/g, "")));
+      expect([...numerosDesc].sort((a, b) => b - a)).toEqual(numerosDesc);
+
+      await page.getByRole("button", { name: "Ordenar por Emisor / Proveedor", exact: true }).click();
+      await expect(page.locator("table.hoja-calculo thead th[aria-sort='ascending']")).toContainText("Emisor / Proveedor");
+      await page.getByRole("button", { name: "Ordenar por Fecha", exact: true }).click();
+      await expect(page.locator("table.hoja-calculo thead th[aria-sort='ascending']")).toContainText("Fecha");
+      await page.getByRole("button", { name: "Ordenar por Fecha", exact: true }).click();
+      await expect(page.locator("table.hoja-calculo thead th[aria-sort='descending']")).toContainText("Fecha");
+    });
+
+    await test.step("una fila abre el detalle de la factura y se cierra", async () => {
+      await page.locator("section.facturas-panel table.hoja-calculo tbody tr.fila-click")
+        .filter({ hasText: "EMISOR HOJA 01 SA DE CV" }).click();
+      await expect(page.locator(".drawer")).toBeVisible({ timeout: 15_000 });
+      await expect(page.locator(".drawer")).toContainText(sembradas.find((fila) => fila.emisor === "EMISOR HOJA 01 SA DE CV")!.uuid);
+      await page.getByRole("button", { name: "Cerrar detalle" }).click();
+      await expect(page.locator(".drawer")).toHaveCount(0);
+    });
+
+    await test.step("responsive 1280 y 430 px sin desbordar la página", async () => {
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await page.waitForTimeout(150);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true);
+      await page.setViewportSize({ width: 430, height: 900 });
+      await page.waitForTimeout(200);
+      const medidas = await page.evaluate(() => {
+        const envoltura = document.querySelector("section.facturas-panel .hoja-envoltura") as HTMLElement;
+        return {
+          documento: document.documentElement.scrollWidth,
+          vista: window.innerWidth,
+          tablaScroll: envoltura.scrollWidth,
+          tablaVisible: envoltura.clientWidth,
+        };
+      });
+      expect(medidas.documento).toBeLessThanOrEqual(medidas.vista + 1);
+      expect(medidas.tablaScroll).toBeGreaterThan(medidas.tablaVisible);
+      await expect(page.locator("section.facturas-panel .hoja-filtros input").first()).toBeVisible();
+      await page.setViewportSize({ width: 1280, height: 900 });
+    });
+
+    await test.step("Monitoreo: hojas Etapas y CFDI con filtros, orden, totales y recorrido", async () => {
+      await irASeccion(page, "Monitoreo por etapa", "Monitoreo por etapa");
+      const vista = page.locator(".monitoreo-vista");
+      await expect(vista.getByRole("tab", { name: "Etapas", exact: true })).toBeVisible({ timeout: 20_000 });
+      const hojaEtapas = vista.locator("table.hoja-calculo");
+      await expect(hojaEtapas.locator("tbody tr")).toHaveCount(9, { timeout: 20_000 });
+      await expect(hojaEtapas.locator("tfoot")).toContainText("CFDI monitoreadas 19");
+      await expect(hojaEtapas.locator("thead tr.hoja-filtros")).toBeVisible();
+      await expect(hojaEtapas.locator("thead tr.hoja-etiquetas")).toContainText("Más atrasada");
+      await expect(vista.locator(".monitoreo-etapa")).toHaveCount(9);
+
+      await vista.getByRole("tab", { name: "CFDI en etapa", exact: true }).click();
+      const hojaCfdi = vista.locator("table.hoja-calculo");
+      await expect(hojaCfdi.locator("tbody tr")).toHaveCount(19, { timeout: 20_000 });
+      await expect(vista.locator(".hoja-resumen-totales")).toContainText(`Total filtrado: 19 CFDI`);
+      await expect(vista.locator(".hoja-resumen-totales")).toContainText(`Importe MXN: ${totalMxnEsperado()}`);
+
+      await vista.locator(".filtros select").first().selectOption("g2");
+      await expect(hojaCfdi.locator("tbody tr")).toHaveCount(3, { timeout: 20_000 });
+      await expect(hojaCfdi.locator("tbody tr").first()).toContainText("G2");
+      await expect(hojaCfdi.locator("tbody tr").first().locator(".chip").filter({ hasText: "Atrasada" })).toBeVisible();
+      await vista.getByRole("button", { name: "Limpiar filtros", exact: true }).click();
+      await expect(hojaCfdi.locator("tbody tr")).toHaveCount(19, { timeout: 20_000 });
+
+      await vista.getByLabel("Filtrar por Emisor").fill("EMISOR HOJA 03");
+      await expect(hojaCfdi.locator("tbody tr")).toHaveCount(1, { timeout: 20_000 });
+      const chipTerminada = hojaCfdi.locator("tbody tr").first().locator("td").nth(7).locator(".chip");
+      await expect(chipTerminada).toContainText("Terminada");
+      await expect(chipTerminada.locator(".chip-simbolo")).toHaveText("✓");
+      await expect(chipTerminada).toHaveAttribute("data-tono", "ok");
+      await vista.getByRole("button", { name: "Limpiar filtros", exact: true }).click();
+      await expect(hojaCfdi.locator("tbody tr")).toHaveCount(19, { timeout: 20_000 });
+
+      await vista.getByRole("button", { name: "Ordenar por Total", exact: true }).click();
+      await expect(hojaCfdi.locator("tbody tr").first().locator("td").nth(4)).toHaveText("10.00", { timeout: 20_000 });
+      await hojaCfdi.locator("tbody tr").filter({ hasText: "EMISOR HOJA 02 SA DE CV" }).click();
+      await expect(vista.locator(".panel-recorrido")).toBeVisible({ timeout: 20_000 });
+      await expect(vista.locator(".panel-recorrido")).toContainText(sembradas.find((fila) => fila.emisor === "EMISOR HOJA 02 SA DE CV")!.uuid);
+      await vista.locator(".panel-recorrido").getByRole("button", { name: "Cerrar", exact: true }).click();
+      await expect(vista.locator(".panel-recorrido")).toHaveCount(0);
+
+      await page.setViewportSize({ width: 430, height: 900 });
+      await page.waitForTimeout(200);
+      const movil = await page.evaluate(() => {
+        const envoltura = document.querySelector(".monitoreo-vista .hoja-envoltura") as HTMLElement;
+        return {
+          documento: document.documentElement.scrollWidth,
+          vista: window.innerWidth,
+          tablaScroll: envoltura.scrollWidth,
+          tablaVisible: envoltura.clientWidth,
+        };
+      });
+      expect(movil.documento).toBeLessThanOrEqual(movil.vista + 1);
+      expect(movil.tablaScroll).toBeGreaterThan(movil.tablaVisible);
+      await page.setViewportSize({ width: 1280, height: 900 });
+    });
+
+    expect(erroresPagina, "sin errores no capturados en la interfaz").toEqual([]);
+  } finally {
+    await app?.close().catch(() => undefined);
+  }
+});
