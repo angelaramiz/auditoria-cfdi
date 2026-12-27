@@ -75,9 +75,31 @@ function elementoDe(nodo: EventTarget | Node | null): Element | null {
   return nodo instanceof Element ? nodo : null;
 }
 
+const TIPOS_INPUT_NO_TEXTO = new Set([
+  "checkbox",
+  "radio",
+  "button",
+  "submit",
+  "reset",
+  "image",
+  "file",
+  "range",
+  "color",
+  "hidden",
+]);
+
 function esEditable(nodo: EventTarget | Node | null): boolean {
   const elemento = elementoDe(nodo);
-  return Boolean(elemento?.closest("input, textarea, select, [contenteditable='true']"));
+  if (!elemento) return false;
+  const campo = elemento.closest("input, textarea, select, [contenteditable='true']");
+  if (!campo) return false;
+  const etiqueta = campo.tagName.toLowerCase();
+  if (etiqueta === "select") return false;
+  if (etiqueta === "input") {
+    const tipo = (campo.getAttribute("type") || "text").toLowerCase();
+    return !TIPOS_INPUT_NO_TEXTO.has(tipo);
+  }
+  return true;
 }
 
 function seleccionIntersecta(seleccion: Selection, raiz: HTMLElement): boolean {
@@ -472,8 +494,21 @@ export default function HojaCalculo({
       const referencia = `${letraColumna(seleccionActual.c)}${seleccionActual.f + 1}`;
       void registrarYCopiar(datos, 1, 1, texto, `Celda ${referencia} copiada.`);
     };
+    const alArrastrarDocumento = (evento: DragEvent) => {
+      const envoltura = envolturaRef.current;
+      if (!envoltura) return;
+      if (esEditable(evento.target)) return;
+      const seleccion = window.getSelection();
+      if (seleccion && seleccionIntersecta(seleccion, envoltura)) {
+        evento.preventDefault();
+      }
+    };
     document.addEventListener("copy", alCopiarDocumento, true);
-    return () => document.removeEventListener("copy", alCopiarDocumento, true);
+    document.addEventListener("dragstart", alArrastrarDocumento, true);
+    return () => {
+      document.removeEventListener("copy", alCopiarDocumento, true);
+      document.removeEventListener("dragstart", alArrastrarDocumento, true);
+    };
   }, []);
 
   // F-2: al mover la celda activa con teclado o clic, mantenerla completa a la

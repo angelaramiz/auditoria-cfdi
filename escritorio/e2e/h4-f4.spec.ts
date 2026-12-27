@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { _electron as electron, type ElectronApplication, type Page } from "playwright";
+import { _electron as electron, type ElectronApplication, type Locator, type Page } from "playwright";
 import { spawnSync } from "node:child_process";
 import { createHmac } from "node:crypto";
 import fs from "node:fs";
@@ -138,6 +138,17 @@ async function descargarAlHacer(
   const vistos = await page.evaluate(() => (window as any).__descargas || []);
   const textos = await page.evaluate(() => Array.from(document.querySelectorAll(".aviso, .hoja-barra-estado, .hoja-cargando")).map((e) => e.textContent));
   throw new Error(`No se guardó el archivo ${nombre}; respuesta ${respuesta.status()} vistos=${JSON.stringify(vistos)} textos=${JSON.stringify(textos)}`);
+}
+
+async function copiarTextoDeCampo(
+  campo: Locator,
+  texto: string,
+  leerPortapapeles: () => Promise<string>,
+): Promise<void> {
+  await campo.fill(texto);
+  await campo.press("Control+A");
+  await campo.press("Control+C");
+  await expect.poll(leerPortapapeles, { timeout: 5_000 }).toBe(texto);
 }
 
 test.describe.configure({ mode: "serial" });
@@ -534,5 +545,261 @@ test("H4-F4 F4-1 fiscalista y auditor: Ctrl+A/C, celda y filtro registran cada c
     } finally {
       await app.close().catch(() => undefined);
     }
+  }
+});
+
+test("H4-F4 F4-1b roles autorizados: foco en lista o casilla registra, neutraliza y no copia si falla la bitácora", async () => {
+  for (const rol of ["administrador", "fiscalista", "auditor"] as const) {
+    const erroresPagina: string[] = [];
+    const { app, page } = await abrirApp(`f41b-${rol}`);
+    page.on("pageerror", (error) => erroresPagina.push(String(error)));
+    try {
+      await entrar(page, datos.usuarios[rol]);
+      await page.setViewportSize({ width: 1440, height: 900 });
+      const filas = page.locator("section.facturas-panel table.hoja-calculo tbody tr.fila-click");
+      await expect(filas).toHaveCount(19, { timeout: 20_000 });
+      const copias: number[] = [];
+      page.on("response", (respuesta) => {
+        if (respuesta.url().includes("/api/v1/exportaciones/copia-hoja")) copias.push(respuesta.status());
+      });
+      const escribirPortapapeles = (texto: string) => app.evaluate(({ clipboard }, valor) => clipboard.writeText(valor), texto);
+      const leerPortapapeles = () => app.evaluate(({ clipboard }) => clipboard.readText());
+      const copiarConFoco = async (objetivo: Locator, etiqueta: string) => {
+        await objetivo.focus();
+        await expect(objetivo, `${rol}: foco en ${etiqueta}`).toBeFocused();
+        await escribirPortapapeles("SENTINELA");
+        const antes = copias.length;
+        await page.keyboard.press("Control+A");
+        await page.keyboard.press("Control+C");
+        await expect.poll(() => copias.length, { timeout: 5_000 }).toBe(antes + 1);
+        expect(copias[copias.length - 1], `${rol}: ${etiqueta} registra 201`).toBe(201);
+        const portapapeles = await leerPortapapeles();
+        expect(portapapeles, `${rol}: ${etiqueta} neutraliza =1+1`).toContain("'=1+1");
+        expect(portapapeles, `${rol}: ${etiqueta} no deja la fórmula activa`).not.toContain("\n=1+1");
+      };
+
+      const filtrosFacturas = page.locator("section.facturas-panel .facturas-filtros");
+      const selMes = filtrosFacturas.getByLabel("Mes");
+      const selFiltroHoja = page.locator("section.facturas-panel tr.hoja-filtros select").first();
+      const casilla = filtrosFacturas.locator('input[type="checkbox"]').first();
+      const estadoFacturas = page.locator("section.facturas-panel .hoja-barra-estado");
+      await selMes.selectOption(String(datos.fixture.mes));
+      await expect(filas).toHaveCount(1, { timeout: 20_000 });
+
+      await copiarConFoco(selMes, "lista Mes de Facturas");
+      await copiarConFoco(selFiltroHoja, "lista de filtros de la hoja");
+      await copiarConFoco(casilla, "casilla de filtros de Facturas");
+      expect(copias).toEqual([201, 201, 201]);
+
+      // Si falla la bitácora con el foco en una lista o casilla, el portapapeles no cambia.
+      await page.route("**/api/v1/exportaciones/copia-hoja", (ruta) =>
+        ruta.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ detail: "Fallo simulado de bitácora" }) }),
+      );
+      for (const [objetivo, etiqueta] of [
+        [selFiltroHoja, "lista de filtros"],
+        [casilla, "casilla"],
+      ] as const) {
+        await objetivo.focus();
+        await expect(objetivo).toBeFocused();
+        await escribirPortapapeles(`SENTINELA-FALLO-${etiqueta}`);
+        const antes = copias.length;
+        await page.keyboard.press("Control+A");
+        await page.keyboard.press("Control+C");
+        await expect.poll(() => copias.length, { timeout: 5_000 }).toBe(antes + 1);
+        expect(copias[copias.length - 1]).toBe(500);
+        await expect(estadoFacturas).toContainText("No se pudo registrar la copia en la bitácora", { timeout: 10_000 });
+        expect(await leerPortapapeles()).toBe(`SENTINELA-FALLO-${etiqueta}`);
+      }
+      await page.unroute("**/api/v1/exportaciones/copia-hoja");
+
+      // Copiar texto escrito en Buscar, Año y el filtro de texto sigue funcionando sin registro.
+      const totalTrasFallos = copias.length;
+      await copiarTextoDeCampo(
+        filtrosFacturas.getByLabel("Buscar facturas por emisor, cliente, RFC o UUID"),
+        `COPIA-BUSCAR-${rol}`,
+        leerPortapapeles,
+      );
+      expect(copias.length).toBe(totalTrasFallos);
+      await copiarTextoDeCampo(
+        filtrosFacturas.getByLabel("Año"),
+        String(datos.fixture.anio),
+        leerPortapapeles,
+      );
+      expect(copias.length).toBe(totalTrasFallos);
+      const filtroTexto = page.locator("section.facturas-panel input.hoja-filtro-control").first();
+      await copiarTextoDeCampo(filtroTexto, `COPIA-FILTRO-${rol}`, leerPortapapeles);
+      expect(copias.length).toBe(totalTrasFallos);
+      await filtroTexto.fill("");
+      await expect(filas).toHaveCount(1, { timeout: 20_000 });
+
+      // O-18: arrastrar la selección que toca la hoja se cancela.
+      await selFiltroHoja.focus();
+      await page.keyboard.press("Control+A");
+      const arrastreCancelado = await page.evaluate(() => {
+        const celda = document.querySelector("section.facturas-panel td[data-celda]") as HTMLElement | null;
+        if (!celda) return false;
+        const evento = new DragEvent("dragstart", { bubbles: true, cancelable: true });
+        celda.dispatchEvent(evento);
+        return evento.defaultPrevented;
+      });
+      expect(arrastreCancelado, `${rol}: dragstart de selección de la hoja se cancela`).toBe(true);
+
+      // Lo mismo en Monitoreo (pestaña CFDI en etapa).
+      await page.locator("nav.nav button.nav-item", { hasText: "Monitoreo por etapa" }).click();
+      await expect(page.locator(".principal header h1")).toHaveText("Monitoreo por etapa");
+      await page.locator(".monitoreo-vista").getByRole("tab", { name: "CFDI en etapa", exact: true }).click();
+      const filasMon = page.locator(".monitoreo-vista table.hoja-calculo tbody tr.fila-click");
+      await expect(filasMon).toHaveCount(19, { timeout: 20_000 });
+      await expect(page.locator(".monitoreo-vista .hoja-cargando")).toHaveCount(0, { timeout: 20_000 });
+      const filtrosMon = page.locator(".monitoreo-vista .facturas-filtros");
+      const selMesMon = filtrosMon.getByLabel("Mes");
+      const selFiltroMon = page.locator(".monitoreo-vista tr.hoja-filtros select").first();
+      const casillaMon = filtrosMon.locator('input[type="checkbox"]').first();
+      const estadoMon = page.locator(".monitoreo-vista .hoja-barra-estado").first();
+      await selMesMon.selectOption(String(datos.fixture.mes));
+      await filtrosMon.getByLabel("Año").fill(String(datos.fixture.anio));
+      await expect(filasMon).toHaveCount(1, { timeout: 20_000 });
+      await expect(page.locator(".monitoreo-vista .hoja-cargando")).toHaveCount(0, { timeout: 20_000 });
+
+      const antesMon = copias.length;
+      await copiarConFoco(selMesMon, "lista Mes de Monitoreo");
+      await copiarConFoco(selFiltroMon, "lista de filtros de la hoja de Monitoreo");
+      await copiarConFoco(casillaMon, "casilla de Monitoreo");
+      expect(copias.slice(antesMon)).toEqual([201, 201, 201]);
+
+      await page.route("**/api/v1/exportaciones/copia-hoja", (ruta) =>
+        ruta.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ detail: "Fallo simulado de bitácora" }) }),
+      );
+      await selMesMon.focus();
+      await expect(selMesMon).toBeFocused();
+      await escribirPortapapeles("SENTINELA-MON-FALLO");
+      const antesFalloMon = copias.length;
+      await page.keyboard.press("Control+A");
+      await page.keyboard.press("Control+C");
+      await expect.poll(() => copias.length, { timeout: 5_000 }).toBe(antesFalloMon + 1);
+      expect(copias[copias.length - 1]).toBe(500);
+      await expect(estadoMon).toContainText("No se pudo registrar la copia en la bitácora", { timeout: 10_000 });
+      expect(await leerPortapapeles()).toBe("SENTINELA-MON-FALLO");
+      await page.unroute("**/api/v1/exportaciones/copia-hoja");
+
+      const totalTrasFallosMon = copias.length;
+      await copiarTextoDeCampo(
+        filtrosMon.getByLabel("Buscar CFDI por emisor, RFC o UUID"),
+        `COPIA-MON-BUSCAR-${rol}`,
+        leerPortapapeles,
+      );
+      expect(copias.length).toBe(totalTrasFallosMon);
+      await copiarTextoDeCampo(
+        filtrosMon.getByLabel("Año"),
+        String(datos.fixture.anio),
+        leerPortapapeles,
+      );
+      expect(copias.length).toBe(totalTrasFallosMon);
+      const filtroTextoMon = page.locator(".monitoreo-vista input.hoja-filtro-control").first();
+      await copiarTextoDeCampo(filtroTextoMon, `COPIA-MON-FILTRO-${rol}`, leerPortapapeles);
+      expect(copias.length).toBe(totalTrasFallosMon);
+      await filtroTextoMon.fill("");
+      await expect(filasMon).toHaveCount(1, { timeout: 20_000 });
+      expect(erroresPagina, `sin errores no capturados como ${rol}`).toEqual([]);
+    } finally {
+      await app.close().catch(() => undefined);
+    }
+  }
+});
+
+test("H4-F4 F4-1b capturista: foco en lista o casilla avisa y no copia; los campos de texto sí copian", async () => {
+  const erroresPagina: string[] = [];
+  const { app, page } = await abrirApp("capturista-f41b");
+  page.on("pageerror", (error) => erroresPagina.push(String(error)));
+  try {
+    await entrar(page, datos.usuarios.capturista);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const filas = page.locator("section.facturas-panel table.hoja-calculo tbody tr.fila-click");
+    await expect(filas).toHaveCount(19, { timeout: 20_000 });
+    const copias: number[] = [];
+    page.on("response", (respuesta) => {
+      if (respuesta.url().includes("/api/v1/exportaciones/copia-hoja")) copias.push(respuesta.status());
+    });
+    const escribirPortapapeles = (texto: string) => app.evaluate(({ clipboard }, valor) => clipboard.writeText(valor), texto);
+    const leerPortapapeles = () => app.evaluate(({ clipboard }) => clipboard.readText());
+    const intentarCopia = async (objetivo: Locator, etiqueta: string, estado: Locator) => {
+      await objetivo.focus();
+      await expect(objetivo, `capturista: foco en ${etiqueta}`).toBeFocused();
+      await escribirPortapapeles("SENTINELA");
+      await page.keyboard.press("Control+A");
+      await page.keyboard.press("Control+C");
+      await expect(estado, `capturista: aviso con foco en ${etiqueta}`).toContainText(
+        "Tu rol no puede copiar datos de la hoja.",
+        { timeout: 5_000 },
+      );
+      expect(await leerPortapapeles(), `capturista: portapapeles intacto con foco en ${etiqueta}`).toBe("SENTINELA");
+    };
+
+    const filtrosFacturas = page.locator("section.facturas-panel .facturas-filtros");
+    const selMes = filtrosFacturas.getByLabel("Mes");
+    const selFiltroHoja = page.locator("section.facturas-panel tr.hoja-filtros select").first();
+    const casilla = filtrosFacturas.locator('input[type="checkbox"]').first();
+    const estadoFacturas = page.locator("section.facturas-panel .hoja-barra-estado");
+    await selMes.selectOption(String(datos.fixture.mes));
+    await expect(filas).toHaveCount(1, { timeout: 20_000 });
+    await intentarCopia(selMes, "lista Mes de Facturas", estadoFacturas);
+    await intentarCopia(selFiltroHoja, "lista de filtros de la hoja", estadoFacturas);
+    await intentarCopia(casilla, "casilla de Facturas", estadoFacturas);
+    expect(copias).toEqual([]);
+
+    await copiarTextoDeCampo(
+      filtrosFacturas.getByLabel("Buscar facturas por emisor, cliente, RFC o UUID"),
+      "COPIA-CAPT-BUSCAR",
+      leerPortapapeles,
+    );
+    await copiarTextoDeCampo(
+      filtrosFacturas.getByLabel("Año"),
+      String(datos.fixture.anio),
+      leerPortapapeles,
+    );
+    const filtroTexto = page.locator("section.facturas-panel input.hoja-filtro-control").first();
+    await copiarTextoDeCampo(filtroTexto, "COPIA-CAPT-FILTRO", leerPortapapeles);
+    await filtroTexto.fill("");
+    await expect(filas).toHaveCount(1, { timeout: 20_000 });
+    expect(copias).toEqual([]);
+
+    await page.locator("nav.nav button.nav-item", { hasText: "Monitoreo por etapa" }).click();
+    await expect(page.locator(".principal header h1")).toHaveText("Monitoreo por etapa");
+    await page.locator(".monitoreo-vista").getByRole("tab", { name: "CFDI en etapa", exact: true }).click();
+    const filasMon = page.locator(".monitoreo-vista table.hoja-calculo tbody tr.fila-click");
+    await expect(filasMon).toHaveCount(19, { timeout: 20_000 });
+    await expect(page.locator(".monitoreo-vista .hoja-cargando")).toHaveCount(0, { timeout: 20_000 });
+    const filtrosMon = page.locator(".monitoreo-vista .facturas-filtros");
+    const selMesMon = filtrosMon.getByLabel("Mes");
+    const selFiltroMon = page.locator(".monitoreo-vista tr.hoja-filtros select").first();
+    const casillaMon = filtrosMon.locator('input[type="checkbox"]').first();
+    const estadoMon = page.locator(".monitoreo-vista .hoja-barra-estado").first();
+    await selMesMon.selectOption(String(datos.fixture.mes));
+    await filtrosMon.getByLabel("Año").fill(String(datos.fixture.anio));
+    await expect(filasMon).toHaveCount(1, { timeout: 20_000 });
+    await expect(page.locator(".monitoreo-vista .hoja-cargando")).toHaveCount(0, { timeout: 20_000 });
+    await intentarCopia(selMesMon, "lista Mes de Monitoreo", estadoMon);
+    await intentarCopia(selFiltroMon, "lista de filtros de la hoja de Monitoreo", estadoMon);
+    await intentarCopia(casillaMon, "casilla de Monitoreo", estadoMon);
+    expect(copias).toEqual([]);
+
+    await copiarTextoDeCampo(
+      filtrosMon.getByLabel("Buscar CFDI por emisor, RFC o UUID"),
+      "COPIA-CAPT-MON-BUSCAR",
+      leerPortapapeles,
+    );
+    await copiarTextoDeCampo(
+      filtrosMon.getByLabel("Año"),
+      String(datos.fixture.anio),
+      leerPortapapeles,
+    );
+    const filtroTextoMon = page.locator(".monitoreo-vista input.hoja-filtro-control").first();
+    await copiarTextoDeCampo(filtroTextoMon, "COPIA-CAPT-MON-FILTRO", leerPortapapeles);
+    await filtroTextoMon.fill("");
+    await expect(filasMon).toHaveCount(1, { timeout: 20_000 });
+    expect(copias).toEqual([]);
+    expect(erroresPagina, "sin errores no capturados en la interfaz").toEqual([]);
+  } finally {
+    await app.close().catch(() => undefined);
   }
 });

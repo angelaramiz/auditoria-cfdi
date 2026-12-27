@@ -382,9 +382,11 @@ parámetros**.
   de fila, encabezado fijo, búsqueda en la hoja, selección de celda con flechas
   y barra de estado con la referencia, **Copiar hoja** en TSV y **Ctrl+C** para
   copiar la celda seleccionada). Toda copia que toque una hoja (botón, Ctrl+C,
-  Ctrl+A/C con el foco fuera, menú Copiar o arrastre) exige rol autorizado,
-  registra primero en bitácora y neutraliza fórmulas; el capturista no puede
-  seleccionar ni copiar el texto de la hoja, pero sí sus campos de filtro.
+  Ctrl+A/C con el foco fuera, en una lista, casilla o botón, menú Copiar o
+  arrastre) exige rol autorizado, registra primero en bitácora y neutraliza
+  fórmulas; el capturista no puede seleccionar ni copiar el texto de la hoja,
+  pero sí sus campos de texto. Arrastrar una selección que toque la hoja se
+  cancela.
 - **Contexto de vehículo por factura:** lista las facturas con gasto de
   vehículo y permite capturar unidad, placas, uso, kilometraje opcional y
   responsable por factura con `PUT /api/v1/contabilidad/contextos-gastos/{factura_uuid}`.
