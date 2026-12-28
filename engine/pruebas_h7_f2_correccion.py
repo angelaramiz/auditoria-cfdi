@@ -1,4 +1,4 @@
-"""Pruebas de la corrección del dictamen H7-F2 (P-1 a P-12).
+"""Pruebas de la corrección del dictamen H7-F2 (P-1 a P-13).
 
 Cada bloque P-n reproduce el criterio de aceptación del dictamen antes de
 corregir (rojo) y queda en verde después. Datos sintéticos en PostgreSQL local.
@@ -1057,6 +1057,160 @@ def probar_p6_aceptacion(dsn: str) -> None:
 
 
 # ---------------------------------------------------------------------------
+# P-13
+# ---------------------------------------------------------------------------
+
+def _zip_cifrado(archivos: dict[str, bytes]) -> bytes:
+    datos = bytearray(_zip_con_archivos(archivos))
+    for firma, desp in ((b"PK\x03\x04", 6), (b"PK\x01\x02", 8)):
+        pos = 0
+        while True:
+            pos = datos.find(firma, pos)
+            if pos < 0:
+                break
+            banderas = int.from_bytes(datos[pos + desp:pos + desp + 2], "little") | 0x1
+            datos[pos + desp:pos + desp + 2] = banderas.to_bytes(2, "little")
+            pos += 4
+    return bytes(datos)
+
+
+def _zip_compresion_no_soportada(archivos: dict[str, bytes]) -> bytes:
+    datos = bytearray(_zip_con_archivos(archivos))
+    for firma, desp in ((b"PK\x03\x04", 8), (b"PK\x01\x02", 10)):
+        pos = 0
+        while True:
+            pos = datos.find(firma, pos)
+            if pos < 0:
+                break
+            datos[pos + desp:pos + desp + 2] = (99).to_bytes(2, "little")
+            pos += 4
+    return bytes(datos)
+
+
+def _zip_datos_danados(archivos: dict[str, bytes]) -> bytes:
+    datos = bytearray(_zip_con_archivos(archivos))
+    if datos[:4] != b"PK\x03\x04":
+        raise RuntimeError("ZIP de prueba sin encabezado local")
+    nombre = int.from_bytes(datos[26:28], "little")
+    extra = int.from_bytes(datos[28:30], "little")
+    datos[30 + nombre + extra] ^= 0xFF
+    return bytes(datos)
+
+
+def _subir_zip_ilegible_api(dsn: str, ctx: dict, nombre: str, datos: bytes) -> str:
+    r = ctx["cliente"].post(
+        "/api/v1/archivos",
+        headers=_cab(ctx, ctx["tok_fiscal"]),
+        files={"archivo": (nombre, datos, "application/zip")},
+    )
+    if r.status_code != 202:
+        raise RuntimeError(f"No se pudo subir {nombre}: {r.status_code} {r.text[:400]}")
+    trabajo_id = r.json()["trabajo"]["id"]
+    import worker
+
+    procesados = worker.procesar_todos(dsn=dsn, tenant_id=ctx["tenant_id"], limite=25)
+    propio = next((p for p in procesados if p["id"] == trabajo_id), None)
+    if not propio or propio["estado"] not in ("terminado", "fallido"):
+        raise RuntimeError(f"El worker no terminó {nombre}: {propio}")
+    return trabajo_id
+
+
+def _preparar_caso_p13(dsn: str, ctx: dict, numero: int):
+    tenant = ctx["tenant_id"]
+    u_fac = f"e6f10000-0000-4000-8000-00000000000{numero}"
+    u_otra = f"e6f20000-0000-4000-8000-00000000000{numero}"
+    rep = f"f6f10000-0000-4000-8000-00000000000{numero}"
+    usuario_id = ctx["usuarios"]["fiscal@h7p.mx"]["id"]
+    base.crear_factura(
+        dsn, tenant, base.RFC_POLIZAS, uuid_factura=u_fac, fecha=date(2026, 11, 10),
+        emitida=False, subtotal="10000.00", iva="1600.00", total="11600.00",
+        metodo="PPD", forma="99", contraparte_rfc="PRV010101AB1", listo1=True, listo2=True,
+        usuario_id=usuario_id,
+    )
+    base.crear_factura(
+        dsn, tenant, base.RFC_POLIZAS, uuid_factura=u_otra, fecha=date(2026, 11, 12),
+        emitida=True, subtotal="1000.00", iva="160.00", total="1160.00",
+        metodo="PUE", forma="03", contraparte_rfc="CLI010101AB1", listo1=True, listo2=True,
+        usuario_id=usuario_id,
+    )
+    return u_fac, u_otra, rep
+
+
+def _revisar_caso_p13(dsn: str, ctx: dict, numero: int, etiqueta: str,
+                      con_xml_suelto: bool, mal_zip, codigo_bloqueo: str) -> None:
+    tenant = ctx["tenant_id"]
+    u_fac, u_otra, rep = _preparar_caso_p13(dsn, ctx, numero)
+    xml = _xml_rep_dos_pagos(rep, u_fac, date(2026, 11, 25), date(2026, 12, 15))
+    if con_xml_suelto:
+        _subir_y_procesar_api(dsn, ctx, f"rep_p13_{numero}.xml", xml)
+        _dejar_complemento_legado(dsn, tenant, rep)
+    else:
+        base.crear_rep(
+            dsn, tenant, base.RFC_POLIZAS, uuid_rep=rep, fecha=date(2026, 11, 25),
+            rfc_contraparte="PRV010101AB1",
+            doctos=[
+                {"uuid_factura": u_fac, "num_parcialidad": 1, "imp_pagado": "5800.00",
+                 "saldo_anterior": "11600.00", "saldo_insoluto": "5800.00"},
+                {"uuid_factura": u_fac, "num_parcialidad": 2, "imp_pagado": "5800.00",
+                 "saldo_anterior": "5800.00", "saldo_insoluto": "0.00"},
+            ],
+            estatus="vigente", sin_fechas=True,
+        )
+    trabajo_zip = _subir_zip_ilegible_api(
+        dsn, ctx, f"ilegible_{numero}.zip", mal_zip({"rep_ilegible.xml": xml}),
+    )
+    _sql(
+        dsn, tenant,
+        "UPDATE trabajos SET creado_en = now() + interval '5 minutes' WHERE id = %s",
+        (trabajo_zip,),
+    )
+    try:
+        base._generar(ctx, 2026, 11)
+    except Exception as error:  # noqa: BLE001 - el defecto responde 500
+        revisar(
+            False,
+            f"P-13 caso {numero} ({etiqueta}): generar pólizas responde 200, "
+            f"no {type(error).__name__}: {error}",
+        )
+        return
+    polizas = base._polizas(ctx, anio=2026, mes=11)
+    pagos = base._buscar(polizas, tipo="pago")
+    otra = base._buscar(polizas, factura_uuid=u_otra)
+    bloqueos = base._bloqueos(ctx, 2026, 11)
+    revisar(
+        len(pagos) == 0
+        and len(otra) >= 1
+        and any(b["codigo"] == codigo_bloqueo for b in bloqueos),
+        f"P-13 caso {numero} ({etiqueta}): 200, sin pólizas de pago, "
+        f"bloqueo {codigo_bloqueo} y la demás factura del mes con póliza",
+    )
+
+
+def probar_p13_aceptacion(dsn: str) -> None:
+    with _archivos_temporales_p6():
+        casos = [
+            (1, "ZIP con contraseña", _zip_cifrado, True,
+             "rep_multipago_otro_mes_pendiente_criterio"),
+            (2, "ZIP con compresión no soportada", _zip_compresion_no_soportada, True,
+             "rep_multipago_otro_mes_pendiente_criterio"),
+            (3, "ZIP con datos dañados", _zip_datos_danados, True,
+             "rep_multipago_otro_mes_pendiente_criterio"),
+            (4, "complemento solo dentro del ZIP ilegible", _zip_cifrado, False,
+             "rep_fechas_pago_sin_comprobar"),
+        ]
+        for numero, etiqueta, constructor_zip, con_xml_suelto, codigo in casos:
+            ctx = _nueva(dsn)
+            try:
+                _revisar_caso_p13(dsn, ctx, numero, etiqueta, con_xml_suelto, constructor_zip, codigo)
+            except Exception as error:  # noqa: BLE001 - una falla no oculta los demás casos
+                revisar(
+                    False,
+                    f"P-13 caso {numero} ({etiqueta}): excepción inesperada "
+                    f"{type(error).__name__}: {error}",
+                )
+
+
+# ---------------------------------------------------------------------------
 # P-7
 # ---------------------------------------------------------------------------
 
@@ -1659,6 +1813,7 @@ def main() -> int:
         ("P-5 retención de pago reversado o cancelado", probar_p5),
         ("P-6 D27 multipago en meses distintos", probar_p6),
         ("P-6 aceptación del dictamen (ZIP, 600 cargas, ausente y recarga)", probar_p6_aceptacion),
+        ("P-13 aceptación del dictamen (ZIP ilegible)", probar_p13_aceptacion),
         ("P-7 propuestas duplicadas y anulación", probar_p7),
         ("P-8 reversa misma fecha/mes (D28)", probar_p8),
         ("P-9 factura cancelada y aviso posterior", probar_p9),

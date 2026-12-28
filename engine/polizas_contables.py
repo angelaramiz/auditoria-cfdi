@@ -1662,7 +1662,8 @@ def _fechas_pago_complemento(con, tenant_id, comp: dict) -> list[date] | None:
 
     Devuelve None si no se pueden comprobar las fechas: no supone la primera
     fecha del complemento cuando falta el archivo o no trae fechas válidas.
-    Revisa todos los trabajos de la empresa, sin tope, y abre los ZIP de lote.
+    Revisa todos los trabajos de la empresa, sin tope, y abre los ZIP de lote;
+    un ZIP ilegible se omite y se sigue con el siguiente archivo.
     """
     crudas = comp.get("fechas_pago")
     if isinstance(crudas, str):
@@ -1708,7 +1709,10 @@ def _fechas_pago_complemento(con, tenant_id, comp: dict) -> list[date] | None:
         if not es_zip and aguja not in contenido.lower():
             continue
         if es_zip:
-            documentos = paneles_control._entradas_documento(archivo.name, contenido)
+            try:
+                documentos = paneles_control._entradas_documento(archivo.name, contenido)
+            except Exception:  # noqa: BLE001 - ZIP cifrado, compresión no soportada o dañado
+                continue
         else:
             documentos = [(archivo.name, contenido, "xml")]
         for nombre, datos, clase in documentos:

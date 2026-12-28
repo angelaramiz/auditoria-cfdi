@@ -155,10 +155,13 @@ es el que se reproduce y prueba en esta entrega.
   y no genera pólizas parciales; dos pagos del mismo mes no se bloquean. Los
   complementos ya guardados sin fechas se revisan desde su XML original en
   todos los `trabajos` de la empresa, sin tope de cargas posteriores y abriendo
-  también los ZIP de lote. Si el archivo ya no está o no se pueden comprobar
-  las fechas, el complemento se bloquea con `rep_fechas_pago_sin_comprobar` y
-  el motivo «No se pudieron comprobar las fechas de pago; vuelve a cargar el
-  XML.», sin suponer la primera fecha. Al recargar el XML y regenerar se
+  también los ZIP de lote. Un ZIP ilegible (con contraseña, compresión no
+  soportada o datos dañados) se omite y se sigue con el siguiente archivo; no
+  detiene la generación del mes. Si el archivo ya no está o no se pueden
+  comprobar las fechas, el complemento se bloquea con
+  `rep_fechas_pago_sin_comprobar` y el motivo «No se pudieron comprobar las
+  fechas de pago; vuelve a cargar el XML.», sin suponer la primera fecha y sin
+  bloquear las demás facturas del mes. Al recargar el XML y regenerar se
   resuelve ese bloqueo y queda el que corresponda (D27 si cruza de mes).
 - **P-7 propuestas y anulación:** una sola activa entre borrador, propuesta y
   aprobada por hecho; el reintento actualiza y reutiliza la propuesta y, si ya
@@ -196,10 +199,11 @@ D27 sigue pendiente de David/fiscalista. El parser guarda la fecha de cada
 nodo Pago en `complementos_pago.fechas_pago`; dos pagos del mismo mes se
 procesan, pero si las fechas cruzan de mes se bloquea el complemento completo.
 Los complementos anteriores a 057b con `fechas_pago` nulo se revisan desde su
-XML original en todos los `trabajos` de la empresa: se abren los ZIP de lote,
-no hay tope de 500 cargas posteriores y, si el archivo falta o las fechas no
-se pueden comprobar, se bloquea con `rep_fechas_pago_sin_comprobar` en lugar
-de suponer la primera fecha. Al recargar el XML y regenerar, el aviso anterior
+XML original en todos los `trabajos` de la empresa: se abren los ZIP de lote
+(un ZIP ilegible se omite y se sigue con el siguiente archivo), no hay tope de
+500 cargas posteriores y, si el archivo falta o las fechas no se pueden
+comprobar, se bloquea con `rep_fechas_pago_sin_comprobar` en lugar de suponer
+la primera fecha. Al recargar el XML y regenerar, el aviso anterior
 se resuelve y queda D27 si los pagos cruzan de mes. El transporte completo del
 paquete v2 de pagos queda para H7-F1.6.
 
