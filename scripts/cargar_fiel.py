@@ -92,7 +92,24 @@ def main(argv: list[str] | None = None) -> int:
         print(f"No se pudo conectar con el servidor: {error}", file=sys.stderr)
         return 1
     if respuesta.status_code not in (200, 201):
-        print(f"El servidor rechazó la carga ({respuesta.status_code}): {respuesta.text[:500]}", file=sys.stderr)
+        detalle = "sin detalle"
+        try:
+            cuerpo_error = respuesta.json().get("detail")
+        except Exception:  # noqa: BLE001 - respuesta no JSON
+            cuerpo_error = None
+        if isinstance(cuerpo_error, str) and cuerpo_error:
+            detalle = cuerpo_error
+        elif isinstance(cuerpo_error, list):
+            partes = []
+            for item in cuerpo_error:
+                if not isinstance(item, dict):
+                    continue
+                campo = ".".join(str(p) for p in item.get("loc", []))
+                motivo = str(item.get("msg", ""))
+                partes.append(f"{campo}: {motivo}" if campo else motivo)
+            if partes:
+                detalle = "; ".join(partes)
+        print(f"El servidor rechazó la carga ({respuesta.status_code}): {detalle}", file=sys.stderr)
         return 1
     datos = respuesta.json().get("secreto", {})
     print(

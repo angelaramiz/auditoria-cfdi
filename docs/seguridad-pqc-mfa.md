@@ -136,10 +136,18 @@ sin abrir la web:
   servidor, antes de cifrar o tocar la bóveda, el tamaño (.cer y .key hasta
   512 KB), la pareja certificado–llave, la contraseña, la vigencia, que el RFC
   del certificado sea el de la empresa de la sesión y extrae RFC, titular y
-  vigencia del propio certificado. Sólo entonces cifra el paquete con la bóveda
-  híbrida y lo guarda en una transacción; un fallo deja intacta la e.firma
-  anterior y un doble clic no deja datos a medias. El contenido cifrado nunca
-  se devuelve ni se puede descargar por la API.
+  vigencia del propio certificado. El RFC se lee como lo emite el SAT en
+  2.5.4.45 tomando lo anterior a `/` (`RFC / CURP` o `RFC empresa / RFC
+  representante`); 2.5.4.5 sólo se usa si contiene un RFC completo. Si el
+  certificado no trae RFC se rechaza y nunca se sustituye por el indicado.
+  Sólo entonces cifra el paquete con la bóveda híbrida y lo guarda en una
+  transacción; un fallo deja intacta la e.firma anterior y un doble clic no deja
+  datos a medias. El contenido cifrado nunca se devuelve ni se puede descargar
+  por la API.
+- **Errores de validación sin secretos:** un manejador global responde los
+  422 con sólo campo (`loc`), motivo (`msg`) y tipo, sin `input` ni `ctx`, así
+  que ninguna ruta (bóveda, soporte, secretos o accesos) devuelve en la
+  respuesta la contraseña, la llave o los archivos recibidos.
 - **Dos personas y MFA:** la carga en la ruta de empresa la solicita un
   administrador o fiscalista con su MFA (TOTP/passkey) y la aprueba otro
   administrador distinto con su propio MFA; el servidor rechaza misma persona,

@@ -50,6 +50,8 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from lxml import etree
 
+from fiel import OID_RFC_SAT, _rfc_en_certificado
+
 RAIZ = pathlib.Path(__file__).resolve().parent
 DIR_XSLT = RAIZ / "xslt"
 DIR_CERTIFICADOS = RAIZ / "certificados_sat"
@@ -64,7 +66,6 @@ NS_TFD = "http://www.sat.gob.mx/TimbreFiscalDigital"
 NS_XSI = "http://www.w3.org/2001/XMLSchema-instance"
 
 RFC_RE = re.compile(r"[A-ZÑ&]{3,4}\d{6}[A-Z0-9]{3}")
-OID_RFC_SAT = "2.5.4.45"  # x500UniqueIdentifier: el SAT guarda aquí "RFC / CURP"
 
 VERSIONES_SOPORTADAS = ("4.0", "3.3")
 
@@ -241,22 +242,6 @@ def _complementos_desconocidos(raiz, version: str = "4.0") -> list[str]:
             if ns not in desconocidos:
                 desconocidos.append(ns)
     return desconocidos
-
-
-def _rfc_en_certificado(cert: x509.Certificate) -> str | None:
-    try:
-        atributos = list(cert.subject)
-    except Exception:  # noqa: BLE001 - certificados con codificaciones raras
-        return None
-    preferidos = [a for a in atributos if a.oid.dotted_string == OID_RFC_SAT]
-    otros = [a for a in atributos if a.oid.dotted_string in ("2.5.4.5",)]
-    for atributo in preferidos + otros:
-        valor = str(getattr(atributo, "value", "") or "")
-        for parte in valor.split("/"):
-            candidato = parte.strip().upper()
-            if RFC_RE.fullmatch(candidato):
-                return candidato
-    return None
 
 
 def _firmar_verifica(cert: x509.Certificate, firma_b64: str, cadena: str) -> tuple[bool, str]:

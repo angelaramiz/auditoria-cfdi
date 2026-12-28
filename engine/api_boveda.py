@@ -35,7 +35,7 @@ class FielEntrada(BaseModel):
 
     cer_base64: str = Field(min_length=1)
     key_base64: str = Field(min_length=1)
-    password: str = Field(default="")
+    password: str = Field(default="", max_length=256)
 
 
 def huella_archivos_fiel(cer: bytes, key: bytes) -> str:
@@ -231,8 +231,6 @@ def crear_router(conexion, bitacora, sesion_actual, consumir_token) -> APIRouter
             raise HTTPException(status_code=403, detail="Solo administrador o fiscalista pueden cargar la e.firma.")
         cer = _decodificar_archivo(entrada.cer_base64, ".cer")
         key = _decodificar_archivo(entrada.key_base64, ".key")
-        if len(entrada.password) > 512:
-            raise HTTPException(status_code=400, detail="La contraseña de la llave .key es demasiado larga.")
         huella = huella_archivos_fiel(cer, key)
         with conexion(sesion["tenant_id"]) as con:
             empresa = con.execute("SELECT rfc FROM tenants WHERE id = %s", (str(sesion["tenant_id"]),)).fetchone()

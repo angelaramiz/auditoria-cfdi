@@ -29,6 +29,7 @@ from psycopg.rows import dict_row
 
 try:  # FastAPI solo hace falta para el servidor HTTP, no para el motor.
     from fastapi import Depends, FastAPI, Header, HTTPException, Query
+    from fastapi.exceptions import RequestValidationError
     from fastapi.middleware.cors import CORSMiddleware
     from fastapi.responses import JSONResponse
     from pydantic import BaseModel, Field
@@ -159,6 +160,29 @@ aplicacion = FastAPI(
     ),
     lifespan=_ciclo_vida,
 )
+
+
+def _respuesta_validacion_segura(error: RequestValidationError) -> JSONResponse:
+    """422 con campo y motivo; nunca devuelve el valor recibido ni secretos.
+
+    El manejador por omisión de FastAPI incluye ``input`` (el cuerpo completo
+    cuando falta un campo o llega como lista) y ``ctx``; aquí se descartan para
+    que contraseñas, llaves y certificados no queden en respuestas ni logs.
+    """
+    detalle = []
+    for item in error.errors():
+        ubicacion = item.get("loc") or ()
+        detalle.append({
+            "type": str(item.get("type") or ""),
+            "loc": [parte if isinstance(parte, (str, int)) else str(parte) for parte in ubicacion],
+            "msg": str(item.get("msg") or ""),
+        })
+    return JSONResponse(status_code=422, content={"detail": detalle})
+
+
+@aplicacion.exception_handler(RequestValidationError)
+async def _manejador_validacion(_request, error: RequestValidationError) -> JSONResponse:
+    return _respuesta_validacion_segura(error)
 # El escritorio Electron usa el esquema propio `app://<producto>` y Vite en
 # desarrollo los orígenes de localhost. `null` (file://, iframes sandbox) ya
 # no se acepta: la sesión viaja en Authorization y no debe leerla un origen

@@ -110,9 +110,11 @@ solicita con su MFA, otra administradora distinta aprueba con su MFA y la
 autorización temporal `X-Autorizacion` de la acción `fiel:reemplazar` queda
 atada a la huella SHA-256 de los archivos `.cer` y `.key`. El servidor valida
 pareja, contraseña, vigencia, tamaño y RFC de la empresa antes de cifrar y
-guardar; `fiel.cargar_fiel(...)` y `fiel.cargar_fiel_boveda(tenant_id)` siguen
-siendo la validación de referencia. Nunca se registra la contraseña ni la
-llave en bitácora. La ruta de soporte técnico para e.firma conserva su carga
+guardar; el RFC se lee del campo 2.5.4.45 en formato SAT (lo anterior a `/`) y
+2.5.4.5 sólo se usa si contiene un RFC completo; un certificado sin RFC se
+rechaza aunque se indique uno. `fiel.cargar_fiel(...)` y
+`fiel.cargar_fiel_boveda(tenant_id)` siguen siendo la validación de referencia.
+Nunca se registra la contraseña ni la llave en bitácora. La ruta de soporte técnico para e.firma conserva su carga
 sin segundo aprobador como excepción documentada en
 [seguridad-pqc-mfa.md](seguridad-pqc-mfa.md).
 
