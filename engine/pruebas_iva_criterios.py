@@ -375,6 +375,8 @@ def _insertar_movimiento(
     factura_id: str | None = None,
     importe_objetivo: str | None = None,
     diferencia: str = "0.00",
+    extracto_desde: date | None = None,
+    extracto_hasta: date | None = None,
 ) -> str:
     cuenta_id = _nuevo_id()
     extracto_id = _nuevo_id()
@@ -386,7 +388,8 @@ def _insertar_movimiento(
     con.execute(
         "INSERT INTO extractos_bancarios (id, tenant_id, cuenta_id, archivo, sha256, periodo_desde, periodo_hasta) "
         "VALUES (%s, %s, %s, 'prueba.csv', %s, %s, %s)",
-        (extracto_id, tenant_id, cuenta_id, uuid.uuid4().hex + uuid.uuid4().hex, fecha, fecha),
+        (extracto_id, tenant_id, cuenta_id, uuid.uuid4().hex + uuid.uuid4().hex,
+         extracto_desde or fecha, extracto_hasta or fecha),
     )
     con.execute(
         "INSERT INTO movimientos_bancarios (id, tenant_id, cuenta_id, extracto_id, fecha, tipo, importe, moneda, descripcion, referencia, huella) "
@@ -1588,7 +1591,11 @@ def probar_con_base() -> None:
         _limpiar(con, rfc)
         try:
             t = _crear_empresa(con, rfc)
-            _insertar_movimiento(con, t, fecha=date(2026, 11, 2), importe="100.00", tipo="abono")
+            # H-2: el estado de cuenta debe cubrir realmente noviembre (no basta tocar un día).
+            _insertar_movimiento(
+                con, t, fecha=date(2026, 11, 2), importe="100.00", tipo="abono",
+                extracto_desde=date(2026, 11, 1), extracto_hasta=date(2026, 11, 30),
+            )
             _, uuid_f = _insertar_factura(
                 con, t, rol="emitida", rfc_empresa=rfc, rfc_contraparte=rfc_cli,
                 fecha=date(2026, 11, 22), subtotal="1000.00", iva="160.00", total="1160.00",

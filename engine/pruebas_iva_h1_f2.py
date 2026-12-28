@@ -832,6 +832,280 @@ def probar_con_base() -> None:
         probar(con, rfc_cli, mes_cerrado)
 
 
+        # --------------------------------------------------- Dictamen H1-F2: H-1 a H-5 y REP-2
+        print("H-1: venta PUE sin cobro conciliado con nota de crédito sigue causando IVA")
+        def h1_efectivo_nota_mismo_mes(t):
+            _, uid = _factura(con, t, rol="emitida", rfc_empresa=rfc_prov, rfc_contraparte=rfc_cli,
+                              fecha=date(2026, 11, 10), subtotal="1000.00", iva="160.00", total="1160.00",
+                              forma="01")
+            _factura(con, t, rol="emitida", rfc_empresa=rfc_prov, rfc_contraparte=rfc_cli,
+                     fecha=date(2026, 11, 20), tipo="E", subtotal="500.00", iva="80.00", total="580.00",
+                     uuid_relacionado=uid)
+            nov = _libro(con, t, 2026, 11)
+            revisar(nov["causado"]["total_iva"] == "80.00" and nov["pendiente_causar_iva"] == "0.00",
+                    "H-1: efectivo 1,160 + nota 580 mismo mes causa 80.00 y no deja pendiente")
+            revisar(_aviso(nov, "pue_sin_cobro_confirmado", uid) is not None,
+                    "H-1: el efectivo con nota conserva el aviso pue_sin_cobro_confirmado")
+        probar(con, rfc_prov, h1_efectivo_nota_mismo_mes)
+
+        def h1_efectivo_nota_otro_mes(t):
+            _, uid = _factura(con, t, rol="emitida", rfc_empresa=rfc_prov, rfc_contraparte=rfc_cli,
+                              fecha=date(2026, 11, 10), subtotal="1000.00", iva="160.00", total="1160.00",
+                              forma="01")
+            _factura(con, t, rol="emitida", rfc_empresa=rfc_prov, rfc_contraparte=rfc_cli,
+                     fecha=date(2026, 12, 5), tipo="E", subtotal="500.00", iva="80.00", total="580.00",
+                     uuid_relacionado=uid)
+            nov = _libro(con, t, 2026, 11)
+            dic = _libro(con, t, 2026, 12)
+            revisar(nov["causado"]["total_iva"] == "160.00",
+                    "H-1: efectivo 1,160 en noviembre causa 160.00")
+            revisar(dic["causado"]["total_iva"] == "-80.00",
+                    "H-1: la nota 580 en diciembre resta -80.00 en diciembre")
+        probar(con, rfc_prov, h1_efectivo_nota_otro_mes)
+
+        def h1_transferencia_nota(t):
+            _, uid = _factura(con, t, rol="emitida", rfc_empresa=rfc_prov, rfc_contraparte=rfc_cli,
+                              fecha=date(2026, 11, 10), subtotal="1000.00", iva="160.00", total="1160.00")
+            _factura(con, t, rol="emitida", rfc_empresa=rfc_prov, rfc_contraparte=rfc_cli,
+                     fecha=date(2026, 11, 20), tipo="E", subtotal="100.00", iva="16.00", total="116.00",
+                     uuid_relacionado=uid)
+            nov = _libro(con, t, 2026, 11)
+            revisar(nov["causado"]["total_iva"] == "144.00" and nov["pendiente_causar_iva"] == "0.00",
+                    "H-1: transferencia sin estado de cuenta y nota 116 causa 144.00")
+            revisar(_aviso(nov, "pue_sin_cobro_confirmado", uid) is not None,
+                    "H-1: la transferencia sin estado de cuenta con nota conserva el aviso pue_sin_cobro_confirmado")
+        probar(con, rfc_prov, h1_transferencia_nota)
+
+        print("H-2: cobertura real del mes por extractos")
+        def h2_extracto_toca_un_solo_dia(t):
+            _, uid = _factura(con, t, rol="emitida", rfc_empresa=rfc_prov, rfc_contraparte=rfc_cli,
+                              fecha=date(2026, 11, 22), subtotal="1000.00", iva="160.00", total="1160.00")
+            _extracto(con, t, date(2026, 10, 25), date(2026, 11, 1))
+            nov = _libro(con, t, 2026, 11)
+            revisar(nov["causado"]["total_iva"] == "160.00" and nov["pendiente_causar_iva"] == "0.00",
+                    "H-2: extracto 25-oct a 1-nov no cubre la venta del 22-nov; se causa 160.00")
+            aviso = _aviso(nov, "pue_sin_cobro_confirmado", uid)
+            revisar(aviso is not None and "estado de cuenta" in (aviso.get("mensaje") or ""),
+                    "H-2: el aviso explica que falta estado de cuenta del mes")
+        probar(con, rfc_prov, h2_extracto_toca_un_solo_dia)
+
+        def h2_extracto_movimientos_3_27(t):
+            _, uid = _factura(con, t, rol="emitida", rfc_empresa=rfc_prov, rfc_contraparte=rfc_cli,
+                              fecha=date(2026, 11, 22), subtotal="1000.00", iva="160.00", total="1160.00")
+            _extracto(con, t, date(2026, 11, 3), date(2026, 11, 27))
+            nov = _libro(con, t, 2026, 11)
+            revisar(nov["causado"]["total_iva"] == "0.00" and nov["pendiente_causar_iva"] == "160.00"
+                    and _aviso(nov, "pue_sin_pago_conciliado", uid) is not None
+                    and _aviso(nov, "pue_sin_cobro_confirmado", uid) is None,
+                    "H-2: extracto de noviembre con movimientos del 3 al 27 cubre noviembre")
+        probar(con, rfc_prov, h2_extracto_movimientos_3_27)
+
+        def h2_dos_extractos_quincena(t):
+            _, uid = _factura(con, t, rol="emitida", rfc_empresa=rfc_prov, rfc_contraparte=rfc_cli,
+                              fecha=date(2026, 11, 22), subtotal="1000.00", iva="160.00", total="1160.00")
+            _extracto(con, t, date(2026, 11, 1), date(2026, 11, 15))
+            _extracto(con, t, date(2026, 11, 16), date(2026, 11, 30))
+            nov = _libro(con, t, 2026, 11)
+            revisar(nov["causado"]["total_iva"] == "0.00" and nov["pendiente_causar_iva"] == "160.00"
+                    and _aviso(nov, "pue_sin_pago_conciliado", uid) is not None,
+                    "H-2: dos extractos por quincena cubren noviembre")
+        probar(con, rfc_prov, h2_dos_extractos_quincena)
+
+        def h2_recibida_sin_cobertura(t):
+            _, uid = _factura(con, t, rol="recibida", rfc_empresa=rfc_cli, rfc_contraparte=rfc_prov,
+                              fecha=date(2026, 11, 11), subtotal="1000.00", iva="160.00", total="1160.00")
+            _extracto(con, t, date(2026, 10, 25), date(2026, 11, 1))
+            nov = _libro(con, t, 2026, 11)
+            aviso = _aviso(nov, "pue_sin_pago_conciliado", uid)
+            revisar(nov["acreditable"]["total_iva"] == "0.00" and nov["pendiente_pue_iva"] == "160.00"
+                    and aviso is not None and aviso.get("motivo_sin_pago") == "sin_estado_de_cuenta",
+                    "H-2: PUE recibida con extracto que solo toca noviembre queda sin estado de cuenta")
+        probar(con, rfc_cli, h2_recibida_sin_cobertura)
+
+        print("H-3: regla de efectivo solo para forma 01")
+        def h3_pue_forma_05_conciliada(t):
+            fid, uid = _factura(con, t, rol="recibida", rfc_empresa=rfc_cli, rfc_contraparte=rfc_prov,
+                                fecha=date(2026, 11, 11), subtotal="5000.00", iva="800.00", total="5800.00",
+                                forma="05")
+            _conc(con, t, factura_id=fid, fecha=date(2026, 11, 12), importe="5800.00", tipo="cargo",
+                  objetivo="5800.00")
+            nov = _libro(con, t, 2026, 11)
+            revisar(nov["acreditable"]["total_iva"] == "800.00" and nov["no_acreditable"]["total_iva"] == "0.00"
+                    and nov["pendiente_pue_iva"] == "0.00",
+                    "H-3: PUE 5,800 forma 05 con pago conciliado acredita 800.00")
+        probar(con, rfc_cli, h3_pue_forma_05_conciliada)
+
+        def h3_pue_forma_05_sin_conciliar(t):
+            _, uid = _factura(con, t, rol="recibida", rfc_empresa=rfc_cli, rfc_contraparte=rfc_prov,
+                              fecha=date(2026, 11, 11), subtotal="5000.00", iva="800.00", total="5800.00",
+                              forma="05")
+            nov = _libro(con, t, 2026, 11)
+            revisar(nov["acreditable"]["total_iva"] == "0.00" and nov["no_acreditable"]["total_iva"] == "0.00"
+                    and nov["pendiente_pue_iva"] == "800.00",
+                    "H-3: PUE 5,800 forma 05 sin pago conciliado queda pendiente, no no acreditable")
+        probar(con, rfc_cli, h3_pue_forma_05_sin_conciliar)
+
+        def h3_combustible_forma_05(t):
+            fid, uid = _factura(con, t, rol="recibida", rfc_empresa=rfc_cli, rfc_contraparte=rfc_prov,
+                                fecha=date(2026, 11, 11), subtotal="1000.00", iva="160.00", total="1160.00",
+                                forma="05",
+                                conceptos=[{"importe": "1000.00", "tasa_iva": "0.1600", "clave": "15101505"}])
+            _conc(con, t, factura_id=fid, fecha=date(2026, 11, 12), importe="1160.00", tipo="cargo",
+                  objetivo="1160.00")
+            nov = _libro(con, t, 2026, 11)
+            revisar(nov["acreditable"]["total_iva"] == "160.00" and nov["no_acreditable"]["total_iva"] == "0.00",
+                    "H-3: gasolina 1,160 con monedero electrónico (05) acredita 160.00")
+        probar(con, rfc_cli, h3_combustible_forma_05)
+
+        def h3_ppd_forma_05(t):
+            _, ppd = _factura(con, t, rol="recibida", rfc_empresa=rfc_cli, rfc_contraparte=rfc_prov,
+                              fecha=date(2026, 11, 10), subtotal="5000.00", iva="800.00", total="5800.00",
+                              metodo="PPD", forma="99")
+            _pago(con, t, uuid_factura=ppd, fecha=date(2026, 11, 25), importe="5800.00",
+                  rfc_emisor=rfc_prov, rfc_receptor=rfc_cli, forma="05")
+            nov = _libro(con, t, 2026, 11)
+            revisar(nov["acreditable"]["total_iva"] == "800.00" and nov["no_acreditable"]["total_iva"] == "0.00",
+                    "H-3: PPD/REP 5,800 con forma 05 acredita 800.00 sin regla de efectivo")
+        probar(con, rfc_cli, h3_ppd_forma_05)
+
+        def h3_efectivo_2000(t):
+            _, uid = _factura(con, t, rol="recibida", rfc_empresa=rfc_cli, rfc_contraparte=rfc_prov,
+                              fecha=date(2026, 11, 11), subtotal="1724.14", iva="275.86", total="2000.00",
+                              forma="01")
+            nov = _libro(con, t, 2026, 11)
+            revisar(nov["acreditable"]["total_iva"] == "275.86" and nov["no_acreditable"]["total_iva"] == "0.00"
+                    and _aviso(nov, "pago_efectivo", uid) is not None,
+                    "H-3: efectivo 2,000.00 acredita 275.86 con aviso")
+        probar(con, rfc_cli, h3_efectivo_2000)
+
+        def h3_efectivo_2000_01(t):
+            _, uid = _factura(con, t, rol="recibida", rfc_empresa=rfc_cli, rfc_contraparte=rfc_prov,
+                              fecha=date(2026, 11, 11), subtotal="1724.15", iva="275.86", total="2000.01",
+                              forma="01")
+            nov = _libro(con, t, 2026, 11)
+            revisar(nov["acreditable"]["total_iva"] == "0.00" and nov["no_acreditable"]["total_iva"] == "275.86",
+                    "H-3: efectivo 2,000.01 no acredita y va a no acreditable por 275.86")
+        probar(con, rfc_cli, h3_efectivo_2000_01)
+
+        print("H-4: REP-4 mide la otra fecha en hora de México")
+        def h4_misma_fecha_mexico(t):
+            _, ppd = _factura(con, t, rol="recibida", rfc_empresa=rfc_cli, rfc_contraparte=rfc_prov,
+                              fecha=date(2026, 11, 10), subtotal="1000.00", iva="160.00", total="1160.00",
+                              metodo="PPD", forma="99")
+            cid, rep_uuid = _pago(con, t, uuid_factura=ppd, fecha=date(2026, 11, 25), importe="1160.00",
+                                  rfc_emisor=rfc_prov, rfc_receptor=rfc_cli)
+            con.execute("UPDATE complementos_pago SET estatus_sat = 'no_encontrado' WHERE id = %s", (cid,))
+            con.execute(
+                "INSERT INTO sat_estatus_rep (tenant_id, complemento_id, uuid_rep, estado, consultado_en) "
+                "VALUES (%s, %s, %s, 'no_encontrado', '2026-12-10 23:00:00+00')",
+                (t, cid, rep_uuid),
+            )
+            con.execute(
+                "INSERT INTO sat_estatus_rep (tenant_id, complemento_id, uuid_rep, estado, consultado_en) "
+                "VALUES (%s, %s, %s, 'no_encontrado', '2026-12-11 01:00:00+00')",
+                (t, cid, rep_uuid),
+            )
+            con.execute("SET TIME ZONE 'UTC'")
+            nov = _libro(con, t, 2026, 11)
+            revisar(nov["acreditable"]["total_iva"] == "160.00" and nov["pendiente_ppd_iva"] == "0.00"
+                    and _aviso(nov, "rep_no_encontrado_primera", ppd) is not None
+                    and _aviso(nov, "rep_no_encontrado_reiterado", ppd) is None,
+                    "H-4: 17:00 y 19:00 del mismo día de México con sesión UTC acreditan 160.00")
+        probar(con, rfc_cli, h4_misma_fecha_mexico)
+
+        def h4_dos_dias_mexico(t):
+            _, ppd = _factura(con, t, rol="recibida", rfc_empresa=rfc_cli, rfc_contraparte=rfc_prov,
+                              fecha=date(2026, 11, 10), subtotal="1000.00", iva="160.00", total="1160.00",
+                              metodo="PPD", forma="99")
+            cid, rep_uuid = _pago(con, t, uuid_factura=ppd, fecha=date(2026, 11, 25), importe="1160.00",
+                                  rfc_emisor=rfc_prov, rfc_receptor=rfc_cli)
+            con.execute("UPDATE complementos_pago SET estatus_sat = 'no_encontrado' WHERE id = %s", (cid,))
+            con.execute(
+                "INSERT INTO sat_estatus_rep (tenant_id, complemento_id, uuid_rep, estado, consultado_en) "
+                "VALUES (%s, %s, %s, 'no_encontrado', '2026-12-10 23:00:00+00')",
+                (t, cid, rep_uuid),
+            )
+            con.execute(
+                "INSERT INTO sat_estatus_rep (tenant_id, complemento_id, uuid_rep, estado, consultado_en) "
+                "VALUES (%s, %s, %s, 'no_encontrado', '2026-12-12 01:00:00+00')",
+                (t, cid, rep_uuid),
+            )
+            con.execute("SET TIME ZONE 'UTC'")
+            nov = _libro(con, t, 2026, 11)
+            revisar(nov["acreditable"]["total_iva"] == "0.00" and nov["pendiente_ppd_iva"] == "160.00"
+                    and _aviso(nov, "rep_no_encontrado_reiterado", ppd) is not None,
+                    "H-4: dos días distintos de México no acreditan (0.00)")
+        probar(con, rfc_cli, h4_dos_dias_mexico)
+
+        print("H-5: el cuadre del Libro compara contra lo esperado")
+        def h5_cuadre_normal_y_alterado(t):
+            fid, uid = _factura(con, t, rol="recibida", rfc_empresa=rfc_cli, rfc_contraparte=rfc_prov,
+                                fecha=date(2026, 11, 11), subtotal="1000.00", iva="160.00", total="1160.00")
+            _conc(con, t, factura_id=fid, fecha=date(2026, 11, 12), importe="1160.00", tipo="cargo",
+                  objetivo="1160.00")
+            _, ppd = _factura(con, t, rol="recibida", rfc_empresa=rfc_cli, rfc_contraparte=rfc_prov,
+                              fecha=date(2026, 11, 10), subtotal="5000.00", iva="800.00", total="5800.00",
+                              metodo="PPD", forma="99")
+            _pago(con, t, uuid_factura=ppd, fecha=date(2026, 11, 25), importe="5800.00",
+                  rfc_emisor=rfc_prov, rfc_receptor=rfc_cli)
+            normal = _libro(con, t, 2026, 11)
+            c = normal["cuadre"]
+            revisar(c["cuadra"] is True and c["diferencia_causado"] == "0.00"
+                    and c["diferencia_pue"] == "0.00" and c["diferencia_ppd"] == "0.00"
+                    and c["pue_declarado"] == "160.00" and c["ppd_pagos_iva"] == "800.00",
+                    "H-5: caso normal cuadra en 0.00 contra declarado (PUE 160.00, PPD 800.00)")
+            import iva
+            original = iva._fila_final
+            estado = {"tocado": False}
+
+            def fila_alterada(*args, **kwargs):
+                fila = original(*args, **kwargs)
+                if not estado["tocado"] and Decimal(fila["iva"]) > 0:
+                    estado["tocado"] = True
+                    fila["iva"] = format(Decimal(fila["iva"]) + Decimal("0.01"), "f")
+                return fila
+
+            iva._fila_final = fila_alterada
+            try:
+                alterado = _libro(con, t, 2026, 11)
+            finally:
+                iva._fila_final = original
+            ca = alterado["cuadre"]
+            diffs = [ca["diferencia_causado"], ca["diferencia_pue"], ca["diferencia_ppd"]]
+            revisar(ca["cuadra"] is False and "0.01" in diffs and estado["tocado"],
+                    "H-5: alterar una fila del Libro en 0.01 da cuadra:false con la diferencia")
+        probar(con, rfc_cli, h5_cuadre_normal_y_alterado)
+
+        print("REP-2: REP cancelado en un mes ya declarado se corrige con complementaria de ese mes")
+        def rep2_complementaria(t):
+            import copy
+            import cierre_mes
+            _, ppd = _factura(con, t, rol="recibida", rfc_empresa=rfc_cli, rfc_contraparte=rfc_prov,
+                              fecha=date(2026, 11, 10), subtotal="1000.00", iva="160.00", total="1160.00",
+                              metodo="PPD", forma="99")
+            cid, rep_uuid = _pago(con, t, uuid_factura=ppd, fecha=date(2026, 11, 25), importe="1160.00",
+                                  rfc_emisor=rfc_prov, rfc_receptor=rfc_cli, estatus="vigente")
+            nov_antes = _libro(con, t, 2026, 11)
+            revisar(nov_antes["acreditable"]["total_iva"] == "160.00",
+                    "REP-2: con el REP vigente, noviembre acredita 160.00")
+            snapshot_nov = copy.deepcopy(nov_antes)
+            con.execute("UPDATE complementos_pago SET estatus_sat = 'cancelado' WHERE id = %s", (cid,))
+            nov_despues = _libro(con, t, 2026, 11)
+            dic = _libro(con, t, 2026, 12)
+            revisar(nov_despues["acreditable"]["total_iva"] == "0.00"
+                    and nov_despues["pendiente_ppd_iva"] == "160.00",
+                    "REP-2: al cancelar el REP, noviembre (mes del pago) queda en 0.00 y pendiente 160.00")
+            revisar(dic["acreditable"]["total_iva"] == "0.00",
+                    "REP-2: diciembre no resta el IVA; no se mueve al mes en curso")
+            diferencias, avisos = cierre_mes._diferencias_iva(snapshot_nov, nov_despues)
+            cambio = next((d for d in diferencias if d.get("bloque") == "acreditable"
+                           and d.get("campo") == "total_iva"), None)
+            revisar(cambio is not None and cambio.get("antes") == "160.00"
+                    and cambio.get("ahora") == "0.00" and bool(avisos),
+                    "REP-2: la diferencia queda en noviembre para declaración complementaria")
+        probar(con, rfc_cli, rep2_complementaria)
+
+
 def main() -> int:
     probar_con_base()
     print()
