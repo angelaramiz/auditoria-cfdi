@@ -922,6 +922,178 @@ def probar_con_base() -> None:
                     "H-2: PUE recibida con extracto que solo toca noviembre queda sin estado de cuenta")
         probar(con, rfc_cli, h2_recibida_sin_cobertura)
 
+        print("H-2 (dictamen): orillas y huecos de máximo 5 días en la unión de extractos")
+        def h2_criterio(extractos, *,
+                        cubre: bool, anio: int = 2026, mes: int = 11,
+                        fecha_venta: date = date(2026, 11, 22)):
+            def caso(t):
+                _, uid = _factura(con, t, rol="emitida", rfc_empresa=rfc_prov, rfc_contraparte=rfc_cli,
+                                  fecha=fecha_venta, subtotal="1000.00", iva="160.00", total="1160.00")
+                for desde, hasta in extractos:
+                    _extracto(con, t, desde, hasta)
+                libro = _libro(con, t, anio, mes)
+                if cubre:
+                    revisar(libro["causado"]["total_iva"] == "0.00"
+                            and libro["pendiente_causar_iva"] == "160.00"
+                            and _aviso(libro, "pue_sin_pago_conciliado", uid) is not None
+                            and _aviso(libro, "pue_sin_cobro_confirmado", uid) is None,
+                            f"H-2 criterio: {extractos} cubre el mes y deja 160.00 pendientes")
+                else:
+                    aviso = _aviso(libro, "pue_sin_cobro_confirmado", uid)
+                    revisar(libro["causado"]["total_iva"] == "160.00"
+                            and libro["pendiente_causar_iva"] == "0.00"
+                            and aviso is not None
+                            and "estado de cuenta" in (aviso.get("mensaje") or "")
+                            and _aviso(libro, "pue_sin_pago_conciliado", uid) is None,
+                            f"H-2 criterio: {extractos} no cubre el mes y causa 160.00 con aviso")
+            return caso
+
+        probar(con, rfc_prov, h2_criterio([(date(2026, 11, 1), date(2026, 11, 15))], cubre=False))
+        probar(con, rfc_prov, h2_criterio([(date(2026, 11, 16), date(2026, 11, 30))], cubre=False))
+        probar(con, rfc_prov, h2_criterio([(date(2026, 11, 6), date(2026, 11, 25))], cubre=True))
+        probar(con, rfc_prov, h2_criterio([(date(2026, 11, 7), date(2026, 11, 30))], cubre=False))
+        probar(con, rfc_prov, h2_criterio([(date(2026, 11, 1), date(2026, 11, 24))], cubre=False))
+        probar(con, rfc_prov, h2_criterio(
+            [(date(2026, 11, 1), date(2026, 11, 10)), (date(2026, 11, 16), date(2026, 11, 30))],
+            cubre=True,
+        ))
+        probar(con, rfc_prov, h2_criterio(
+            [(date(2026, 11, 1), date(2026, 11, 10)), (date(2026, 11, 17), date(2026, 11, 30))],
+            cubre=False,
+        ))
+        probar(con, rfc_prov, h2_criterio(
+            [(date(2026, 2, 1), date(2026, 2, 23))], cubre=True, anio=2026, mes=2,
+            fecha_venta=date(2026, 2, 20),
+        ))
+        probar(con, rfc_prov, h2_criterio(
+            [(date(2026, 2, 1), date(2026, 2, 22))], cubre=False, anio=2026, mes=2,
+            fecha_venta=date(2026, 2, 20),
+        ))
+        probar(con, rfc_prov, h2_criterio(
+            [(date(2026, 2, 1), date(2026, 2, 10)), (date(2026, 2, 16), date(2026, 2, 28))],
+            cubre=True, anio=2026, mes=2, fecha_venta=date(2026, 2, 20),
+        ))
+        probar(con, rfc_prov, h2_criterio(
+            [(date(2026, 2, 1), date(2026, 2, 10)), (date(2026, 2, 17), date(2026, 2, 28))],
+            cubre=False, anio=2026, mes=2, fecha_venta=date(2026, 2, 20),
+        ))
+
+        print("H-6: venta PUE en efectivo causa IVA completo en el mes de la venta")
+        def h6_deposito_parcial(t):
+            fid, uid = _factura(con, t, rol="emitida", rfc_empresa=rfc_prov, rfc_contraparte=rfc_cli,
+                                fecha=date(2026, 11, 10), subtotal="1000.00", iva="160.00", total="1160.00",
+                                forma="01")
+            _conc(con, t, factura_id=fid, fecha=date(2026, 11, 20), importe="580.00", tipo="abono",
+                  objetivo="1160.00", diferencia="580.00")
+            nov = _libro(con, t, 2026, 11)
+            dic = _libro(con, t, 2026, 12)
+            aviso = _aviso(nov, "pue_sin_cobro_confirmado", uid)
+            revisar(nov["causado"]["total_iva"] == "160.00" and nov["causado"]["total_base"] == "1000.00"
+                    and nov["pendiente_causar_iva"] == "0.00" and dic["causado"]["total_iva"] == "0.00",
+                    "H-6: depósito parcial de 580 sobre 1,160 causa IVA completo 160.00 en noviembre")
+            revisar(aviso is not None and "efectivo" in (aviso.get("mensaje") or "").lower()
+                    and "parcial" in (aviso.get("mensaje") or "").lower()
+                    and "no cambia" in (aviso.get("mensaje") or "").lower(),
+                    "H-6: el depósito parcial lleva aviso sin cambiar mes ni monto")
+        probar(con, rfc_prov, h6_deposito_parcial)
+
+        def h6_deposito_posterior(t):
+            fid, uid = _factura(con, t, rol="emitida", rfc_empresa=rfc_prov, rfc_contraparte=rfc_cli,
+                                fecha=date(2026, 11, 30), subtotal="1000.00", iva="160.00", total="1160.00",
+                                forma="01")
+            _conc(con, t, factura_id=fid, fecha=date(2026, 12, 2), importe="1160.00", tipo="abono",
+                  objetivo="1160.00", diferencia="0.00")
+            nov = _libro(con, t, 2026, 11)
+            dic = _libro(con, t, 2026, 12)
+            aviso = _aviso(nov, "pue_sin_cobro_confirmado", uid)
+            revisar(nov["causado"]["total_iva"] == "160.00" and nov["causado"]["total_base"] == "1000.00"
+                    and nov["pendiente_causar_iva"] == "0.00",
+                    "H-6: venta del 30-nov en efectivo con depósito del 2-dic causa 160.00 en noviembre")
+            revisar(dic["causado"]["total_iva"] == "0.00" and dic["causado"]["total_base"] == "0.00",
+                    "H-6: el depósito posterior de diciembre no causa IVA en diciembre")
+            revisar(aviso is not None and "efectivo" in (aviso.get("mensaje") or "").lower()
+                    and "posterior" in (aviso.get("mensaje") or "").lower()
+                    and "no cambia" in (aviso.get("mensaje") or "").lower(),
+                    "H-6: el depósito posterior lleva aviso sin cambiar mes ni monto")
+        probar(con, rfc_prov, h6_deposito_posterior)
+
+        def h6_deposito_no_coincide(t):
+            fid, uid = _factura(con, t, rol="emitida", rfc_empresa=rfc_prov, rfc_contraparte=rfc_cli,
+                                fecha=date(2026, 11, 10), subtotal="1000.00", iva="160.00", total="1160.00",
+                                forma="01")
+            _conc(con, t, factura_id=fid, fecha=date(2026, 11, 20), importe="1200.00", tipo="abono",
+                  objetivo="1160.00", diferencia="-40.00")
+            nov = _libro(con, t, 2026, 11)
+            dic = _libro(con, t, 2026, 12)
+            aviso = _aviso(nov, "pue_sin_cobro_confirmado", uid)
+            revisar(nov["causado"]["total_iva"] == "160.00" and nov["causado"]["total_base"] == "1000.00"
+                    and nov["pendiente_causar_iva"] == "0.00" and dic["causado"]["total_iva"] == "0.00",
+                    "H-6: depósito de 1,200 sobre venta de 1,160 causa 160.00 una sola vez")
+            revisar(aviso is not None and "efectivo" in (aviso.get("mensaje") or "").lower()
+                    and "no coincide" in (aviso.get("mensaje") or "").lower()
+                    and "no cambia" in (aviso.get("mensaje") or "").lower()
+                    and _aviso(nov, "pue_cobro_excede_total", uid) is None,
+                    "H-6: el depósito que no coincide avisa y no genera exceso sobre el IVA")
+        probar(con, rfc_prov, h6_deposito_no_coincide)
+
+        def h6_deposito_exacto(t):
+            fid, uid = _factura(con, t, rol="emitida", rfc_empresa=rfc_prov, rfc_contraparte=rfc_cli,
+                                fecha=date(2026, 11, 10), subtotal="1000.00", iva="160.00", total="1160.00",
+                                forma="01")
+            _conc(con, t, factura_id=fid, fecha=date(2026, 11, 20), importe="1160.00", tipo="abono",
+                  objetivo="1160.00", diferencia="0.00")
+            nov = _libro(con, t, 2026, 11)
+            revisar(nov["causado"]["total_iva"] == "160.00" and nov["causado"]["total_base"] == "1000.00"
+                    and nov["pendiente_causar_iva"] == "0.00"
+                    and _aviso(nov, "pue_sin_cobro_confirmado", uid) is None
+                    and _aviso(nov, "pue_cobro_excede_total", uid) is None,
+                    "H-6: depósito completo del mismo mes causa 160.00 sin aviso")
+        probar(con, rfc_prov, h6_deposito_exacto)
+
+        def h6_parcial_mas_nota_mismo_mes(t):
+            fid, uid = _factura(con, t, rol="emitida", rfc_empresa=rfc_prov, rfc_contraparte=rfc_cli,
+                                fecha=date(2026, 11, 10), subtotal="1000.00", iva="160.00", total="1160.00",
+                                forma="01")
+            _conc(con, t, factura_id=fid, fecha=date(2026, 11, 20), importe="580.00", tipo="abono",
+                  objetivo="1160.00", diferencia="580.00")
+            _factura(con, t, rol="emitida", rfc_empresa=rfc_prov, rfc_contraparte=rfc_cli,
+                     fecha=date(2026, 11, 22), tipo="E", subtotal="500.00", iva="80.00", total="580.00",
+                     uuid_relacionado=uid)
+            nov = _libro(con, t, 2026, 11)
+            revisar(nov["causado"]["total_iva"] == "80.00" and nov["pendiente_causar_iva"] == "0.00"
+                    and _aviso(nov, "pue_sin_cobro_confirmado", uid) is not None,
+                    "H-6: depósito parcial más nota de 580 el mismo mes causa 80.00 con aviso")
+        probar(con, rfc_prov, h6_parcial_mas_nota_mismo_mes)
+
+        def h6_nota_en_diciembre(t):
+            fid, uid = _factura(con, t, rol="emitida", rfc_empresa=rfc_prov, rfc_contraparte=rfc_cli,
+                                fecha=date(2026, 11, 10), subtotal="1000.00", iva="160.00", total="1160.00",
+                                forma="01")
+            _conc(con, t, factura_id=fid, fecha=date(2026, 11, 20), importe="580.00", tipo="abono",
+                  objetivo="1160.00", diferencia="580.00")
+            _factura(con, t, rol="emitida", rfc_empresa=rfc_prov, rfc_contraparte=rfc_cli,
+                     fecha=date(2026, 12, 5), tipo="E", subtotal="500.00", iva="80.00", total="580.00",
+                     uuid_relacionado=uid)
+            nov = _libro(con, t, 2026, 11)
+            dic = _libro(con, t, 2026, 12)
+            revisar(nov["causado"]["total_iva"] == "160.00" and dic["causado"]["total_iva"] == "-80.00"
+                    and dic["causado"]["total_base"] == "-500.00",
+                    "H-6: con depósito parcial, la venta causa 160.00 en noviembre y la nota de diciembre -80.00")
+        probar(con, rfc_prov, h6_nota_en_diciembre)
+
+        def h6_transferencia_parcial_sigue_igual(t):
+            fid, uid = _factura(con, t, rol="emitida", rfc_empresa=rfc_prov, rfc_contraparte=rfc_cli,
+                                fecha=date(2026, 11, 10), subtotal="1000.00", iva="160.00", total="1160.00",
+                                forma="03")
+            _conc(con, t, factura_id=fid, fecha=date(2026, 11, 20), importe="580.00", tipo="abono",
+                  objetivo="1160.00", diferencia="580.00")
+            nov = _libro(con, t, 2026, 11)
+            revisar(nov["causado"]["total_iva"] == "80.00" and nov["causado"]["total_base"] == "500.00"
+                    and nov["pendiente_causar_iva"] == "80.00"
+                    and _aviso(nov, "pue_sin_cobro_confirmado", uid) is None,
+                    "H-6: transferencia con cobro parcial de 580 sigue en 80.00 causados y 80.00 pendientes")
+        probar(con, rfc_prov, h6_transferencia_parcial_sigue_igual)
+
         print("H-3: regla de efectivo solo para forma 01")
         def h3_pue_forma_05_conciliada(t):
             fid, uid = _factura(con, t, rol="recibida", rfc_empresa=rfc_cli, rfc_contraparte=rfc_prov,

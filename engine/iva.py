@@ -11,8 +11,12 @@ H1-F2 de dev_auditor), con aritmética exacta en centavos:
   queda pendiente; si no, se causa en el mes de la factura con aviso.
 - **IVA acreditable PUE**: se acredita en el mes del pago conciliado y en
   proporción a lo pagado; sin pago queda en ``pendiente_pue``. La cobertura del
-  mes se mide con la unión de extractos (al menos la mitad de los días del mes,
-  H-2); un extracto de otro mes que solo toca un día no cubre el mes.
+  mes se mide con la unión de extractos de todas las cuentas: debe empezar y
+  terminar a no más de 5 días de las orillas del mes y no dejar huecos de más
+  de 5 días (H-2); un extracto de otro mes que solo toca un día no cubre el mes.
+- **Venta PUE en efectivo**: causa el IVA completo en el mes de la factura,
+  conforme a LIVA art. 1-B; el depósito conciliado es solo evidencia y, si es
+  parcial, posterior o no coincide, deja aviso sin cambiar mes ni monto (H-6).
 - **IVA acreditable PPD**: se acredita en el mes del pago del REP, en
   proporción al importe pagado, con acumulado por factura; las notas
   relacionadas reducen primero el saldo. El estatus del REP (sin consultar,
@@ -882,13 +886,12 @@ def libro_iva(con, tenant_id, anio: int, mes: int, *, hoy: date | None = None) -
     extractos_cache: dict[tuple[int, int], bool] = {}
 
     def hay_estado_cuenta(anio_m: int, mes_m: int) -> bool:
-        """Cobertura real del mes por la unión de extractos (H-2).
+        """Cobertura real del mes por la unión de extractos (H-2, opción A).
 
-        Un extracto de otro mes que solo toca el mes en uno o pocos días no
-        cubre el mes. La unión de los periodos recortados al mes debe cubrir al
-        menos la mitad de sus días; así un estado de noviembre con movimientos
-        del 3 al 27 (sin movimiento el día 1) sí cubre noviembre, y dos
-        extractos por quincena también.
+        La unión de los periodos de todas las cuentas, recortados al mes, cubre
+        el mes solo si empieza a no más de 5 días de la orilla inicial, termina
+        a no más de 5 días de la orilla final y no deja huecos de más de 5 días
+        sin cubrir. Un hueco de 5 días pasa; uno de 6 no.
         """
         clave = (anio_m, mes_m)
         if clave not in extractos_cache:
@@ -906,21 +909,23 @@ def libro_iva(con, tenant_id, anio: int, mes: int, *, hoy: date | None = None) -
                     continue
                 intervalos.append((max(desde, ini_m), min(hasta, fin_m)))
             intervalos.sort()
-            cubiertos = 0
-            cursor = ini_m
+            fusionados: list[list[date]] = []
             for desde, hasta in intervalos:
-                if hasta < cursor:
-                    continue
-                inicio_tramo = max(desde, cursor)
-                if inicio_tramo > fin_m:
-                    break
-                fin_tramo = min(hasta, fin_m)
-                cubiertos += (fin_tramo - inicio_tramo).days + 1
-                cursor = fin_tramo + timedelta(days=1)
-                if cursor > fin_m:
-                    break
-            total_dias = (fin_m - ini_m).days + 1
-            extractos_cache[clave] = cubiertos * 2 >= total_dias
+                if not fusionados or desde > fusionados[-1][1] + timedelta(days=1):
+                    fusionados.append([desde, hasta])
+                elif hasta > fusionados[-1][1]:
+                    fusionados[-1][1] = hasta
+            cubre = bool(fusionados)
+            if cubre:
+                if (fusionados[0][0] - ini_m).days > 5:
+                    cubre = False
+                if (fin_m - fusionados[-1][1]).days > 5:
+                    cubre = False
+                for (_desde_prev, hasta_prev), (desde_sig, _hasta_sig) in zip(fusionados, fusionados[1:]):
+                    if (desde_sig - hasta_prev).days - 1 > 5:
+                        cubre = False
+                        break
+            extractos_cache[clave] = cubre
         return extractos_cache[clave]
 
     tratamientos: dict[str, tuple[str, str]] = {}
@@ -1196,6 +1201,7 @@ def libro_iva(con, tenant_id, anio: int, mes: int, *, hoy: date | None = None) -
             })
         # Eventos: cobros reales
         cobros_reales: list[tuple[date, str]] = []
+        pago_efectivo_pue = False
         if es_ppd and iva_decl_c > 0 or es_ppd:
             for docto in doctos_por_uuid.get(uuid_l, []):
                 if str(docto["rfc_emisor"]).strip().upper() != str(factura["rfc_emisor"]).strip().upper():
@@ -1218,22 +1224,95 @@ def libro_iva(con, tenant_id, anio: int, mes: int, *, hoy: date | None = None) -
                 })
                 cobros_reales.append((docto["fecha_pago"], "ppd"))
         elif es_pue:
-            for mov in conciliaciones_por_factura.get(str(factura["id"]), []):
-                if mov["tipo"] != "abono":
-                    continue
-                importe_c = _cargos(Decimal(mov["importe_objetivo"]) - Decimal(mov["diferencia"]))
-                if importe_c <= 0:
-                    continue
+            forma_pue = str(factura["forma_pago"] or "").strip()
+            if iva_decl_c > 0 and forma_pue == "01":
+                # H-6: venta PUE en efectivo. Causa el IVA completo en el mes de
+                # la factura; los depósitos conciliados son evidencia y aviso,
+                # nunca cobros parciales o posteriores que muevan el IVA.
+                mes_fact = (factura["fecha"].year, factura["fecha"].month)
+                depositos: list[tuple[dict, int]] = []
+                for mov in conciliaciones_por_factura.get(str(factura["id"]), []):
+                    if mov["tipo"] != "abono":
+                        continue
+                    importe_c = _cargos(Decimal(mov["importe_objetivo"]) - Decimal(mov["diferencia"]))
+                    if importe_c > 0:
+                        depositos.append((mov, importe_c))
+                mismo_mes = [par for par in depositos if (par[0]["fecha"].year, par[0]["fecha"].month) == mes_fact]
+                posteriores = [par for par in depositos if (par[0]["fecha"].year, par[0]["fecha"].month) > mes_fact]
+                anteriores = [par for par in depositos if (par[0]["fecha"].year, par[0]["fecha"].month) < mes_fact]
+                importe_mismo = sum(imp for _, imp in mismo_mes)
+                importe_total = sum(imp for _, imp in depositos)
+                exacto = bool(mismo_mes) and not posteriores and not anteriores and importe_mismo == total_c
+                evento_publico = None
+                if exacto and len(mismo_mes) == 1:
+                    evento_publico = _pago_publico_pue(mismo_mes[0][0], total_c)
                 eventos.append({
-                    "tipo": "pago", "fecha": mov["fecha"], "secuencia": len(eventos),
-                    "monto_c": importe_c, "creditable": True,
-                    "origen": "pago_pue", "descripcion": "Cobro PUE conciliado en banco",
-                    "pago_publico": _pago_publico_pue(mov, importe_c),
+                    "tipo": "pago", "fecha": factura["fecha"], "secuencia": len(eventos),
+                    "monto_c": total_c, "creditable": True, "origen": "pago_pue",
+                    "sintetico": True,
+                    "descripcion": "Causado PUE en efectivo en el mes de la venta",
+                    "pago_publico": evento_publico,
                 })
-                cobros_reales.append((mov["fecha"], "pue"))
+                pago_efectivo_pue = True
+                if mes_fact == (anio, mes) and not exacto:
+                    if not depositos:
+                        situacion = "no hay depósito conciliado en banco"
+                    elif posteriores and not mismo_mes:
+                        if importe_total == total_c and not anteriores:
+                            situacion = "el depósito conciliado es posterior a la venta"
+                        else:
+                            situacion = (
+                                f"el depósito conciliado es posterior a la venta y no coincide con el total "
+                                f"({_fmt(importe_total)} de {_fmt(total_c)})"
+                            )
+                    elif mismo_mes and importe_mismo < total_c and not anteriores and importe_total == importe_mismo:
+                        situacion = (
+                            f"el depósito conciliado es parcial ({_fmt(importe_mismo)} de {_fmt(total_c)})"
+                        )
+                    else:
+                        situacion = (
+                            f"el depósito conciliado no coincide con el total "
+                            f"({_fmt(importe_total)} de {_fmt(total_c)})"
+                        )
+                    avisos.append({
+                        "tipo": "pue_sin_cobro_confirmado",
+                        "factura_uuid": uuid,
+                        "direccion": "cobro",
+                        "bloque": "causado",
+                        "fecha_factura": factura["fecha"].isoformat(),
+                        "rfc_contraparte": factura["rfc_receptor"],
+                        "base": format(base_decl, "f"),
+                        "iva": format(iva_decl, "f"),
+                        "total": format(total, "f"),
+                        "fecha_corte": fin.isoformat(),
+                        "depositos_conciliados": [
+                            {"fecha": mov["fecha"].isoformat(), "importe": _fmt(imp)}
+                            for mov, imp in depositos
+                        ],
+                        "mensaje": (
+                            f"Factura PUE emitida en efectivo del {factura['fecha'].isoformat()} por "
+                            f"{_fmt(total_c)}: {situacion}. El IVA de {format(iva_decl, 'f')} se causa completo "
+                            "en el mes de la venta; el depósito bancario es solo evidencia y no cambia el mes "
+                            "ni el monto del IVA causado."
+                        ),
+                    })
+            else:
+                for mov in conciliaciones_por_factura.get(str(factura["id"]), []):
+                    if mov["tipo"] != "abono":
+                        continue
+                    importe_c = _cargos(Decimal(mov["importe_objetivo"]) - Decimal(mov["diferencia"]))
+                    if importe_c <= 0:
+                        continue
+                    eventos.append({
+                        "tipo": "pago", "fecha": mov["fecha"], "secuencia": len(eventos),
+                        "monto_c": importe_c, "creditable": True,
+                        "origen": "pago_pue", "descripcion": "Cobro PUE conciliado en banco",
+                        "pago_publico": _pago_publico_pue(mov, importe_c),
+                    })
+                    cobros_reales.append((mov["fecha"], "pue"))
         # PUE con IVA: si no hay cobro real (aunque haya notas), decidir si se causa con aviso o queda pendiente.
         # H-1: la ausencia de cobros se mide por cobros reales, no por eventos (las notas también son eventos).
-        if es_pue and iva_decl_c > 0 and not cobros_reales:
+        if es_pue and iva_decl_c > 0 and not cobros_reales and not pago_efectivo_pue:
             mes_fact = (factura["fecha"].year, factura["fecha"].month)
             forma = str(factura["forma_pago"] or "").strip()
             mes_en_curso = mes_fact >= (hoy.year, hoy.month)
@@ -1247,7 +1326,10 @@ def libro_iva(con, tenant_id, anio: int, mes: int, *, hoy: date | None = None) -
                 motivo_aviso = f"la forma de pago {forma or '(vacía)'} no pasa por banco"
             elif not hay_estado_cuenta(mes_fact[0], mes_fact[1]):
                 causa_con_aviso = True
-                motivo_aviso = f"falta estado de cuenta de {mes_fact[0]:04d}-{mes_fact[1]:02d}"
+                motivo_aviso = (
+                    f"falta estado de cuenta de {mes_fact[0]:04d}-{mes_fact[1]:02d} "
+                    "o no cubre el mes (orillas y huecos de máximo 5 días)"
+                )
             if causa_con_aviso:
                 eventos.append({
                     "tipo": "pago", "fecha": factura["fecha"], "secuencia": len(eventos),
@@ -1667,7 +1749,10 @@ def libro_iva(con, tenant_id, anio: int, mes: int, *, hoy: date | None = None) -
                     if mes_fact == (anio, mes):
                         motivo_pend = "sin_estado_de_cuenta" if not hay_estado_cuenta(mes_fact[0], mes_fact[1]) else "sin_pago_conciliado"
                         if motivo_pend == "sin_estado_de_cuenta":
-                            detalle = f"falta estado de cuenta de {mes_fact[0]:04d}-{mes_fact[1]:02d}"
+                            detalle = (
+                                f"falta estado de cuenta de {mes_fact[0]:04d}-{mes_fact[1]:02d} "
+                                "o no cubre el mes (orillas y huecos de máximo 5 días)"
+                            )
                         else:
                             detalle = f"sin pago conciliado en banco al cierre del {fin.isoformat()}"
                         avisos.append({
