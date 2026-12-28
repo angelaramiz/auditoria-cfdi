@@ -192,6 +192,10 @@ class ReversaPolizaEntrada(BaseModel):
     fecha: date | None = None
 
 
+class AnularPolizaEntrada(BaseModel):
+    motivo: str = Field(min_length=1, max_length=500)
+
+
 class ConfirmacionPueEntrada(BaseModel):
     factura_uuid: str = Field(min_length=1, max_length=64)
     anio: int | None = Field(default=None, ge=2000, le=2100)
@@ -1633,6 +1637,27 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                 bitacora(
                     con, sesion["tenant_id"], sesion["usuario_id"], "contabilidad_poliza_reversa_creada",
                     {"poliza_id": poliza["id"], "reversa_de_id": poliza["reversa_de_id"]},
+                )
+                return {"poliza": poliza, "avisos": poliza.get("avisos") or []}
+        except (contabilidad.ErrorContabilidad, psycopg.errors.Error) as error:
+            raise _cortar_poliza(error) from error
+
+    @router.post("/polizas/{poliza_id}/anular")
+    def anular_poliza_contable(
+        poliza_id: str, entrada: AnularPolizaEntrada, sesion: dict = Depends(sesion_actual)
+    ) -> dict:
+        if sesion["rol"] not in polizas_contables.ROLES_APROBADOR:
+            raise HTTPException(status_code=403, detail="Solo fiscalista o administrador anulan pólizas.")
+        try:
+            with conexion(sesion["tenant_id"], usuario_id=sesion["usuario_id"], rol=sesion["rol"]) as con:
+                poliza = polizas_contables.anular_poliza(
+                    con, sesion["tenant_id"], sesion["usuario_id"], poliza_id,
+                    entrada.model_dump(mode="json"),
+                )
+                bitacora(
+                    con, sesion["tenant_id"], sesion["usuario_id"], "contabilidad_poliza_anulada",
+                    {"poliza_id": poliza["id"], "tipo": poliza["tipo"],
+                     "motivo_anulacion": poliza.get("motivo_anulacion")},
                 )
                 return {"poliza": poliza}
         except (contabilidad.ErrorContabilidad, psycopg.errors.Error) as error:

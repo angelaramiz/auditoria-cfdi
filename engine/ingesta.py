@@ -11,6 +11,7 @@ Requiere psycopg 3 y la base levantada.
 from __future__ import annotations
 
 import hashlib
+from datetime import date
 from decimal import Decimal
 from uuid import UUID
 
@@ -191,15 +192,17 @@ def _guardar_complementos(cursor, tenant_id, resultado, empresa_nombre: str | No
     for rep in resultado.complementos:
         if not rep.uuid:
             continue
+        fechas = [d.isoformat() for d in (getattr(rep, "fechas_pago", None) or ([rep.fecha_pago] if rep.fecha_pago else []))]
         cursor.execute(
             """
             INSERT INTO complementos_pago (
                 tenant_id, uuid_rep, rfc_emisor, rfc_receptor, fecha_pago,
-                forma_pago, moneda, tipo_cambio, monto_total
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                forma_pago, moneda, tipo_cambio, monto_total, fechas_pago
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
             ON CONFLICT (tenant_id, uuid_rep) DO UPDATE SET
                 monto_total = EXCLUDED.monto_total,
-                fecha_pago  = EXCLUDED.fecha_pago
+                fecha_pago  = EXCLUDED.fecha_pago,
+                fechas_pago = EXCLUDED.fechas_pago
             RETURNING id
             """,
             (
@@ -212,6 +215,7 @@ def _guardar_complementos(cursor, tenant_id, resultado, empresa_nombre: str | No
                 rep.moneda,
                 rep.tipo_cambio,
                 rep.monto_total_pagos,
+                __import__("json").dumps(fechas),
             ),
         )
         complemento_id = cursor.fetchone()[0]
@@ -391,7 +395,7 @@ def _completar_contexto_guardado(cursor, tenant_id, contexto):
     existentes = {str(c.uuid).lower() for c in contexto.complementos if getattr(c, "uuid", None)}
     for comp in cursor.execute(
         "SELECT id, uuid_rep, rfc_emisor, rfc_receptor, fecha_pago, forma_pago, moneda, "
-        "tipo_cambio, monto_total FROM complementos_pago WHERE tenant_id = %s "
+        "tipo_cambio, monto_total, fechas_pago FROM complementos_pago WHERE tenant_id = %s "
         "ORDER BY fecha_pago, uuid_rep",
         (tenant,),
     ).fetchall():
@@ -413,6 +417,10 @@ def _completar_contexto_guardado(cursor, tenant_id, contexto):
                 moneda=str(comp[6]),
                 tipo_cambio=Decimal(str(comp[7] or 1)),
                 monto_total_pagos=Decimal(str(comp[8] or 0)),
+                fechas_pago=(
+                    [date.fromisoformat(str(f)) for f in comp[9]]
+                    if isinstance(comp[9], list) and comp[9] else [comp[4]]
+                ),
                 doctos=[
                     DoctoRelacionado(
                         uuid=d[0],

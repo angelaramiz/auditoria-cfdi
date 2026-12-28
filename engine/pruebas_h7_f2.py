@@ -363,6 +363,7 @@ def crear_factura(
     contraparte_rfc: str | None = None, contraparte_nombre: str | None = "Contraparte H7",
     concepto_importe: str | None = None, concepto_descuento: str | None = None,
     concepto_clave: str = "81111500", concepto_tasa_ieps: str = "0.0000",
+    concepto_tasa_iva: str = "0.1600", concepto_iva_exento: bool = False,
     estatus: str = "vigente", listo1: bool = True, listo2: bool = True,
     usuario_id: str | None = None, uuid_relacionado: str | None = None,
 ) -> str:
@@ -407,10 +408,10 @@ def crear_factura(
             INSERT INTO conceptos
                 (tenant_id, factura_id, clave_prod_serv, descripcion, cantidad, valor_unitario,
                  descuento, tasa_iva, iva_exento, tasa_ieps, importe)
-            VALUES (%s, %s, %s, 'Servicio de prueba H7-F2', 1, %s, %s, 0.1600, false, %s, %s)
+            VALUES (%s, %s, %s, 'Servicio de prueba H7-F2', 1, %s, %s, %s, %s, %s, %s)
             """,
             (tenant_id, str(factura_id), concepto_clave, subtotal, desc_concepto,
-             concepto_tasa_ieps, importe_concepto),
+             concepto_tasa_iva, bool(concepto_iva_exento), concepto_tasa_ieps, importe_concepto),
         )
         con.commit()
     if listo1 or listo2:
@@ -990,7 +991,7 @@ def probar_polizas(dsn: str, ctx: dict) -> None:
     r = cl.post(
         f"/api/v1/contabilidad/polizas/{p_orig['id']}/reversar",
         headers=cab(ctx["tok_fiscal"]),
-        json={"motivo": "Reversa de prueba por corrección", "fecha": "2026-12-15"},
+        json={"motivo": "Reversa de prueba por corrección", "fecha": "2026-11-28"},
     )
     revisar(r.status_code == 201 and r.json()["poliza"]["estado"] == "propuesta" and r.json()["poliza"]["tipo"] == "reversa", "se crea la reversa como propuesta")
     p_rev = r.json()["poliza"]

@@ -24,6 +24,7 @@ Centavos enteros en todo el módulo; nunca se redondea dentro de sumas.
 from __future__ import annotations
 
 import calendar
+import json
 import uuid as uuidlib
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
@@ -31,6 +32,7 @@ from decimal import Decimal, ROUND_HALF_UP
 import psycopg
 from psycopg.rows import dict_row
 
+import cierre_mes
 import cola_contable
 import contabilidad
 import contabilidad_base
@@ -128,6 +130,144 @@ def _exigir_periodo_abierto(con, tenant_id, anio: int, mes: int) -> None:
     ).fetchone()
     if fila and fila["estado"] == "cerrado":
         raise ConflictoContable(f"El periodo {int(mes):02d}/{int(anio)} está cerrado; no admite pólizas.")
+
+
+def _bloquear_mes(con, tenant_id, anio: int, mes: int) -> None:
+    """Candado compartido del cierre (M3/R7): espera a un cierre en curso."""
+    clave = cierre_mes.clave_bloqueo_cierre(tenant_id, int(anio), int(mes))
+    con.execute("SELECT pg_advisory_xact_lock_shared(%s)", (int(clave),))
+
+
+def _exigir_periodo_abierto_con_candado(con, tenant_id, anio: int, mes: int) -> None:
+    _bloquear_mes(con, tenant_id, anio, mes)
+    _exigir_periodo_abierto(con, tenant_id, anio, mes)
+
+
+def _factura_tiene_poliza_vigente(con, tenant_id, factura: dict) -> bool:
+    uuid_f = str(factura["uuid_cfdi"]).lower()
+    fila = con.execute(
+        """
+        SELECT p.id
+          FROM hechos_contables h
+          JOIN polizas p ON p.tenant_id = h.tenant_id AND p.id = h.poliza_activa_id
+         WHERE h.tenant_id = %s
+           AND h.hecho_tipo = 'factura'
+           AND lower(h.hecho_clave) = %s
+           AND p.estado = 'aprobada'
+           AND NOT EXISTS (
+               SELECT 1 FROM polizas r
+                WHERE r.tenant_id = p.tenant_id AND r.reversa_de_id = p.id
+                  AND r.estado = 'aprobada'
+           )
+         LIMIT 1
+        """,
+        (str(tenant_id), f"cfdi:{uuid_f}"),
+    ).fetchone()
+    return bool(fila)
+
+
+def _factura_registrada(con, tenant_id, factura: dict, fecha_arranque: date):
+    if factura["fecha"] < fecha_arranque:
+        apertura = con.execute(
+            "SELECT 1 FROM polizas WHERE tipo = 'apertura' AND estado = 'aprobada' LIMIT 1"
+        ).fetchone()
+        if apertura:
+            return True, None, None
+        return (
+            False,
+            "sin_apertura_aprobada",
+            "Pago o nota de factura anterior al arranque sin apertura aprobada (W1).",
+        )
+    if _factura_tiene_poliza_vigente(con, tenant_id, factura):
+        return True, None, None
+    return (
+        False,
+        "factura_sin_poliza_aprobada",
+        "La factura no tiene póliza aprobada vigente (o fue reversada); primero registra o aprueba la póliza de la factura.",
+    )
+
+
+def _factura_relacionada_nota(con, factura: dict) -> dict | None:
+    uuid_rel = str(factura.get("uuid_relacionado") or "").strip().lower()
+    if uuid_rel:
+        fila = con.execute(
+            "SELECT * FROM facturas WHERE lower(uuid_cfdi) = %s AND tipo = 'I' LIMIT 1",
+            (uuid_rel,),
+        ).fetchone()
+        if fila:
+            return dict(fila)
+    fila = con.execute(
+        """
+        SELECT f.*
+          FROM iva_nota_vinculos v
+          JOIN facturas f ON f.tenant_id = v.tenant_id AND f.id = v.factura_id
+         WHERE v.nota_id = %s
+         LIMIT 1
+        """,
+        (str(factura["id"]),),
+    ).fetchone()
+    return dict(fila) if fila else None
+
+
+def _revisar_factura_actual(con, tenant_id, factura: dict, poliza: dict | None = None):
+    estatus = str(factura.get("estatus_sat") or "").strip().lower()
+    if estatus.startswith("cancelad"):
+        return (
+            "cancelacion_pendiente_criterio_d8",
+            "Factura cancelada: la cancelación, sustitución o reembolso requiere criterio (D8).",
+            {},
+        )
+    total_c = _cnt(factura["total"])
+    if total_c == 0 or str(factura["rfc_emisor"]).upper() == str(factura["rfc_receptor"]).upper():
+        return (
+            "total_cero_o_factura_propia_pendiente_criterio_d11",
+            "Factura con total cero o emitida a sí misma: pendiente de criterio (D11).",
+            {},
+        )
+    conceptos = [dict(x) for x in con.execute(
+        "SELECT * FROM conceptos WHERE factura_id = %s ORDER BY id", (str(factura["id"]),)
+    ).fetchall()]
+    if any(_cnt(c.get("tasa_ieps") or 0) > 0 and _cnt(c.get("importe") or 0) > 0 for c in conceptos) or _cnt(factura.get("ieps")) > 0:
+        return (
+            "ieps_pendiente_criterio_d10",
+            "Factura con IEPS o impuesto local: falta mapeo contable (D10).",
+            {"ieps": _fmt(_cnt(factura.get("ieps") or 0))},
+        )
+    desc_factura_c = _cnt(factura.get("descuento"))
+    desc_conceptos_c = sum(_cnt(c.get("descuento")) for c in conceptos)
+    if desc_factura_c - desc_conceptos_c > 0:
+        return (
+            "descuento_global_pendiente_criterio_d9",
+            "Descuento global o no conciliable con los conceptos: pendiente de criterio (D9).",
+            {"descuento_factura": _fmt(desc_factura_c), "descuento_conceptos": _fmt(desc_conceptos_c)},
+        )
+    if any(
+        _cnt(c.get("importe")) != _cnt(Decimal(c.get("cantidad") or 0) * Decimal(c.get("valor_unitario") or 0)
+                                     - Decimal(c.get("descuento") or 0))
+        for c in conceptos
+    ):
+        return (
+            "descuento_no_conciliable_pendiente_criterio_d9",
+            "El importe de un concepto no coincide con cantidad × valor unitario − descuento (D9).",
+            {},
+        )
+    if poliza is not None:
+        meta = poliza.get("metadata") or {}
+        base_actual = _cnt(Decimal(factura["subtotal"]) - Decimal(factura["descuento"]))
+        iva_actual = _cnt(factura.get("iva_trasladado"))
+        if "iva_total_centavos" in meta and iva_actual != int(meta.get("iva_total_centavos") or 0):
+            return (
+                "factura_modificada_despues_de_poliza",
+                "La factura cambió su IVA después de registrarse la póliza; requiere ajuste sin editar la aprobada (R24).",
+                {"iva_actual": _fmt(iva_actual), "iva_poliza": _fmt(int(meta.get("iva_total_centavos") or 0))},
+            )
+        if "base_centavos" in meta and base_actual != int(meta.get("base_centavos") or 0):
+            return (
+                "factura_modificada_despues_de_poliza",
+                "La base de la factura cambió después de registrarse la póliza; requiere ajuste sin editar la aprobada (R24).",
+                {"base_actual": _fmt(base_actual), "base_poliza": _fmt(int(meta.get("base_centavos") or 0))},
+            )
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -335,7 +475,13 @@ def _libro_campos(libro: dict) -> dict:
 
 
 def _libro_factura(libro: dict, uuid_factura: str) -> dict:
-    """IVA de una factura tomado del Libro del mes (devengado y pendiente)."""
+    """IVA de una factura tomado del Libro del mes (devengado y pendiente).
+
+    ``notas_aplicadas_c`` devuelve el IVA de las notas del mismo mes que el
+    Libro absorbió en el saldo de la factura: el Libro las descuenta de las
+    filas o pendientes, pero la póliza de la factura se registra por su IVA
+    bruto de cabecera y la nota hace su contrapartida (P-2).
+    """
     uuid_l = uuid_factura.lower()
     causado_c = sum(
         _cnt(f.get("iva")) for f in libro["causado"]["filas"]
@@ -361,10 +507,18 @@ def _libro_factura(libro: dict, uuid_factura: str) -> dict:
         _cnt(p.get("iva_pendiente")) for p in libro.get("pendiente_ppd", [])
         if str(p.get("factura_uuid", "")).lower() == uuid_l
     )
+    periodo = f"{int(libro['periodo']['anio']):04d}-{int(libro['periodo']['mes']):02d}"
+    notas_c = sum(
+        _cnt(n.get("iva_absorbido") if n.get("iva_absorbido") is not None else n.get("iva"))
+        for n in libro.get("notas_ppd_aplicadas", [])
+        if str(n.get("uuid_relacionado", "")).lower() == uuid_l
+        and str(n.get("fecha", ""))[:7] == periodo
+    )
     return {
         "causado_c": causado_c, "pendiente_causar_c": pend_c,
         "acreditable_c": acred_c, "no_acreditable_c": noacred_c,
         "pendiente_pue_c": pend_pue_c, "pendiente_ppd_c": pend_ppd_c,
+        "notas_aplicadas_c": notas_c,
     }
 
 
@@ -583,69 +737,140 @@ def _crear_o_reutilizar_poliza(
     metadata: dict | None = None, creado_por=None, origen: str = "sistema",
     libro: dict | None = None, reversa_de_id: str | None = None, motivo: str | None = None,
 ) -> dict:
-    """Crea la póliza de un hecho o devuelve la activa existente (idempotente)."""
+    """Crea la póliza de un hecho, reutiliza su propuesta o devuelve la activa.
+
+    Una sola póliza activa por hecho (R2): si ya hay una propuesta o borrador
+    sin reversa aprobada se actualiza en sitio; si al reintentar ya se cumple
+    la condición de aprobación (segundo LISTO o REP vigente), esa misma
+    propuesta se aprueba. Una póliza aprobada vigente es inmutable.
+    """
     hecho = _guardar_hecho(con, tenant_id, hecho_tipo, hecho_clave)
     hecho = dict(con.execute(
         "SELECT * FROM hechos_contables WHERE tenant_id = %s AND id = %s FOR UPDATE",
         (str(tenant_id), str(hecho["id"])),
     ).fetchone())
-    if hecho.get("poliza_activa_id"):
-        activa = con.execute(
-            "SELECT id FROM polizas WHERE tenant_id = %s AND id = %s",
-            (str(tenant_id), str(hecho["poliza_activa_id"])),
-        ).fetchone()
-        if activa:
-            fila = _obtener_poliza_fila(con, activa["id"])
-            return {"poliza": _publica_poliza(con, fila), "creada": False, "existente": True}
-        # Puntero huérfano: se limpia para permitir la generación.
-        con.execute(
-            "UPDATE hechos_contables SET poliza_activa_id = NULL WHERE tenant_id = %s AND id = %s",
-            (str(tenant_id), str(hecho["id"])),
-        )
-        hecho["poliza_activa_id"] = None
-
-    max_seq = con.execute(
-        "SELECT COALESCE(MAX(secuencia), 0) AS m FROM polizas WHERE tenant_id = %s AND hecho_id = %s",
-        (str(tenant_id), str(hecho["id"])),
-    ).fetchone()["m"]
-    secuencia = max(int(max_seq) + 1, int(hecho["secuencia_actual"]), 1)
-    con.execute(
-        "UPDATE hechos_contables SET secuencia_actual = %s, actualizado_en = now() WHERE tenant_id = %s AND id = %s",
-        (secuencia, str(tenant_id), str(hecho["id"])),
-    )
     campos_libro = _libro_campos(libro) if libro else {
         "libro_hash_entradas": None, "libro_base_fiscal": None,
         "libro_generado_en": None, "libro_origen": None,
     }
+    activa = None
+    if hecho.get("poliza_activa_id"):
+        fila_ptr = con.execute(
+            "SELECT * FROM polizas WHERE tenant_id = %s AND id = %s",
+            (str(tenant_id), str(hecho["poliza_activa_id"])),
+        ).fetchone()
+        if fila_ptr:
+            reversada = con.execute(
+                "SELECT 1 FROM polizas WHERE tenant_id = %s AND reversa_de_id = %s AND estado = 'aprobada' LIMIT 1",
+                (str(tenant_id), str(fila_ptr["id"])),
+            ).fetchone()
+            if not reversada:
+                activa = dict(fila_ptr)
+        if activa is None:
+            con.execute(
+                "UPDATE hechos_contables SET poliza_activa_id = NULL WHERE tenant_id = %s AND id = %s",
+                (str(tenant_id), str(hecho["id"])),
+            )
+            hecho["poliza_activa_id"] = None
+    if activa is None:
+        fila_act = con.execute(
+            """
+            SELECT p.*
+              FROM polizas p
+             WHERE p.tenant_id = %s AND p.hecho_id = %s
+               AND p.estado IN ('borrador', 'propuesta', 'aprobada')
+               AND NOT EXISTS (
+                   SELECT 1 FROM polizas r
+                    WHERE r.tenant_id = p.tenant_id AND r.reversa_de_id = p.id
+                      AND r.estado = 'aprobada'
+               )
+             ORDER BY p.secuencia DESC, p.creado_en DESC
+             LIMIT 1
+             FOR UPDATE
+            """,
+            (str(tenant_id), str(hecho["id"])),
+        ).fetchone()
+        if fila_act:
+            activa = dict(fila_act)
+
     debe, haber = _balance_lineas(lineas)
-    fila = con.execute(
-        """
-        INSERT INTO polizas
-            (tenant_id, hecho_id, secuencia, tipo, estado, fecha, concepto, moneda,
-             total_debe_centavos, total_haber_centavos, cuadra, origen, creado_por,
-             reversa_de_id, motivo, factura_id, factura_uuid, xml_hash,
-             doble_listo_snapshot, libro_hash_entradas, libro_base_fiscal,
-             libro_generado_en, libro_origen, documento_ref, rep_uuid, docto_id,
-             num_parcialidad, metadata)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, 'MXN', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                %s, %s, %s, %s::timestamptz, %s, %s, %s, %s, %s, %s::jsonb)
-        RETURNING *
-        """,
-        (
-            str(tenant_id), str(hecho["id"]), secuencia, tipo, estado_inicial, fecha, concepto,
-            debe, haber, (debe == haber and debe > 0),
-            origen, str(creado_por) if creado_por else None,
-            str(reversa_de_id) if reversa_de_id else None, motivo,
-            str(factura["id"]) if factura else None,
-            factura["uuid_cfdi"] if factura else None,
-            factura.get("xml_hash") if factura else None,
-            __import__("json").dumps(snapshot or {}, ensure_ascii=False, default=str),
-            campos_libro["libro_hash_entradas"], campos_libro["libro_base_fiscal"],
-            campos_libro["libro_generado_en"], campos_libro["libro_origen"],
-            documento_ref, rep_uuid, docto_id, num_parcialidad,
-            __import__("json").dumps(metadata or {}, ensure_ascii=False, default=str),
-        ),
-    ).fetchone()
+    if activa is not None:
+        if activa["estado"] == "aprobada":
+            fila = _obtener_poliza_fila(con, activa["id"])
+            return {"poliza": _publica_poliza(con, fila), "creada": False, "existente": True}
+        con.execute(
+            """
+            UPDATE polizas
+               SET estado = 'propuesta', fecha = %s, concepto = %s,
+                   total_debe_centavos = %s, total_haber_centavos = %s, cuadra = %s,
+                   reversa_de_id = %s, motivo = %s, factura_id = %s, factura_uuid = %s,
+                   xml_hash = %s, doble_listo_snapshot = %s::jsonb,
+                   libro_hash_entradas = %s, libro_base_fiscal = %s,
+                   libro_generado_en = %s::timestamptz, libro_origen = %s,
+                   documento_ref = %s, rep_uuid = %s, docto_id = %s,
+                   num_parcialidad = %s, metadata = %s::jsonb, actualizado_en = now()
+             WHERE tenant_id = %s AND id = %s
+            """,
+            (
+                fecha, concepto, debe, haber, (debe == haber and debe > 0),
+                str(reversa_de_id) if reversa_de_id else None, motivo,
+                str(factura["id"]) if factura else None,
+                factura["uuid_cfdi"] if factura else None,
+                factura.get("xml_hash") if factura else None,
+                json.dumps(snapshot or {}, ensure_ascii=False, default=str),
+                campos_libro["libro_hash_entradas"], campos_libro["libro_base_fiscal"],
+                campos_libro["libro_generado_en"], campos_libro["libro_origen"],
+                documento_ref, rep_uuid, docto_id, num_parcialidad,
+                json.dumps(metadata or {}, ensure_ascii=False, default=str),
+                str(tenant_id), str(activa["id"]),
+            ),
+        )
+        con.execute(
+            "DELETE FROM polizas_lineas WHERE tenant_id = %s AND poliza_id = %s",
+            (str(tenant_id), str(activa["id"])),
+        )
+        fila_id = activa["id"]
+        creada = False
+    else:
+        max_seq = con.execute(
+            "SELECT COALESCE(MAX(secuencia), 0) AS m FROM polizas WHERE tenant_id = %s AND hecho_id = %s",
+            (str(tenant_id), str(hecho["id"])),
+        ).fetchone()["m"]
+        secuencia = max(int(max_seq) + 1, int(hecho["secuencia_actual"]), 1)
+        con.execute(
+            "UPDATE hechos_contables SET secuencia_actual = %s, actualizado_en = now() WHERE tenant_id = %s AND id = %s",
+            (secuencia, str(tenant_id), str(hecho["id"])),
+        )
+        fila = con.execute(
+            """
+            INSERT INTO polizas
+                (tenant_id, hecho_id, secuencia, tipo, estado, fecha, concepto, moneda,
+                 total_debe_centavos, total_haber_centavos, cuadra, origen, creado_por,
+                 reversa_de_id, motivo, factura_id, factura_uuid, xml_hash,
+                 doble_listo_snapshot, libro_hash_entradas, libro_base_fiscal,
+                 libro_generado_en, libro_origen, documento_ref, rep_uuid, docto_id,
+                 num_parcialidad, metadata)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, 'MXN', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s::timestamptz, %s, %s, %s, %s, %s, %s::jsonb)
+            RETURNING *
+            """,
+            (
+                str(tenant_id), str(hecho["id"]), secuencia, tipo, estado_inicial, fecha, concepto,
+                debe, haber, (debe == haber and debe > 0),
+                origen, str(creado_por) if creado_por else None,
+                str(reversa_de_id) if reversa_de_id else None, motivo,
+                str(factura["id"]) if factura else None,
+                factura["uuid_cfdi"] if factura else None,
+                factura.get("xml_hash") if factura else None,
+                json.dumps(snapshot or {}, ensure_ascii=False, default=str),
+                campos_libro["libro_hash_entradas"], campos_libro["libro_base_fiscal"],
+                campos_libro["libro_generado_en"], campos_libro["libro_origen"],
+                documento_ref, rep_uuid, docto_id, num_parcialidad,
+                json.dumps(metadata or {}, ensure_ascii=False, default=str),
+            ),
+        ).fetchone()
+        fila_id = fila["id"]
+        creada = True
     for orden, linea in enumerate(lineas):
         con.execute(
             """
@@ -656,31 +881,32 @@ def _crear_o_reutilizar_poliza(
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
             """,
             (
-                str(tenant_id), str(fila["id"]), orden, linea["cuenta_id"], linea.get("tercero_id"),
+                str(tenant_id), str(fila_id), orden, linea["cuenta_id"], linea.get("tercero_id"),
                 int(linea["debe_centavos"]), int(linea["haber_centavos"]),
                 linea.get("descripcion") or "", linea.get("origen_tipo") or "sistema",
                 linea.get("origen_clave"), linea.get("tasa_iva"), linea.get("bloque_iva"),
-                linea.get("documento_ref"), __import__("json").dumps(linea.get("metadata") or {}, ensure_ascii=False, default=str),
+                linea.get("documento_ref"), json.dumps(linea.get("metadata") or {}, ensure_ascii=False, default=str),
             ),
         )
     con.execute(
         "UPDATE polizas SET total_debe_centavos = %s, total_haber_centavos = %s, cuadra = %s WHERE id = %s",
-        (debe, haber, (debe == haber and debe > 0), str(fila["id"])),
+        (debe, haber, (debe == haber and debe > 0), str(fila_id)),
     )
     if auto_aprobar and estado_inicial != "aprobada":
         # La aprobación por sistema exige doble LISTO en el snapshot; el
-        # trigger de base lo vuelve a comprobar.
+        # trigger de base lo vuelve a comprobar. Aplica también al reintento
+        # de una propuesta existente (P-7).
         con.execute(
             """
             UPDATE polizas
                SET estado = 'aprobada', aprobado_por_tipo = 'sistema',
                    aprobado_por = NULL, aprobada_en = now(), actualizado_en = now()
-             WHERE id = %s
+             WHERE tenant_id = %s AND id = %s
             """,
-            (str(fila["id"]),),
+            (str(tenant_id), str(fila_id)),
         )
-    fila = _obtener_poliza_fila(con, fila["id"])
-    return {"poliza": _publica_poliza(con, fila), "creada": True, "existente": False}
+    fila = _obtener_poliza_fila(con, fila_id)
+    return {"poliza": _publica_poliza(con, fila), "creada": creada, "existente": not creada}
 
 
 # ---------------------------------------------------------------------------
@@ -750,6 +976,11 @@ def _generar_factura(con, tenant_id, empresa_rfc: str, factura: dict, anio: int,
     ).fetchone()
     if existente and existente["poliza_id"]:
         fila = _publica_poliza(con, _obtener_poliza_fila(con, existente["poliza_id"]))
+        problema = _revisar_factura_actual(con, tenant_id, factura, fila)
+        if problema:
+            codigo, motivo, detalle = problema
+            bloqueo = _bloquear_factura(con, tenant_id, anio, mes, factura, codigo, motivo, detalle)
+            return {"estado": "existente", "poliza": fila, "poliza_id": fila["id"], "bloqueo": bloqueo}
         return {"estado": "existente", "poliza": fila, "poliza_id": fila["id"]}
 
     # Bloqueos D8–D11 antes de armar cualquier línea (sin póliza parcial).
@@ -794,6 +1025,19 @@ def _generar_factura(con, tenant_id, empresa_rfc: str, factura: dict, anio: int,
             "El importe de un concepto no coincide con cantidad × valor unitario − descuento (D9).",
         )
         return {"estado": "bloqueada", "bloqueo": b}
+
+    # P-3: una nota no puede entrar sola si la factura relacionada aún no tiene
+    # póliza aprobada vigente (o apertura si es anterior al arranque).
+    if tipo == "nota":
+        factura_rel = _factura_relacionada_nota(con, factura)
+        if factura_rel is not None:
+            cubierta, codigo_p3, motivo_p3 = _factura_registrada(con, tenant_id, factura_rel, fecha_arranque)
+            if not cubierta:
+                b = _bloquear_factura(
+                    con, tenant_id, anio, mes, factura, codigo_p3, motivo_p3,
+                    {"uuid_factura_relacionada": factura_rel["uuid_cfdi"]},
+                )
+                return {"estado": "bloqueada", "bloqueo": b}
 
     # Cuentas base de balance requeridas.
     faltan = _cuentas_faltantes(cuentas)
@@ -842,7 +1086,8 @@ def _generar_factura(con, tenant_id, empresa_rfc: str, factura: dict, anio: int,
         iva_lib = _libro_factura(libro, uuid_f)
         causado_c = iva_lib["causado_c"]
         pendiente_c = iva_lib["pendiente_causar_c"]
-        total_iva_c = causado_c + pendiente_c
+        notas_c = iva_lib["notas_aplicadas_c"]
+        total_iva_c = causado_c + pendiente_c + notas_c
         if total_iva_c == 0 and iva_header_c > 0:
             b = _bloquear_factura(
                 con, tenant_id, anio, mes, factura, "iva_factura_no_en_libro",
@@ -861,6 +1106,14 @@ def _generar_factura(con, tenant_id, empresa_rfc: str, factura: dict, anio: int,
             # mes: el cobro con complemento lo reclasifica a causado/cobrado.
             pendiente_c = total_iva_c
             causado_c = 0
+        else:
+            if notas_c:
+                if causado_c > 0:
+                    causado_c += notas_c
+                else:
+                    pendiente_c += notas_c
+            if causado_c + pendiente_c < total_iva_c:
+                pendiente_c += total_iva_c - causado_c - pendiente_c
         if base_c + total_iva_c != total_c:
             b = _bloquear_factura(
                 con, tenant_id, anio, mes, factura, "redondeo_pendiente_criterio_d16",
@@ -889,7 +1142,8 @@ def _generar_factura(con, tenant_id, empresa_rfc: str, factura: dict, anio: int,
         iva_lib = _libro_factura(libro, uuid_f)
         acred_c = iva_lib["acreditable_c"] + iva_lib["no_acreditable_c"]
         pend_c = iva_lib["pendiente_pue_c"] + iva_lib["pendiente_ppd_c"]
-        total_iva_c = acred_c + pend_c
+        notas_c = iva_lib["notas_aplicadas_c"]
+        total_iva_c = acred_c + pend_c + notas_c
         if total_iva_c == 0 and iva_header_c > 0:
             b = _bloquear_factura(
                 con, tenant_id, anio, mes, factura, "iva_factura_no_en_libro",
@@ -913,10 +1167,11 @@ def _generar_factura(con, tenant_id, empresa_rfc: str, factura: dict, anio: int,
             )
             return {"estado": "bloqueada", "bloqueo": b}
         lineas.extend(lineas_res)
-        lineas.append(_linea(_cuenta(cuentas, IVA_PENDIENTE)["id"], debe=total_iva_c,
-                             descripcion="IVA pendiente de pago (Libro)",
-                             origen_tipo="libro_iva", origen_clave=f"pendiente:{uuid_f}",
-                             documento_ref=uuid_f, bloque_iva="iva_pendiente"))
+        if total_iva_c:
+            lineas.append(_linea(_cuenta(cuentas, IVA_PENDIENTE)["id"], debe=total_iva_c,
+                                 descripcion="IVA pendiente de pago (Libro)",
+                                 origen_tipo="libro_iva", origen_clave=f"pendiente:{uuid_f}",
+                                 documento_ref=uuid_f, bloque_iva="iva_pendiente"))
         if iva_ret_c:
             lineas.append(_linea(_cuenta(cuentas, RET_IVA)["id"], haber=iva_ret_c,
                                  descripcion="IVA retenido por enterar", origen_tipo="cfdi",
@@ -946,9 +1201,19 @@ def _generar_factura(con, tenant_id, empresa_rfc: str, factura: dict, anio: int,
             return {"estado": "bloqueada", "bloqueo": b}
         lineas.extend(lineas_res)
         if iva_c:
-            # Si la nota aparece en el causado del mes, reduce IVA cobrado; si
-            # no, se asume que reduce saldo pendiente de una PPD no cobrada.
-            cuenta_iva = IVA_COBRADO if iva_nota["en_libro_causado"] else IVA_NO_COBRADO
+            # Si la nota aparece en el causado del mes o la factura relacionada
+            # ya tiene IVA causado, reduce IVA cobrado; si no, reduce el IVA
+            # no cobrado de una venta PPD aún no cobrada (P-2).
+            factura_rel = _factura_relacionada_nota(con, factura)
+            causado_rel_c = (
+                _libro_factura(libro, factura_rel["uuid_cfdi"])["causado_c"]
+                if factura_rel is not None else 0
+            )
+            es_pue_rel = (
+                factura_rel is not None and str(factura_rel.get("metodo_pago") or "").upper() == "PUE"
+            )
+            en_causado = bool(iva_nota["en_libro_causado"] or (es_pue_rel and causado_rel_c > 0))
+            cuenta_iva = IVA_COBRADO if en_causado else IVA_NO_COBRADO
             lineas.append(_linea(_cuenta(cuentas, cuenta_iva)["id"], debe=iva_c,
                                  descripcion="IVA de nota de crédito emitida",
                                  origen_tipo="libro_iva", origen_clave=f"nota:{uuid_f}",
@@ -1055,6 +1320,13 @@ def _generar_pago(con, tenant_id, empresa_rfc: str, complemento: dict, docto: di
                 "sin_apertura_aprobada", "Pago de factura anterior al arranque sin apertura aprobada (W1).",
                 factura_uuid=uuid_f,
             )}
+    elif not _factura_tiene_poliza_vigente(con, tenant_id, factura):
+        return {"estado": "bloqueada", "bloqueo": _guardar_bloqueo(
+            con, tenant_id, anio, mes, "complemento", hecho_clave,
+            "factura_sin_poliza_aprobada",
+            "La factura no tiene póliza aprobada vigente (o fue reversada); primero registra o aprueba la póliza de la factura.",
+            factura_uuid=uuid_f,
+        )}
     if str(factura.get("estatus_sat") or "").lower().startswith("cancelad"):
         return {"estado": "bloqueada", "bloqueo": _guardar_bloqueo(
             con, tenant_id, anio, mes, "complemento", hecho_clave,
@@ -1091,10 +1363,15 @@ def _generar_pago(con, tenant_id, empresa_rfc: str, complemento: dict, docto: di
     # Duplicados: misma parcialidad con otro REP o mismo importe/saldos con otro REP.
     duplicado = con.execute(
         """
-        SELECT id FROM polizas
-         WHERE tipo = %s AND factura_uuid = %s AND num_parcialidad = %s
-           AND estado IN ('borrador', 'propuesta', 'aprobada')
-           AND COALESCE(rep_uuid, '') <> %s
+        SELECT p.id FROM polizas p
+         WHERE p.tipo = %s AND p.factura_uuid = %s AND p.num_parcialidad = %s
+           AND p.estado IN ('borrador', 'propuesta', 'aprobada')
+           AND COALESCE(p.rep_uuid, '') <> %s
+           AND NOT EXISTS (
+               SELECT 1 FROM polizas r
+                WHERE r.tenant_id = p.tenant_id AND r.reversa_de_id = p.id
+                  AND r.estado = 'aprobada'
+           )
          LIMIT 1
         """,
         (tipo, uuid_f, num_parcialidad, uuid_rep),
@@ -1107,13 +1384,18 @@ def _generar_pago(con, tenant_id, empresa_rfc: str, complemento: dict, docto: di
         )}
     duplicado_monto = con.execute(
         """
-        SELECT id FROM polizas
-         WHERE tipo = %s AND factura_uuid = %s
-           AND estado IN ('borrador', 'propuesta', 'aprobada')
-           AND COALESCE(rep_uuid, '') <> %s
-           AND (metadata->>'imp_pagado_centavos') = %s
-           AND (metadata->>'saldo_anterior_centavos') = %s
-           AND (metadata->>'saldo_insoluto_centavos') = %s
+        SELECT p.id FROM polizas p
+         WHERE p.tipo = %s AND p.factura_uuid = %s
+           AND p.estado IN ('borrador', 'propuesta', 'aprobada')
+           AND COALESCE(p.rep_uuid, '') <> %s
+           AND (p.metadata->>'imp_pagado_centavos') = %s
+           AND (p.metadata->>'saldo_anterior_centavos') = %s
+           AND (p.metadata->>'saldo_insoluto_centavos') = %s
+           AND NOT EXISTS (
+               SELECT 1 FROM polizas r
+                WHERE r.tenant_id = p.tenant_id AND r.reversa_de_id = p.id
+                  AND r.estado = 'aprobada'
+           )
          LIMIT 1
         """,
         (tipo, uuid_f, uuid_rep, str(imp_pagado_c), str(_cnt(docto["saldo_anterior"])), str(_cnt(docto["saldo_insoluto"]))),
@@ -1143,8 +1425,14 @@ def _generar_pago(con, tenant_id, empresa_rfc: str, complemento: dict, docto: di
           JOIN hechos_contables h ON h.tenant_id = p.tenant_id AND h.id = p.hecho_id
          WHERE p.tipo = %s AND p.factura_uuid = %s
            AND p.estado IN ('borrador', 'propuesta', 'aprobada')
+           AND NOT (h.hecho_tipo = %s AND h.hecho_clave = %s)
+           AND NOT EXISTS (
+               SELECT 1 FROM polizas r
+                WHERE r.tenant_id = p.tenant_id AND r.reversa_de_id = p.id
+                  AND r.estado = 'aprobada'
+           )
         """,
-        (tipo, uuid_f),
+        (tipo, uuid_f, hecho_tipo, hecho_clave),
     ).fetchone()["s"]
     if int(pagado_neto) + imp_pagado_c > limite:
         codigo = "pago_excede_saldo_apertura" if factura["fecha"] < fecha_arranque else "pago_excede_total"
@@ -1167,6 +1455,7 @@ def _generar_pago(con, tenant_id, empresa_rfc: str, complemento: dict, docto: di
     }
     if es_recibida:
         iva_pago_c = iva_pago["acreditado_c"]
+        iva_factura_c = _cnt(factura["iva_trasladado"])
         if iva_pago_c == 0 and iva_pago["no_acreditado_c"] > 0:
             return {"estado": "bloqueada", "bloqueo": _guardar_bloqueo(
                 con, tenant_id, anio, mes, "complemento", hecho_clave,
@@ -1174,14 +1463,13 @@ def _generar_pago(con, tenant_id, empresa_rfc: str, complemento: dict, docto: di
                 "El IVA del pago está en no acreditable; falta criterio de gasto (D14).",
                 factura_uuid=uuid_f,
             )}
-        if iva_pago_c == 0:
+        if iva_pago_c == 0 and iva_pago["no_acreditado_c"] == 0 and iva_factura_c > 0:
             return {"estado": "bloqueada", "bloqueo": _guardar_bloqueo(
                 con, tenant_id, anio, mes, "complemento", hecho_clave,
                 "iva_pago_no_en_libro",
                 "El pago no tiene IVA acreditable en el Libro de IVA del mes; no se inventa.",
                 factura_uuid=uuid_f,
             )}
-        iva_factura_c = _cnt(factura["iva_trasladado"])
         iva_retenido_c = _cnt(factura["iva_retenido"])
         iva_ahora_c = iva_pago_c
         iva_diferido_c = 0
@@ -1265,42 +1553,63 @@ def _generar_pago(con, tenant_id, empresa_rfc: str, complemento: dict, docto: di
     return {"estado": "creada" if resultado["creada"] else "existente", "poliza": resultado["poliza"]}
 
 
+def _pago_retencion_vigente(con, tenant_id, pago: dict) -> bool:
+    """El pago conserva su retención sólo si no fue reversado ni su REP/factura cancelados."""
+    if not pago:
+        return False
+    reversada = con.execute(
+        "SELECT 1 FROM polizas WHERE tenant_id = %s AND reversa_de_id = %s AND estado = 'aprobada' LIMIT 1",
+        (str(tenant_id), str(pago["id"])),
+    ).fetchone()
+    if reversada:
+        return False
+    if pago.get("factura_id"):
+        factura = con.execute(
+            "SELECT estatus_sat FROM facturas WHERE id = %s", (str(pago["factura_id"]),)
+        ).fetchone()
+        if factura and str(factura["estatus_sat"] or "").strip().lower().startswith("cancelad"):
+            return False
+    if pago.get("rep_uuid"):
+        complemento = con.execute(
+            "SELECT estatus_sat FROM complementos_pago WHERE uuid_rep = %s LIMIT 1",
+            (str(pago["rep_uuid"]),),
+        ).fetchone()
+        if complemento and str(complemento["estatus_sat"] or "").strip().lower().startswith("cancelad"):
+            return False
+    return True
+
+
 def _generar_retenciones_liberadas(con, tenant_id, anio: int, mes: int, cuentas: dict,
                                    libro_cache: dict) -> list[dict]:
-    """Reclasifica en el mes siguiente el IVA retenido de pagos del mes anterior."""
+    """Reclasifica en el mes siguiente el IVA retenido de pagos vigentes del mes anterior."""
     periodo = f"{int(anio):04d}-{int(mes):02d}"
     if _cuentas_faltantes(cuentas):
         return []
     filas = con.execute(
         """
-        SELECT * FROM polizas
-         WHERE tipo = 'pago' AND estado = 'aprobada'
-           AND metadata->>'iva_retenido_liberacion' = %s
-           AND COALESCE((metadata->>'iva_retenido_diferido_centavos')::bigint, 0) > 0
-         ORDER BY fecha, id
+        SELECT p.* FROM polizas p
+         WHERE p.tipo = 'pago' AND p.estado = 'aprobada'
+           AND p.metadata->>'iva_retenido_liberacion' = %s
+           AND COALESCE((p.metadata->>'iva_retenido_diferido_centavos')::bigint, 0) > 0
+           AND NOT EXISTS (
+               SELECT 1 FROM polizas r
+                WHERE r.tenant_id = p.tenant_id AND r.reversa_de_id = p.id
+                  AND r.estado = 'aprobada'
+           )
+         ORDER BY p.fecha, p.id
         """,
         (periodo,),
     ).fetchall()
     resultados = []
     for pago in filas:
+        pago = dict(pago)
         factura = None
         if pago.get("factura_id"):
             factura = con.execute("SELECT * FROM facturas WHERE id = %s", (str(pago["factura_id"]),)).fetchone()
         if not factura:
             continue
         factura = dict(factura)
-        existente = con.execute(
-            """
-            SELECT p.id FROM polizas p
-              JOIN hechos_contables h ON h.tenant_id = p.tenant_id AND h.id = p.hecho_id
-             WHERE p.tenant_id = %s AND h.hecho_tipo = 'retencion' AND h.hecho_clave = %s
-               AND p.estado IN ('borrador', 'propuesta', 'aprobada') LIMIT 1
-            """,
-            (str(tenant_id), f"retencion:{pago['id']}"),
-        ).fetchone()
-        if existente:
-            fila = _publica_poliza(con, _obtener_poliza_fila(con, existente["id"]))
-            resultados.append({"estado": "existente", "poliza": fila, "poliza_id": fila["id"]})
+        if not _pago_retencion_vigente(con, tenant_id, pago):
             continue
         monto = int((pago["metadata"] or {}).get("iva_retenido_diferido_centavos") or 0)
         if monto <= 0:
@@ -1334,9 +1643,72 @@ def _generar_retenciones_liberadas(con, tenant_id, anio: int, mes: int, cuentas:
 # Generación del periodo
 # ---------------------------------------------------------------------------
 
+def _fechas_pago_complemento(con, tenant_id, comp: dict) -> list[date]:
+    """Fechas de todos los pagos del REP; revisa el XML original si es un registro viejo."""
+    crudas = comp.get("fechas_pago")
+    if isinstance(crudas, str):
+        try:
+            crudas = json.loads(crudas)
+        except ValueError:
+            crudas = None
+    fechas: list[date] = []
+    if isinstance(crudas, list):
+        for valor in crudas:
+            try:
+                fechas.append(valor if isinstance(valor, date) else date.fromisoformat(str(valor)[:10]))
+            except (ValueError, TypeError):
+                continue
+    if fechas:
+        return sorted(set(fechas))
+    uuid_rep = str(comp.get("uuid_rep") or "").strip()
+    if uuid_rep:
+        filas = con.execute(
+            """
+            SELECT parametros->>'ruta_relativa' AS ruta
+              FROM trabajos
+             WHERE tenant_id = %s AND parametros->>'ruta_relativa' IS NOT NULL
+             ORDER BY creado_en DESC
+             LIMIT 500
+            """,
+            (str(tenant_id),),
+        ).fetchall()
+        import almacen
+        import parser_cfdi
+
+        aguja = uuid_rep.lower().encode("utf-8")
+        for fila in filas:
+            ruta = fila["ruta"] if isinstance(fila, dict) else fila[0]
+            if not ruta:
+                continue
+            try:
+                contenido = almacen.resolver(str(ruta)).read_bytes()
+            except Exception:  # noqa: BLE001 - archivo ausente o ruta no disponible
+                continue
+            if aguja not in contenido.lower():
+                continue
+            try:
+                resultado = parser_cfdi.parsear(contenido, nombre="rep.xml", validar_esquema=False)
+            except Exception:  # noqa: BLE001
+                continue
+            for rep in getattr(resultado, "complementos", []):
+                if str(getattr(rep, "uuid", "")).strip().lower() != uuid_rep.lower():
+                    continue
+                encontradas = [d for d in (getattr(rep, "fechas_pago", None) or []) if isinstance(d, date)]
+                if not encontradas and getattr(rep, "fecha_pago", None):
+                    encontradas = [rep.fecha_pago]
+                if encontradas:
+                    con.execute(
+                        "UPDATE complementos_pago SET fechas_pago = %s::jsonb WHERE tenant_id = %s AND id = %s",
+                        (json.dumps([d.isoformat() for d in encontradas]), str(tenant_id), str(comp["id"])),
+                    )
+                    comp["fechas_pago"] = [d.isoformat() for d in encontradas]
+                    return sorted(set(encontradas))
+    return [comp["fecha_pago"]] if comp.get("fecha_pago") else []
+
+
 def generar_polizas(con, tenant_id, anio: int, mes: int) -> dict:
     _periodo_valido(anio, mes)
-    _exigir_periodo_abierto(con, tenant_id, anio, mes)
+    _exigir_periodo_abierto_con_candado(con, tenant_id, anio, mes)
     config = con.execute("SELECT * FROM configuracion_contable").fetchone()
     if not config:
         raise ErrorContabilidad("Falta configurar la fecha de arranque contable antes de generar pólizas.")
@@ -1366,7 +1738,7 @@ def generar_polizas(con, tenant_id, anio: int, mes: int) -> dict:
          WHERE (upper(rfc_emisor) = %s OR upper(rfc_receptor) = %s)
            AND tipo IN ('I', 'E')
            AND fecha BETWEEN %s AND %s
-         ORDER BY fecha, uuid_cfdi, id
+         ORDER BY CASE WHEN tipo = 'E' THEN 1 ELSE 0 END, fecha, uuid_cfdi, id
         """,
         (empresa_rfc, empresa_rfc, inicio, fin),
     ).fetchall()
@@ -1388,34 +1760,40 @@ def generar_polizas(con, tenant_id, anio: int, mes: int) -> dict:
         )
         if resultado["estado"] in ("creada", "existente"):
             (creadas if resultado["estado"] == "creada" else existentes).append(resultado["poliza"])
+            if resultado.get("bloqueo"):
+                bloqueos.append(resultado["bloqueo"])
         elif resultado["estado"] == "bloqueada":
             bloqueos.append(resultado["bloqueo"])
 
-    # Pagos y cobros con REP del mes, por cada docto. D27: si existiera una
-    # tabla de pagos por pago con más de una fecha en el mismo complemento, se
-    # bloquea el complemento completo (no hay póliza parcial).
+    # Pagos y cobros con REP del mes, por cada docto. D27: un complemento con
+    # pagos en meses distintos se bloquea completo (sin póliza parcial), con
+    # las fechas guardadas al cargar o revisadas desde su XML original.
+    mes_txt = f"{int(anio):04d}-{int(mes):02d}"
     complementos = con.execute(
         """
         SELECT * FROM complementos_pago
          WHERE fecha_pago BETWEEN %s AND %s
+            OR EXISTS (
+                SELECT 1
+                  FROM jsonb_array_elements_text(COALESCE(fechas_pago, '[]'::jsonb)) AS f(fecha)
+                 WHERE left(f.fecha, 7) = %s
+            )
          ORDER BY fecha_pago, uuid_rep, id
         """,
-        (inicio, fin),
+        (inicio, fin, mes_txt),
     ).fetchall()
     for comp_row in complementos:
         comp = dict(comp_row)
-        if con.execute("SELECT to_regclass('public.pagos_rep') AS t").fetchone()["t"]:
-            fechas = con.execute(
-                "SELECT DISTINCT fecha_pago FROM pagos_rep WHERE complemento_id = %s", (str(comp["id"]),)
-            ).fetchall()
-            if len(fechas) > 1:
-                bloqueos.append(_guardar_bloqueo(
-                    con, tenant_id, anio, mes, "complemento", f"rep:{comp['uuid_rep']}",
-                    "rep_multipago_otro_mes_pendiente_criterio",
-                    "El complemento tiene pagos en fechas distintas; D27 sigue pendiente (sin póliza parcial).",
-                    detalle={"fechas": [str(f[0]) for f in fechas]},
-                ))
-                continue
+        fechas = _fechas_pago_complemento(con, tenant_id, comp)
+        meses_pago = {(f.year, f.month) for f in fechas}
+        if len(meses_pago) > 1:
+            bloqueos.append(_guardar_bloqueo(
+                con, tenant_id, anio, mes, "complemento", f"rep:{comp['uuid_rep']}",
+                "rep_multipago_otro_mes_pendiente_criterio",
+                "El complemento tiene pagos en meses distintos; D27 sigue pendiente (sin póliza parcial).",
+                detalle={"fechas": [f.isoformat() for f in sorted(fechas)]},
+            ))
+            continue
         doctos = con.execute(
             "SELECT * FROM doctos_pago WHERE complemento_id = %s ORDER BY num_parcialidad, id",
             (str(comp["id"]),),
@@ -1518,7 +1896,7 @@ def crear_poliza_manual(con, tenant_id, usuario_id, datos: dict) -> dict:
         raise ErrorContabilidad("Indica la fecha de la póliza en formato AAAA-MM-DD.") from error
     if fecha < config["fecha_arranque"]:
         raise ConflictoContable("La fecha de la póliza es anterior a la fecha de arranque contable.")
-    _exigir_periodo_abierto(con, tenant_id, fecha.year, fecha.month)
+    _exigir_periodo_abierto_con_candado(con, tenant_id, fecha.year, fecha.month)
     concepto = " ".join(str(datos.get("concepto") or "").split())[:500]
     if len(concepto) < 3:
         raise ErrorContabilidad("Indica el concepto de la póliza (al menos 3 caracteres).")
@@ -1570,6 +1948,9 @@ def crear_poliza_manual(con, tenant_id, usuario_id, datos: dict) -> dict:
 def aprobar_poliza(con, tenant_id, usuario_id, rol: str | None, poliza_id, datos: dict | None = None) -> dict:
     if str(rol or "").strip().lower() not in ROLES_APROBADOR:
         raise ErrorContabilidad("Sólo un fiscalista o administrador puede aprobar pólizas.")
+    vista = _obtener_poliza_fila(con, poliza_id)
+    fecha_pol = vista["fecha"]
+    _exigir_periodo_abierto_con_candado(con, tenant_id, fecha_pol.year, fecha_pol.month)
     fila = _obtener_poliza_fila(con, poliza_id, bloquear=True)
     if fila["estado"] == "aprobada":
         raise ConflictoContable("La póliza ya está aprobada y es inmutable.")
@@ -1577,6 +1958,55 @@ def aprobar_poliza(con, tenant_id, usuario_id, rol: str | None, poliza_id, datos
         raise ConflictoContable(f"La póliza está en estado {fila['estado']} y no se puede aprobar.")
     if fila.get("creado_por") and str(fila["creado_por"]) == str(usuario_id):
         raise ConflictoContable("Quien capturó la póliza no puede aprobarla; se requiere otra persona.")
+
+    # P-9: repetir las revisiones al aprobar (D8 y bloqueos vigentes).
+    if fila.get("factura_id") or fila.get("factura_uuid"):
+        factura_row = None
+        if fila.get("factura_id"):
+            factura_row = con.execute(
+                "SELECT * FROM facturas WHERE id = %s", (str(fila["factura_id"]),)
+            ).fetchone()
+        elif fila.get("factura_uuid"):
+            factura_row = con.execute(
+                "SELECT * FROM facturas WHERE lower(uuid_cfdi) = lower(%s) LIMIT 1",
+                (str(fila["factura_uuid"]),),
+            ).fetchone()
+        if factura_row:
+            factura = dict(factura_row)
+            problema = _revisar_factura_actual(con, tenant_id, factura, fila)
+            if problema:
+                codigo, motivo, detalle = problema
+                _bloquear_factura(con, tenant_id, fecha_pol.year, fecha_pol.month, factura, codigo, motivo, detalle)
+                raise ConflictoContable(motivo)
+            if fila["tipo"] in ("pago", "cobro", "nota"):
+                objetivo = factura if fila["tipo"] in ("pago", "cobro") else _factura_relacionada_nota(con, factura)
+                config_actual = con.execute("SELECT fecha_arranque FROM configuracion_contable").fetchone()
+                if objetivo is not None and config_actual:
+                    cubierta, _, motivo_p3 = _factura_registrada(
+                        con, tenant_id, objetivo, config_actual["fecha_arranque"]
+                    )
+                    if not cubierta:
+                        raise ConflictoContable(motivo_p3)
+            bloqueo_abierto = con.execute(
+                """
+                SELECT codigo, motivo FROM polizas_bloqueos
+                 WHERE tenant_id = %s AND periodo_anio = %s AND periodo_mes = %s
+                   AND origen_tipo = 'factura' AND origen_clave = %s AND estado = 'abierto'
+                 LIMIT 1
+                """,
+                (str(tenant_id), fecha_pol.year, fecha_pol.month, f"cfdi:{factura['uuid_cfdi']}"),
+            ).fetchone()
+            if bloqueo_abierto:
+                raise ConflictoContable(
+                    f"La factura tiene un bloqueo abierto ({bloqueo_abierto['codigo']}): {bloqueo_abierto['motivo']}"
+                )
+    if fila.get("rep_uuid"):
+        rep = con.execute(
+            "SELECT estatus_sat FROM complementos_pago WHERE uuid_rep = %s LIMIT 1",
+            (str(fila["rep_uuid"]),),
+        ).fetchone()
+        if rep and str(rep["estatus_sat"] or "").strip().lower().startswith("cancelad"):
+            raise ConflictoContable("El REP está cancelado ante el SAT y su póliza de pago no se puede aprobar.")
     con.execute(
         """
         UPDATE polizas
@@ -1589,8 +2019,41 @@ def aprobar_poliza(con, tenant_id, usuario_id, rol: str | None, poliza_id, datos
     return _publica_poliza(con, _obtener_poliza_fila(con, fila["id"]), incluir_lineas=True)
 
 
+def anular_poliza(con, tenant_id, usuario_id, poliza_id, datos: dict | None = None) -> dict:
+    datos = datos or {}
+    vista = _obtener_poliza_fila(con, poliza_id)
+    _exigir_periodo_abierto_con_candado(con, tenant_id, vista["fecha"].year, vista["fecha"].month)
+    fila = _obtener_poliza_fila(con, poliza_id, bloquear=True)
+    if fila["estado"] == "anulada":
+        raise ConflictoContable("La póliza ya está anulada.")
+    if fila["estado"] not in ("borrador", "propuesta"):
+        raise ConflictoContable(
+            "Sólo se puede anular una póliza en borrador o propuesta; una aprobada se reversa."
+        )
+    motivo = " ".join(str(datos.get("motivo") or "").split())[:500]
+    if len(motivo) < 5:
+        raise ErrorContabilidad("Escribe el motivo de la anulación (al menos 5 caracteres).")
+    con.execute(
+        """
+        UPDATE polizas
+           SET estado = 'anulada', motivo_anulacion = %s,
+               actualizado_en = now()
+         WHERE tenant_id = %s AND id = %s
+        """,
+        (motivo, str(tenant_id), str(fila["id"])),
+    )
+    con.execute(
+        "UPDATE hechos_contables SET poliza_activa_id = NULL, actualizado_en = now() "
+        "WHERE tenant_id = %s AND poliza_activa_id = %s",
+        (str(tenant_id), str(fila["id"])),
+    )
+    return _publica_poliza(con, _obtener_poliza_fila(con, fila["id"]), incluir_lineas=True)
+
+
 def reversar_poliza(con, tenant_id, usuario_id, poliza_id, datos: dict | None = None) -> dict:
     datos = datos or {}
+    vista = _obtener_poliza_fila(con, poliza_id)
+    _exigir_periodo_abierto_con_candado(con, tenant_id, vista["fecha"].year, vista["fecha"].month)
     original = _obtener_poliza_fila(con, poliza_id, bloquear=True)
     if original["estado"] != "aprobada":
         raise ConflictoContable("Sólo se puede reversar una póliza aprobada.")
@@ -1621,6 +2084,14 @@ def reversar_poliza(con, tenant_id, usuario_id, poliza_id, datos: dict | None = 
         fecha = max(date.today(), config["fecha_arranque"])
     if fecha < config["fecha_arranque"]:
         raise ConflictoContable("La reversa no puede tener fecha anterior a la fecha de arranque.")
+    orig_anio, orig_mes = original["fecha"].year, original["fecha"].month
+    if (fecha.year, fecha.month) != (orig_anio, orig_mes):
+        raise ConflictoContable(
+            f"La reversa sólo se permite dentro del mismo mes de la póliza original "
+            f"({orig_mes:02d}/{orig_anio}); D28 sigue pendiente para meses cerrados."
+        )
+    if fecha < original["fecha"]:
+        raise ConflictoContable("La fecha de la reversa no puede ser anterior a la fecha de la póliza original.")
     _exigir_periodo_abierto(con, tenant_id, fecha.year, fecha.month)
     lineas_orig = con.execute(
         "SELECT * FROM polizas_lineas WHERE poliza_id = %s ORDER BY orden, id", (str(original["id"]),)
@@ -1636,6 +2107,32 @@ def reversar_poliza(con, tenant_id, usuario_id, poliza_id, datos: dict | None = 
             tasa_iva=l.get("tasa_iva"), bloque_iva=l.get("bloque_iva"),
             documento_ref=l.get("documento_ref"),
         ))
+    avisos = []
+    if original["tipo"] == "pago":
+        retencion = con.execute(
+            """
+            SELECT p.id FROM polizas p
+              JOIN hechos_contables h ON h.tenant_id = p.tenant_id AND h.id = p.hecho_id
+             WHERE p.tenant_id = %s AND h.hecho_tipo = 'retencion' AND h.hecho_clave = %s
+               AND p.estado = 'aprobada'
+               AND NOT EXISTS (
+                   SELECT 1 FROM polizas r
+                    WHERE r.tenant_id = p.tenant_id AND r.reversa_de_id = p.id
+                      AND r.estado = 'aprobada'
+               )
+             LIMIT 1
+            """,
+            (str(tenant_id), f"retencion:{original['id']}"),
+        ).fetchone()
+        if retencion:
+            avisos.append({
+                "codigo": "retencion_liberada_a_revertir",
+                "motivo": "El pago ya liberó su IVA retenido; revierte también la póliza de retención para no duplicar el acreditamiento.",
+                "poliza_retencion_id": str(retencion["id"]),
+            })
+    metadata_reversa = {"reversa_de": str(original["id"]), "motivo": motivo}
+    if avisos:
+        metadata_reversa["avisos"] = avisos
     resultado = _crear_o_reutilizar_poliza(
         con, tenant_id, hecho_tipo="reversa", hecho_clave=f"reversa:{original['id']}",
         tipo="reversa", fecha=fecha,
@@ -1643,10 +2140,13 @@ def reversar_poliza(con, tenant_id, usuario_id, poliza_id, datos: dict | None = 
         lineas=lineas, estado_inicial="propuesta", auto_aprobar=False,
         snapshot=original.get("doble_listo_snapshot") or {"primero": None, "segundo": None},
         factura=None, documento_ref=str(original["id"]), reversa_de_id=str(original["id"]),
-        motivo=motivo, metadata={"reversa_de": str(original["id"]), "motivo": motivo},
+        motivo=motivo, metadata=metadata_reversa,
         creado_por=usuario_id, origen="usuario", libro=None,
     )
-    return resultado["poliza"]
+    publica = resultado["poliza"]
+    if avisos:
+        publica["avisos"] = avisos
+    return publica
 
 
 # ---------------------------------------------------------------------------
@@ -1693,63 +2193,224 @@ def saldos_cuentas(con, tenant_id, anio: int | None = None, mes: int | None = No
 
 
 def comparar_libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
+    """Compara el IVA del Libro contra las pólizas por cuenta y bloqueos.
+
+    - Causado (208.01) y acreditable (118.01): movimiento del mes por cuenta
+      contable, no por marca ``bloque_iva`` (una póliza manual que mueva la
+      cuenta también cuenta).
+    - IVA pendiente de pago (119.01) e IVA no cobrado (209.01): saldo acumulado
+      de pólizas aprobadas al cierre del mes contra el pendiente del Libro
+      (más la retención diferida aún no liberada en 119.01). Un saldo negativo
+      en cualquiera de las dos cuentas es diferencia.
+    - Bloqueos abiertos del periodo: si queda cualquiera, no se declara que
+      coincide aunque los importes cuadren.
+    """
     _periodo_valido(anio, mes)
+    inicio, fin = _fecha_inicio(anio, mes), _fecha_fin(anio, mes)
+    periodo_txt = f"{int(anio):04d}-{int(mes):02d}"
     libro = iva.libro_iva(con, tenant_id, anio, mes)
-    filas = con.execute(
+
+    movimientos = con.execute(
         """
-        SELECT p.tipo, p.metadata, l.bloque_iva,
-               SUM(l.debe_centavos)::bigint AS debe, SUM(l.haber_centavos)::bigint AS haber
+        SELECT c.codigo,
+               COALESCE(SUM(l.debe_centavos), 0)::bigint AS debe,
+               COALESCE(SUM(l.haber_centavos), 0)::bigint AS haber
           FROM polizas p
           JOIN polizas_lineas l ON l.tenant_id = p.tenant_id AND l.poliza_id = p.id
+          JOIN cuentas_contables c ON c.tenant_id = l.tenant_id AND c.id = l.cuenta_id
          WHERE p.tenant_id = %s AND p.estado = 'aprobada'
            AND p.fecha BETWEEN %s AND %s
-         GROUP BY p.tipo, p.metadata, l.bloque_iva
+         GROUP BY c.codigo
         """,
-        (str(tenant_id), _fecha_inicio(anio, mes), _fecha_fin(anio, mes)),
+        (str(tenant_id), inicio, fin),
     ).fetchall()
-    causado_ledger = 0
-    acreditable_ledger = 0
+    mov = {fila["codigo"]: (int(fila["debe"]), int(fila["haber"])) for fila in movimientos}
+    causado_ledger = mov.get(IVA_COBRADO, (0, 0))[1] - mov.get(IVA_COBRADO, (0, 0))[0]
+    acreditable_ledger = mov.get(IVA_ACREDITABLE, (0, 0))[0] - mov.get(IVA_ACREDITABLE, (0, 0))[1]
+
+    acumulado = con.execute(
+        """
+        SELECT c.codigo,
+               COALESCE(SUM(l.debe_centavos), 0)::bigint AS debe,
+               COALESCE(SUM(l.haber_centavos), 0)::bigint AS haber
+          FROM polizas p
+          JOIN polizas_lineas l ON l.tenant_id = p.tenant_id AND l.poliza_id = p.id
+          JOIN cuentas_contables c ON c.tenant_id = l.tenant_id AND c.id = l.cuenta_id
+         WHERE p.tenant_id = %s AND p.estado = 'aprobada'
+           AND p.fecha <= %s
+         GROUP BY c.codigo
+        """,
+        (str(tenant_id), fin),
+    ).fetchall()
+    saldos = {fila["codigo"]: (int(fila["debe"]), int(fila["haber"])) for fila in acumulado}
+    saldo_119 = saldos.get(IVA_PENDIENTE, (0, 0))[0] - saldos.get(IVA_PENDIENTE, (0, 0))[1]
+    saldo_209 = saldos.get(IVA_NO_COBRADO, (0, 0))[1] - saldos.get(IVA_NO_COBRADO, (0, 0))[0]
+
+    pagos_mes = con.execute(
+        """
+        SELECT p.* FROM polizas p
+         WHERE p.tenant_id = %s AND p.tipo = 'pago' AND p.estado = 'aprobada'
+           AND p.fecha BETWEEN %s AND %s
+           AND COALESCE((p.metadata->>'iva_retenido_diferido_centavos')::bigint, 0) > 0
+         ORDER BY p.fecha, p.id
+        """,
+        (str(tenant_id), inicio, fin),
+    ).fetchall()
     retenido_diferido = 0
-    for f in filas:
-        debe, haber = int(f["debe"]), int(f["haber"])
-        if f["bloque_iva"] == "causado":
-            causado_ledger += haber - debe
-        if f["bloque_iva"] == "acreditable":
-            acreditable_ledger += debe - haber
-        if f["tipo"] == "pago":
-            meta = f["metadata"] or {}
-            # Sólo la parte del pago cuyo IVA retenido se difiere este mes.
-            pass
-    # Retenido diferido del mes: se toma por póliza de pago (no agregado).
-    pagos = con.execute(
+    for pago in pagos_mes:
+        pago = dict(pago)
+        if not _pago_retencion_vigente(con, tenant_id, pago):
+            continue
+        retenido_diferido += int((pago["metadata"] or {}).get("iva_retenido_diferido_centavos") or 0)
+
+    liberaciones = con.execute(
         """
-        SELECT COALESCE(SUM((metadata->>'iva_retenido_diferido_centavos')::bigint), 0) AS s
-          FROM polizas
-         WHERE tenant_id = %s AND tipo = 'pago' AND estado = 'aprobada'
-           AND fecha BETWEEN %s AND %s
+        SELECT p.* FROM polizas p
+         WHERE p.tenant_id = %s AND p.tipo = 'retencion' AND p.estado = 'aprobada'
+           AND p.fecha BETWEEN %s AND %s
+           AND COALESCE((p.metadata->>'iva_diferido_mes_anterior_centavos')::bigint, 0) > 0
         """,
-        (str(tenant_id), _fecha_inicio(anio, mes), _fecha_fin(anio, mes)),
-    ).fetchone()["s"]
-    retenido_diferido = int(pagos or 0)
-    liberado = con.execute(
+        (str(tenant_id), inicio, fin),
+    ).fetchall()
+    retenido_liberado = 0
+    for retencion in liberaciones:
+        retencion = dict(retencion)
+        reversada = con.execute(
+            "SELECT 1 FROM polizas WHERE tenant_id = %s AND reversa_de_id = %s AND estado = 'aprobada' LIMIT 1",
+            (str(tenant_id), str(retencion["id"])),
+        ).fetchone()
+        if reversada:
+            continue
+        origen_id = (retencion["metadata"] or {}).get("origen_poliza_id")
+        origen = None
+        if origen_id:
+            origen = con.execute(
+                "SELECT * FROM polizas WHERE tenant_id = %s AND id = %s",
+                (str(tenant_id), str(origen_id)),
+            ).fetchone()
+        if origen and _pago_retencion_vigente(con, tenant_id, dict(origen)):
+            retenido_liberado += int((retencion["metadata"] or {}).get("iva_diferido_mes_anterior_centavos") or 0)
+
+    # Retención diferida que al cierre del mes sigue pendiente en 119.01.
+    pagos_deferidos = con.execute(
         """
-        SELECT COALESCE(SUM((metadata->>'iva_diferido_mes_anterior_centavos')::bigint), 0) AS s
-          FROM polizas
-         WHERE tenant_id = %s AND tipo = 'retencion' AND estado = 'aprobada'
-           AND fecha BETWEEN %s AND %s
+        SELECT p.* FROM polizas p
+         WHERE p.tenant_id = %s AND p.tipo = 'pago' AND p.estado = 'aprobada'
+           AND p.fecha <= %s
+           AND COALESCE((p.metadata->>'iva_retenido_diferido_centavos')::bigint, 0) > 0
         """,
-        (str(tenant_id), _fecha_inicio(anio, mes), _fecha_fin(anio, mes)),
-    ).fetchone()["s"]
-    retenido_liberado = int(liberado or 0)
+        (str(tenant_id), fin),
+    ).fetchall()
+    retenido_aun_pendiente = 0
+    for pago in pagos_deferidos:
+        pago = dict(pago)
+        if not _pago_retencion_vigente(con, tenant_id, pago):
+            continue
+        liberacion = str((pago["metadata"] or {}).get("iva_retenido_liberacion") or "")
+        if liberacion <= periodo_txt:
+            continue
+        ya_liberada = con.execute(
+            """
+            SELECT 1 FROM polizas p
+              JOIN hechos_contables h ON h.tenant_id = p.tenant_id AND h.id = p.hecho_id
+             WHERE p.tenant_id = %s AND h.hecho_tipo = 'retencion' AND h.hecho_clave = %s
+               AND p.estado = 'aprobada' AND p.fecha <= %s
+               AND NOT EXISTS (
+                   SELECT 1 FROM polizas r
+                    WHERE r.tenant_id = p.tenant_id AND r.reversa_de_id = p.id
+                      AND r.estado = 'aprobada'
+               )
+             LIMIT 1
+            """,
+            (str(tenant_id), f"retencion:{pago['id']}", fin),
+        ).fetchone()
+        if not ya_liberada:
+            retenido_aun_pendiente += int((pago["metadata"] or {}).get("iva_retenido_diferido_centavos") or 0)
+
     causado_libro = _cnt(libro["causado"]["total_iva"])
     acreditable_libro = _cnt(libro["acreditable"]["total_iva"])
     dif_causado = causado_libro - causado_ledger
     dif_acreditable = acreditable_libro - (acreditable_ledger + retenido_diferido - retenido_liberado)
+
+    esperado_119 = (
+        _cnt(libro.get("pendiente_ppd_iva")) + _cnt(libro.get("pendiente_pue_iva"))
+        + retenido_aun_pendiente
+    )
+    esperado_209 = _cnt(libro.get("pendiente_causar_iva"))
+    dif_119 = esperado_119 - saldo_119
+    dif_209 = esperado_209 - saldo_209
+    coincide_119 = saldo_119 >= 0 and dif_119 == 0
+    coincide_209 = saldo_209 >= 0 and dif_209 == 0
+
+    bloqueos = [
+        _bloqueo_publico(dict(fila)) for fila in con.execute(
+            """
+            SELECT * FROM polizas_bloqueos
+             WHERE tenant_id = %s AND periodo_anio = %s AND periodo_mes = %s
+               AND estado = 'abierto'
+             ORDER BY creado_en, id
+            """,
+            (str(tenant_id), int(anio), int(mes)),
+        ).fetchall()
+    ]
+
+    motivos: list[str] = []
+    if dif_causado != 0:
+        motivos.append(
+            f"No coincide el IVA causado (208.01): Libro {_fmt(causado_libro)} vs pólizas "
+            f"{_fmt(causado_ledger)} (diferencia {_fmt(dif_causado)})."
+        )
+    if dif_acreditable != 0:
+        motivos.append(
+            f"No coincide el IVA acreditable (118.01): Libro {_fmt(acreditable_libro)} vs pólizas "
+            f"{_fmt(acreditable_ledger + retenido_diferido - retenido_liberado)} "
+            f"(diferencia {_fmt(dif_acreditable)})."
+        )
+    if saldo_119 < 0:
+        motivos.append(f"No coincide el IVA pendiente de pago 119.01: saldo negativo de {_fmt(abs(saldo_119))}.")
+    if dif_119 != 0:
+        motivos.append(
+            f"No coincide el IVA pendiente de pago 119.01: saldo en pólizas {_fmt(saldo_119)} vs "
+            f"esperado del Libro {_fmt(esperado_119)} (diferencia {_fmt(dif_119)})."
+        )
+    if saldo_209 < 0:
+        motivos.append(f"No coincide el IVA no cobrado 209.01: saldo negativo de {_fmt(abs(saldo_209))}.")
+    if dif_209 != 0:
+        motivos.append(
+            f"No coincide el IVA no cobrado 209.01: saldo en pólizas {_fmt(saldo_209)} vs "
+            f"esperado del Libro {_fmt(esperado_209)} (diferencia {_fmt(dif_209)})."
+        )
+    if bloqueos:
+        detalle_bloqueos = ", ".join(
+            f"{b['codigo']} ({b['origen_clave']}: {b['motivo']})" for b in bloqueos[:10]
+        )
+        motivos.append(
+            f"Con pendientes: hay {len(bloqueos)} bloqueo(s) abierto(s) en el periodo: {detalle_bloqueos}."
+        )
+
+    coincide = (
+        dif_causado == 0 and dif_acreditable == 0 and coincide_119 and coincide_209 and not bloqueos
+    )
+    if coincide:
+        estado = "coincide"
+    elif bloqueos:
+        estado = "con_pendientes"
+    else:
+        estado = "no_coincide"
+    resultado_humano = {
+        "coincide": "coincide",
+        "no_coincide": "no coincide",
+        "con_pendientes": "con pendientes",
+    }[estado]
     return {
         "periodo": {"anio": int(anio), "mes": int(mes)},
-        "causado": {"libro_centavos": causado_libro, "polizas_centavos": causado_ledger,
-                    "diferencia_centavos": dif_causado, "coincide": dif_causado == 0},
+        "causado": {
+            "cuenta": IVA_COBRADO,
+            "libro_centavos": causado_libro, "polizas_centavos": causado_ledger,
+            "diferencia_centavos": dif_causado, "coincide": dif_causado == 0,
+        },
         "acreditable": {
+            "cuenta": IVA_ACREDITABLE,
             "libro_centavos": acreditable_libro,
             "polizas_centavos": acreditable_ledger,
             "retenido_diferido_centavos": retenido_diferido,
@@ -1758,7 +2419,31 @@ def comparar_libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
             "coincide": dif_acreditable == 0,
             "nota": "El IVA retenido se acredita en el mes siguiente al pago (C3); se suma el diferido del mes y se resta el liberado." if (retenido_diferido or retenido_liberado) else "",
         },
-        "coincide": dif_causado == 0 and dif_acreditable == 0,
+        "pendiente_pago": {
+            "cuenta": IVA_PENDIENTE,
+            "saldo_polizas_centavos": saldo_119,
+            "libro_esperado_centavos": esperado_119,
+            "diferencia_centavos": dif_119,
+            "coincide": coincide_119,
+            "saldo_polizas": _fmt(saldo_119),
+            "libro_esperado": _fmt(esperado_119),
+            "diferencia": _fmt(dif_119),
+        },
+        "pendiente_cobro": {
+            "cuenta": IVA_NO_COBRADO,
+            "saldo_polizas_centavos": saldo_209,
+            "libro_esperado_centavos": esperado_209,
+            "diferencia_centavos": dif_209,
+            "coincide": coincide_209,
+            "saldo_polizas": _fmt(saldo_209),
+            "libro_esperado": _fmt(esperado_209),
+            "diferencia": _fmt(dif_209),
+        },
+        "bloqueos_abiertos": bloqueos,
+        "estado": estado,
+        "resultado": resultado_humano,
+        "motivos": motivos,
+        "coincide": coincide,
         "libro_hash_entradas": (libro.get("procedencia") or {}).get("hash_entradas"),
         "libro_base_fiscal": (libro.get("procedencia") or {}).get("base_fiscal"),
     }
