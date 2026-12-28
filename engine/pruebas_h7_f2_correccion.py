@@ -790,7 +790,7 @@ def probar_p6(dsn: str) -> None:
             {"uuid_factura": u_fac3, "num_parcialidad": 2, "imp_pagado": "5800.00",
              "saldo_anterior": "5800.00", "saldo_insoluto": "0.00"},
         ],
-        estatus="vigente",
+        estatus="vigente", sin_fechas=True,
     )
     xml3 = _xml_rep_multipago(rep3, u_fac3, [
         {"fecha": date(2026, 11, 25), "num_parcialidad": 1, "imp_pagado": "5800.00",
@@ -826,6 +826,234 @@ def probar_p6(dsn: str) -> None:
         else:
             os.environ["AUDITORIA_ARCHIVOS"] = anterior
         shutil.rmtree(tmp_arch, ignore_errors=True)
+
+
+@contextlib.contextmanager
+def _archivos_temporales_p6():
+    anterior = os.environ.get("AUDITORIA_ARCHIVOS")
+    tmp = tempfile.mkdtemp(prefix="h7f2c_p6_")
+    os.environ["AUDITORIA_ARCHIVOS"] = tmp
+    try:
+        yield pathlib.Path(tmp)
+    finally:
+        if anterior is None:
+            os.environ.pop("AUDITORIA_ARCHIVOS", None)
+        else:
+            os.environ["AUDITORIA_ARCHIVOS"] = anterior
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _zip_con_archivos(archivos: dict[str, bytes]) -> bytes:
+    import io
+    import zipfile
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as paquete:
+        for nombre, datos in archivos.items():
+            paquete.writestr(nombre, datos)
+    return buffer.getvalue()
+
+
+def _subir_y_procesar_api(dsn: str, ctx: dict, nombre: str, datos: bytes) -> str:
+    r = ctx["cliente"].post(
+        "/api/v1/archivos",
+        headers=_cab(ctx, ctx["tok_fiscal"]),
+        files={"archivo": (nombre, datos, "application/octet-stream")},
+    )
+    if r.status_code != 202:
+        raise RuntimeError(f"No se pudo subir {nombre}: {r.status_code} {r.text[:400]}")
+    trabajo_id = r.json()["trabajo"]["id"]
+    import worker
+
+    procesados = worker.procesar_todos(dsn=dsn, tenant_id=ctx["tenant_id"], limite=25)
+    propio = next((p for p in procesados if p["id"] == trabajo_id), None)
+    if not propio or propio["estado"] != "terminado":
+        raise RuntimeError(f"El worker no terminó {nombre}: {propio}")
+    return trabajo_id
+
+
+def _xml_rep_dos_pagos(uuid_rep: str, uuid_factura: str, primero: date, segundo: date) -> bytes:
+    return _xml_rep_multipago(uuid_rep, uuid_factura, [
+        {"fecha": primero, "num_parcialidad": 1, "imp_pagado": "5800.00",
+         "saldo_anterior": "11600.00", "saldo_insoluto": "5800.00"},
+        {"fecha": segundo, "num_parcialidad": 2, "imp_pagado": "5800.00",
+         "saldo_anterior": "5800.00", "saldo_insoluto": "0.00"},
+    ])
+
+
+def _preparar_factura_p6(dsn: str, ctx: dict, uuid_fac: str) -> None:
+    base.crear_factura(
+        dsn, ctx["tenant_id"], base.RFC_POLIZAS, uuid_factura=uuid_fac,
+        fecha=date(2026, 11, 10), emitida=False, subtotal="10000.00", iva="1600.00",
+        total="11600.00", metodo="PPD", forma="99", contraparte_rfc="PRV010101AB1",
+        listo1=True, listo2=True, usuario_id=ctx["usuarios"]["fiscal@h7p.mx"]["id"],
+    )
+    base._generar(ctx, 2026, 11)
+
+
+def _dejar_complemento_legado(dsn: str, tenant: str, uuid_rep: str) -> None:
+    _sql(dsn, tenant, "UPDATE complementos_pago SET fechas_pago = NULL WHERE uuid_rep = %s", (uuid_rep,))
+    _set_rep_estatus(dsn, tenant, uuid_rep, "vigente")
+
+
+def probar_p6_aceptacion(dsn: str) -> None:
+    import almacen
+
+    with _archivos_temporales_p6():
+        # Caso 1: XML dentro de un ZIP subido por la API, complemento legado sin fechas_pago.
+        ctx = _nueva(dsn)
+        tenant = ctx["tenant_id"]
+        u_fac = "e6a00000-0000-4000-8000-000000000001"
+        rep = "f6a00000-0000-4000-8000-000000000001"
+        _preparar_factura_p6(dsn, ctx, u_fac)
+        xml = _xml_rep_dos_pagos(rep, u_fac, date(2026, 11, 25), date(2026, 12, 15))
+        _subir_y_procesar_api(dsn, ctx, "sat.zip", _zip_con_archivos({"rep.xml": xml}))
+        _dejar_complemento_legado(dsn, tenant, rep)
+        base._generar(ctx, 2026, 11)
+        revisar(
+            len(base._buscar(base._polizas(ctx, anio=2026, mes=11), tipo="pago")) == 0,
+            "P-6 aceptación 1 (ZIP por API): 0 pólizas de pago en noviembre",
+        )
+        revisar(
+            any(b["codigo"] == "rep_multipago_otro_mes_pendiente_criterio"
+                for b in base._bloqueos(ctx, 2026, 11)),
+            "P-6 aceptación 1 (ZIP por API): bloqueo D27",
+        )
+
+        # Caso 2: el XML existe pero hay 600 cargas posteriores en trabajos.
+        ctx = _nueva(dsn)
+        tenant = ctx["tenant_id"]
+        u_fac = "e6b00000-0000-4000-8000-000000000001"
+        rep = "f6b00000-0000-4000-8000-000000000001"
+        _preparar_factura_p6(dsn, ctx, u_fac)
+        xml = _xml_rep_dos_pagos(rep, u_fac, date(2026, 11, 25), date(2026, 12, 15))
+        _subir_y_procesar_api(dsn, ctx, "rep_600.xml", xml)
+        _dejar_complemento_legado(dsn, tenant, rep)
+        _sql(
+            dsn, tenant,
+            "INSERT INTO trabajos (tenant_id, tipo, estado, parametros, creado_en) "
+            "SELECT %s, 'importacion', 'terminado', "
+            "jsonb_build_object('ruta_relativa', 'no-existe/' || g || '.xml'), "
+            "now() + (g || ' seconds')::interval FROM generate_series(1, 600) AS g",
+            (tenant,),
+        )
+        base._generar(ctx, 2026, 11)
+        revisar(
+            len(base._buscar(base._polizas(ctx, anio=2026, mes=11), tipo="pago")) == 0,
+            "P-6 aceptación 2 (600 cargas posteriores): 0 pólizas de pago en noviembre",
+        )
+        revisar(
+            any(b["codigo"] == "rep_multipago_otro_mes_pendiente_criterio"
+                for b in base._bloqueos(ctx, 2026, 11)),
+            "P-6 aceptación 2 (600 cargas posteriores): bloqueo D27",
+        )
+
+        # Caso 3: el archivo del XML ya no está.
+        ctx = _nueva(dsn)
+        tenant = ctx["tenant_id"]
+        u_fac = "e6c00000-0000-4000-8000-000000000001"
+        rep = "f6c00000-0000-4000-8000-000000000001"
+        _preparar_factura_p6(dsn, ctx, u_fac)
+        xml = _xml_rep_dos_pagos(rep, u_fac, date(2026, 11, 25), date(2026, 12, 15))
+        trabajo_id = _subir_y_procesar_api(dsn, ctx, "rep_ausente.xml", xml)
+        _dejar_complemento_legado(dsn, tenant, rep)
+        ruta = _sql(
+            dsn, tenant,
+            "SELECT parametros->>'ruta_relativa' AS ruta FROM trabajos WHERE id = %s",
+            (trabajo_id,),
+        )[0]["ruta"]
+        almacen.resolver(ruta).unlink()
+        base._generar(ctx, 2026, 11)
+        revisar(
+            len(base._buscar(base._polizas(ctx, anio=2026, mes=11), tipo="pago")) == 0,
+            "P-6 aceptación 3 (archivo ausente): 0 pólizas de pago en noviembre",
+        )
+        bloqueo = next(
+            (b for b in base._bloqueos(ctx, 2026, 11)
+             if b["codigo"] == "rep_fechas_pago_sin_comprobar"), None,
+        )
+        revisar(
+            bloqueo is not None
+            and "no se pudieron comprobar las fechas de pago" in bloqueo["motivo"].lower()
+            and "vuelve a cargar el xml" in bloqueo["motivo"].lower(),
+            "P-6 aceptación 3 (archivo ausente): bloqueo por fechas sin comprobar con motivo claro",
+        )
+        comparacion = base._comparar(ctx, 2026, 11)
+        revisar(
+            comparacion["coincide"] is False
+            and comparacion.get("estado") != "coincide"
+            and comparacion.get("resultado") != "coincide",
+            "P-6 aceptación 3 (archivo ausente): la comparación no dice coincide",
+        )
+
+        # Caso 4: archivo ausente, aviso de fechas sin comprobar, luego se vuelve a cargar el XML.
+        ctx = _nueva(dsn)
+        tenant = ctx["tenant_id"]
+        u_fac = "e6d00000-0000-4000-8000-000000000001"
+        rep = "f6d00000-0000-4000-8000-000000000001"
+        _preparar_factura_p6(dsn, ctx, u_fac)
+        xml = _xml_rep_dos_pagos(rep, u_fac, date(2026, 11, 25), date(2026, 12, 15))
+        trabajo_id = _subir_y_procesar_api(dsn, ctx, "rep_vuelve.xml", xml)
+        _dejar_complemento_legado(dsn, tenant, rep)
+        ruta = _sql(
+            dsn, tenant,
+            "SELECT parametros->>'ruta_relativa' AS ruta FROM trabajos WHERE id = %s",
+            (trabajo_id,),
+        )[0]["ruta"]
+        almacen.resolver(ruta).unlink()
+        base._generar(ctx, 2026, 11)
+        revisar(
+            any(b["codigo"] == "rep_fechas_pago_sin_comprobar"
+                for b in base._bloqueos(ctx, 2026, 11)),
+            "P-6 aceptación 4: con el archivo ausente queda el aviso de fechas sin comprobar",
+        )
+        _subir_y_procesar_api(dsn, ctx, "rep_vuelve_otra_vez.xml", xml)
+        _set_rep_estatus(dsn, tenant, rep, "vigente")
+        base._generar(ctx, 2026, 11)
+        todos = ctx["cliente"].get(
+            "/api/v1/contabilidad/polizas/bloqueos",
+            params={"anio": 2026, "mes": 11, "estado": "todos"},
+            headers=_cab(ctx, ctx["tok_admin"]),
+        ).json()["bloqueos"]
+        revisar(
+            len(base._buscar(base._polizas(ctx, anio=2026, mes=11), tipo="pago")) == 0
+            and any(b["codigo"] == "rep_fechas_pago_sin_comprobar" and b["estado"] == "resuelto"
+                    for b in todos)
+            and any(b["codigo"] == "rep_multipago_otro_mes_pendiente_criterio"
+                    and b["estado"] == "abierto" for b in todos),
+            "P-6 aceptación 4: al recargar el XML se resuelve el aviso anterior y queda D27",
+        )
+
+        # Caso 5: ZIP con dos pagos del mismo mes se aprueban sin bloqueo.
+        ctx = _nueva(dsn)
+        tenant = ctx["tenant_id"]
+        u_fac = "e6e00000-0000-4000-8000-000000000001"
+        rep = "f6e00000-0000-4000-8000-000000000001"
+        _preparar_factura_p6(dsn, ctx, u_fac)
+        xml = _xml_rep_dos_pagos(rep, u_fac, date(2026, 11, 10), date(2026, 11, 25))
+        _subir_y_procesar_api(dsn, ctx, "sat_mismo_mes.zip", _zip_con_archivos({"rep_mes.xml": xml}))
+        _dejar_complemento_legado(dsn, tenant, rep)
+        base._generar(ctx, 2026, 11)
+        pagos = base._buscar(base._polizas(ctx, anio=2026, mes=11), tipo="pago")
+        bloqueos = base._bloqueos(ctx, 2026, 11)
+        revisar(
+            len(pagos) == 2 and all(p["estado"] == "aprobada" for p in pagos)
+            and not any(b["codigo"] in (
+                "rep_multipago_otro_mes_pendiente_criterio",
+                "rep_fechas_pago_sin_comprobar",
+            ) for b in bloqueos),
+            "P-6 aceptación 5 (ZIP mismo mes): se aprueban los dos pagos sin bloqueo",
+        )
+        fechas = _sql(
+            dsn, tenant,
+            "SELECT fechas_pago FROM complementos_pago WHERE uuid_rep = %s",
+            (rep,),
+        )[0]["fechas_pago"]
+        revisar(
+            isinstance(fechas, list)
+            and sorted(str(f)[:10] for f in fechas) == ["2026-11-10", "2026-11-25"],
+            "P-6 aceptación 5 (ZIP mismo mes): las fechas se recuperaron del ZIP",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1000,6 +1228,36 @@ def probar_p9(dsn: str) -> None:
         and [(l["cuenta_codigo"], l["debe_centavos"], l["haber_centavos"]) for l in despues["lineas"]]
         == [(l["cuenta_codigo"], l["debe_centavos"], l["haber_centavos"]) for l in antes["lineas"]],
         "P-9: la póliza ya aprobada permanece intacta tras la cancelación",
+    )
+
+
+def probar_o40(dsn: str) -> None:
+    ctx = _nueva(dsn)
+    tenant, rfc = ctx["tenant_id"], base.RFC_POLIZAS
+    u_fac = "e0400000-0000-4000-8000-000000000001"
+    base.crear_factura(
+        dsn, tenant, rfc, uuid_factura=u_fac, fecha=date(2026, 11, 10), emitida=True,
+        subtotal="1000.00", iva="160.00", total="1160.00", metodo="PUE", forma="03",
+        contraparte_rfc="CLI010101AB1", listo1=True, listo2=True,
+        usuario_id=ctx["usuarios"]["fiscal@h7p.mx"]["id"],
+    )
+    base._generar(ctx, 2026, 11)
+    _set_factura(dsn, tenant, u_fac, estatus_sat="cancelada")
+    base._generar(ctx, 2026, 11)
+    revisar(
+        any(b["codigo"] == "cancelacion_pendiente_criterio_d8" for b in base._bloqueos(ctx, 2026, 11)),
+        "O-40: una factura cancelada con póliza aprobada deja aviso D8",
+    )
+    _set_factura(dsn, tenant, u_fac, estatus_sat="vigente")
+    base._generar(ctx, 2026, 11)
+    revisar(
+        not any(b["codigo"] == "cancelacion_pendiente_criterio_d8" for b in base._bloqueos(ctx, 2026, 11)),
+        "O-40: al volver vigente la factura se resuelve el bloqueo D8 anterior",
+    )
+    comparacion = base._comparar(ctx, 2026, 11)
+    revisar(
+        comparacion.get("estado") != "con_pendientes" and comparacion["coincide"] is True,
+        "O-40: el mes deja de quedar con pendientes por el bloqueo resuelto",
     )
 
 
@@ -1400,9 +1658,11 @@ def main() -> int:
         ("P-4 pago reversado o sustituido", probar_p4),
         ("P-5 retención de pago reversado o cancelado", probar_p5),
         ("P-6 D27 multipago en meses distintos", probar_p6),
+        ("P-6 aceptación del dictamen (ZIP, 600 cargas, ausente y recarga)", probar_p6_aceptacion),
         ("P-7 propuestas duplicadas y anulación", probar_p7),
         ("P-8 reversa misma fecha/mes (D28)", probar_p8),
         ("P-9 factura cancelada y aviso posterior", probar_p9),
+        ("O-40 aviso D8 al volver vigente la factura", probar_o40),
         ("P-10 candado de cierre (M3)", probar_p10),
         ("P-11 líneas de póliza aprobada inmutables", probar_p11),
         ("P-12 comparación con IVA pendiente y bloqueos", probar_p12),

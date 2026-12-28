@@ -464,6 +464,19 @@ def _resolver_bloqueos(con, tenant_id, anio: int, mes: int, origen_tipo: str, or
     )
 
 
+def _resolver_bloqueo_por_codigo(con, tenant_id, anio: int, mes: int, origen_tipo: str,
+                                 origen_clave: str, codigo: str) -> None:
+    con.execute(
+        """
+        UPDATE polizas_bloqueos
+           SET estado = 'resuelto', actualizado_en = now()
+         WHERE tenant_id = %s AND periodo_anio = %s AND periodo_mes = %s
+           AND origen_tipo = %s AND origen_clave = %s AND codigo = %s AND estado = 'abierto'
+        """,
+        (str(tenant_id), int(anio), int(mes), origen_tipo, origen_clave, codigo),
+    )
+
+
 def _libro_campos(libro: dict) -> dict:
     proc = libro.get("procedencia") or {}
     return {
@@ -981,6 +994,7 @@ def _generar_factura(con, tenant_id, empresa_rfc: str, factura: dict, anio: int,
             codigo, motivo, detalle = problema
             bloqueo = _bloquear_factura(con, tenant_id, anio, mes, factura, codigo, motivo, detalle)
             return {"estado": "existente", "poliza": fila, "poliza_id": fila["id"], "bloqueo": bloqueo}
+        _resolver_bloqueos(con, tenant_id, anio, mes, "factura", f"cfdi:{uuid_f}")
         return {"estado": "existente", "poliza": fila, "poliza_id": fila["id"]}
 
     # Bloqueos D8–D11 antes de armar cualquier línea (sin póliza parcial).
@@ -1643,8 +1657,13 @@ def _generar_retenciones_liberadas(con, tenant_id, anio: int, mes: int, cuentas:
 # Generación del periodo
 # ---------------------------------------------------------------------------
 
-def _fechas_pago_complemento(con, tenant_id, comp: dict) -> list[date]:
-    """Fechas de todos los pagos del REP; revisa el XML original si es un registro viejo."""
+def _fechas_pago_complemento(con, tenant_id, comp: dict) -> list[date] | None:
+    """Fechas de todos los pagos del REP; revisa el XML original si es un registro viejo.
+
+    Devuelve None si no se pueden comprobar las fechas: no supone la primera
+    fecha del complemento cuando falta el archivo o no trae fechas válidas.
+    Revisa todos los trabajos de la empresa, sin tope, y abre los ZIP de lote.
+    """
     crudas = comp.get("fechas_pago")
     if isinstance(crudas, str):
         try:
@@ -1661,49 +1680,62 @@ def _fechas_pago_complemento(con, tenant_id, comp: dict) -> list[date]:
     if fechas:
         return sorted(set(fechas))
     uuid_rep = str(comp.get("uuid_rep") or "").strip()
-    if uuid_rep:
-        filas = con.execute(
-            """
-            SELECT parametros->>'ruta_relativa' AS ruta
-              FROM trabajos
-             WHERE tenant_id = %s AND parametros->>'ruta_relativa' IS NOT NULL
-             ORDER BY creado_en DESC
-             LIMIT 500
-            """,
-            (str(tenant_id),),
-        ).fetchall()
-        import almacen
-        import parser_cfdi
+    if not uuid_rep:
+        return None
+    filas = con.execute(
+        """
+        SELECT parametros->>'ruta_relativa' AS ruta
+          FROM trabajos
+         WHERE tenant_id = %s AND parametros->>'ruta_relativa' IS NOT NULL
+         ORDER BY creado_en DESC
+        """,
+        (str(tenant_id),),
+    ).fetchall()
+    import almacen
+    import parser_cfdi
 
-        aguja = uuid_rep.lower().encode("utf-8")
-        for fila in filas:
-            ruta = fila["ruta"] if isinstance(fila, dict) else fila[0]
-            if not ruta:
+    aguja = uuid_rep.lower().encode("utf-8")
+    for fila in filas:
+        ruta = fila["ruta"] if isinstance(fila, dict) else fila[0]
+        if not ruta:
+            continue
+        try:
+            archivo = almacen.resolver(str(ruta))
+            contenido = archivo.read_bytes()
+        except Exception:  # noqa: BLE001 - archivo ausente o ruta no disponible
+            continue
+        es_zip = contenido[:2] == b"PK"
+        if not es_zip and aguja not in contenido.lower():
+            continue
+        if es_zip:
+            documentos = paneles_control._entradas_documento(archivo.name, contenido)
+        else:
+            documentos = [(archivo.name, contenido, "xml")]
+        for nombre, datos, clase in documentos:
+            if clase != "xml" or aguja not in datos.lower():
                 continue
             try:
-                contenido = almacen.resolver(str(ruta)).read_bytes()
-            except Exception:  # noqa: BLE001 - archivo ausente o ruta no disponible
-                continue
-            if aguja not in contenido.lower():
-                continue
-            try:
-                resultado = parser_cfdi.parsear(contenido, nombre="rep.xml", validar_esquema=False)
+                resultado = parser_cfdi.parsear(datos, nombre=nombre or "rep.xml", validar_esquema=False)
             except Exception:  # noqa: BLE001
                 continue
             for rep in getattr(resultado, "complementos", []):
                 if str(getattr(rep, "uuid", "")).strip().lower() != uuid_rep.lower():
                     continue
                 encontradas = [d for d in (getattr(rep, "fechas_pago", None) or []) if isinstance(d, date)]
-                if not encontradas and getattr(rep, "fecha_pago", None):
-                    encontradas = [rep.fecha_pago]
-                if encontradas:
-                    con.execute(
-                        "UPDATE complementos_pago SET fechas_pago = %s::jsonb WHERE tenant_id = %s AND id = %s",
-                        (json.dumps([d.isoformat() for d in encontradas]), str(tenant_id), str(comp["id"])),
-                    )
-                    comp["fechas_pago"] = [d.isoformat() for d in encontradas]
-                    return sorted(set(encontradas))
-    return [comp["fecha_pago"]] if comp.get("fecha_pago") else []
+                if not encontradas:
+                    fecha_unica = getattr(rep, "fecha_pago", None)
+                    if isinstance(fecha_unica, date) and fecha_unica != date(1970, 1, 1):
+                        encontradas = [fecha_unica]
+                if not encontradas:
+                    continue
+                ordenadas = sorted(set(encontradas))
+                con.execute(
+                    "UPDATE complementos_pago SET fechas_pago = %s::jsonb WHERE tenant_id = %s AND id = %s",
+                    (json.dumps([d.isoformat() for d in ordenadas]), str(tenant_id), str(comp["id"])),
+                )
+                comp["fechas_pago"] = [d.isoformat() for d in ordenadas]
+                return ordenadas
+    return None
 
 
 def generar_polizas(con, tenant_id, anio: int, mes: int) -> dict:
@@ -1784,16 +1816,41 @@ def generar_polizas(con, tenant_id, anio: int, mes: int) -> dict:
     ).fetchall()
     for comp_row in complementos:
         comp = dict(comp_row)
+        origen_rep = f"rep:{comp['uuid_rep']}"
         fechas = _fechas_pago_complemento(con, tenant_id, comp)
+        if not fechas:
+            _resolver_bloqueo_por_codigo(
+                con, tenant_id, anio, mes, "complemento", origen_rep,
+                "rep_multipago_otro_mes_pendiente_criterio",
+            )
+            bloqueos.append(_guardar_bloqueo(
+                con, tenant_id, anio, mes, "complemento", origen_rep,
+                "rep_fechas_pago_sin_comprobar",
+                "No se pudieron comprobar las fechas de pago; vuelve a cargar el XML.",
+                detalle={"uuid_rep": comp["uuid_rep"]},
+            ))
+            continue
         meses_pago = {(f.year, f.month) for f in fechas}
         if len(meses_pago) > 1:
+            _resolver_bloqueo_por_codigo(
+                con, tenant_id, anio, mes, "complemento", origen_rep,
+                "rep_fechas_pago_sin_comprobar",
+            )
             bloqueos.append(_guardar_bloqueo(
-                con, tenant_id, anio, mes, "complemento", f"rep:{comp['uuid_rep']}",
+                con, tenant_id, anio, mes, "complemento", origen_rep,
                 "rep_multipago_otro_mes_pendiente_criterio",
                 "El complemento tiene pagos en meses distintos; D27 sigue pendiente (sin póliza parcial).",
                 detalle={"fechas": [f.isoformat() for f in sorted(fechas)]},
             ))
             continue
+        _resolver_bloqueo_por_codigo(
+            con, tenant_id, anio, mes, "complemento", origen_rep,
+            "rep_fechas_pago_sin_comprobar",
+        )
+        _resolver_bloqueo_por_codigo(
+            con, tenant_id, anio, mes, "complemento", origen_rep,
+            "rep_multipago_otro_mes_pendiente_criterio",
+        )
         doctos = con.execute(
             "SELECT * FROM doctos_pago WHERE complemento_id = %s ORDER BY num_parcialidad, id",
             (str(comp["id"]),),

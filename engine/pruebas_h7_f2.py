@@ -423,23 +423,25 @@ def crear_factura(
 def crear_rep(
     dsn: str, tenant_id: str, empresa_rfc: str, *, uuid_rep: str, fecha: date,
     doctos: list[dict], rfc_contraparte: str, cobro: bool = False,
-    estatus: str | None = "vigente", forma: str = "03",
+    estatus: str | None = "vigente", forma: str = "03", sin_fechas: bool = False,
 ) -> str:
     import psycopg
 
     monto_total = sum(Decimal(str(d["imp_pagado"])) for d in doctos)
     rfc_emisor, rfc_receptor = (empresa_rfc, rfc_contraparte) if cobro else (rfc_contraparte, empresa_rfc)
+    fechas_pago = None if sin_fechas else json.dumps([fecha.isoformat()])
     with psycopg.connect(dsn) as con:
         con.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
         comp_id = con.execute(
             """
             INSERT INTO complementos_pago
                 (tenant_id, uuid_rep, rfc_emisor, rfc_receptor, fecha_pago, forma_pago,
-                 moneda, tipo_cambio, monto_total, estatus_sat)
-            VALUES (%s, %s, %s, %s, %s, %s, 'MXN', 1, %s, %s)
+                 moneda, tipo_cambio, monto_total, estatus_sat, fechas_pago)
+            VALUES (%s, %s, %s, %s, %s, %s, 'MXN', 1, %s, %s, %s::jsonb)
             RETURNING id
             """,
-            (tenant_id, uuid_rep, rfc_emisor, rfc_receptor, fecha, forma, monto_total, estatus),
+            (tenant_id, uuid_rep, rfc_emisor, rfc_receptor, fecha, forma, monto_total, estatus,
+             fechas_pago),
         ).fetchone()[0]
         for d in doctos:
             con.execute(
