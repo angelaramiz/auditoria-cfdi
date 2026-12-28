@@ -538,10 +538,11 @@ curl "http://127.0.0.1:8080/api/v1/contabilidad/alertas?anio=2026&mes=11" -H "Au
   crean, editan en sitio, activan o desactivan y (las reglas) eliminan; las
   cuentas no se borran desde la pantalla. No hay edición masiva.
 - El estado de resultados es de cuentas de resultados (ingresos, costos y
-  gastos). No arma balance general ni pólizas de doble entrada con cuentas de
-  balance (clientes, proveedores, bancos, impuestos); la póliza exportada es de
-  un solo lado por renglón y la balanza es de esas cuentas. La conciliación
-  bancaria vive en la app Auditoría CFDI y tampoco genera pólizas contables.
+  gastos). La póliza exportada por esta pantalla es de un solo lado por
+  renglón y la balanza es de esas cuentas. Las pólizas de doble entrada de
+  H7-F2 viven en `docs/polizas-contables.md` y en sus propios endpoints
+  `/api/v1/contabilidad/polizas`; la conciliación bancaria vive en la app
+  Auditoría CFDI y el traspaso de Banco en tránsito se completa en H7-F5.
 - La exportación es CSV/JSON genérica y documentada; no genera todavía archivos
   propietarios de un despacho o ERP concretos (por ejemplo, pólizas XML de un
   sistema comercial).
