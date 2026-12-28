@@ -1428,6 +1428,37 @@ def probar_integracion() -> None:
                         ),
                     )
 
+        def pagar_pue_auditoria(uuid_cfdi: str, importe: str, fecha: str = "2026-11-25") -> None:
+            with psycopg.connect(aud_dsn) as con:
+                con.execute("SET ROLE rol_app")
+                con.execute("SELECT set_config('app.tenant_id', %s, true)", (str(aud_tenant),))
+                factura = con.execute(
+                    "SELECT id, fecha, total FROM facturas WHERE uuid_cfdi = %s", (uuid_cfdi,)
+                ).fetchone()
+                cuenta_id, extracto_id, mov_id = str(uuid_mod.uuid4()), str(uuid_mod.uuid4()), str(uuid_mod.uuid4())
+                con.execute(
+                    "INSERT INTO cuentas_bancarias (id, tenant_id, banco, nombre, cuenta) VALUES (%s, %s, 'BBVA', 'Prueba', '0001')",
+                    (cuenta_id, str(aud_tenant)),
+                )
+                con.execute(
+                    "INSERT INTO extractos_bancarios (id, tenant_id, cuenta_id, archivo, sha256, periodo_desde, periodo_hasta) "
+                    "VALUES (%s, %s, %s, 'pago.csv', %s, %s, %s)",
+                    (extracto_id, str(aud_tenant), cuenta_id, uuid_mod.uuid4().hex + uuid_mod.uuid4().hex,
+                     factura[0] and fecha, fecha),
+                )
+                con.execute(
+                    "INSERT INTO movimientos_bancarios (id, tenant_id, cuenta_id, extracto_id, fecha, tipo, importe, moneda, descripcion, referencia, huella) "
+                    "VALUES (%s, %s, %s, %s, %s, 'cargo', %s, 'MXN', 'PAGO PUE', 'REF', %s)",
+                    (mov_id, str(aud_tenant), cuenta_id, extracto_id, fecha, importe,
+                     uuid_mod.uuid4().hex + uuid_mod.uuid4().hex),
+                )
+                con.execute(
+                    "INSERT INTO conciliaciones_bancarias (tenant_id, movimiento_id, tipo_objetivo, objetivo_id, origen, importe_objetivo, diferencia) "
+                    "VALUES (%s, %s, 'factura', %s, 'manual', %s, 0)",
+                    (str(aud_tenant), mov_id, str(factura[0]), importe),
+                )
+                con.commit()
+
         uuid_grupos = "44444444-4444-4444-4444-444444444401"
         uuid_no_acreditable = "44444444-4444-4444-4444-444444444402"
         uuid_ppd = "44444444-4444-4444-4444-444444444403"
@@ -1446,6 +1477,7 @@ def probar_integracion() -> None:
             ],
             fecha="2026-11-25",
         )
+        pagar_pue_auditoria(uuid_grupos, "7240.00", fecha="2026-11-25")
         insertar_factura_auditoria(
             uuid_no_acreditable,
             [{"descripcion": "Gasto no acreditable", "importe": "1000.00", "tasa_iva": "0.16"}],
@@ -1499,7 +1531,7 @@ def probar_integracion() -> None:
                 INSERT INTO complementos_pago (
                     id, tenant_id, uuid_rep, rfc_emisor, rfc_receptor, fecha_pago,
                     forma_pago, moneda, tipo_cambio, monto_total
-                ) VALUES (%s, %s, %s, %s, 'NDI150203K21', '2026-11-26', '03', 'MXN', 1, 1160.00)
+                ) VALUES (%s, %s, %s, 'NDI150203K21', %s, '2026-11-26', '03', 'MXN', 1, 1160.00)
                 """,
                 (complemento_id, str(aud_tenant), uuid_rep_prueba, RFC),
             )
@@ -1918,7 +1950,11 @@ def probar_integracion() -> None:
         )
         revisar(
             estado == 200 and estado_c == 200 and estado_l == 200
-            and libro_aud_cambiado.get("acreditable") != libro_aud_antes.get("acreditable")
+            and (
+                libro_aud_cambiado.get("acreditable") != libro_aud_antes.get("acreditable")
+                or libro_aud_cambiado.get("no_acreditable") != libro_aud_antes.get("no_acreditable")
+                or libro_aud_cambiado.get("pendiente_pue_iva") != libro_aud_antes.get("pendiente_pue_iva")
+            )
             and estado_cerrado_aviso.get("resultado") == estado_cerrado_cont.get("resultado")
             and estado_cerrado_aviso.get("numero_diferencias", 0) >= 1
             and bool(estado_cerrado_aviso.get("avisos_iva"))
@@ -2000,6 +2036,12 @@ def probar_integracion() -> None:
             and v1_tras_v2.get("foto", {}).get("libro_iva", {}).get("acreditable") == libro_aud_antes.get("acreditable"),
             "reabrir y volver a cerrar crea la versión 2 con el Libro actual y conserva intacta la versión 1",
         )
+        with psycopg.connect(aud_dsn) as con_limpieza_iva:
+            con_limpieza_iva.execute("SET ROLE rol_app")
+            con_limpieza_iva.execute("SELECT set_config('app.tenant_id', %s, true)", (str(aud_tenant),))
+            con_limpieza_iva.execute("DELETE FROM cuentas_bancarias WHERE tenant_id = %s", (str(aud_tenant),))
+            con_limpieza_iva.commit()
+
         print("Banco en Contabilidad: solo lectura, saneo, comparación y no disponible")
         import copy as _copy
         import http.server as _http_server

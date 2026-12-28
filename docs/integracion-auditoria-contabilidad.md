@@ -31,8 +31,7 @@ de la rama integrada.** No publicar solo una de las dos.
 2. **Aplicar migraciones de negocio.** En cada base de servicio (Auditoría y
    Contabilidad) ejecutar `python db/aplicar.py` con su `DATABASE_URL`, o dejar
    que el arranque de la imagen las aplique. Se aplican en orden las 6 nuevas:
-   `039`, `040`, `041`, `043`, `044`, `045` (la `042` sigue reservada y no
-   existe). Las 38 migraciones previas ya deben estar aplicadas.
+   `039`, `040`, `041`, `042` (H1-F2), `043`, `044`, `045`. Las 38 migraciones previas ya deben estar aplicadas.
 3. **Migraciones de identidad.** Al arrancar se ejecuta `identidad.asegurar()`:
    aplica `005` y `006` sobre la base `identidad` compartida. La `006` usa
    `SET LOCAL lock_timeout = '5s'`: si hay una lectura larga sobre

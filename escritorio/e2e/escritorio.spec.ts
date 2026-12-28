@@ -613,9 +613,9 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
     await expect(tarjetaResumen(page, "Descartados (falsos positivos)")).toHaveText("0", { timeout: 20_000 });
     await abrirFacturaEnBandeja(page);
     await expect(page.locator(".comprobaciones-veredicto")).toContainText("Parcial", { timeout: 20_000 });
-    // Sin movimientos bancarios cargados el IVA sigue acreditable, con aviso: consistente y no el caso 14.
+    // H1-F2: sin estado de cuenta del mes la PUE recibida queda pendiente de comprobar pago (consistente, no confirmada).
     await expect(tarjetaIva).toHaveClass(/hecho-consistente/);
-    await expect(tarjetaIva).toContainText("no se puede comprobar el pago");
+    await expect(tarjetaIva).toContainText("pendiente de comprobar pago");
     await cerrarDetalleFactura(page);
   });
 

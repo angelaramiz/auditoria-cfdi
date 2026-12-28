@@ -2,7 +2,8 @@
 
 Rama `feat/cierre-mes-d3bb321`, salida de `d3bb321` (Entrega 3 congelada).
 Solo rama; sin PR, merge, deploy ni migraciones aplicadas en producción. La
-migración aditiva es `044_cierre_mes_contable.sql`; la `042` sigue reservada y
+migración aditiva es `044_cierre_mes_contable.sql` (la `042_rep_estatus.sql`
+se usa desde H1-F2 para el estatus de REP y el vínculo manual de notas);
 no se tocó `engine/iva.py` ni los cálculos de IVA o resultados de meses
 abiertos.
 

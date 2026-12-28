@@ -439,8 +439,23 @@ def _importes_facturas_libro(libro: dict | None, periodo: str | None = None) -> 
             for fila in filas:
                 if not isinstance(fila, dict):
                     continue
-                if str(fila.get("momento") or "factura") == "pago":
-                    continue
+                momento = str(fila.get("momento") or "factura")
+                if momento == "pago":
+                    # Los pagos PPD o filas de pago sin método no cuentan por sí
+                    # solos: lo causado/acreditable del periodo se compara por
+                    # la factura (y los pendientes se normalizan abajo). Las
+                    # PUE cobradas o pagadas sí forman parte del importe de su
+                    # factura del periodo y se comparan contra Contabilidad.
+                    origen_fila = str(fila.get("origen") or "")
+                    metodo_fila = str(fila.get("metodo_pago") or "").upper()
+                    pue_nueva = metodo_fila == "PUE" and origen_fila != "pago_ppd"
+                    ppd_emitida_nueva = (
+                        lado == "emitida" and metodo_fila == "PPD" and origen_fila == "pago_ppd"
+                    )
+                    if not (pue_nueva or ppd_emitida_nueva):
+                        continue
+                    if lado == "recibida" and (origen_fila == "pago_ppd" or metodo_fila == "PPD"):
+                        continue
                 if periodo and fila.get("fecha_factura"):
                     fecha = str(fila.get("fecha_factura"))
                     if len(fecha) >= 7 and fecha[:7] != periodo:
@@ -456,6 +471,30 @@ def _importes_facturas_libro(libro: dict | None, periodo: str | None = None) -> 
                     continue
                 datos["base"] += base
                 datos["iva"] += iva
+    # Las facturas pendientes de causar (emitidas) y las PUE pendientes de
+    # comprobar pago (recibidas) conservan su importe íntegro de factura para
+    # contrastarlas contra Contabilidad aunque todavía no estén en las filas del
+    # Libro. Si además hay una fila parcial, prevalece el importe íntegro.
+    for lista, lado, campo_fecha in (
+        ("pendiente_causar", "emitida", "fecha_factura"),
+        ("pendiente_pue", "recibida", "fecha_factura"),
+    ):
+        for item in libro.get(lista) or []:
+            if not isinstance(item, dict):
+                continue
+            if periodo and item.get(campo_fecha):
+                fecha_txt = str(item.get(campo_fecha))
+                if len(fecha_txt) >= 7 and fecha_txt[:7] != periodo:
+                    continue
+            uuid = str(item.get("factura_uuid") or "").strip()
+            if not uuid:
+                continue
+            base = _importe_centavos(item.get("base_total"))
+            iva = _importe_centavos(item.get("iva_total"))
+            if base is None or iva is None:
+                importes[lado][uuid] = {"base": 0, "iva": 0, "valido": False}
+            else:
+                importes[lado][uuid] = {"base": base, "iva": iva, "valido": True}
     return importes
 
 
@@ -600,14 +639,16 @@ def _comparar_facturas_libro(con, tenant_id, anio: int, mes: int, libro: dict) -
             for item in (libro.get("reclasificados") or {}).get("causado", []) or []:
                 if isinstance(item, dict) and item.get("direccion") == "sale":
                     faltan_en_libro.discard(str(item.get("factura_uuid") or ""))
-        if lado == "recibida":
-            for item in libro.get("pendiente_pue") or []:
-                if isinstance(item, dict):
-                    faltan_en_libro.discard(str(item.get("factura_uuid") or ""))
-            for item in libro.get("notas_ppd_aplicadas") or []:
-                if isinstance(item, dict):
-                    faltan_en_libro.discard(str(item.get("factura_uuid") or ""))
+        uuids_con_nota_aplicada: set[str] = set()
+        for item in libro.get("notas_ppd_aplicadas") or []:
+            if isinstance(item, dict):
+                faltan_en_libro.discard(str(item.get("factura_uuid") or ""))
+                uuids_con_nota_aplicada.add(str(item.get("factura_uuid") or ""))
+                uuids_con_nota_aplicada.add(str(item.get("uuid_relacionado") or ""))
+                faltan_en_libro.discard(str(item.get("uuid_relacionado") or ""))
         for uuid in set(de_libro) & set(de_cont):
+            if uuid in uuids_con_nota_aplicada:
+                continue
             if uuid in excluidas_legitimas:
                 continue
             if not _importes_coinciden(de_libro.get(uuid), de_cont.get(uuid)):

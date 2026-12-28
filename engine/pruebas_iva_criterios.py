@@ -127,10 +127,7 @@ def probar_unidad_notas_ppd() -> None:
             "docto_id": f"n5-docto-{variante}",
             "imp_pagado": q(total_ppd - total_nota),
         }]
-        elegibles, rechazos = iva._notas_ppd_aplicables(
-            factura, pagos, [nota], 41, {nota["uuid_cfdi"]: 41},
-        )
-        if len(elegibles) == 1 and not rechazos:
+        if iva._tolerancia_nota(factura, nota, 41, 41):
             aplicadas += 1
     revisar(
         aplicadas == 40,
@@ -166,18 +163,14 @@ def probar_unidad_notas_ppd() -> None:
             "docto_id": f"n5-limite-docto-{monto}",
             "imp_pagado": q(Decimal("116.00") - Decimal(monto)),
         }]
-        return iva._notas_ppd_aplicables(
-            factura, pagos, [nota], 1, {nota["uuid_cfdi"]: 1},
-        )
+        return iva._tolerancia_nota(factura, nota, 1, 1)
 
-    elegibles_006, rechazos_006 = nota_limite("0.06")
-    elegibles_007, rechazos_007 = nota_limite("0.07")
     revisar(
-        len(elegibles_006) == 1 and not rechazos_006,
+        nota_limite("0.06"),
         "N5 límite: nota de 0.06 al 0% contra PPD de 16% con un concepto entra sin aviso",
     )
     revisar(
-        not elegibles_007 and bool(rechazos_007),
+        not nota_limite("0.07"),
         "N5 límite: nota de 0.07 al 0% contra PPD de 16% con un concepto se rechaza con aviso",
     )
 
@@ -210,18 +203,14 @@ def probar_unidad_notas_ppd() -> None:
             "docto_id": f"n5-limite-100-docto-{total}",
             "imp_pagado": q(Decimal("116.00") - Decimal(total)),
         }]
-        return iva._notas_ppd_aplicables(
-            factura, pagos, [nota], 1, {nota["uuid_cfdi"]: 100},
-        )
+        return iva._tolerancia_nota(factura, nota, 1, 100)
 
-    elegibles_312, rechazos_312 = nota_limite_100("3.12")
-    elegibles_313, rechazos_313 = nota_limite_100("3.13")
     revisar(
-        len(elegibles_312) == 1 and not rechazos_312,
+        nota_limite_100("3.12"),
         "O7: nota de 0% de 100 renglones por 3.12 contra PPD de 16% entra sin aviso",
     )
     revisar(
-        not elegibles_313 and bool(rechazos_313),
+        not nota_limite_100("3.13"),
         "O7: nota de 0% de 100 renglones por 3.13 contra PPD de 16% se rechaza con aviso",
     )
     libro_iva_doc = (RAIZ / "docs" / "libro-iva.md").read_text(encoding="utf-8")
@@ -533,12 +522,13 @@ def probar_con_base() -> None:
                            monto_total="6400.00")
             nov = _libro(con, t, 2026, 11)
             dic = _libro(con, t, 2026, 12)
-            revisar(nov["acreditable"]["total_iva"] == "-160.00" and nov["pendiente_ppd_iva"] == "800.00",
-                    "límite nota en otro mes: noviembre conserva la nota -160.00 y pendiente 800.00")
-            revisar(dic["acreditable"]["total_iva"] == "640.00" and dic["pendiente_ppd_iva"] == "160.00",
-                    "límite nota en otro mes: diciembre acredita 640.00 y conserva pendiente 160.00")
-            revisar(not nov.get("notas_ppd_aplicadas") and not dic.get("notas_ppd_aplicadas"),
-                    "límite nota en otro mes: no se aplica al saldo")
+            revisar(nov["acreditable"]["total_iva"] == "0.00" and nov["pendiente_ppd_iva"] == "640.00",
+                    "Caso 5: noviembre no acredita y deja pendiente 640.00 tras la nota")
+            revisar(dic["acreditable"]["total_iva"] == "640.00" and dic["pendiente_ppd_iva"] == "0.00",
+                    "Caso 5: diciembre acredita 640.00 al pagar y deja pendiente 0.00")
+            revisar(len(nov.get("notas_ppd_aplicadas", [])) == 1
+                    and nov["notas_ppd_aplicadas"][0]["uuid_relacionado"] == ppd_uuid,
+                    "Caso 5: la nota reduce el saldo pendiente desde su mes")
         finally:
             _limpiar(con, rfc)
 
@@ -562,9 +552,9 @@ def probar_con_base() -> None:
                            imp_pagado="4640.00", rfc_emisor=rfc_prov, rfc_receptor=rfc,
                            monto_total="4640.00")
             libro = _libro(con, t, 2026, 11)
-            revisar(libro["acreditable"]["total_iva"] == "480.00" and libro["pendiente_ppd_iva"] == "160.00",
-                    "límite nota después del pago: se conserva el cálculo actual (480.00 y pendiente 160.00)")
-            revisar(libro.get("notas_ppd_aplicadas", []) == [], "límite nota después del pago: no se aplica al saldo")
+            revisar(libro["acreditable"]["total_iva"] == "640.00" and libro["pendiente_ppd_iva"] == "0.00",
+                    "nota después del pago parcial: queda IVA 640.00 y pendiente 0.00 porque reduce el saldo")
+            revisar(len(libro.get("notas_ppd_aplicadas", [])) == 1, "nota después del pago parcial: se aplica al saldo insoluto")
         finally:
             _limpiar(con, rfc)
 
@@ -590,7 +580,9 @@ def probar_con_base() -> None:
             libro = _libro(con, t, 2026, 11)
             revisar(libro["acreditable"]["total_iva"] == "-160.00",
                     "límite nota mayor que el saldo: se conserva el cálculo actual (-160.00)")
-            revisar(libro.get("notas_ppd_aplicadas", []) == [], "límite nota mayor que el saldo: no se aplica al saldo")
+            revisar(len(libro.get("notas_ppd_aplicadas", [])) == 1
+                    and libro["notas_ppd_aplicadas"][0]["exceso"] == "1160.00",
+                    "nota mayor que el saldo: absorbe el saldo y el excedente queda visible")
         finally:
             _limpiar(con, rfc)
 
@@ -1327,7 +1319,7 @@ def probar_con_base() -> None:
         _limpiar(con, rfc)
         try:
             t = _crear_empresa(con, rfc)
-            _insertar_factura(
+            factura_id, _ = _insertar_factura(
                 con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
                 fecha=date(2026, 11, 12), subtotal="100.00", iva="16.00", total="116.00",
                 conceptos=[
@@ -1336,6 +1328,8 @@ def probar_con_base() -> None:
                     {"importe": "33.34", "tasa_iva": "0.1600"},
                 ],
             )
+            _insertar_movimiento(con, t, fecha=date(2026, 11, 12), importe="116.00", tipo="cargo",
+                                 factura_id=factura_id, importe_objetivo="116.00", diferencia="0.00")
             libro = _libro(con, t, 2026, 11)
             ajustes = [f for f in libro["acreditable"]["filas"] if f["origen"] == "ajuste_cabecera"]
             revisar(libro["cuadre"]["cuadra"] is True and libro["cuadre"]["conceptos_no_cuadran"] == [],
@@ -1351,11 +1345,13 @@ def probar_con_base() -> None:
         _limpiar(con, rfc)
         try:
             t = _crear_empresa(con, rfc)
-            _insertar_factura(
+            factura_id, _ = _insertar_factura(
                 con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
                 fecha=date(2026, 11, 12), subtotal="1000.00", iva="160.01", total="1160.01",
                 conceptos=[{"importe": "1000.00", "tasa_iva": "0.1600"}],
             )
+            _insertar_movimiento(con, t, fecha=date(2026, 11, 12), importe="1160.01", tipo="cargo",
+                                 factura_id=factura_id, importe_objetivo="1160.01", diferencia="0.00")
             libro = _libro(con, t, 2026, 11)
             ajustes = [f for f in libro["acreditable"]["filas"] if f["origen"] == "ajuste_cabecera"]
             revisar(libro["cuadre"]["cuadra"] is True and libro["cuadre"]["conceptos_no_cuadran"] == [],
@@ -1373,11 +1369,13 @@ def probar_con_base() -> None:
             _limpiar(con, rfc)
             try:
                 t = _crear_empresa(con, rfc)
-                _insertar_factura(
+                factura_id, _ = _insertar_factura(
                     con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
                     fecha=date(2026, 11, 12), subtotal="1000.00", iva=iva_decl, total=total,
                     conceptos=[{"importe": "1000.00", "tasa_iva": "0.1600"}],
                 )
+                _insertar_movimiento(con, t, fecha=date(2026, 11, 12), importe=total, tipo="cargo",
+                                     factura_id=factura_id, importe_objetivo=total, diferencia="0.00")
                 libro = _libro(con, t, 2026, 11)
                 ajustes = [f for f in libro["acreditable"]["filas"] if f["origen"] == "ajuste_cabecera"]
                 if iva_decl == "160.02":
@@ -1395,11 +1393,13 @@ def probar_con_base() -> None:
         _limpiar(con, rfc)
         try:
             t = _crear_empresa(con, rfc)
-            _insertar_factura(
+            factura_id, _ = _insertar_factura(
                 con, t, rol="recibida", rfc_empresa=rfc, rfc_contraparte=rfc_prov,
                 fecha=date(2026, 11, 12), subtotal="1000.01", iva="160.00", total="1160.01",
                 conceptos=[{"importe": "1000.00", "tasa_iva": "0.1600"}],
             )
+            _insertar_movimiento(con, t, fecha=date(2026, 11, 12), importe="1160.01", tipo="cargo",
+                                 factura_id=factura_id, importe_objetivo="1160.01", diferencia="0.00")
             libro = _libro(con, t, 2026, 11)
             revisar(bool(libro["cuadre"]["conceptos_no_cuadran"]),
                     "límite base 0.01: la tolerancia es solo de IVA y la base sigue marcando")
@@ -1561,11 +1561,26 @@ def probar_con_base() -> None:
                                      factura_id=factura_id, importe_objetivo="1160.00", diferencia=diferencia)
                 nov = _libro(con, t, 2026, 11)
                 dic = _libro(con, t, 2026, 12)
-                aviso = next((a for a in nov["avisos"] if a.get("factura_uuid") == uuid_f), None)
-                revisar(nov["causado"]["total_iva"] == "160.00" and dic["causado"]["total_iva"] == "0.00",
-                        f"Caso 13 cobro {etiqueta}: noviembre conserva el causado 160.00 y diciembre 0.00")
-                revisar(aviso is not None and aviso["tipo"] == "pue_pago_otro_mes" and aviso["coincide_monto"] is False,
-                        f"Caso 13 cobro {etiqueta}: conserva el aviso pue_pago_otro_mes sin mover el periodo")
+                if etiqueta == "parcial":
+                    revisar(nov["causado"]["total_iva"] == "0.00" and nov["pendiente_causar_iva"] == "160.00",
+                            "Caso 13 cobro parcial: noviembre no causa y quedan 160.00 pendientes")
+                    revisar(dic["causado"]["total_iva"] == "137.93"
+                            and dic["causado"]["total_base"] == "862.07"
+                            and dic["pendiente_causar_iva"] == "22.07",
+                            "A1: diciembre causa 137.93 (base 862.07) y quedan 22.07 pendientes")
+                else:
+                    revisar(nov["causado"]["total_iva"] == "0.00" and nov["pendiente_causar_iva"] == "160.00",
+                            "Caso 13 cobro excedido: noviembre no causa y quedan 160.00 pendientes")
+                    revisar(dic["causado"]["total_iva"] == "160.00"
+                            and dic["causado"]["total_base"] == "1000.00"
+                            and dic["pendiente_causar_iva"] == "0.00",
+                            "A2: diciembre causa 160.00 (base 1,000.00) una sola vez")
+                    aviso = next((a for a in dic["avisos"] if a.get("tipo") == "pue_cobro_excede_total"
+                                  and a.get("factura_uuid") == uuid_f), None)
+                    revisar(aviso is not None and aviso.get("exceso") == "40.00"
+                            and aviso.get("base_sugerida") == "34.48"
+                            and aviso.get("iva_sugerido") == "5.52",
+                            "A2: el exceso de 40.00 queda como partida sin aplicar con aviso (base 34.48, IVA 5.52)")
             finally:
                 _limpiar(con, rfc)
 
@@ -1581,9 +1596,10 @@ def probar_con_base() -> None:
             )
             nov = _libro(con, t, 2026, 11)
             aviso = next((a for a in nov["avisos"] if a.get("factura_uuid") == uuid_f), None)
-            revisar(nov["causado"]["total_iva"] == "160.00" and aviso is not None
-                    and aviso["tipo"] == "pue_sin_pago_conciliado",
-                    "Caso 13 sin cobro conciliado: se conserva el causado actual y su aviso")
+            revisar(nov["causado"]["total_iva"] == "0.00" and nov["pendiente_causar_iva"] == "160.00"
+                    and aviso is not None and aviso["tipo"] == "pue_sin_pago_conciliado"
+                    and aviso.get("pendiente_causar") is True,
+                    "A3: sin cobro conciliado con banco del mes, noviembre no causa y queda pendiente con aviso")
         finally:
             _limpiar(con, rfc)
 
@@ -1602,9 +1618,11 @@ def probar_con_base() -> None:
             nov = _libro(con, t, 2026, 11)
             dic = _libro(con, t, 2026, 12)
             aviso = next((a for a in nov["avisos"] if a.get("factura_uuid") == uuid_f), None)
-            revisar(nov["acreditable"]["total_iva"] == "160.00" and dic["acreditable"]["total_iva"] == "0.00"
+            revisar(nov["acreditable"]["total_iva"] == "0.00" and nov["pendiente_pue_iva"] == "160.00"
                     and aviso is not None and aviso["tipo"] == "pue_pago_otro_mes",
-                    "Caso 3 no programado: PUE recibida pagada en diciembre sigue acreditando en noviembre con aviso")
+                    "Caso 3: PUE recibida pagada en diciembre no acredita en noviembre y queda pendiente 160.00")
+            revisar(dic["acreditable"]["total_iva"] == "160.00" and dic["pendiente_pue_iva"] == "0.00",
+                    "Caso 3: diciembre acredita 160.00 al mes del pago")
         finally:
             _limpiar(con, rfc)
 
@@ -1649,10 +1667,12 @@ def probar_con_base() -> None:
             )
             libro = _libro(con, t, 2026, 11)
             aviso = next((a for a in libro["avisos"] if a.get("factura_uuid") == uuid_f), None)
-            revisar(libro["acreditable"]["total_iva"] == "160.00" and libro["pendiente_pue_iva"] == "0.00",
-                    "límite sin banco: conserva el cálculo actual (acredita 160.00, pendiente 0.00)")
-            revisar(aviso is not None and aviso["tipo"] == "pue_pago_no_verificable",
-                    "límite sin banco: avisa que no se puede comprobar el pago")
+            revisar(libro["acreditable"]["total_iva"] == "0.00" and libro["pendiente_pue_iva"] == "160.00",
+                    "A5/A8: sin estado de cuenta del mes no acredita y queda pendiente 160.00")
+            revisar(aviso is not None and aviso["tipo"] == "pue_sin_pago_conciliado"
+                    and aviso.get("motivo_sin_pago") == "sin_estado_de_cuenta"
+                    and aviso.get("en_pendiente_pue") is True,
+                    "A5/A8: avisa que falta estado de cuenta del mes y marca pendiente")
         finally:
             _limpiar(con, rfc)
 
@@ -1670,9 +1690,9 @@ def probar_con_base() -> None:
             libro = _libro(con, t, 2026, 11)
             aviso = next((a for a in libro["avisos"] if a.get("factura_uuid") == uuid_f), None)
             revisar(libro["acreditable"]["total_iva"] == "160.00" and libro["pendiente_pue_iva"] == "0.00",
-                    "límite efectivo: conserva el cálculo actual (acredita 160.00, pendiente 0.00)")
-            revisar(aviso is not None and aviso["tipo"] == "pue_pago_no_verificable",
-                    "límite efectivo: avisa que no se puede comprobar por banco")
+                    "A4: PUE recibida en efectivo por 1,160.00 (<= 2,000.00) sí acredita 160.00")
+            revisar(aviso is not None and aviso["tipo"] == "pago_efectivo",
+                    "A4: avisa que el pago fue en efectivo")
         finally:
             _limpiar(con, rfc)
 
@@ -1690,9 +1710,9 @@ def probar_con_base() -> None:
                                  factura_id=factura_id, importe_objetivo="1160.00", diferencia="0.00")
             libro = _libro(con, t, 2026, 11)
             aviso = next((a for a in libro["avisos"] if a.get("factura_uuid") == uuid_f), None)
-            revisar(libro["acreditable"]["total_iva"] == "160.00" and libro["pendiente_pue_iva"] == "0.00"
+            revisar(libro["acreditable"]["total_iva"] == "0.00" and libro["pendiente_pue_iva"] == "160.00"
                     and aviso is not None and aviso["tipo"] == "pue_pago_otro_mes",
-                    "límite pago conciliado en otro mes: caso 3 conserva el cálculo actual con aviso")
+                    "Caso 3: pago conciliado en otro mes deja pendiente 160.00 en noviembre con aviso")
         finally:
             _limpiar(con, rfc)
 

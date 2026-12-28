@@ -33,16 +33,16 @@ aplicadas en producción. 1A y 1B quedan congeladas en
   bancarios (existencia de movimientos, extractos con su hash, movimientos y
   conciliaciones con fecha, importe y diferencia). SHA-256 de esa
   serialización. `iva.libro_iva` devuelve `procedencia.hash_entradas`,
-  `procedencia.generado_en` y `procedencia.base_fiscal` (`ec4edb8`; cambió
+  `procedencia.generado_en` y `procedencia.base_fiscal` (`h1f2-20261227` en H1-F2; antes `ec4edb8`; cambió
   desde `54310c1` al corregir N5, una sola tolerancia de redondeo por
   concepto para notas PPD el 24-dic-2026; antes `99b4208` con N4, `b8e5f31`
   con O6, `4c9d2a7` con N3, `675a406` con N1, `c4a7e21` con H1–H4 y `9bd48a6`).
-- **REP sin estatus SAT:** la migración 042 y el cambio de cifras por REP
-  cancelado **no se incluyen** en la Entrega 2; quedan aparte hasta el criterio
-  del fiscalista. `iva.libro_iva` agrega en `avisos` una entrada por cada REP
-  con `tipo: rep_estatus_sin_consultar` y
-  `mensaje: "Estatus del REP sin consultar en el SAT"`; no revierte el IVA
-  acreditable ni mueve la PPD. La vista muestra esa advertencia.
+- **REP sin estatus SAT:** la Entrega 2 no incluía la 042. H1-F2 (27-dic-2026)
+  ya agregó `042_rep_estatus.sql` e implementó REP-1 a REP-5 en Auditoría:
+  `iva.libro_iva` emite `rep_estatus_sin_consultar` cuando el REP no tiene
+  estatus, `rep_cancelado`/`rep_no_encontrado_reiterado` cuando el pago deja de
+  contar y `rep_no_encontrado_primera` como alerta. Contabilidad sigue siendo
+  copia fiel del libro de Auditoría y muestra los avisos tal cual.
 - **Interfaz:** `escritorio/src/IvaContabilidadVista.tsx` muestra el Libro en
   Contabilidad en solo lectura, con estado de frescura, huella, base fiscal,
   aviso de copia atrasada, pendiente PPD, pendiente PUE por comprobar pago,
@@ -66,11 +66,12 @@ aplicadas en producción. 1A y 1B quedan congeladas en
    respuesta de Auditoría con `generado_en` más viejo que la copia guardada no
    la pisa. La copia solo se usa para mostrar el Libro, no para declarar ni
    cerrar un periodo.
-2. `042_rep_estatus.sql`: **retirada de la Entrega 2**; queda aparte, sin
-   programar, hasta el criterio del fiscalista sobre REP cancelado (estatus sin
-   DEFAULT, valores permitidos, historial `sat_estatus_rep`, `total_comprobante`
-   y `cfdi_relacionados`). El Libro solo muestra la advertencia «Estatus del
-   REP sin consultar en el SAT» y no cambia cifras.
+2. `042_rep_estatus.sql`: se retiró de la Entrega 2 y se aprobó en H1-F2
+   (27-dic-2026) para REP-1 a REP-5 y A6: `complementos_pago.estatus_sat` sin
+   DEFAULT (NULL = sin consultar), `estatus_consultado_en`,
+   `estatus_motivo_cancelacion`, historial `sat_estatus_rep`,
+   `iva_nota_vinculos` y `facturas.lugar_expedicion`. El Libro de Auditoría ya
+   calcula con esos datos y Contabilidad guarda la copia íntegra.
 
 No toca `039` ni `040`; `db/aplicar.py` la aplica en orden junto con las
 existentes.

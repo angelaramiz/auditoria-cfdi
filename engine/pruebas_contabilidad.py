@@ -1809,6 +1809,18 @@ def probar_con_base() -> None:
                     fila for fila in libro_cancelado_b2[bloque_b2]["filas"]
                     if fila.get("factura_uuid") != UUID_01
                 ]
+            for lista_b2 in ("pendiente_causar", "pendiente_pue", "pendiente_ppd"):
+                if isinstance(libro_cancelado_b2.get(lista_b2), list):
+                    libro_cancelado_b2[lista_b2] = [
+                        item for item in libro_cancelado_b2[lista_b2]
+                        if not (isinstance(item, dict) and item.get("factura_uuid") == UUID_01)
+                    ]
+            if isinstance(libro_cancelado_b2.get("notas_ppd_aplicadas"), list):
+                libro_cancelado_b2["notas_ppd_aplicadas"] = [
+                    item for item in libro_cancelado_b2["notas_ppd_aplicadas"]
+                    if not (isinstance(item, dict) and (
+                        item.get("factura_uuid") == UUID_01 or item.get("uuid_relacionado") == UUID_01))
+                ]
             libro_cancelado_b2.setdefault("excluidas", []).append({
                 "factura_uuid": UUID_01,
                 "fecha": "2026-11-20",

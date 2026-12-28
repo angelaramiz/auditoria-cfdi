@@ -19,7 +19,7 @@ from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
-BASE_FISCAL = "ec4edb8"
+BASE_FISCAL = "h1f2-20261227"
 ESQUEMA_HASH = 1
 
 
@@ -61,9 +61,9 @@ def construir_entradas(con, tenant_id, anio: int, mes: int) -> dict[str, Any]:
         """
         SELECT uuid_cfdi, tipo, rfc_emisor, nombre_emisor, rfc_receptor, nombre_receptor,
                fecha, fecha_hora, moneda, tipo_cambio, metodo_pago, forma_pago, uso_cfdi,
-               exportacion, regimen_emisor, regimen_receptor, subtotal, descuento, total,
-               iva_trasladado, iva_retenido, isr_retenido, ieps, estatus_sat,
-               uuid_relacionado, xml_hash
+               exportacion, regimen_emisor, regimen_receptor, lugar_expedicion,
+               subtotal, descuento, total, iva_trasladado, iva_retenido, isr_retenido,
+               ieps, estatus_sat, uuid_relacionado, xml_hash
           FROM facturas
          WHERE tenant_id = %s
          ORDER BY uuid_cfdi
@@ -89,7 +89,8 @@ def construir_entradas(con, tenant_id, anio: int, mes: int) -> dict[str, Any]:
         con,
         """
         SELECT uuid_rep, rfc_emisor, rfc_receptor, fecha_pago, forma_pago, moneda,
-               tipo_cambio, monto_total
+               tipo_cambio, monto_total, estatus_sat, estatus_consultado_en,
+               estatus_motivo_cancelacion
           FROM complementos_pago
          WHERE tenant_id = %s
          ORDER BY uuid_rep
@@ -167,6 +168,28 @@ def construir_entradas(con, tenant_id, anio: int, mes: int) -> dict[str, Any]:
         """,
         (tenant,),
     )
+    consultas_rep = _filas(
+        con,
+        """
+        SELECT r.uuid_rep, r.estado, r.codigo, r.mensaje, r.consultado_en
+          FROM sat_estatus_rep r
+         WHERE r.tenant_id = %s
+         ORDER BY r.consultado_en, r.id
+        """,
+        (tenant,),
+    )
+    vinculos_nota = _filas(
+        con,
+        """
+        SELECT n.uuid_cfdi AS nota_uuid, f.uuid_cfdi AS factura_uuid, v.creado_en
+          FROM iva_nota_vinculos v
+          JOIN facturas n ON n.id = v.nota_id
+          JOIN facturas f ON f.id = v.factura_id
+         WHERE v.tenant_id = %s
+         ORDER BY v.creado_en, v.id
+        """,
+        (tenant,),
+    )
     return {
         "esquema_hash": ESQUEMA_HASH,
         "base_fiscal": BASE_FISCAL,
@@ -176,6 +199,8 @@ def construir_entradas(con, tenant_id, anio: int, mes: int) -> dict[str, Any]:
         "conceptos": conceptos,
         "complementos_pago": complementos,
         "tratamientos_iva": tratamientos,
+        "consultas_rep": consultas_rep,
+        "vinculos_nota": vinculos_nota,
         "banco": {
             "hay_movimientos": hay_movimientos,
             "extractos": extractos,

@@ -7,8 +7,8 @@ factura en modo solo lectura. Es la Entrega 3 del punto 3 de la orden
 
 ## Esquema (migración aditiva 043)
 
-Archivo: `db/migraciones/043_desglose_impuestos_concepto.sql`. La 042 sigue
-reservada; esta migración no toca migraciones anteriores ni producción.
+Archivo: `db/migraciones/043_desglose_impuestos_concepto.sql`. La 042 es de
+H1-F2 (`042_rep_estatus.sql`); esta migración no toca migraciones anteriores ni producción.
 
 - `facturas.desglose_impuestos boolean NOT NULL DEFAULT false`: indica si el
   origen trajo desglose por concepto. Las facturas históricas quedan en

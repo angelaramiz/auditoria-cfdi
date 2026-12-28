@@ -794,6 +794,7 @@ def parsear(
             tipo=tipo,
             regimen_emisor=meta.regimen_emisor,
             regimen_receptor=meta.regimen_receptor,
+            lugar_expedicion=meta.lugar_expedicion,
             nombre_receptor=_texto(receptor, "Nombre"),
             uso_cfdi=meta.uso_cfdi,
             exportacion=meta.exportacion,

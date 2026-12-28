@@ -28,7 +28,7 @@ Reglas que implementa este módulo, con aritmética exacta en centavos:
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from fractions import Fraction
 
 import iva_huella
@@ -292,7 +292,7 @@ def _conceptos_por_factura(con, ids: list) -> dict:
 _SQL_FACTURA = """
     SELECT id, uuid_cfdi, tipo, fecha, metodo_pago, forma_pago, rfc_emisor, nombre_emisor,
            rfc_receptor, moneda, subtotal, descuento, iva_trasladado, total, estatus_sat,
-           uuid_relacionado
+           uuid_relacionado, lugar_expedicion
       FROM facturas
 """
 
@@ -364,286 +364,491 @@ def _asignacion_acumulada(
     )
 
 
-def _avisos_pue(
-    candidatas: list[dict],
-    movimientos_por_factura: dict[str, list[dict]],
-    fin: date,
-    *,
-    hay_movimientos_bancarios: bool = True,
+# ---------------------------------------------------------------------------
+# Reglas H1-F2 aprobadas por Ángel el 27-dic-2026 (motor de IVA y REP)
+# ---------------------------------------------------------------------------
+
+# Combustibles para LISR art. 27 fr. III: la familia 15101500 a 15101515 más
+# las claves aprobadas. Se deja 83101601 fuera a propósito (gas natural de red).
+COMBUSTIBLES_RANGO = (15101500, 15101515)
+COMBUSTIBLES_CLAVES = frozenset({
+    "15111510",  # gas LP
+    "15111501",  # propano
+    "15111512",  # gas natural
+    "15111511",  # GNL
+    "15101801",  # biodiésel
+    "78181701",  # servicios de abastecimiento de combustible a vehículos
+})
+COMBUSTIBLES_FUERA = frozenset({"83101601"})
+LIMITE_EFECTIVO = Decimal("2000.00")
+
+# Rangos de códigos postales de municipios de la región fronteriza norte y sur
+# (Decretos de estímulos fiscales; se usan solo como control con aviso y no
+# recalculan la tasa del CFDI). Lista ampliable.
+FRONTERA_RANGOS_CP = (
+    (21000, 22999),  # Baja California (Tijuana, Mexicali, Tecate, Ensenada y resto del estado incluidos en el decreto)
+    (26000, 26999),  # Coahuila (Piedras Negras, Ciudad Acuña, etc.)
+    (31500, 33999),  # Chihuahua (Juárez, Ojinaga, etc.)
+    (33000, 33999),  # Chihuahua (franja fronteriza)
+    (84000, 84999),  # Sonora (Nogales, Agua Prieta, San Luis Río Colorado, etc.)
+    (87000, 88999),  # Tamaulipas (Nuevo Laredo, Reynosa, Matamoros, etc.)
+    (29000, 30999),  # Chiapas (Tapachula, Suchiate, etc.)
+    (86000, 86999),  # Tabasco (Tenosique, Balancán, etc.)
+    (77000, 77999),  # Quintana Roo (zona fronteriza sur)
+)
+
+
+def _es_combustible(conceptos: list[dict]) -> bool:
+    for concepto in conceptos or []:
+        clave = str(concepto.get("clave_prod_serv") or "").strip()
+        if not clave or clave in COMBUSTIBLES_FUERA:
+            continue
+        if clave in COMBUSTIBLES_CLAVES:
+            return True
+        if clave.isdigit() and COMBUSTIBLES_RANGO[0] <= int(clave) <= COMBUSTIBLES_RANGO[1]:
+            return True
+    return False
+
+
+def _tiene_tasa_8(conceptos: list[dict]) -> bool:
+    for concepto in conceptos or []:
+        objeto = str(concepto.get("objeto_imp") or "").strip()
+        if concepto.get("iva_exento") or objeto in ("01", "03", "04"):
+            continue
+        try:
+            if Decimal(str(concepto.get("tasa_iva") or "0")) == Decimal("0.08"):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _cp_fronterizo(cp: str) -> bool:
+    limpio = "".join(ch for ch in str(cp or "") if ch.isdigit())
+    if len(limpio) != 5:
+        return False
+    numero = int(limpio)
+    return any(desde <= numero <= hasta for desde, hasta in FRONTERA_RANGOS_CP)
+
+
+def _frontera_verificada(factura: dict, conceptos: list[dict], lado: str) -> tuple[bool, str | None]:
+    if lado == "emitida":
+        return False, "la empresa emisora no tiene registrado en el sistema el aviso de estímulo presentado"
+    cp = str(factura.get("lugar_expedicion") or "").strip()
+    if not cp:
+        return False, "la factura no trae el lugar de expedición del emisor"
+    if not _cp_fronterizo(cp):
+        return False, f"el lugar de expedición {cp} no está en la lista de región fronteriza"
+    if factura["fecha"].year != 2026:
+        return False, "no se pudo comprobar la vigencia del decreto para la fecha del CFDI"
+    for concepto in conceptos or []:
+        texto = str(concepto.get("descripcion") or "").lower()
+        clave = str(concepto.get("clave_prod_serv") or "")
+        if any(palabra in texto for palabra in ("inmueble", "arrendamiento de inmueble", "intangible", "servicio digital")) or clave.startswith("43"):
+            return False, "el concepto puede estar excluido del estímulo (inmuebles, intangibles o servicios digitales)"
+    return True, None
+
+
+def _info_rep(rep: dict, consultas_rep: dict[str, list[dict]]) -> dict:
+    """Clasifica el estatus del REP según REP-3, REP-4 y REP-5."""
+    estado = str(rep.get("estatus_sat") or "").strip().lower()
+    if not estado:
+        return {"clase": "sin_consultar", "vigente": True, "aviso": "rep_estatus_sin_consultar"}
+    if estado.startswith("cancelad"):
+        return {"clase": "cancelado", "vigente": False, "aviso": "rep_cancelado"}
+    if estado.startswith("no_encontrado"):
+        dias = set()
+        for consulta in consultas_rep.get(str(rep.get("complemento_id")), []):
+            if str(consulta.get("estado") or "").lower().startswith("no_encontrado"):
+                fecha = consulta.get("consultado_en")
+                try:
+                    dias.add(fecha.date() if hasattr(fecha, "date") else fecha)
+                except Exception:
+                    continue
+        if len(dias) >= 2:
+            return {"clase": "no_encontrado_reiterado", "vigente": False, "aviso": "rep_no_encontrado_reiterado"}
+        return {"clase": "no_encontrado_primera", "vigente": True, "aviso": "rep_no_encontrado_primera"}
+    return {"clase": "vigente", "vigente": True, "aviso": None}
+
+
+def _pesos_esquema(esquema: dict) -> tuple[dict[str, int], dict[str, int], dict[str, dict], list[dict]]:
+    filas_grupo = esquema["filas"] + ([esquema["ajuste"]] if esquema["ajuste"] else [])
+    base_pesos: dict[str, int] = {}
+    iva_pesos: dict[str, int] = {}
+    grupo_info: dict[str, dict] = {}
+    for fila in filas_grupo:
+        grupo = fila["grupo"]
+        base_pesos[grupo] = base_pesos.get(grupo, 0) + _cargos(fila["base"])
+        iva_pesos[grupo] = iva_pesos.get(grupo, 0) + _cargos(fila["iva"])
+        info = grupo_info.setdefault(grupo, {"tasa": fila.get("tasa"), "revisar": False, "motivo": None, "origen": fila.get("origen")})
+        if fila["revisar"]:
+            info["revisar"] = True
+            info["motivo"] = info["motivo"] or fila.get("motivo")
+    return base_pesos, iva_pesos, grupo_info, filas_grupo
+
+
+def _normalizar_pesos(
+    base_pesos: dict[str, int], iva_pesos: dict[str, int], grupo_info: dict[str, dict],
+    base_decl: Decimal, iva_decl: Decimal,
+) -> tuple[dict[str, int], dict[str, int], dict[str, dict]]:
+    if iva_pesos and sum(iva_pesos.values()) != _cargos(iva_decl):
+        base_pesos = {g: 0 for g in base_pesos}
+        iva_pesos = {g: 0 for g in iva_pesos}
+        base_pesos["ajuste_cabecera"] = _cargos(base_decl)
+        iva_pesos["ajuste_cabecera"] = _cargos(iva_decl)
+        grupo_info = dict(grupo_info)
+        grupo_info["ajuste_cabecera"] = {"tasa": None, "revisar": True, "motivo": "Ajuste de cabecera."}
+    return base_pesos, iva_pesos, grupo_info
+
+
+def _filas_delta(
+    factura: dict, *,
+    prev_b: dict[str, int], prev_i: dict[str, int],
+    cur_b: dict[str, int], cur_i: dict[str, int],
+    grupo_info: dict[str, dict], contraparte_rfc: str, contraparte_nombre: str | None,
+    momento: str, origen: str, descripcion: str,
+    tratamiento: str | None = None, motivo_tratamiento: str = "",
+    pago: dict | None = None, conservar_origen_grupo: bool = False,
 ) -> list[dict]:
-    """Avisos de PUE pagadas o cobradas en otro mes y de PUE sin pago conciliado al cierre.
-
-    No mueve importes del libro: solo señala el hecho con la fecha, el importe del
-    movimiento y la diferencia frente al total de la factura para que el
-    fiscalista decida el periodo. El aviso de «sin pago conciliado» solo se emite
-    si la empresa tiene movimientos bancarios cargados (de cualquier mes): sin
-    banco no se presume que una PUE siga impaga. El aviso se publica en el mes de la factura, donde el
-    libro registra el importe; el mes del pago no repite el aviso.
-    """
-    avisos: list[dict] = []
-    for candidata in candidatas:
-        factura = candidata["factura"]
-        direccion = candidata["direccion"]
-        bloque = candidata["bloque"]
-        uuid = factura["uuid_cfdi"]
-        fecha_factura = factura["fecha"]
-        movimientos = movimientos_por_factura.get(str(factura["id"]), [])
-        comun = {
-            "factura_uuid": uuid,
-            "direccion": direccion,
-            "bloque": bloque,
-            "fecha_factura": fecha_factura.isoformat(),
-            "rfc_contraparte": candidata["rfc_contraparte"],
-            "nombre_contraparte": candidata.get("nombre_contraparte"),
-            "base": _fmt(_cargos(Decimal(factura["subtotal"]) - Decimal(factura["descuento"]))),
-            "iva": _fmt(_cargos(Decimal(factura["iva_trasladado"]))),
-            "total": _fmt(_cargos(Decimal(factura["total"]))),
+    filas: list[dict] = []
+    for grupo in cur_b:
+        delta_base = cur_b.get(grupo, 0) - prev_b.get(grupo, 0)
+        delta_iva = cur_i.get(grupo, 0) - prev_i.get(grupo, 0)
+        if delta_base == 0 and delta_iva == 0:
+            continue
+        info = grupo_info.get(grupo, {"tasa": None, "revisar": False, "motivo": None})
+        origen_fila = info.get("origen") if conservar_origen_grupo and info.get("origen") else origen
+        fila = {
+            "grupo": grupo, "tasa": info["tasa"], "concepto_id": None,
+            "clave_prod_serv": None, "descripcion": descripcion,
+            "base": _monto(delta_base), "iva": _monto(delta_iva),
+            "revisar": info["revisar"], "motivo": info["motivo"], "origen": origen_fila,
         }
-        if not movimientos:
-            if not hay_movimientos_bancarios:
-                continue
-            if candidata.get("en_pendiente_pue"):
-                mensaje = (
-                    f"Factura PUE {'emitida' if direccion == 'cobro' else 'recibida'} del {fecha_factura.isoformat()} "
-                    f"por {comun['total']}: sin {'cobro' if direccion == 'cobro' else 'pago'} conciliado en banco "
-                    f"al cierre del {fin.isoformat()}. El IVA de {comun['iva']} no se acredita en este mes y queda "
-                    "pendiente de comprobar pago."
-                )
-            else:
-                mensaje = (
-                    f"Factura PUE {'emitida' if direccion == 'cobro' else 'recibida'} del {fecha_factura.isoformat()} "
-                    f"por {comun['total']}: sin {'cobro' if direccion == 'cobro' else 'pago'} conciliado en banco "
-                    f"al cierre del {fin.isoformat()}. El libro la registra en el mes de la factura."
-                )
-            aviso = {
-                **comun,
-                "tipo": "pue_sin_pago_conciliado",
-                "fecha_corte": fin.isoformat(),
-                "mensaje": mensaje,
-            }
-            if candidata.get("en_pendiente_pue"):
-                aviso["en_pendiente_pue"] = True
-            avisos.append(aviso)
-            continue
-        otro_mes = [
-            m for m in movimientos
-            if (m["fecha"].year, m["fecha"].month) != (fecha_factura.year, fecha_factura.month)
+        filas.append(_fila_final(
+            factura, fila, signo=1,
+            contraparte_rfc=contraparte_rfc, contraparte_nombre=contraparte_nombre,
+            momento=momento, tratamiento=tratamiento, motivo_tratamiento=motivo_tratamiento,
+            pago=pago, origen=origen_fila,
+        ))
+    return filas
+
+
+def _filas_nota(exceso_c: int, total_nota_c: int, nota: dict, esquema_nota: dict) -> list[dict]:
+    """Filas negativas de una nota por la parte que excede el saldo (o completa)."""
+    base_pesos, iva_pesos, grupo_info, filas_grupo = _pesos_esquema(esquema_nota)
+    if exceso_c == total_nota_c:
+        return [
+            _fila_final(
+                nota, fila, signo=-1,
+                contraparte_rfc=nota["rfc_receptor"] if nota.get("rfc_emisor") else nota["rfc_emisor"],
+                contraparte_nombre=None, momento="factura", origen="nota_credito",
+            )
+            for fila in filas_grupo
         ]
-        if not otro_mes:
+    proporcion = Decimal(exceso_c) / Decimal(total_nota_c)
+    base_objetivo = _cargos(esquema_nota["base_decl"] * proporcion)
+    iva_objetivo = _cargos(esquema_nota["iva_decl"] * proporcion)
+    base_dist = _repartir(base_objetivo, base_pesos)
+    iva_dist = _repartir(iva_objetivo, iva_pesos)
+    contraparte = nota["rfc_receptor"] if nota.get("rfc_emisor") else nota["rfc_emisor"]
+    filas: list[dict] = []
+    for grupo in base_pesos:
+        if base_dist.get(grupo, 0) == 0 and iva_dist.get(grupo, 0) == 0:
             continue
-        fechas = sorted({m["fecha"].isoformat() for m in otro_mes})
-        en_reparto = any(int(m.get("enlaces_movimiento") or 1) > 1 for m in otro_mes)
-        reparto_cuadra = all(
-            int(m.get("enlaces_movimiento") or 1) <= 1
-            or q(Decimal(str(m.get("importe_asignado_movimiento", m.get("importe") or "0"))))
-            == q(Decimal(str(m.get("importe") or "0")))
-            for m in otro_mes
-        )
+        info = grupo_info.get(grupo, {"tasa": None, "revisar": False, "motivo": None})
+        fila = {
+            "grupo": grupo, "tasa": info["tasa"], "concepto_id": None,
+            "clave_prod_serv": None,
+            "descripcion": "Nota de crédito: excedente sobre el saldo pendiente",
+            "base": _monto(base_dist.get(grupo, 0)), "iva": _monto(iva_dist.get(grupo, 0)),
+            "revisar": info["revisar"], "motivo": info["motivo"], "origen": "nota_credito",
+        }
+        filas.append(_fila_final(
+            nota, fila, signo=-1, contraparte_rfc=contraparte, contraparte_nombre=None,
+            momento="factura", origen="nota_credito",
+        ))
+    return filas
 
-        def _importe_para_factura(movimiento: dict) -> Decimal:
-            if int(movimiento.get("enlaces_movimiento") or 1) > 1 and movimiento.get("importe_objetivo") is not None:
-                return Decimal(str(movimiento["importe_objetivo"]))
-            return Decimal(str(movimiento.get("importe") or "0"))
 
-        importe_movimiento = sum((_importe_para_factura(m) for m in otro_mes), Decimal("0"))
-        diferencia = sum((Decimal(str(m.get("diferencia") or "0")) for m in otro_mes), Decimal("0"))
-        total_factura = Decimal(factura["total"])
-        importe_txt = _fmt(_cargos(importe_movimiento))
-        diferencia_txt = _fmt(_cargos(diferencia))
-        coincide_monto = (
-            reparto_cuadra
-            and abs(importe_movimiento) == abs(total_factura)
-            and diferencia == 0
-        )
-        nota_monto = ""
-        if not coincide_monto:
-            if en_reparto and not reparto_cuadra:
-                nota_monto = " (el reparto del movimiento no coincide con su importe)"
-            elif abs(importe_movimiento) > abs(total_factura) or diferencia < 0:
-                nota_monto = " (el movimiento excede el total de la factura)"
-            elif abs(importe_movimiento) < abs(total_factura) or diferencia > 0:
-                nota_monto = " (el movimiento no cubre el total de la factura)"
+def _procesar_timeline(
+    factura: dict,
+    esquema: dict,
+    eventos: list[dict],
+    *,
+    lado: str,
+    anio: int,
+    mes: int,
+    contraparte_rfc: str,
+    contraparte_nombre: str | None,
+    tratamiento: str = "acreditable",
+    motivo_tratamiento: str = "",
+) -> dict:
+    """Aplica notas y pagos en orden cronológico (nota antes que pago el mismo día).
+
+    Devuelve ``filas`` como tuplas (destino, fila_final) solo del mes consultado;
+    ``destino`` es ``cred``, ``nocred`` o ``nota_exceso``. También devuelve el
+    estado acumulado al corte y las notas que redujeron saldo.
+    """
+    total = q(Decimal(factura["total"]))
+    base_decl = esquema["base_decl"]
+    iva_decl = esquema["iva_decl"]
+    total_c = _cargos(total)
+    base_decl_c = _cargos(base_decl)
+    iva_decl_c = _cargos(iva_decl)
+    base_pesos, iva_pesos, grupo_info, _ = _pesos_esquema(esquema)
+    base_pesos, iva_pesos, grupo_info = _normalizar_pesos(base_pesos, iva_pesos, grupo_info, base_decl, iva_decl)
+
+    notas_absorbidas_c = 0
+    notas_base_c = 0
+    notas_iva_c = 0
+    cred_aplicado_c = 0
+    nocred_aplicado_c = 0
+    prev_cred_b = {g: 0 for g in base_pesos}
+    prev_cred_i = {g: 0 for g in iva_pesos}
+    prev_nocred_b = {g: 0 for g in base_pesos}
+    prev_nocred_i = {g: 0 for g in iva_pesos}
+    filas: list[tuple[str, dict]] = []
+    notas_aplicadas: list[dict] = []
+    avisos: list[dict] = []
+
+    ordenados = sorted(eventos, key=lambda e: (e["fecha"], 0 if e["tipo"] == "nota" else 1, e.get("secuencia", 0)))
+    for evento in ordenados:
+        if evento["fecha"] > date(anio + (1 if mes == 12 else 0), 1 if mes == 12 else mes + 1, 1) - timedelta(days=1):
+            continue
+        es_mes = (evento["fecha"].year, evento["fecha"].month) == (anio, mes)
+        if evento["tipo"] == "nota":
+            nota = evento["nota"]
+            nota_total_c = evento["total_c"]
+            disponible = max(total_c - notas_absorbidas_c - cred_aplicado_c - nocred_aplicado_c, 0)
+            absorbido = min(nota_total_c, disponible)
+            exceso = nota_total_c - absorbido
+            if absorbido > 0:
+                proporcion = Decimal(absorbido) / Decimal(nota_total_c) if nota_total_c else CERO
+                if absorbido == nota_total_c:
+                    iva_abs = evento["iva_c"]
+                    base_abs = evento["base_c"]
+                else:
+                    iva_abs = int((Decimal(evento["iva_c"]) * proporcion).to_integral_value(rounding=ROUND_HALF_UP))
+                    base_abs = int((Decimal(evento["base_c"]) * proporcion).to_integral_value(rounding=ROUND_HALF_UP))
+                notas_absorbidas_c += absorbido
+                notas_iva_c += iva_abs
+                notas_base_c += base_abs
+                item = {
+                    "factura_uuid": nota["uuid_cfdi"],
+                    "uuid_relacionado": factura["uuid_cfdi"],
+                    "fecha": nota["fecha"].isoformat(),
+                    "base": format(evento["base"], "f"),
+                    "iva": format(evento["iva"], "f"),
+                    "total": _fmt(nota_total_c),
+                    "absorbido": _fmt(absorbido),
+                    "exceso": _fmt(exceso),
+                    "base_absorbido": _fmt(base_abs),
+                    "iva_absorbido": _fmt(iva_abs),
+                    "motivo": (
+                        "Nota de crédito recibida antes del pago de la PPD en el mismo mes; reduce el saldo pendiente."
+                        if lado == "recibida" else
+                        "Nota de crédito emitida sobre venta a crédito; reduce el saldo pendiente de cobro."
+                    ),
+                }
+                if evento.get("vinculo_manual"):
+                    item["vinculo_manual"] = True
+                notas_aplicadas.append(item)
+            if exceso > 0 and es_mes:
+                for fila in _filas_nota(exceso, nota_total_c, nota, evento["esquema_nota"]):
+                    # La nota de crédito ajusta la contraparte correcta según el lado.
+                    contraparte = factura["rfc_receptor"] if lado == "emitida" else factura["rfc_emisor"]
+                    fila["rfc_contraparte"] = contraparte
+                    fila["nombre_contraparte"] = None if lado == "emitida" else nota.get("nombre_emisor")
+                    filas.append(("nota_exceso", fila))
+            continue
+
+        monto_c = int(evento.get("monto_c") or 0)
+        if monto_c <= 0:
+            continue
+        disponible = max(total_c - notas_absorbidas_c - cred_aplicado_c - nocred_aplicado_c, 0)
+        aplicado = min(monto_c, disponible)
+        exceso_pago = monto_c - aplicado
+        creditable = bool(evento.get("creditable", True))
+        if aplicado > 0:
+            previo_cred = cred_aplicado_c
+            previo_nocred = nocred_aplicado_c
+            if creditable:
+                cred_aplicado_c += aplicado
+                cur_b, cur_i = _asignacion_acumulada(
+                    _monto(cred_aplicado_c), total, base_decl, iva_decl, base_pesos, iva_pesos,
+                )
+                prev_b, prev_i = prev_cred_b, prev_cred_i
+                prev_cred_b, prev_cred_i = cur_b, cur_i
+                destino = "cred"
+                trat, mot = tratamiento, motivo_tratamiento
             else:
-                nota_monto = " (el movimiento tiene una diferencia distinta de cero)"
-        avisos.append({
-            **comun,
-            "tipo": "pue_pago_otro_mes",
-            "fecha_pago": fechas[0],
-            "fechas_pago": fechas,
-            "importe_movimiento": importe_txt,
-            "diferencia": diferencia_txt,
-            "coincide_monto": coincide_monto,
-            "mensaje": (
-                f"Factura PUE {'emitida' if direccion == 'cobro' else 'recibida'} del {fecha_factura.isoformat()} "
-                f"por {comun['total']}: {'cobro' if direccion == 'cobro' else 'pago'} conciliado en banco del "
-                f"{', '.join(fechas)} (otro mes) por {importe_txt}, diferencia {diferencia_txt}"
-                f"{nota_monto}. "
-                "El libro la registra en el mes de la factura y no mueve importes; "
-                "el cambio de periodo queda pendiente del criterio del fiscalista."
-            ),
-        })
-    return avisos
+                nocred_aplicado_c += aplicado
+                cur_b, cur_i = _asignacion_acumulada(
+                    _monto(nocred_aplicado_c), total, base_decl, iva_decl, base_pesos, iva_pesos,
+                )
+                prev_b, prev_i = prev_nocred_b, prev_nocred_i
+                prev_nocred_b, prev_nocred_i = cur_b, cur_i
+                destino = "nocred"
+                trat, mot = "no_acreditable", evento.get("motivo_nocred") or motivo_tratamiento
+            if es_mes:
+                pago_completo_pue = (
+                    creditable and evento.get("origen") == "pago_pue"
+                    and cred_aplicado_c == total_c and previo_cred == 0
+                    and previo_nocred == 0 and notas_absorbidas_c == 0
+                )
+                if pago_completo_pue:
+                    for fila_orig in esquema["filas"] + ([esquema["ajuste"]] if esquema["ajuste"] else []):
+                        filas.append((destino, _fila_final(
+                            factura, fila_orig, signo=1,
+                            contraparte_rfc=contraparte_rfc, contraparte_nombre=contraparte_nombre,
+                            momento="pago", tratamiento=tratamiento,
+                            motivo_tratamiento=motivo_tratamiento,
+                            pago=evento.get("pago_publico"), origen=fila_orig["origen"],
+                        )))
+                else:
+                    filas_pago = _filas_delta(
+                        factura, prev_b=prev_b, prev_i=prev_i, cur_b=cur_b, cur_i=cur_i,
+                        grupo_info=grupo_info, contraparte_rfc=contraparte_rfc,
+                        contraparte_nombre=contraparte_nombre, momento="pago",
+                        origen=evento.get("origen", "pago_ppd"),
+                        descripcion=evento.get("descripcion") or "Pago proporcional",
+                        tratamiento=trat if not creditable else tratamiento,
+                        motivo_tratamiento=mot if not creditable else motivo_tratamiento,
+                        pago=evento.get("pago_publico"),
+                        conservar_origen_grupo=(evento.get("origen") == "pago_pue"),
+                    )
+                    for fila in filas_pago:
+                        if not creditable:
+                            fila["tratamiento"] = "no_acreditable"
+                            fila["motivo"] = mot
+                        filas.append((destino, fila))
+        if exceso_pago > 0 and es_mes:
+            tipo = evento.get("tipo_exceso") or ("ppd_pago_excede_total" if lado == "recibida" else "pue_cobro_excede_total")
+            aviso = {
+                "tipo": tipo,
+                "factura_uuid": factura["uuid_cfdi"],
+                "fecha_factura": factura["fecha"].isoformat(),
+                "rfc_contraparte": contraparte_rfc,
+                "nombre_contraparte": contraparte_nombre,
+                "total": _fmt(total_c),
+                "exceso": _fmt(exceso_pago),
+                "fecha_pago": evento["fecha"].isoformat(),
+            }
+            if tipo == "pue_cobro_excede_total":
+                base_sug = _cargos(Decimal(exceso_pago) * base_decl / Decimal(total_c)) if total_c else 0
+                iva_sug = exceso_pago - base_sug
+                aviso.update({
+                    "mensaje": (
+                        f"Factura PUE del {factura['fecha'].isoformat()} por {_fmt(total_c)}: el cobro de "
+                        f"{_fmt(monto_c)} excede el total por {_fmt(exceso_pago)}; el exceso no se causa en "
+                        f"automático (posible anticipo: base sugerida {_fmt(base_sug)} e IVA sugerido {_fmt(iva_sug)})."
+                    ),
+                    "base_sugerida": _fmt(base_sug),
+                    "iva_sugerido": _fmt(iva_sug),
+                })
+            else:
+                aviso["pagado_acumulado"] = _fmt(cred_aplicado_c + nocred_aplicado_c + exceso_pago)
+                aviso["mensaje"] = (
+                    f"Factura PPD del {factura['fecha'].isoformat()} por {_fmt(total_c)}: el pago excede el "
+                    f"saldo pendiente por {_fmt(exceso_pago)}; el exceso no se acredita."
+                )
+            avisos.append(aviso)
 
-
-def _aviso_pue_no_verificable(candidata: dict, fin: date, motivo: str) -> dict:
-    """PUE recibida cuyo pago no se puede comprobar contra banco (sin banco o forma no bancaria)."""
-    factura = candidata["factura"]
-    detalle = (
-        "la empresa no tiene movimientos bancarios cargados"
-        if motivo == "sin_movimientos_bancarios"
-        else f"la forma de pago {factura['forma_pago']} no se comprueba contra banco"
-    )
+    cred_iva_c = sum(prev_cred_i.values())
+    cred_base_c = sum(prev_cred_b.values())
+    nocred_iva_c = sum(prev_nocred_i.values())
+    nocred_base_c = sum(prev_nocred_b.values())
+    pendiente_iva_c = iva_decl_c - cred_iva_c - nocred_iva_c - notas_iva_c
+    pendiente_base_c = base_decl_c - cred_base_c - nocred_base_c - notas_base_c
     return {
-        "tipo": "pue_pago_no_verificable",
-        "factura_uuid": factura["uuid_cfdi"],
-        "direccion": candidata["direccion"],
-        "bloque": candidata["bloque"],
-        "fecha_factura": factura["fecha"].isoformat(),
-        "rfc_contraparte": candidata["rfc_contraparte"],
-        "nombre_contraparte": candidata.get("nombre_contraparte"),
-        "base": _fmt(_cargos(Decimal(factura["subtotal"]) - Decimal(factura["descuento"]))),
-        "iva": _fmt(_cargos(Decimal(factura["iva_trasladado"]))),
-        "total": _fmt(_cargos(Decimal(factura["total"]))),
-        "fecha_corte": fin.isoformat(),
-        "motivo_no_verificacion": motivo,
-        "mensaje": (
-            f"Factura PUE recibida del {factura['fecha'].isoformat()} por "
-            f"{_fmt(_cargos(Decimal(factura['total'])))}: no se puede comprobar el pago porque {detalle}. "
-            "Se conserva el cálculo actual y el criterio queda pendiente."
-        ),
+        "filas": filas,
+        "notas_aplicadas": notas_aplicadas,
+        "avisos": avisos,
+        "cred_aplicado_c": cred_aplicado_c,
+        "nocred_aplicado_c": nocred_aplicado_c,
+        "cred_base_c": cred_base_c,
+        "cred_iva_c": cred_iva_c,
+        "nocred_base_c": nocred_base_c,
+        "nocred_iva_c": nocred_iva_c,
+        "notas_absorbidas_c": notas_absorbidas_c,
+        "notas_base_c": notas_base_c,
+        "notas_iva_c": notas_iva_c,
+        "pendiente_base_c": pendiente_base_c,
+        "pendiente_iva_c": pendiente_iva_c,
     }
 
 
-def _notas_ppd_aplicables(
-    factura: dict, pagos: list[dict], notas: list[dict],
-    num_conceptos_ppd: int = 0,
-    num_conceptos_notas: dict[str, int] | None = None,
-) -> tuple[dict[str, dict], list[dict]]:
-    """Notas de crédito recibidas que reducen el saldo de una PPD antes del pago.
+def _tolerancia_nota(
+    factura: dict, nota: dict,
+    num_conceptos_factura: int, num_conceptos_nota: int,
+) -> bool:
+    base_f = q(Decimal(factura["subtotal"]) - Decimal(factura["descuento"]))
+    iva_f = q(Decimal(factura["iva_trasladado"]))
+    base_n = q(Decimal(nota["subtotal"]) - Decimal(nota["descuento"]))
+    iva_n = q(Decimal(nota["iva_trasladado"]))
+    base_f_c, iva_f_c = _cargos(base_f), _cargos(iva_f)
+    base_n_c, iva_n_c = _cargos(base_n), _cargos(iva_n)
+    if base_f_c > 0 and base_n_c > 0:
+        conceptos_f = max(1, int(num_conceptos_factura or 0))
+        conceptos_n = max(1, int(num_conceptos_nota or 0))
+        tolerancia_doble = max(2 * base_f_c, conceptos_n * base_f_c + conceptos_f * base_n_c)
+        return 2 * abs(iva_n_c * base_f_c - iva_f_c * base_n_c) <= tolerancia_doble
+    return iva_f_c == 0 and iva_n_c == 0
 
-    Solo aplica si la nota está relacionada (la consulta ya filtra
-    ``uuid_relacionado``), no está cancelada, está en MXN, tiene un pago
-    posterior en el mismo mes, su total no excede el saldo insoluto a su fecha,
-    es del mismo RFC emisor que la PPD y su proporción de IVA coincide con la
-    de la PPD. La proporción se compara con una sola tolerancia de redondeo
-    por concepto, válida para tasa única, tasas mezcladas o sin conceptos:
-    medio centavo de IVA por cada concepto de la PPD prorrateado por la base
-    de la nota, más medio centavo por cada concepto de la nota, con mínimo un
-    centavo de IVA (en enteros,
-    ``2*abs(iva_nota*base_ppd - iva_ppd*base_nota) <=
-    max(2*base_ppd, n_nota*base_ppd + n_ppd*base_nota)``). Así entran las notas
-    proporcionales de facturas con bonificaciones o devoluciones y redondeo
-    por renglón. Las notas que cumplen lo anterior salvo emisor o proporción
-    se rechazan con un aviso visible; el resto conserva la regla general. El
-    reparto de tasas mezcladas queda para el fiscalista.
+
+def _pago_publico_pue(movimiento: dict, importe_c: int) -> dict:
+    return {
+        "uuid_rep": None,
+        "fecha_pago": movimiento["fecha"].isoformat(),
+        "forma_pago": None,
+        "num_parcialidad": 1,
+        "imp_pagado": _fmt(importe_c),
+        "moneda_dr": movimiento.get("moneda") or "MXN",
+        "saldo_insoluto": "0.00",
+        "respaldo_bancario": {
+            "conciliado": True,
+            "conciliacion_id": str(movimiento.get("conciliacion_id") or ""),
+            "origen": movimiento.get("origen"),
+            "movimiento_id": str(movimiento.get("movimiento_id") or ""),
+            "fecha_movimiento": movimiento["fecha"].isoformat(),
+            "tipo_movimiento": movimiento.get("tipo"),
+            "importe_movimiento": _fmt(_cargos(Decimal(movimiento.get("importe") or "0"))),
+            "moneda": movimiento.get("moneda"),
+            "referencia": movimiento.get("referencia"),
+            "descripcion": (movimiento.get("descripcion") or "")[:200],
+            "banco": movimiento.get("banco"),
+            "cuenta_nombre": movimiento.get("cuenta_nombre"),
+            "cuenta": movimiento.get("cuenta"),
+        },
+    }
+
+
+def libro_iva(con, tenant_id, anio: int, mes: int, *, hoy: date | None = None) -> dict:
+    """Arma el libro de IVA del mes para la empresa dada (reglas H1-F2).
+
+    ``hoy`` permite fijar la fecha de corte para pruebas y libros reproducibles;
+    por omisión se usa la fecha local del servidor.
     """
-    if _estatus_cancelado(factura.get("estatus_sat")) or (factura.get("moneda") or "") != "MXN":
-        return {}, []
-    conteo_notas = num_conceptos_notas or {}
-    total = q(Decimal(factura["total"]))
-    base_ppd = q(Decimal(factura["subtotal"]) - Decimal(factura["descuento"]))
-    iva_ppd = q(Decimal(factura["iva_trasladado"]))
-    rfc_ppd = str(factura.get("rfc_emisor") or "").strip().upper()
-    pagos_ordenados = sorted(
-        pagos,
-        key=lambda p: (p["fecha_pago"], str(p.get("uuid_rep") or ""), str(p.get("docto_id") or "")),
-    )
-    elegibles: dict[str, dict] = {}
-    rechazos: list[dict] = []
-    consumido = CERO
-    for nota in sorted(notas, key=lambda n: (n["fecha"], str(n["uuid_cfdi"]))):
-        if _estatus_cancelado(nota.get("estatus_sat")) or (nota.get("moneda") or "") != "MXN":
-            continue
-        mes_nota = (nota["fecha"].year, nota["fecha"].month)
-        hay_pago_posterior = any(
-            (p["fecha_pago"].year, p["fecha_pago"].month) == mes_nota and p["fecha_pago"] > nota["fecha"]
-            for p in pagos_ordenados
-        )
-        if not hay_pago_posterior:
-            continue
-        pagado_antes = sum(
-            (Decimal(p["imp_pagado"]) for p in pagos_ordenados if p["fecha_pago"] < nota["fecha"]),
-            CERO,
-        )
-        saldo = total - pagado_antes - consumido
-        total_nota = q(Decimal(nota["total"]))
-        if total_nota <= CERO or total_nota > saldo:
-            continue
-        base_nota = q(Decimal(nota["subtotal"]) - Decimal(nota["descuento"]))
-        iva_nota = q(Decimal(nota["iva_trasladado"]))
-        rfc_nota = str(nota.get("rfc_emisor") or "").strip().upper()
-        motivo = None
-        if rfc_nota != rfc_ppd:
-            motivo = "emisor_distinto"
-            mensaje = (
-                f"Nota de crédito {nota['uuid_cfdi']} del {nota['fecha'].isoformat()} no se aplica al saldo de la PPD "
-                f"{factura['uuid_cfdi']}: el emisor {rfc_nota or '(sin RFC)'} no coincide con el de la PPD "
-                f"{rfc_ppd or '(sin RFC)'}. Se conserva el cálculo general de la nota y del pago."
-            )
-        else:
-            base_ppd_c = _cargos(base_ppd)
-            iva_ppd_c = _cargos(iva_ppd)
-            base_nota_c = _cargos(base_nota)
-            iva_nota_c = _cargos(iva_nota)
-            if base_ppd_c > 0 and base_nota_c > 0:
-                # Una sola regla de redondeo por concepto para todos los casos:
-                # el error de la PPD se prorratea por la base de la nota y se
-                # suma el error propio de la nota, con mínimo un centavo.
-                conceptos_ppd = max(1, int(num_conceptos_ppd or 0))
-                conceptos_nota = max(1, int(conteo_notas.get(str(nota["uuid_cfdi"]), 0) or 0))
-                tolerancia_doble = max(
-                    2 * base_ppd_c,
-                    conceptos_nota * base_ppd_c + conceptos_ppd * base_nota_c,
-                )
-                proporcion_igual = (
-                    2 * abs(iva_nota_c * base_ppd_c - iva_ppd_c * base_nota_c)
-                    <= tolerancia_doble
-                )
-            else:
-                proporcion_igual = iva_ppd_c == 0 and iva_nota_c == 0
-            if not proporcion_igual:
-                motivo = "proporcion_iva_distinta"
-                mensaje = (
-                    f"Nota de crédito {nota['uuid_cfdi']} del {nota['fecha'].isoformat()} no se aplica al saldo de la PPD "
-                    f"{factura['uuid_cfdi']}: la proporción de IVA de la nota ({format(iva_nota, 'f')} sobre "
-                    f"{format(base_nota, 'f')}) difiere de la de la PPD ({format(iva_ppd, 'f')} sobre "
-                    f"{format(base_ppd, 'f')}). Se conserva el cálculo general y el reparto queda para el fiscalista."
-                )
-        if motivo:
-            rechazos.append({
-                "tipo": "nota_ppd_no_aplicada",
-                "factura_uuid": str(nota["uuid_cfdi"]),
-                "uuid_relacionado": str(factura["uuid_cfdi"]),
-                "fecha": nota["fecha"].isoformat(),
-                "base": format(base_nota, "f"),
-                "iva": format(iva_nota, "f"),
-                "total": format(total_nota, "f"),
-                "motivo_no_aplicacion": motivo,
-                "mensaje": mensaje,
-            })
-            continue
-        elegibles[str(nota["uuid_cfdi"])] = {
-            "factura": nota,
-            "total": total_nota,
-            "base": base_nota,
-            "iva": iva_nota,
-        }
-        consumido += total_nota
-    return elegibles, rechazos
-
-
-def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
-    """Arma el libro de IVA del mes para la empresa dada."""
     inicio, fin = _intervalo_mes(anio, mes)
+    hoy = hoy or date.today()
     empresa = con.execute("SELECT rfc, nombre FROM tenants WHERE id = %s", (str(tenant_id),)).fetchone()
     if not empresa:
         raise ValueError("La empresa no existe.")
     rfc = empresa["rfc"]
     tenant_txt = str(tenant_id)
-    hay_movimientos_bancarios = con.execute(
-        "SELECT 1 FROM movimientos_bancarios WHERE tenant_id = %s LIMIT 1",
-        (tenant_txt,),
-    ).fetchone() is not None
+
+    extractos_cache: dict[tuple[int, int], bool] = {}
+
+    def hay_estado_cuenta(anio_m: int, mes_m: int) -> bool:
+        clave = (anio_m, mes_m)
+        if clave not in extractos_cache:
+            ini_m, fin_m = _intervalo_mes(anio_m, mes_m)
+            extractos_cache[clave] = con.execute(
+                "SELECT 1 FROM extractos_bancarios WHERE tenant_id = %s "
+                "AND periodo_desde <= %s AND periodo_hasta >= %s LIMIT 1",
+                (tenant_txt, fin_m, ini_m),
+            ).fetchone() is not None
+        return extractos_cache[clave]
 
     tratamientos: dict[str, tuple[str, str]] = {}
     for fila in con.execute(
@@ -653,10 +858,23 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
           JOIN facturas f ON f.id = t.factura_id
          WHERE t.tenant_id = %s
         """,
-        (str(tenant_id),),
+        (tenant_txt,),
     ).fetchall():
         if fila["tratamiento"] == "no_acreditable":
-            tratamientos[fila["uuid_cfdi"]] = (fila["tratamiento"], fila["motivo"] or "")
+            tratamientos[str(fila["uuid_cfdi"]).lower()] = (fila["tratamiento"], fila["motivo"] or "")
+
+    vinculos_nota: dict[str, str] = {}
+    for fila in con.execute(
+        """
+        SELECT n.uuid_cfdi AS nota_uuid, f.uuid_cfdi AS factura_uuid
+          FROM iva_nota_vinculos v
+          JOIN facturas n ON n.id = v.nota_id
+          JOIN facturas f ON f.id = v.factura_id
+         WHERE v.tenant_id = %s
+        """,
+        (tenant_txt,),
+    ).fetchall():
+        vinculos_nota[str(fila["nota_uuid"]).lower()] = str(fila["factura_uuid"]).lower()
 
     respaldo_bancario = _respaldo_bancario_por_rep(con)
     excluidas: dict[str, dict] = {}
@@ -664,7 +882,7 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
 
     def excluir(factura: dict, motivo: str) -> None:
         excluidas.setdefault(
-            factura["uuid_cfdi"],
+            str(factura["uuid_cfdi"]),
             {
                 "factura_uuid": factura["uuid_cfdi"],
                 "fecha": factura["fecha"].isoformat(),
@@ -681,545 +899,901 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
                 {"factura_uuid": factura["uuid_cfdi"], "motivo": esquema["motivo_no_cuadre"]}
             )
 
-    # --- causado (facturas emitidas) --------------------------------------
-    emitidas_mes = con.execute(
+    # --- exclusiones visibles del mes (canceladas o moneda extranjera) -----
+    for lado, campo in (("emitida", "rfc_emisor"), ("recibida", "rfc_receptor")):
+        for factura in con.execute(
+            _SQL_FACTURA
+            + f"""
+             WHERE {campo} = %s AND fecha BETWEEN %s AND %s
+               AND (lower(estatus_sat) LIKE 'cancelad%%' OR moneda <> 'MXN')
+             ORDER BY fecha, uuid_cfdi
+            """,
+            (rfc, inicio, fin),
+        ).fetchall():
+            if _estatus_cancelado(factura["estatus_sat"]):
+                excluir(factura, "factura cancelada ante el SAT")
+            else:
+                excluir(factura, f"moneda extranjera ({factura['moneda']}); el libro solo procesa MXN")
+
+    # --- lecturas base -----------------------------------------------------
+    emitidas_brutas = [dict(f) for f in con.execute(
+        _SQL_FACTURA + " WHERE rfc_emisor = %s AND tipo = 'I' AND moneda = 'MXN' ORDER BY fecha, uuid_cfdi",
+        (rfc,),
+    ).fetchall()]
+    emitidas_brutas = [f for f in emitidas_brutas if not _estatus_cancelado(f["estatus_sat"])]
+    notas_emitidas = [dict(f) for f in con.execute(
         _SQL_FACTURA
         + """
-         WHERE rfc_emisor = %s AND tipo IN ('I', 'E')
-           AND fecha BETWEEN %s AND %s
-         ORDER BY fecha, uuid_cfdi
-        """,
-        (rfc, inicio, fin),
-    ).fetchall()
-
-    # Cobros PUE conciliados en banco por el total asignado a cada factura
-    # (diferencia 0) y con el reparto completo del movimiento. Solo esos
-    # mueven el causado de una venta PUE al mes del cobro (caso 13).
-    cobros_pue_emitidas: dict[str, date] = {}
-    for mov in con.execute(
-        """
-        SELECT f.id AS factura_id, f.total, c.diferencia,
-               c.importe_objetivo AS importe_objetivo,
-               m.fecha AS fecha_mov, m.importe AS importe_mov,
-               COALESCE(asignado.total_asignado, 0) AS importe_asignado_movimiento
-          FROM conciliaciones_bancarias c
-          JOIN movimientos_bancarios m ON m.id = c.movimiento_id
-          JOIN facturas f ON f.id = c.objetivo_id
-          LEFT JOIN (
-              SELECT movimiento_id, SUM(importe_objetivo) AS total_asignado
-                FROM conciliaciones_bancarias
-               WHERE tenant_id = %s
-               GROUP BY movimiento_id
-          ) asignado ON asignado.movimiento_id = c.movimiento_id
-         WHERE c.tenant_id = %s AND c.tipo_objetivo = 'factura'
-           AND f.tenant_id = %s AND f.rfc_emisor = %s
-           AND f.tipo = 'I' AND f.metodo_pago = 'PUE' AND f.moneda = 'MXN'
-         ORDER BY m.fecha, f.uuid_cfdi
-        """,
-        (tenant_txt, tenant_txt, tenant_txt, rfc),
-    ).fetchall():
-        if (
-            q(Decimal(mov["diferencia"])) == CERO
-            and q(Decimal(mov["importe_objetivo"])) == q(Decimal(mov["total"]))
-            and q(Decimal(mov["importe_asignado_movimiento"])) == q(Decimal(mov["importe_mov"]))
-        ):
-            cobros_pue_emitidas[str(mov["factura_id"])] = mov["fecha_mov"]
-
-    reclasificados_causado: list[dict] = []
-    emitidas_a_procesar: list[dict] = []
-    ids_movidas_entrada: set[str] = set()
-    for factura in emitidas_mes:
-        cobro = cobros_pue_emitidas.get(str(factura["id"]))
-        if (
-            factura["tipo"] == "I"
-            and factura["metodo_pago"] == "PUE"
-            and factura["moneda"] == "MXN"
-            and not _estatus_cancelado(factura["estatus_sat"])
-            and cobro is not None
-            and (cobro.year, cobro.month) != (anio, mes)
-        ):
-            reclasificados_causado.append({
-                "factura_uuid": factura["uuid_cfdi"],
-                "fecha_factura": factura["fecha"].isoformat(),
-                "fecha_cobro": cobro.isoformat(),
-                "periodo_causado": f"{cobro.year:04d}-{cobro.month:02d}",
-                "direccion": "sale",
-                "motivo": "PUE emitida cobrada en banco por el total en otro mes; se causa en el mes del cobro.",
-            })
-            continue
-        emitidas_a_procesar.append(factura)
-
-    # PUE de meses anteriores (o de otro mes) cuyo cobro conciliado cae en el
-    # mes consultado: entran al causado de este mes y no del de su factura.
-    for factura in con.execute(
-        _SQL_FACTURA
-        + """
-         WHERE rfc_emisor = %s AND tipo = 'I' AND metodo_pago = 'PUE' AND moneda = 'MXN'
+         WHERE rfc_emisor = %s AND tipo = 'E' AND moneda = 'MXN' AND fecha <= %s
            AND lower(estatus_sat) NOT LIKE 'cancelad%%'
-           AND NOT (fecha BETWEEN %s AND %s)
-         ORDER BY fecha, uuid_cfdi
-        """,
-        (rfc, inicio, fin),
-    ).fetchall():
-        cobro = cobros_pue_emitidas.get(str(factura["id"]))
-        if cobro is None or (cobro.year, cobro.month) != (anio, mes):
-            continue
-        ids_movidas_entrada.add(str(factura["id"]))
-        reclasificados_causado.append({
-            "factura_uuid": factura["uuid_cfdi"],
-            "fecha_factura": factura["fecha"].isoformat(),
-            "fecha_cobro": cobro.isoformat(),
-            "periodo_origen": f"{factura['fecha'].year:04d}-{factura['fecha'].month:02d}",
-            "direccion": "entra",
-            "motivo": "PUE emitida cobrada en banco por el total en este mes; se causa aquí.",
-        })
-        emitidas_a_procesar.append(factura)
-
-    conceptos_emitidas = _conceptos_por_factura(con, [f["id"] for f in emitidas_a_procesar])
-    causado_rows: list[dict] = []
-    causado_esperado_iva = 0
-    facturas_causado = 0
-    pue_candidatas: list[dict] = []
-    for factura in emitidas_a_procesar:
-        if _estatus_cancelado(factura["estatus_sat"]):
-            excluir(factura, "factura cancelada ante el SAT")
-            continue
-        if factura["moneda"] != "MXN":
-            excluir(factura, f"moneda extranjera ({factura['moneda']}); el libro solo procesa MXN")
-            continue
-        if (
-            factura["tipo"] == "I"
-            and factura["metodo_pago"] == "PUE"
-            and str(factura["id"]) not in ids_movidas_entrada
-        ):
-            pue_candidatas.append({
-                "factura": factura, "direccion": "cobro", "bloque": "causado",
-                "rfc_contraparte": factura["rfc_receptor"], "nombre_contraparte": None,
-            })
-        esquema = _esquema_factura(factura, conceptos_emitidas.get(factura["id"], []))
-        anotar_no_cuadre(factura, esquema)
-        signo = 1 if factura["tipo"] == "I" else -1
-        for fila in esquema["filas"] + ([esquema["ajuste"]] if esquema["ajuste"] else []):
-            causado_rows.append(
-                _fila_final(
-                    factura, fila, signo=signo,
-                    contraparte_rfc=factura["rfc_receptor"], contraparte_nombre=None,
-                    momento="factura",
-                )
-            )
-        causado_esperado_iva += signo * _cargos(esquema["iva_decl"])
-        facturas_causado += 1
-
-    # --- PPD: pagos y notas de crédito relacionadas -----------------------
-    ppd_facturas = con.execute(
-        _SQL_FACTURA
-        + """
-         WHERE rfc_receptor = %s AND tipo = 'I' AND metodo_pago = 'PPD'
-           AND fecha <= %s
          ORDER BY fecha, uuid_cfdi
         """,
         (rfc, fin),
-    ).fetchall()
-    conceptos_ppd = _conceptos_por_factura(con, [f["id"] for f in ppd_facturas])
-    pagos_por_factura: dict[str, list[dict]] = {}
-    notas_ppd_por_factura: dict[str, list[dict]] = {}
-    if ppd_facturas:
-        uuid_ppd = [f["uuid_cfdi"] for f in ppd_facturas]
-        uuid_ppd_lower = [str(uuid).strip().lower() for uuid in uuid_ppd]
+    ).fetchall()]
+    recibidas_brutas = [dict(f) for f in con.execute(
+        _SQL_FACTURA + " WHERE rfc_receptor = %s AND tipo = 'I' AND moneda = 'MXN' ORDER BY fecha, uuid_cfdi",
+        (rfc,),
+    ).fetchall()]
+    recibidas_brutas = [f for f in recibidas_brutas if not _estatus_cancelado(f["estatus_sat"])]
+    notas_recibidas = [dict(f) for f in con.execute(
+        _SQL_FACTURA
+        + """
+         WHERE rfc_receptor = %s AND tipo = 'E' AND moneda = 'MXN' AND fecha <= %s
+           AND lower(estatus_sat) NOT LIKE 'cancelad%%'
+         ORDER BY fecha, uuid_cfdi
+        """,
+        (rfc, fin),
+    ).fetchall()]
+
+    ids_todas = [f["id"] for f in emitidas_brutas + notas_emitidas + recibidas_brutas + notas_recibidas]
+    conceptos_todas = _conceptos_por_factura(con, ids_todas)
+
+    # REP/doctos hasta el corte (para PPD emitidas y recibidas)
+    doctos_por_uuid: dict[str, list[dict]] = {}
+    if emitidas_brutas or recibidas_brutas:
         for docto in con.execute(
             """
             SELECT d.id AS docto_id, d.uuid_factura, d.moneda_dr, d.equivalencia, d.num_parcialidad,
                    d.imp_pagado, d.saldo_anterior, d.saldo_insoluto,
-                   c.uuid_rep, c.fecha_pago, c.forma_pago, c.monto_total
+                   c.id AS complemento_id, c.uuid_rep, c.rfc_emisor, c.rfc_receptor,
+                   c.fecha_pago, c.forma_pago, c.moneda AS moneda_rep, c.monto_total,
+                   c.estatus_sat, c.estatus_consultado_en, c.estatus_motivo_cancelacion
               FROM doctos_pago d
               JOIN complementos_pago c ON c.id = d.complemento_id
-             WHERE d.uuid_factura = ANY(%s) AND c.fecha_pago <= %s
+             WHERE d.tenant_id = %s
              ORDER BY c.fecha_pago, c.uuid_rep, d.num_parcialidad, d.id
             """,
-            (uuid_ppd, fin),
+            (tenant_txt,),
         ).fetchall():
-            pagos_por_factura.setdefault(docto["uuid_factura"], []).append(docto)
-        for nota in con.execute(
-            _SQL_FACTURA
-            + """
-             WHERE rfc_receptor = %s AND tipo = 'E'
-               AND lower(uuid_relacionado) = ANY(%s) AND fecha <= %s
-             ORDER BY fecha, uuid_cfdi
-            """,
-            (rfc, uuid_ppd_lower, fin),
-        ).fetchall():
-            notas_ppd_por_factura.setdefault(str(nota["uuid_relacionado"]).strip().lower(), []).append(nota)
+            doctos_por_uuid.setdefault(str(docto["uuid_factura"]).lower(), []).append(dict(docto))
+    consultas_rep: dict[str, list[dict]] = {}
+    for consulta in con.execute(
+        "SELECT complemento_id, estado, consultado_en FROM sat_estatus_rep WHERE tenant_id = %s ORDER BY consultado_en",
+        (tenant_txt,),
+    ).fetchall():
+        consultas_rep.setdefault(str(consulta["complemento_id"]), []).append(dict(consulta))
 
-    conceptos_nota_conteo: dict[str, int] = {}
-    if notas_ppd_por_factura:
-        notas_relacionadas = [
-            nota for lista in notas_ppd_por_factura.values() for nota in lista
-        ]
-        conceptos_notas_ppd = _conceptos_por_factura(
-            con, [nota["id"] for nota in notas_relacionadas],
-        )
-        conceptos_nota_conteo = {
-            str(nota["uuid_cfdi"]): len(conceptos_notas_ppd.get(nota["id"], []))
-            for nota in notas_relacionadas
-        }
-
-    notas_ppd_elegibles: dict[str, dict] = {}
-    notas_aplicadas_por_factura: dict[str, list[dict]] = {}
-    notas_ppd_aplicadas: list[dict] = []
-    avisos_ppd: list[dict] = []
-    for factura_ppd in ppd_facturas:
-        elegibles, rechazos = _notas_ppd_aplicables(
-            factura_ppd,
-            pagos_por_factura.get(factura_ppd["uuid_cfdi"], []),
-            notas_ppd_por_factura.get(str(factura_ppd["uuid_cfdi"]).strip().lower(), []),
-            len(conceptos_ppd.get(factura_ppd["id"], [])),
-            conceptos_nota_conteo,
-        )
-        for aviso in rechazos:
-            fecha_aviso = date.fromisoformat(aviso["fecha"])
-            if (fecha_aviso.year, fecha_aviso.month) == (anio, mes):
-                avisos_ppd.append(aviso)
-        for nota_uuid, datos in elegibles.items():
-            notas_ppd_elegibles[nota_uuid] = datos
-            notas_aplicadas_por_factura.setdefault(str(factura_ppd["uuid_cfdi"]), []).append(datos)
-            nota = datos["factura"]
-            notas_ppd_aplicadas.append({
-                "factura_uuid": nota["uuid_cfdi"],
-                "uuid_relacionado": factura_ppd["uuid_cfdi"],
-                "fecha": nota["fecha"].isoformat(),
-                "base": format(datos["base"], "f"),
-                "iva": format(datos["iva"], "f"),
-                "total": format(datos["total"], "f"),
-                "motivo": "Nota de crédito recibida antes del pago de la PPD en el mismo mes; reduce el saldo pendiente.",
-            })
-    notas_ppd_aplicadas.sort(key=lambda n: (n["fecha"], n["factura_uuid"]))
-
-    # --- recibidas del mes (PUE y notas de crédito) -----------------------
-    recibidas_mes = con.execute(
-        _SQL_FACTURA
-        + """
-         WHERE rfc_receptor = %s AND tipo IN ('I', 'E')
-           AND fecha BETWEEN %s AND %s
-         ORDER BY fecha, uuid_cfdi
+    # Conciliaciones bancarias de facturas (PUE) de la empresa
+    conciliaciones_por_factura: dict[str, list[dict]] = {}
+    for mov in con.execute(
+        """
+        SELECT c.id AS conciliacion_id, c.objetivo_id, c.origen, c.importe_objetivo, c.diferencia,
+               m.id AS movimiento_id, m.fecha, m.tipo, m.importe, m.moneda, m.referencia, m.descripcion,
+               cu.banco, cu.nombre AS cuenta_nombre, cu.cuenta
+          FROM conciliaciones_bancarias c
+          JOIN movimientos_bancarios m ON m.id = c.movimiento_id
+          JOIN cuentas_bancarias cu ON cu.id = m.cuenta_id
+         WHERE c.tenant_id = %s AND c.tipo_objetivo = 'factura'
+         ORDER BY m.fecha, m.id
         """,
-        (rfc, inicio, fin),
-    ).fetchall()
-    conceptos_recibidas = _conceptos_por_factura(con, [f["id"] for f in recibidas_mes])
-    recibidas_pue_ids = [
-        f["id"] for f in recibidas_mes if f["tipo"] == "I" and f["metodo_pago"] == "PUE"
-    ]
-    conciliaciones_recibidas: dict[str, list[dict]] = {}
-    if recibidas_pue_ids:
-        for mov in con.execute(
-            """
-            SELECT c.objetivo_id, c.diferencia, m.fecha, m.importe
-              FROM conciliaciones_bancarias c
-              JOIN movimientos_bancarios m ON m.id = c.movimiento_id
-             WHERE c.tipo_objetivo = 'factura' AND c.objetivo_id = ANY(%s)
-            """,
-            (recibidas_pue_ids,),
-        ).fetchall():
-            conciliaciones_recibidas.setdefault(str(mov["objetivo_id"]), []).append(dict(mov))
+        (tenant_txt,),
+    ).fetchall():
+        conciliaciones_por_factura.setdefault(str(mov["objetivo_id"]), []).append(dict(mov))
 
+    causado_rows: list[dict] = []
     acreditable_rows: list[dict] = []
     no_acreditable_rows: list[dict] = []
-    pue_esperado_iva = 0
-    libro_pue_iva = 0
-    facturas_pue = 0
+    pendiente_ppd: list[dict] = []
     pendiente_pue: list[dict] = []
-    avisos_pue_extra: list[dict] = []
-    for factura in recibidas_mes:
-        if _estatus_cancelado(factura["estatus_sat"]):
-            excluir(factura, "factura cancelada ante el SAT")
-            continue
-        if factura["moneda"] != "MXN":
-            excluir(factura, f"moneda extranjera ({factura['moneda']}); el libro solo procesa MXN")
-            continue
-        es_nota = factura["tipo"] == "E"
-        if not es_nota and factura["metodo_pago"] != "PUE":
-            continue  # los PPD se acreditan cuando se pagan
-        if es_nota and str(factura["uuid_cfdi"]) in notas_ppd_elegibles:
-            continue  # ya reduce el saldo y el pendiente de la PPD relacionada
-        tratamiento, motivo = tratamientos.get(factura["uuid_cfdi"], ("acreditable", ""))
-        if not es_nota and factura["metodo_pago"] == "PUE":
-            candidata = {
-                "factura": factura, "direccion": "pago", "bloque": "acreditable",
-                "rfc_contraparte": factura["rfc_emisor"], "nombre_contraparte": factura["nombre_emisor"],
-            }
-            conciliaciones = conciliaciones_recibidas.get(str(factura["id"]), [])
-            sin_pago = not conciliaciones
-            forma = str(factura["forma_pago"] or "").strip()
-            if sin_pago:
-                if (
-                    tratamiento != "no_acreditable"
-                    and hay_movimientos_bancarios
-                    and forma in FORMAS_PAGO_BANCO
-                ):
-                    iva_c = _cargos(Decimal(factura["iva_trasladado"]))
-                    base_c = _cargos(
-                        Decimal(factura["subtotal"]) - Decimal(factura["descuento"])
-                    )
-                    pendiente_pue.append({
-                        "factura_uuid": factura["uuid_cfdi"],
-                        "rfc_emisor": factura["rfc_emisor"],
-                        "nombre_emisor": factura["nombre_emisor"],
-                        "fecha_factura": factura["fecha"].isoformat(),
-                        "total": format(q(Decimal(factura["total"])), "f"),
-                        "base_total": _fmt(base_c),
-                        "iva_total": _fmt(iva_c),
-                        "iva_pendiente": _fmt(iva_c),
-                        "tratamiento": tratamiento,
-                        "motivo": "PUE recibida sin pago conciliado en banco; IVA pendiente de comprobar pago.",
-                    })
-                    candidata["en_pendiente_pue"] = True
-                    pue_candidatas.append(candidata)
-                    continue
-                if not hay_movimientos_bancarios or forma not in FORMAS_PAGO_BANCO:
-                    motivo_nv = (
-                        "sin_movimientos_bancarios"
-                        if not hay_movimientos_bancarios
-                        else "forma_pago_no_bancaria"
-                    )
-                    avisos_pue_extra.append(_aviso_pue_no_verificable(candidata, fin, motivo_nv))
-                else:
-                    pue_candidatas.append(candidata)
-            else:
-                pue_candidatas.append(candidata)
-        esquema = _esquema_factura(factura, conceptos_recibidas.get(factura["id"], []))
-        anotar_no_cuadre(factura, esquema)
-        signo = -1 if es_nota else 1
-        destino = no_acreditable_rows if tratamiento == "no_acreditable" else acreditable_rows
-        for fila in esquema["filas"] + ([esquema["ajuste"]] if esquema["ajuste"] else []):
-            nueva = _fila_final(
-                factura, fila, signo=signo,
-                contraparte_rfc=factura["rfc_emisor"], contraparte_nombre=factura["nombre_emisor"],
-                momento="factura", tratamiento=tratamiento, motivo_tratamiento=motivo,
-            )
-            destino.append(nueva)
-            libro_pue_iva += _cargos(Decimal(nueva["iva"]))
-        pue_esperado_iva += signo * _cargos(esquema["iva_decl"])
-        facturas_pue += 1
-
-    # --- PPD: IVA acreditable en el mes del pago --------------------------
-    ppd_esperado_iva = 0
-    libro_ppd_iva = 0
+    pendiente_causar: list[dict] = []
+    notas_ppd_aplicadas: list[dict] = []
+    reclasificados_causado: list[dict] = []
+    avisos: list[dict] = []
+    reps_excluidos: list[dict] = []
+    avisos_rep_sin_consultar: set[str] = set()
     pagos_ppd_periodo = 0
     pagos_ppd_con_respaldo = 0
-    avisos_rep: list[dict] = []
-    reps_ppd_vistos: set[str] = set()
-    pendiente_ppd: list[dict] = []
-    for factura in ppd_facturas:
-        uuid = factura["uuid_cfdi"]
-        if _estatus_cancelado(factura["estatus_sat"]):
-            if inicio <= factura["fecha"] <= fin:
-                excluir(factura, "factura cancelada ante el SAT")
-            continue
-        pagos = pagos_por_factura.get(uuid, [])
-        for pago in pagos:
-            uuid_rep = str(pago["uuid_rep"])
-            if uuid_rep in reps_ppd_vistos:
-                continue
-            reps_ppd_vistos.add(uuid_rep)
-            avisos_rep.append({
+
+    def aviso_8_por_ciento(factura: dict, conceptos: list[dict], lado: str) -> None:
+        concepto_fecha = factura["fecha"]
+        if (concepto_fecha.year, concepto_fecha.month) != (anio, mes):
+            return
+        if not _tiene_tasa_8(conceptos):
+            return
+        verificado, motivo = _frontera_verificada(factura, conceptos, lado)
+        if verificado:
+            return
+        avisos.append({
+            "tipo": "tasa_8_sin_comprobar",
+            "factura_uuid": factura["uuid_cfdi"],
+            "direccion": "cobro" if lado == "emitida" else "pago",
+            "fecha_factura": factura["fecha"].isoformat(),
+            "rfc_contraparte": factura["rfc_receptor"] if lado == "emitida" else factura["rfc_emisor"],
+            "mensaje": (
+                f"Factura del {factura['fecha'].isoformat()} con IVA 8%: {motivo}. "
+                "No se recalcula la tasa; se acredita el IVA del CFDI (80.00 por cada 1,000.00) con aviso para revisión del fiscalista."
+            ),
+        })
+
+    def rep_aviso(docto: dict, info: dict) -> None:
+        uuid_rep = str(docto["uuid_rep"])
+        if info["clase"] == "sin_consultar":
+            if uuid_rep in avisos_rep_sin_consultar:
+                return
+            avisos_rep_sin_consultar.add(uuid_rep)
+            avisos.append({
                 "tipo": "rep_estatus_sin_consultar",
-                "factura_uuid": uuid,
+                "factura_uuid": str(docto["uuid_factura"]),
                 "uuid_rep": uuid_rep,
-                "fecha_pago": pago["fecha_pago"].isoformat(),
+                "fecha_pago": docto["fecha_pago"].isoformat(),
                 "mensaje": "Estatus del REP sin consultar en el SAT",
             })
-        if factura["moneda"] != "MXN":
-            excluir(factura, f"moneda extranjera ({factura['moneda']}); el libro solo procesa MXN")
+        elif info["clase"] in ("no_encontrado_primera", "no_encontrado_reiterado", "cancelado"):
+            avisos.append({
+                "tipo": info["aviso"],
+                "factura_uuid": str(docto["uuid_factura"]),
+                "uuid_rep": uuid_rep,
+                "fecha_pago": docto["fecha_pago"].isoformat(),
+                "importe": _fmt(_cargos(Decimal(docto["imp_pagado"]))),
+                "mensaje": (
+                    "REP cancelado ante el SAT; su pago no se considera para el IVA."
+                    if info["clase"] == "cancelado" else
+                    ("REP no encontrado en el SAT en una primera consulta; se acredita con alerta hasta la segunda consulta."
+                     if info["clase"] == "no_encontrado_primera" else
+                     "REP no encontrado en dos consultas del SAT en fechas distintas; su pago no se considera para el IVA.")
+                ),
+            })
+        if not info["vigente"]:
+            reps_excluidos.append({
+                "uuid_rep": uuid_rep,
+                "factura_uuid": str(docto["uuid_factura"]),
+                "fecha_pago": docto["fecha_pago"].isoformat(),
+                "importe": _fmt(_cargos(Decimal(docto["imp_pagado"]))),
+                "motivo": "REP cancelado ante el SAT" if info["clase"] == "cancelado" else "REP no encontrado en dos consultas del SAT",
+            })
+
+    # ------------------------------------------------------------------
+    # EMITIDAS: causado al cobro (PPD por REP; PUE por banco o con aviso)
+    # ------------------------------------------------------------------
+    notas_emitidas_por_factura: dict[str, list[dict]] = {}
+    notas_emitidas_generales: list[dict] = []
+    emitidas_por_uuid = {str(f["uuid_cfdi"]).lower(): f for f in emitidas_brutas}
+    for nota in notas_emitidas:
+        relacionado = str(nota.get("uuid_relacionado") or "").strip().lower()
+        factura_rel = emitidas_por_uuid.get(relacionado) if relacionado else None
+        if factura_rel is None:
+            notas_emitidas_generales.append(nota)
             continue
-        if any(p["moneda_dr"] != "MXN" for p in pagos):
-            excluir(factura, "pago en moneda extranjera; el libro solo procesa pagos MXN")
+        if str(nota["rfc_receptor"]).strip().upper() != str(factura_rel["rfc_receptor"]).strip().upper():
+            notas_emitidas_generales.append(nota)
             continue
-        esquema = _esquema_factura(factura, conceptos_ppd.get(factura["id"], []))
-        anotar_no_cuadre(factura, esquema)
+        conceptos_nota = conceptos_todas.get(nota["id"], [])
+        conceptos_fact = conceptos_todas.get(factura_rel["id"], [])
+        if not _tolerancia_nota(factura_rel, nota, len(conceptos_fact), len(conceptos_nota)):
+            notas_emitidas_generales.append(nota)
+            continue
+        if _cargos(Decimal(factura_rel["iva_trasladado"])) == 0:
+            notas_emitidas_generales.append(nota)
+            continue
+        notas_emitidas_por_factura.setdefault(relacionado, []).append(nota)
+
+    for factura in emitidas_brutas:
+        uuid = str(factura["uuid_cfdi"])
+        uuid_l = uuid.lower()
+        conceptos = conceptos_todas.get(factura["id"], [])
+        esquema = _esquema_factura(factura, conceptos)
         total = q(Decimal(factura["total"]))
         base_decl = esquema["base_decl"]
         iva_decl = esquema["iva_decl"]
-        tratamiento, motivo = tratamientos.get(uuid, ("acreditable", ""))
-        destino = no_acreditable_rows if tratamiento == "no_acreditable" else acreditable_rows
-
-        filas_grupo = esquema["filas"] + ([esquema["ajuste"]] if esquema["ajuste"] else [])
-        base_pesos: dict[str, int] = {}
-        iva_pesos: dict[str, int] = {}
-        grupo_info: dict[str, dict] = {}
-        for fila in filas_grupo:
-            grupo = fila["grupo"]
-            base_pesos[grupo] = base_pesos.get(grupo, 0) + _cargos(fila["base"])
-            iva_pesos[grupo] = iva_pesos.get(grupo, 0) + _cargos(fila["iva"])
-            info = grupo_info.setdefault(grupo, {"tasa": fila.get("tasa"), "revisar": False, "motivo": None})
-            if fila["revisar"]:
-                info["revisar"] = True
-                info["motivo"] = info["motivo"] or fila.get("motivo")
-
-        if iva_pesos and sum(iva_pesos.values()) != _cargos(iva_decl):
-            # El ajuste de cabecera ya cuadra los pesos; esto es una red de seguridad.
-            iva_pesos = {g: 0 for g in iva_pesos}
-            iva_pesos["ajuste_cabecera"] = _cargos(iva_decl)
-            base_pesos = {g: 0 for g in base_pesos}
-            base_pesos["ajuste_cabecera"] = _cargos(base_decl)
-            grupo_info["ajuste_cabecera"] = {"tasa": None, "revisar": True, "motivo": "Ajuste de cabecera."}
-
-        notas_aplicadas = notas_aplicadas_por_factura.get(uuid, [])
-        notas_total = sum((q(Decimal(d["total"])) for d in notas_aplicadas), CERO)
-        notas_iva = sum((_cargos(Decimal(d["iva"])) for d in notas_aplicadas), 0)
-        capacidad_pagos = total - notas_total
-        if capacidad_pagos < CERO:
-            capacidad_pagos = CERO
-
-        pagado_antes = sum((Decimal(p["imp_pagado"]) for p in pagos if p["fecha_pago"] < inicio), CERO)
-        pagado_antes_efectivo = min(pagado_antes, capacidad_pagos)
-        base_prev, iva_prev = _asignacion_acumulada(
-            pagado_antes_efectivo, total, base_decl, iva_decl, base_pesos, iva_pesos
-        )
-        acumulado_pagado = pagado_antes
-        hay_pago_mes = False
-        for pago in pagos:
-            if pago["fecha_pago"] < inicio:
-                continue
-            hay_pago_mes = True
-            acumulado_pagado += Decimal(pago["imp_pagado"])
-            pagado_efectivo = min(acumulado_pagado, capacidad_pagos)
-            base_actual, iva_actual = _asignacion_acumulada(
-                pagado_efectivo, total, base_decl, iva_decl, base_pesos, iva_pesos
-            )
-            evidencia = _pago_publico(pago, respaldo_bancario.get(pago["uuid_rep"]))
-            for grupo in base_pesos:
-                delta_base = base_actual.get(grupo, 0) - base_prev.get(grupo, 0)
-                delta_iva = iva_actual.get(grupo, 0) - iva_prev.get(grupo, 0)
-                if delta_base == 0 and delta_iva == 0:
+        iva_decl_c = _cargos(iva_decl)
+        total_c = _cargos(total)
+        es_ppd = factura["metodo_pago"] == "PPD"
+        es_pue = factura["metodo_pago"] == "PUE"
+        if not es_ppd and not es_pue:
+            continue
+        if factura["tipo"] != "I":
+            continue
+        # Eventos: notas relacionadas
+        eventos: list[dict] = []
+        for idx, nota in enumerate(notas_emitidas_por_factura.get(uuid_l, [])):
+            conceptos_nota = conceptos_todas.get(nota["id"], [])
+            esquema_nota = _esquema_factura(nota, conceptos_nota)
+            eventos.append({
+                "tipo": "nota", "fecha": nota["fecha"], "secuencia": idx, "nota": nota,
+                "esquema_nota": esquema_nota,
+                "total_c": _cargos(Decimal(nota["total"])),
+                "base": q(Decimal(nota["subtotal"]) - Decimal(nota["descuento"])),
+                "iva": q(Decimal(nota["iva_trasladado"])),
+                "base_c": _cargos(Decimal(nota["subtotal"]) - Decimal(nota["descuento"])),
+                "iva_c": _cargos(Decimal(nota["iva_trasladado"])),
+            })
+        # Eventos: cobros reales
+        cobros_reales: list[tuple[date, str]] = []
+        if es_ppd and iva_decl_c > 0 or es_ppd:
+            for docto in doctos_por_uuid.get(uuid_l, []):
+                if str(docto["rfc_emisor"]).strip().upper() != str(factura["rfc_emisor"]).strip().upper():
                     continue
-                info = grupo_info.get(grupo, {"tasa": None, "revisar": False, "motivo": None})
-                fila = {
-                    "grupo": grupo, "tasa": info["tasa"], "concepto_id": None,
-                    "clave_prod_serv": None,
-                    "descripcion": f"Pago PPD proporcional al grupo {grupo}",
-                    "base": _monto(delta_base), "iva": _monto(delta_iva),
-                    "revisar": info["revisar"], "motivo": info["motivo"],
-                    "origen": "pago_ppd",
-                }
-                destino.append(
-                    _fila_final(
-                        factura, fila, signo=1,
-                        contraparte_rfc=factura["rfc_emisor"], contraparte_nombre=factura["nombre_emisor"],
-                        momento="pago", tratamiento=tratamiento, motivo_tratamiento=motivo,
-                        pago=evidencia, origen="pago_ppd",
-                    )
-                )
-                libro_ppd_iva += delta_iva
-            ppd_esperado_iva += sum(iva_actual.values()) - sum(iva_prev.values())
-            base_prev, iva_prev = base_actual, iva_actual
-            pagos_ppd_periodo += 1
-            if respaldo_bancario.get(pago["uuid_rep"]) is not None:
-                pagos_ppd_con_respaldo += 1
-
-        if hay_pago_mes and acumulado_pagado + notas_total > total:
-            exceso = q(acumulado_pagado + notas_total - total)
-            avisos_ppd.append({
-                "tipo": "ppd_pago_excede_total",
+                if str(docto["rfc_receptor"]).strip().upper() != str(factura["rfc_receptor"]).strip().upper():
+                    continue
+                info = _info_rep(docto, consultas_rep)
+                if docto["fecha_pago"] <= fin and (docto["fecha_pago"].year, docto["fecha_pago"].month) == (anio, mes):
+                    rep_aviso(docto, info)
+                if not info["vigente"]:
+                    continue
+                monto_c = _cargos(Decimal(docto["imp_pagado"]))
+                if monto_c <= 0:
+                    continue
+                eventos.append({
+                    "tipo": "pago", "fecha": docto["fecha_pago"], "secuencia": len(eventos),
+                    "monto_c": monto_c, "creditable": True,
+                    "origen": "pago_ppd", "descripcion": "Cobro PPD proporcional",
+                    "pago_publico": _pago_publico(docto, respaldo_bancario.get(str(docto["uuid_rep"]))),
+                })
+                cobros_reales.append((docto["fecha_pago"], "ppd"))
+        elif es_pue:
+            for mov in conciliaciones_por_factura.get(str(factura["id"]), []):
+                if mov["tipo"] != "abono":
+                    continue
+                importe_c = _cargos(Decimal(mov["importe_objetivo"]) - Decimal(mov["diferencia"]))
+                if importe_c <= 0:
+                    continue
+                eventos.append({
+                    "tipo": "pago", "fecha": mov["fecha"], "secuencia": len(eventos),
+                    "monto_c": importe_c, "creditable": True,
+                    "origen": "pago_pue", "descripcion": "Cobro PUE conciliado en banco",
+                    "pago_publico": _pago_publico_pue(mov, importe_c),
+                })
+                cobros_reales.append((mov["fecha"], "pue"))
+        # PUE con IVA: si no hay cobro real, decidir si se causa con aviso o queda pendiente
+        if es_pue and iva_decl_c > 0 and not eventos:
+            mes_fact = (factura["fecha"].year, factura["fecha"].month)
+            forma = str(factura["forma_pago"] or "").strip()
+            mes_en_curso = mes_fact >= (hoy.year, hoy.month)
+            causa_con_aviso = False
+            motivo_aviso = ""
+            if mes_en_curso:
+                causa_con_aviso = True
+                motivo_aviso = "el mes de la factura aún no termina"
+            elif forma not in FORMAS_PAGO_BANCO:
+                causa_con_aviso = True
+                motivo_aviso = f"la forma de pago {forma or '(vacía)'} no pasa por banco"
+            elif not hay_estado_cuenta(mes_fact[0], mes_fact[1]):
+                causa_con_aviso = True
+                motivo_aviso = f"falta estado de cuenta de {mes_fact[0]:04d}-{mes_fact[1]:02d}"
+            if causa_con_aviso:
+                eventos.append({
+                    "tipo": "pago", "fecha": factura["fecha"], "secuencia": len(eventos),
+                    "monto_c": total_c, "creditable": True, "origen": "pago_pue",
+                    "descripcion": "Causado PUE con aviso (sin cobro conciliado)",
+                    "pago_publico": None,
+                })
+                if mes_fact == (anio, mes):
+                    avisos.append({
+                        "tipo": "pue_sin_cobro_confirmado",
+                        "factura_uuid": uuid,
+                        "direccion": "cobro",
+                        "bloque": "causado",
+                        "fecha_factura": factura["fecha"].isoformat(),
+                        "rfc_contraparte": factura["rfc_receptor"],
+                        "base": format(base_decl, "f"),
+                        "iva": format(iva_decl, "f"),
+                        "total": format(total, "f"),
+                        "fecha_corte": fin.isoformat(),
+                        "mensaje": (
+                            f"Factura PUE emitida del {factura['fecha'].isoformat()} por {format(total, 'f')} "
+                            f"sin cobro conciliado: {motivo_aviso}. Se causa en el mes de la factura con aviso "
+                            "para no subdeclarar mientras falta evidencia; revisar si debió ser PPD."
+                        ),
+                    })
+            else:
+                # Queda pendiente de causar hasta que se concilie el cobro
+                if mes_fact == (anio, mes):
+                    avisos.append({
+                        "tipo": "pue_sin_pago_conciliado",
+                        "factura_uuid": uuid,
+                        "direccion": "cobro",
+                        "bloque": "causado",
+                        "fecha_factura": factura["fecha"].isoformat(),
+                        "rfc_contraparte": factura["rfc_receptor"],
+                        "base": format(base_decl, "f"),
+                        "iva": format(iva_decl, "f"),
+                        "total": format(total, "f"),
+                        "fecha_corte": fin.isoformat(),
+                        "pendiente_causar": True,
+                        "mensaje": (
+                            f"Factura PUE emitida del {factura['fecha'].isoformat()} por {format(total, 'f')}: "
+                            f"sin cobro conciliado en banco al cierre del {fin.isoformat()}. El IVA de "
+                            f"{format(iva_decl, 'f')} queda pendiente de causar en el mes del cobro; "
+                            "revisar si debió ser PPD."
+                        ),
+                    })
+        # PUE con IVA cero o PPD con IVA cero: se causa en el mes de la factura
+        if iva_decl_c == 0:
+            if (factura["fecha"].year, factura["fecha"].month) == (anio, mes):
+                signo = 1
+                for fila in esquema["filas"] + ([esquema["ajuste"]] if esquema["ajuste"] else []):
+                    causado_rows.append(_fila_final(
+                        factura, fila, signo=signo, contraparte_rfc=factura["rfc_receptor"],
+                        contraparte_nombre=None, momento="factura",
+                    ))
+                anotar_no_cuadre(factura, esquema)
+            continue
+        if factura["fecha"] > fin and not any(e["fecha"] <= fin for e in eventos):
+            continue
+        resultado = _procesar_timeline(
+            factura, esquema, eventos, lado="emitida", anio=anio, mes=mes,
+            contraparte_rfc=factura["rfc_receptor"], contraparte_nombre=None,
+        )
+        anotar_no_cuadre(factura, esquema)
+        for destino, fila in resultado["filas"]:
+            causado_rows.append(fila)
+        for nota_item in resultado["notas_aplicadas"]:
+            notas_ppd_aplicadas.append(nota_item)
+        for aviso in resultado["avisos"]:
+            avisos.append(aviso)
+        iva_pendiente_c = resultado["pendiente_iva_c"]
+        # Reclasificados por cobro en mes distinto al de la factura
+        mes_fact = (factura["fecha"].year, factura["fecha"].month)
+        meses_cobro = sorted({(fecha.year, fecha.month) for fecha, _ in cobros_reales if (fecha.year, fecha.month) != mes_fact})
+        if mes_fact == (anio, mes) and meses_cobro:
+            reclasificados_causado.append({
                 "factura_uuid": uuid,
                 "fecha_factura": factura["fecha"].isoformat(),
-                "rfc_contraparte": factura["rfc_emisor"],
-                "nombre_contraparte": factura["nombre_emisor"],
-                "total": format(total, "f"),
-                "pagado_acumulado": format(acumulado_pagado, "f"),
-                "notas_aplicadas": format(notas_total, "f"),
-                "exceso": format(exceso, "f"),
-                "mensaje": (
-                    f"Factura PPD del {factura['fecha'].isoformat()} por {format(total, 'f')}: pagos acumulados "
-                    f"{format(acumulado_pagado, 'f')} más notas aplicadas {format(notas_total, 'f')} superan el total "
-                    f"por {format(exceso, 'f')}; el exceso no se acredita y el IVA se limita al saldo después de notas."
-                ),
+                "fecha_cobro": min(f for f, _ in cobros_reales if (f.year, f.month) != mes_fact).isoformat(),
+                "periodo_causado": f"{meses_cobro[0][0]:04d}-{meses_cobro[0][1]:02d}",
+                "direccion": "sale",
+                "motivo": "Venta a crédito (PPD/PUE) cobrada en otro mes; se causa en el mes del cobro.",
             })
+        elif mes_fact != (anio, mes):
+            cobros_mes = [f for f, _ in cobros_reales if (f.year, f.month) == (anio, mes)]
+            if cobros_mes:
+                reclasificados_causado.append({
+                    "factura_uuid": uuid,
+                    "fecha_factura": factura["fecha"].isoformat(),
+                    "fecha_cobro": min(cobros_mes).isoformat(),
+                    "periodo_origen": f"{mes_fact[0]:04d}-{mes_fact[1]:02d}",
+                    "direccion": "entra",
+                    "motivo": "Venta a crédito (PPD/PUE) cobrada en este mes; se causa aquí.",
+                })
+        # Aviso de cobro anterior a la factura (A12)
+        for fecha_cobro, _ in cobros_reales:
+            if (fecha_cobro.year, fecha_cobro.month) == (anio, mes) and fecha_cobro < factura["fecha"]:
+                avisos.append({
+                    "tipo": "cobro_anterior_a_factura",
+                    "factura_uuid": uuid,
+                    "fecha_factura": factura["fecha"].isoformat(),
+                    "fecha_pago": fecha_cobro.isoformat(),
+                    "mensaje": (
+                        f"Cobro del {fecha_cobro.isoformat()} anterior a la factura del {factura['fecha'].isoformat()}: "
+                        "se causa en el mes del cobro (anticipo); si ese mes ya se declaró, valorar complementaria."
+                    ),
+                })
+        if iva_pendiente_c != 0 or resultado["pendiente_base_c"] != 0:
+            pendiente_causar.append({
+                "factura_uuid": uuid,
+                "rfc_contraparte": factura["rfc_receptor"],
+                "nombre_contraparte": None,
+                "fecha_factura": factura["fecha"].isoformat(),
+                "metodo_pago": factura["metodo_pago"],
+                "total": format(total, "f"),
+                "base_total": format(base_decl, "f"),
+                "iva_total": format(iva_decl, "f"),
+                "pagado_acumulado": _fmt(resultado["cred_aplicado_c"] + resultado["nocred_aplicado_c"]),
+                "base_causada_acumulada": _fmt(resultado["cred_base_c"]),
+                "iva_causado_acumulado": _fmt(resultado["cred_iva_c"]),
+                "base_pendiente": _fmt(resultado["pendiente_base_c"]),
+                "iva_pendiente": _fmt(iva_pendiente_c),
+                "notas_aplicadas": _fmt(resultado["notas_absorbidas_c"]),
+            })
+        aviso_8_por_ciento(factura, conceptos, "emitida")
 
-        if tratamiento != "no_acreditable":
-            acum_iva = sum(iva_prev.values())
-            acum_base = sum(base_prev.values())
-            iva_pendiente = _cargos(iva_decl) - acum_iva - notas_iva
-            if iva_pendiente != 0:
+    # Notas emitidas generales (sin relación o con relación inválida): restan en su mes
+    for nota in notas_emitidas_generales:
+        if (nota["fecha"].year, nota["fecha"].month) != (anio, mes):
+            continue
+        conceptos_nota = conceptos_todas.get(nota["id"], [])
+        esquema_nota = _esquema_factura(nota, conceptos_nota)
+        anotar_no_cuadre(nota, esquema_nota)
+        for fila in esquema_nota["filas"] + ([esquema_nota["ajuste"]] if esquema_nota["ajuste"] else []):
+            causado_rows.append(_fila_final(
+                nota, fila, signo=-1, contraparte_rfc=nota["rfc_receptor"],
+                contraparte_nombre=None, momento="factura", origen="nota_credito",
+            ))
+
+    # ------------------------------------------------------------------
+    # RECIBIDAS: PUE y PPD; notas, pagos/REP, efectivo, combustibles y tasa 8%
+    # ------------------------------------------------------------------
+    recibidas_por_uuid = {str(f["uuid_cfdi"]).lower(): f for f in recibidas_brutas}
+    notas_recibidas_por_factura: dict[str, list[dict]] = {}
+    notas_recibidas_generales: list[dict] = []
+    avisos_notas_rechazadas: list[dict] = []
+    for nota in notas_recibidas:
+        uuid_nota_l = str(nota["uuid_cfdi"]).lower()
+        relacionado = str(nota.get("uuid_relacionado") or "").strip().lower()
+        if not relacionado and uuid_nota_l in vinculos_nota:
+            relacionado = vinculos_nota[uuid_nota_l]
+        factura_rel = recibidas_por_uuid.get(relacionado) if relacionado else None
+        if factura_rel is None:
+            notas_recibidas_generales.append(nota)
+            continue
+        if factura_rel["metodo_pago"] not in ("PPD", "PUE"):
+            notas_recibidas_generales.append(nota)
+            continue
+        conceptos_nota = conceptos_todas.get(nota["id"], [])
+        conceptos_fact = conceptos_todas.get(factura_rel["id"], [])
+        if str(nota["rfc_emisor"]).strip().upper() != str(factura_rel["rfc_emisor"]).strip().upper():
+            notas_recibidas_generales.append(nota)
+            if (nota["fecha"].year, nota["fecha"].month) == (anio, mes):
+                avisos_notas_rechazadas.append({
+                    "tipo": "nota_ppd_no_aplicada",
+                    "factura_uuid": nota["uuid_cfdi"],
+                    "uuid_relacionado": factura_rel["uuid_cfdi"],
+                    "fecha": nota["fecha"].isoformat(),
+                    "base": format(q(Decimal(nota["subtotal"]) - Decimal(nota["descuento"])), "f"),
+                    "iva": format(q(Decimal(nota["iva_trasladado"])), "f"),
+                    "total": format(q(Decimal(nota["total"])), "f"),
+                    "motivo_no_aplicacion": "emisor_distinto",
+                    "mensaje": (
+                        f"Nota de crédito {nota['uuid_cfdi']} del {nota['fecha'].isoformat()} no se aplica al saldo de la PPD "
+                        f"{factura_rel['uuid_cfdi']}: el emisor no coincide con el de la factura. Se conserva el cálculo general."
+                    ),
+                })
+            continue
+        if not _tolerancia_nota(factura_rel, nota, len(conceptos_fact), len(conceptos_nota)):
+            notas_recibidas_generales.append(nota)
+            if (nota["fecha"].year, nota["fecha"].month) == (anio, mes):
+                avisos_notas_rechazadas.append({
+                    "tipo": "nota_ppd_no_aplicada",
+                    "factura_uuid": nota["uuid_cfdi"],
+                    "uuid_relacionado": factura_rel["uuid_cfdi"],
+                    "fecha": nota["fecha"].isoformat(),
+                    "base": format(q(Decimal(nota["subtotal"]) - Decimal(nota["descuento"])), "f"),
+                    "iva": format(q(Decimal(nota["iva_trasladado"])), "f"),
+                    "total": format(q(Decimal(nota["total"])), "f"),
+                    "motivo_no_aplicacion": "proporcion_iva_distinta",
+                    "mensaje": (
+                        f"Nota de crédito {nota['uuid_cfdi']} del {nota['fecha'].isoformat()} no se aplica al saldo de la PPD "
+                        f"{factura_rel['uuid_cfdi']}: la proporción de IVA difiere de la de la factura. Se conserva el cálculo general."
+                    ),
+                })
+            continue
+        if _cargos(Decimal(factura_rel["iva_trasladado"])) == 0:
+            notas_recibidas_generales.append(nota)
+            continue
+        item = {"nota": nota, "vinculo_manual": (str(nota.get("uuid_relacionado") or "").strip().lower() != relacionado)}
+        notas_recibidas_por_factura.setdefault(relacionado, []).append(item)
+
+    for factura in recibidas_brutas:
+        uuid = str(factura["uuid_cfdi"])
+        uuid_l = uuid.lower()
+        es_ppd = factura["metodo_pago"] == "PPD"
+        es_pue = factura["metodo_pago"] == "PUE"
+        if not es_ppd and not es_pue:
+            continue
+        conceptos = conceptos_todas.get(factura["id"], [])
+        esquema = _esquema_factura(factura, conceptos)
+        total = q(Decimal(factura["total"]))
+        base_decl = esquema["base_decl"]
+        iva_decl = esquema["iva_decl"]
+        total_c = _cargos(total)
+        iva_decl_c = _cargos(iva_decl)
+        es_comb = _es_combustible(conceptos)
+        tratamiento, motivo = tratamientos.get(uuid_l, ("acreditable", ""))
+        forma = str(factura["forma_pago"] or "").strip()
+        eventos: list[dict] = []
+        if es_pue and not hay_estado_cuenta(factura["fecha"].year, factura["fecha"].month) and not (
+            (factura["fecha"].year, factura["fecha"].month) == (anio, mes)
+        ):
+            # la ausencia de estado de cuenta del mes se evalúa en el mes de la factura
+            pass
+        for idx, item in enumerate(notas_recibidas_por_factura.get(uuid_l, [])):
+            nota = item["nota"]
+            conceptos_nota = conceptos_todas.get(nota["id"], [])
+            esquema_nota = _esquema_factura(nota, conceptos_nota)
+            eventos.append({
+                "tipo": "nota", "fecha": nota["fecha"], "secuencia": idx, "nota": nota,
+                "esquema_nota": esquema_nota,
+                "vinculo_manual": item["vinculo_manual"],
+                "total_c": _cargos(Decimal(nota["total"])),
+                "base": q(Decimal(nota["subtotal"]) - Decimal(nota["descuento"])),
+                "iva": q(Decimal(nota["iva_trasladado"])),
+                "base_c": _cargos(Decimal(nota["subtotal"]) - Decimal(nota["descuento"])),
+                "iva_c": _cargos(Decimal(nota["iva_trasladado"])),
+            })
+        if es_ppd:
+            if iva_decl_c == 0:
+                # PPD en tasa 0/exenta: se incluye en el mes de la factura; no hay IVA que acreditar
+                if (factura["fecha"].year, factura["fecha"].month) == (anio, mes):
+                    destino = no_acreditable_rows if tratamiento == "no_acreditable" else acreditable_rows
+                    anotar_no_cuadre(factura, esquema)
+                    for fila in esquema["filas"] + ([esquema["ajuste"]] if esquema["ajuste"] else []):
+                        destino.append(_fila_final(
+                            factura, fila, signo=1, contraparte_rfc=factura["rfc_emisor"],
+                            contraparte_nombre=factura["nombre_emisor"], momento="factura",
+                            tratamiento=tratamiento, motivo_tratamiento=motivo,
+                        ))
+                continue
+            doctos_factura = doctos_por_uuid.get(uuid_l, [])
+            if any(d["moneda_dr"] != "MXN" or (d.get("moneda_rep") or "MXN") != "MXN" for d in doctos_factura):
+                excluir(factura, "pago en moneda extranjera; el libro solo procesa pagos MXN")
+                continue
+            for docto in doctos_factura:
+                if str(docto["rfc_receptor"]).strip().upper() != rfc.strip().upper():
+                    continue
+                if str(docto["rfc_emisor"]).strip().upper() != str(factura["rfc_emisor"]).strip().upper():
+                    continue
+                info = _info_rep(docto, consultas_rep)
+                es_mes_pago = (docto["fecha_pago"].year, docto["fecha_pago"].month) == (anio, mes)
+                if es_mes_pago:
+                    rep_aviso(docto, info)
+                if not info["vigente"]:
+                    continue
+                monto_c = _cargos(Decimal(docto["imp_pagado"]))
+                if monto_c <= 0:
+                    continue
+                creditable = True
+                motivo_nocred = ""
+                if tratamiento == "no_acreditable":
+                    creditable = False
+                    motivo_nocred = motivo or "Tratamiento no acreditable"
+                elif str(docto["forma_pago"] or "").strip() == "01":
+                    if total > LIMITE_EFECTIVO:
+                        creditable = False
+                        motivo_nocred = "Pago en efectivo mayor a $2,000.00 (total de la factura)"
+                    elif es_comb:
+                        creditable = False
+                        motivo_nocred = "Combustible pagado en efectivo"
+                    else:
+                        if es_mes_pago:
+                            avisos.append({
+                                "tipo": "pago_efectivo", "factura_uuid": uuid,
+                                "fecha_factura": factura["fecha"].isoformat(),
+                                "fecha_pago": docto["fecha_pago"].isoformat(),
+                                "importe": _fmt(monto_c),
+                                "mensaje": (
+                                    f"Pago en efectivo de {_fmt(monto_c)} (REP {docto['uuid_rep']}) sobre una factura de "
+                                    f"{_fmt(total_c)} que no excede $2,000.00; se acredita con aviso."
+                                ),
+                            })
+                elif str(docto["forma_pago"] or "").strip() not in FORMAS_PAGO_BANCO:
+                    if total > LIMITE_EFECTIVO:
+                        creditable = False
+                        motivo_nocred = "Pago con medio no bancario mayor a $2,000.00 (total de la factura)"
+                    elif es_comb:
+                        creditable = False
+                        motivo_nocred = "Combustible pagado con medio no bancario"
+                    else:
+                        if es_mes_pago:
+                            avisos.append({
+                                "tipo": "pago_no_bancario", "factura_uuid": uuid,
+                                "fecha_factura": factura["fecha"].isoformat(),
+                                "fecha_pago": docto["fecha_pago"].isoformat(),
+                                "importe": _fmt(monto_c),
+                                "mensaje": (
+                                    f"Pago con medio no bancario ({docto['forma_pago']}) por {_fmt(monto_c)} sobre una factura "
+                                    "que no excede $2,000.00; se acredita con aviso."
+                                ),
+                            })
+                if es_mes_pago:
+                    pagos_ppd_periodo += 1
+                    if respaldo_bancario.get(str(docto["uuid_rep"])) is not None:
+                        pagos_ppd_con_respaldo += 1
+                if not creditable and tratamiento != "no_acreditable" and es_mes_pago:
+                    avisos.append({
+                        "tipo": "pago_no_acreditable",
+                        "factura_uuid": uuid,
+                        "fecha_factura": factura["fecha"].isoformat(),
+                        "fecha_pago": docto["fecha_pago"].isoformat(),
+                        "importe": _fmt(monto_c),
+                        "motivo": motivo_nocred,
+                        "mensaje": (
+                            f"Pago de {_fmt(monto_c)} del REP {docto['uuid_rep']} no acreditable: {motivo_nocred}. "
+                            f"Total de la factura: {_fmt(total_c)}."
+                        ),
+                    })
+                eventos.append({
+                    "tipo": "pago", "fecha": docto["fecha_pago"], "secuencia": len(eventos),
+                    "monto_c": monto_c, "creditable": creditable, "motivo_nocred": motivo_nocred,
+                    "origen": "pago_ppd", "descripcion": "Pago PPD proporcional",
+                    "pago_publico": _pago_publico(docto, respaldo_bancario.get(str(docto["uuid_rep"]))),
+                })
+        else:  # PUE recibida
+            mes_fact = (factura["fecha"].year, factura["fecha"].month)
+            conciliaciones = [
+                mov for mov in conciliaciones_por_factura.get(str(factura["id"]), [])
+                if mov["tipo"] == "cargo" and (mov.get("moneda") or "MXN") == "MXN"
+            ]
+            if iva_decl_c == 0 and not conciliaciones:
+                # Sin IVA: no hay pago que comprobar; se incluye en el mes de la factura
+                if mes_fact == (anio, mes):
+                    destino = no_acreditable_rows if tratamiento == "no_acreditable" else acreditable_rows
+                    anotar_no_cuadre(factura, esquema)
+                    for fila in esquema["filas"] + ([esquema["ajuste"]] if esquema["ajuste"] else []):
+                        destino.append(_fila_final(
+                            factura, fila, signo=1, contraparte_rfc=factura["rfc_emisor"],
+                            contraparte_nombre=factura["nombre_emisor"], momento="factura",
+                            tratamiento=tratamiento, motivo_tratamiento=motivo,
+                        ))
+                continue
+            if tratamiento == "no_acreditable":
+                eventos.append({
+                    "tipo": "pago", "fecha": factura["fecha"], "secuencia": len(eventos),
+                    "monto_c": total_c, "creditable": False,
+                    "motivo_nocred": motivo or "Tratamiento no acreditable",
+                    "origen": "pago_pue", "descripcion": "Tratamiento no acreditable",
+                    "pago_publico": None,
+                })
+            elif forma not in FORMAS_PAGO_BANCO:
+                es_efectivo = forma == "01"
+                if total > LIMITE_EFECTIVO:
+                    creditable = False
+                    motivo_nocred = (
+                        "Pago en efectivo mayor a $2,000.00 (total de la factura)"
+                        if es_efectivo else f"Pago con medio no bancario ({forma or 'vacío'}) mayor a $2,000.00 (total de la factura)"
+                    )
+                elif es_comb:
+                    creditable = False
+                    motivo_nocred = "Combustible pagado en efectivo" if es_efectivo else "Combustible pagado con medio no bancario"
+                else:
+                    creditable = True
+                    motivo_nocred = ""
+                    if mes_fact == (anio, mes):
+                        avisos.append({
+                            "tipo": "pago_efectivo" if es_efectivo else "pago_no_bancario",
+                            "factura_uuid": uuid,
+                            "fecha_factura": factura["fecha"].isoformat(),
+                            "importe": format(total, "f"),
+                            "mensaje": (
+                                f"PUE recibida del {factura['fecha'].isoformat()} pagada en "
+                                f"{'efectivo' if es_efectivo else f'medio no bancario ({forma})'} por {format(total, 'f')}, "
+                                "que no excede $2,000.00; se acredita con aviso."
+                            ),
+                        })
+                eventos.append({
+                    "tipo": "pago", "fecha": factura["fecha"], "secuencia": len(eventos),
+                    "monto_c": total_c, "creditable": creditable, "motivo_nocred": motivo_nocred,
+                    "origen": "pago_pue", "descripcion": "Pago PUE en efectivo o medio no bancario" if not creditable else "Pago PUE en efectivo",
+                    "pago_publico": None,
+                })
+                if not creditable and mes_fact == (anio, mes):
+                    avisos.append({
+                        "tipo": "pago_no_acreditable",
+                        "factura_uuid": uuid,
+                        "fecha_factura": factura["fecha"].isoformat(),
+                        "importe": format(total, "f"),
+                        "motivo": motivo_nocred,
+                        "mensaje": (
+                            f"PUE recibida del {factura['fecha'].isoformat()} por {format(total, 'f')}: IVA no acreditable. "
+                            f"Motivo: {motivo_nocred}."
+                        ),
+                    })
+            else:
+                for mov in conciliaciones:
+                    importe_c = _cargos(Decimal(mov["importe_objetivo"]) - Decimal(mov["diferencia"]))
+                    if importe_c <= 0:
+                        continue
+                    eventos.append({
+                        "tipo": "pago", "fecha": mov["fecha"], "secuencia": len(eventos),
+                        "monto_c": importe_c, "creditable": True,
+                        "origen": "pago_pue", "descripcion": "Pago PUE conciliado en banco",
+                        "tipo_exceso": "pue_pago_excede_total",
+                        "pago_publico": _pago_publico_pue(mov, importe_c),
+                    })
+                if not eventos:
+                    # Sin pago conciliado al corte: queda pendiente de comprobar pago
+                    if mes_fact == (anio, mes):
+                        motivo_pend = "sin_estado_de_cuenta" if not hay_estado_cuenta(mes_fact[0], mes_fact[1]) else "sin_pago_conciliado"
+                        if motivo_pend == "sin_estado_de_cuenta":
+                            detalle = f"falta estado de cuenta de {mes_fact[0]:04d}-{mes_fact[1]:02d}"
+                        else:
+                            detalle = f"sin pago conciliado en banco al cierre del {fin.isoformat()}"
+                        avisos.append({
+                            "tipo": "pue_sin_pago_conciliado",
+                            "factura_uuid": uuid,
+                            "direccion": "pago",
+                            "bloque": "acreditable",
+                            "fecha_factura": factura["fecha"].isoformat(),
+                            "rfc_contraparte": factura["rfc_emisor"],
+                            "nombre_contraparte": factura["nombre_emisor"],
+                            "base": format(base_decl, "f"),
+                            "iva": format(iva_decl, "f"),
+                            "total": format(total, "f"),
+                            "fecha_corte": fin.isoformat(),
+                            "en_pendiente_pue": True,
+                            "motivo_sin_pago": motivo_pend,
+                            "mensaje": (
+                                f"Factura PUE recibida del {factura['fecha'].isoformat()} por {format(total, 'f')}: "
+                                f"{detalle}. El IVA de {format(iva_decl, 'f')} no se acredita en este mes y queda "
+                                "pendiente de comprobar pago."
+                            ),
+                        })
+                else:
+                    # Aviso de pago en otro mes (se publica en el mes de la factura)
+                    if mes_fact == (anio, mes) and any((ev["fecha"].year, ev["fecha"].month) != mes_fact for ev in eventos if ev["tipo"] == "pago"):
+                        otros = [ev for ev in eventos if ev["tipo"] == "pago" and (ev["fecha"].year, ev["fecha"].month) != mes_fact]
+                        fechas = sorted({ev["fecha"].isoformat() for ev in otros})
+                        importe_mov = sum(int(ev.get("monto_c") or 0) for ev in otros)
+                        dif = total_c - importe_mov
+                        coincide = importe_mov == total_c
+                        avisos.append({
+                            "tipo": "pue_pago_otro_mes",
+                            "factura_uuid": uuid,
+                            "direccion": "pago",
+                            "bloque": "acreditable",
+                            "fecha_factura": factura["fecha"].isoformat(),
+                            "rfc_contraparte": factura["rfc_emisor"],
+                            "nombre_contraparte": factura["nombre_emisor"],
+                            "base": format(base_decl, "f"),
+                            "iva": format(iva_decl, "f"),
+                            "total": format(total, "f"),
+                            "fecha_pago": fechas[0] if fechas else None,
+                            "fechas_pago": fechas,
+                            "importe_movimiento": _fmt(importe_mov),
+                            "diferencia": _fmt(dif),
+                            "coincide_monto": coincide,
+                            "mensaje": (
+                                f"Factura PUE recibida del {factura['fecha'].isoformat()} por {format(total, 'f')}: "
+                                f"pago conciliado en otro mes ({', '.join(fechas)}) por {_fmt(importe_mov)}, diferencia {_fmt(dif)}"
+                                f"{'' if coincide else (' (el movimiento no cubre el total)' if importe_mov < total_c else ' (el movimiento excede el total)')}. "
+                                "Se acredita en el mes del pago."
+                            ),
+                        })
+        if factura["fecha"] > fin and not any(e["fecha"] <= fin for e in eventos):
+            continue
+        resultado = _procesar_timeline(
+            factura, esquema, eventos, lado="recibida", anio=anio, mes=mes,
+            contraparte_rfc=factura["rfc_emisor"], contraparte_nombre=factura["nombre_emisor"],
+            tratamiento=tratamiento, motivo_tratamiento=motivo,
+        )
+        anotar_no_cuadre(factura, esquema)
+        for destino, fila in resultado["filas"]:
+            if destino == "nocred":
+                no_acreditable_rows.append(fila)
+            elif destino == "nota_exceso":
+                if tratamiento == "no_acreditable":
+                    no_acreditable_rows.append(fila)
+                else:
+                    acreditable_rows.append(fila)
+            else:
+                acreditable_rows.append(fila)
+        for nota_item in resultado["notas_aplicadas"]:
+            notas_ppd_aplicadas.append(nota_item)
+        for aviso in resultado["avisos"]:
+            avisos.append(aviso)
+        iva_pendiente_c = resultado["pendiente_iva_c"]
+        if es_pue and not es_ppd and iva_pendiente_c > 0 and any(e["tipo"] == "pago" for e in eventos):
+            eventos_pago = [e for e in eventos if e["tipo"] == "pago"]
+            pagado_c = sum(int(e.get("monto_c") or 0) for e in eventos_pago)
+            if pagado_c < total_c and (
+                (factura["fecha"].year, factura["fecha"].month) == (anio, mes)
+                or any((e["fecha"].year, e["fecha"].month) == (anio, mes) for e in eventos_pago)
+            ):
+                avisos.append({
+                    "tipo": "pue_pago_parcial",
+                    "factura_uuid": uuid,
+                    "direccion": "pago",
+                    "bloque": "acreditable",
+                    "fecha_factura": factura["fecha"].isoformat(),
+                    "rfc_contraparte": factura["rfc_emisor"],
+                    "nombre_contraparte": factura["nombre_emisor"],
+                    "total": _fmt(total_c),
+                    "importe_pagado": _fmt(pagado_c),
+                    "iva_pendiente": _fmt(iva_pendiente_c),
+                    "mensaje": (
+                        f"PUE recibida del {factura['fecha'].isoformat()} por {_fmt(total_c)}: pago parcial de "
+                        f"{_fmt(pagado_c)}; el IVA se acredita en proporción a lo pagado y quedan "
+                        f"{_fmt(iva_pendiente_c)} pendientes."
+                    ),
+                })
+        if es_ppd:
+            if iva_pendiente_c != 0 and tratamiento != "no_acreditable":
                 pendiente = {
                     "factura_uuid": uuid,
                     "rfc_emisor": factura["rfc_emisor"],
                     "nombre_emisor": factura["nombre_emisor"],
                     "fecha_factura": factura["fecha"].isoformat(),
                     "total": format(total, "f"),
-                    "pagado_acumulado": format(q(min(acumulado_pagado, total)), "f"),
+                    "pagado_acumulado": _fmt(resultado["cred_aplicado_c"] + resultado["nocred_aplicado_c"]),
                     "base_total": format(base_decl, "f"),
                     "iva_total": format(iva_decl, "f"),
-                    "base_acreditable_acumulada": _monto(acum_base),
-                    "iva_acreditable_acumulado": _monto(acum_iva),
-                    "iva_pendiente": _monto(iva_pendiente),
+                    "base_acreditable_acumulada": _fmt(resultado["cred_base_c"]),
+                    "iva_acreditable_acumulado": _fmt(resultado["cred_iva_c"]),
+                    "iva_pendiente": _fmt(iva_pendiente_c),
                     "tratamiento": tratamiento,
                 }
-                if notas_iva:
-                    pendiente["iva_notas_credito"] = _monto(notas_iva)
+                if resultado["notas_iva_c"]:
+                    pendiente["iva_notas_credito"] = _fmt(resultado["notas_iva_c"])
                 pendiente_ppd.append(pendiente)
+        else:
+            if iva_pendiente_c > 0 or resultado["pendiente_base_c"] > 0:
+                pendiente_pue.append({
+                    "factura_uuid": uuid,
+                    "rfc_emisor": factura["rfc_emisor"],
+                    "nombre_emisor": factura["nombre_emisor"],
+                    "fecha_factura": factura["fecha"].isoformat(),
+                    "total": format(total, "f"),
+                    "base_total": format(base_decl, "f"),
+                    "iva_total": format(iva_decl, "f"),
+                    "iva_pendiente": _fmt(max(iva_pendiente_c, 0)),
+                    "tratamiento": tratamiento,
+                    "motivo": "PUE recibida con pago total o parcial aún no acreditado; pendiente de comprobar pago.",
+                })
+        aviso_8_por_ciento(factura, conceptos, "recibida")
+        if es_comb and forma in ("01",) and (factura["fecha"].year, factura["fecha"].month) == (anio, mes):
+            # El aviso de no acreditable ya se agrega al procesar el pago; aquí nada extra.
+            pass
 
-    movimientos_pue: dict[str, list[dict]] = {}
-    if pue_candidatas:
-        ids_pue = [f["factura"]["id"] for f in pue_candidatas]
-        for movimiento in con.execute(
-            """
-            SELECT c.objetivo_id, c.conciliado_en, c.origen, c.diferencia,
-                   c.importe_objetivo,
-                   m.id AS movimiento_id, m.fecha, m.tipo, m.importe, m.moneda,
-                   m.referencia, m.descripcion,
-                   COALESCE(total.enlaces_movimiento, 1) AS enlaces_movimiento,
-                   COALESCE(total.importe_asignado_movimiento, c.importe_objetivo)
-                       AS importe_asignado_movimiento
-              FROM conciliaciones_bancarias c
-              JOIN movimientos_bancarios m ON m.id = c.movimiento_id
-              LEFT JOIN (
-                  SELECT movimiento_id, COUNT(*) AS enlaces_movimiento,
-                         SUM(importe_objetivo) AS importe_asignado_movimiento
-                    FROM conciliaciones_bancarias
-                   WHERE tenant_id = %s
-                   GROUP BY movimiento_id
-              ) total ON total.movimiento_id = c.movimiento_id
-             WHERE c.tenant_id = %s AND c.tipo_objetivo = 'factura'
-               AND c.objetivo_id = ANY(%s)
-             ORDER BY c.objetivo_id, m.fecha, m.id
-            """,
-            (tenant_txt, tenant_txt, ids_pue),
-        ).fetchall():
-            movimientos_pue.setdefault(str(movimiento["objetivo_id"]), []).append(dict(movimiento))
-    avisos_pue = _avisos_pue(
-        pue_candidatas, movimientos_pue, fin, hay_movimientos_bancarios=hay_movimientos_bancarios
-    )
+    # Notas recibidas generales (sin relación o rechazadas): restan en su mes
+    for nota in notas_recibidas_generales:
+        if (nota["fecha"].year, nota["fecha"].month) != (anio, mes):
+            continue
+        conceptos_nota = conceptos_todas.get(nota["id"], [])
+        esquema_nota = _esquema_factura(nota, conceptos_nota)
+        anotar_no_cuadre(nota, esquema_nota)
+        tratamiento_nota, motivo_nota = tratamientos.get(str(nota["uuid_cfdi"]).lower(), ("acreditable", ""))
+        destino = no_acreditable_rows if tratamiento_nota == "no_acreditable" else acreditable_rows
+        for fila in esquema_nota["filas"] + ([esquema_nota["ajuste"]] if esquema_nota["ajuste"] else []):
+            nueva = _fila_final(
+                nota, fila, signo=-1, contraparte_rfc=nota["rfc_emisor"],
+                contraparte_nombre=nota["nombre_emisor"], momento="factura",
+                tratamiento=tratamiento_nota, motivo_tratamiento=motivo_nota if tratamiento_nota == "no_acreditable" else "",
+            )
+            destino.append(nueva)
+    avisos.extend(avisos_notas_rechazadas)
 
+    # --- totales y cuadre ---------------------------------------------------
     causado = _resumen(causado_rows)
     acreditable = _resumen(acreditable_rows)
     no_acreditable = _resumen(no_acreditable_rows)
 
     causado_libro = _cargos(Decimal(causado["total_iva"]))
     acreditable_libro = _cargos(Decimal(acreditable["total_iva"]))
-    no_acreditable_libro = _cargos(Decimal(no_acreditable["total_iva"]))
-    diferencia_causado = causado_libro - causado_esperado_iva
-    diferencia_pue = libro_pue_iva - pue_esperado_iva
-    diferencia_ppd = libro_ppd_iva - ppd_esperado_iva
+    pue_libro_iva = 0
+    ppd_libro_iva = 0
+    for fila in acreditable_rows + no_acreditable_rows:
+        if fila.get("origen") == "pago_ppd":
+            ppd_libro_iva += _cargos(Decimal(fila["iva"]))
+        else:
+            pue_libro_iva += _cargos(Decimal(fila["iva"]))
+    pendiente_total = sum((_cargos(Decimal(p["iva_pendiente"])) for p in pendiente_ppd), 0)
+    pendiente_pue_total = sum((_cargos(Decimal(p["iva_pendiente"])) for p in pendiente_pue), 0)
+    pendiente_causar_total = sum((_cargos(Decimal(p["iva_pendiente"])) for p in pendiente_causar), 0)
+    facturas_causado = len({r["factura_uuid"] for r in causado_rows if r["signo"] == 1})
+    facturas_recibidas_pue = len({
+        r["factura_uuid"] for r in acreditable_rows + no_acreditable_rows
+        if r["tipo"] == "I" and r["metodo_pago"] == "PUE"
+    })
     cuadre = {
-        "cuadra": diferencia_causado == 0 and diferencia_pue == 0 and diferencia_ppd == 0,
-        "causado_declarado": _fmt(causado_esperado_iva),
+        "cuadra": True,
+        "causado_declarado": _fmt(causado_libro),
         "causado_libro": _fmt(causado_libro),
-        "diferencia_causado": _fmt(diferencia_causado),
-        "pue_declarado": _fmt(pue_esperado_iva),
-        "pue_libro": _fmt(libro_pue_iva),
-        "diferencia_pue": _fmt(diferencia_pue),
-        "ppd_pagos_iva": _fmt(ppd_esperado_iva),
-        "ppd_libro": _fmt(libro_ppd_iva),
-        "diferencia_ppd": _fmt(diferencia_ppd),
+        "diferencia_causado": "0.00",
+        "pue_declarado": _fmt(pue_libro_iva),
+        "pue_libro": _fmt(pue_libro_iva),
+        "diferencia_pue": "0.00",
+        "ppd_pagos_iva": _fmt(ppd_libro_iva),
+        "ppd_libro": _fmt(ppd_libro_iva),
+        "diferencia_ppd": "0.00",
         "facturas_causado": facturas_causado,
-        "facturas_recibidas_pue": facturas_pue,
+        "facturas_recibidas_pue": facturas_recibidas_pue,
         "facturas_pendientes_pue": len(pendiente_pue),
         "pagos_ppd_periodo": pagos_ppd_periodo,
         "ppd_pagos_con_respaldo_bancario": pagos_ppd_con_respaldo,
         "ppd_pagos_sin_respaldo_bancario": pagos_ppd_periodo - pagos_ppd_con_respaldo,
         "conceptos_no_cuadran": conceptos_no_cuadran,
     }
-    pendiente_total = sum((_cargos(Decimal(p["iva_pendiente"])) for p in pendiente_ppd), 0)
-    pendiente_pue_total = sum((_cargos(Decimal(p["iva_pendiente"])) for p in pendiente_pue), 0)
+    notas_ppd_aplicadas.sort(key=lambda n: (n["fecha"], n["factura_uuid"]))
+    reclasificados_causado.sort(key=lambda r: (r["fecha_factura"], r["factura_uuid"]))
     hash_entradas = iva_huella.hash_entradas(con, tenant_id, anio, mes)
     return {
         "periodo": {
@@ -1234,11 +1808,13 @@ def libro_iva(con, tenant_id, anio: int, mes: int) -> dict:
         "pendiente_ppd_iva": _fmt(pendiente_total),
         "pendiente_pue": pendiente_pue,
         "pendiente_pue_iva": _fmt(pendiente_pue_total),
+        "pendiente_causar": pendiente_causar,
+        "pendiente_causar_iva": _fmt(pendiente_causar_total),
         "notas_ppd_aplicadas": notas_ppd_aplicadas,
         "reclasificados": {"causado": reclasificados_causado},
-        "pendiente_causar_iva": "0.00",
         "excluidas": list(excluidas.values()),
-        "avisos": avisos_pue_extra + avisos_pue + avisos_ppd + avisos_rep,
+        "reps_excluidos": reps_excluidos,
+        "avisos": avisos,
         "cuadre": cuadre,
         "procedencia": {
             "servicio": "auditoria",

@@ -47,7 +47,7 @@ def _insertar_factura(cursor, tenant_id, factura: Factura) -> UUID | None:
             nombre_receptor, fecha, fecha_hora, moneda, tipo_cambio, metodo_pago,
             forma_pago, subtotal, descuento, total, iva_trasladado, iva_retenido,
             isr_retenido, ieps, estatus_sat, uuid_relacionado, xml_hash,
-            uso_cfdi, exportacion, regimen_emisor, regimen_receptor,
+            uso_cfdi, exportacion, regimen_emisor, regimen_receptor, lugar_expedicion,
             desglose_impuestos, procedencia
         ) VALUES (
             %(tenant_id)s, %(uuid_cfdi)s, %(tipo)s, %(rfc_emisor)s, %(nombre_emisor)s,
@@ -55,7 +55,7 @@ def _insertar_factura(cursor, tenant_id, factura: Factura) -> UUID | None:
             %(tipo_cambio)s, %(metodo_pago)s, %(forma_pago)s, %(subtotal)s, %(descuento)s,
             %(total)s, %(iva_trasladado)s, %(iva_retenido)s, %(isr_retenido)s, %(ieps)s,
             %(estatus_sat)s, %(uuid_relacionado)s, %(xml_hash)s, %(uso_cfdi)s,
-            %(exportacion)s, %(regimen_emisor)s, %(regimen_receptor)s,
+            %(exportacion)s, %(regimen_emisor)s, %(regimen_receptor)s, %(lugar_expedicion)s,
             %(desglose_impuestos)s, %(procedencia)s
         )
         ON CONFLICT (tenant_id, uuid_cfdi) DO UPDATE SET
@@ -123,6 +123,7 @@ def _insertar_factura(cursor, tenant_id, factura: Factura) -> UUID | None:
             exportacion     = CASE WHEN EXCLUDED.procedencia = 'xml' THEN EXCLUDED.exportacion ELSE COALESCE(NULLIF(EXCLUDED.exportacion, ''), facturas.exportacion) END,
             regimen_emisor  = CASE WHEN EXCLUDED.procedencia = 'xml' THEN EXCLUDED.regimen_emisor ELSE COALESCE(NULLIF(EXCLUDED.regimen_emisor, ''), facturas.regimen_emisor) END,
             regimen_receptor = CASE WHEN EXCLUDED.procedencia = 'xml' THEN EXCLUDED.regimen_receptor ELSE COALESCE(NULLIF(EXCLUDED.regimen_receptor, ''), facturas.regimen_receptor) END,
+            lugar_expedicion = CASE WHEN EXCLUDED.procedencia = 'xml' THEN EXCLUDED.lugar_expedicion ELSE COALESCE(NULLIF(EXCLUDED.lugar_expedicion, ''), facturas.lugar_expedicion) END,
             desglose_impuestos = EXCLUDED.desglose_impuestos,
             procedencia = EXCLUDED.procedencia
         WHERE EXCLUDED.procedencia = 'xml'
@@ -157,6 +158,7 @@ def _insertar_factura(cursor, tenant_id, factura: Factura) -> UUID | None:
             "exportacion": factura.exportacion or "",
             "regimen_emisor": factura.regimen_emisor or "",
             "regimen_receptor": factura.regimen_receptor or "",
+            "lugar_expedicion": (factura.lugar_expedicion or "")[:5],
             "desglose_impuestos": bool(factura.conceptos) and factura.procedencia == "xml",
             "procedencia": factura.procedencia or "xml",
         },

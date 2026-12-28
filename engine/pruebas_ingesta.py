@@ -636,6 +636,33 @@ def main() -> None:
     revisar(marca_ieps is True, "la factura con desglose queda marcada con desglose")
     with sesion_dict(repo, empresa) as conexion:
         import iva
+        import uuid as uuid_mod
+        from datetime import date as _fecha
+        factura_ieps = conexion.execute(
+            "SELECT id, fecha, total FROM facturas WHERE uuid_cfdi = %s", (uuid_ieps,)
+        ).fetchone()
+        cuenta_id, extracto_id, mov_id = str(uuid_mod.uuid4()), str(uuid_mod.uuid4()), str(uuid_mod.uuid4())
+        conexion.execute(
+            "INSERT INTO cuentas_bancarias (id, tenant_id, banco, nombre, cuenta) VALUES (%s, %s, 'BBVA', 'Prueba', '0001')",
+            (cuenta_id, str(empresa)),
+        )
+        conexion.execute(
+            "INSERT INTO extractos_bancarios (id, tenant_id, cuenta_id, archivo, sha256, periodo_desde, periodo_hasta) "
+            "VALUES (%s, %s, %s, 'pago.csv', %s, %s, %s)",
+            (extracto_id, str(empresa), cuenta_id, uuid_mod.uuid4().hex + uuid_mod.uuid4().hex,
+             factura_ieps["fecha"], factura_ieps["fecha"]),
+        )
+        conexion.execute(
+            "INSERT INTO movimientos_bancarios (id, tenant_id, cuenta_id, extracto_id, fecha, tipo, importe, moneda, descripcion, referencia, huella) "
+            "VALUES (%s, %s, %s, %s, %s, 'cargo', %s, 'MXN', 'PAGO IEPS', 'REF', %s)",
+            (mov_id, str(empresa), cuenta_id, extracto_id, factura_ieps["fecha"], factura_ieps["total"],
+             uuid_mod.uuid4().hex + uuid_mod.uuid4().hex),
+        )
+        conexion.execute(
+            "INSERT INTO conciliaciones_bancarias (tenant_id, movimiento_id, tipo_objetivo, objetivo_id, origen, importe_objetivo, diferencia) "
+            "VALUES (%s, %s, 'factura', %s, 'manual', %s, 0)",
+            (str(empresa), mov_id, str(factura_ieps["id"]), factura_ieps["total"]),
+        )
         libro_ieps = iva.libro_iva(conexion, empresa, 2026, 11)
     filas_ieps = [f for f in libro_ieps["acreditable"]["filas"] if f["factura_uuid"] == uuid_ieps]
     revisar(

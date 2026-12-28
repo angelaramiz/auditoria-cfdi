@@ -120,6 +120,9 @@ class Factura:
     nombre_receptor: str = ""
     uso_cfdi: str = ""
     exportacion: str = ""
+    # Lugar de expedición del emisor (código postal). Se usa para el control de
+    # la tasa 8% de región fronteriza; los documentos sin XML lo dejan vacío.
+    lugar_expedicion: str = ""
 
 
 @dataclass
