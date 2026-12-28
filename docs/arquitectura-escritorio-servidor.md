@@ -23,8 +23,13 @@ solo cambia la dirección del servidor en el primer arranque.
   pregunta. Toda regla fiscal, permiso y cálculo vive en el backend.
 - **Mismo código en los tres modos.** Lo único que cambia son variables de
   entorno: base de datos, almacenamiento, destino del modelo de visión y llaves.
-- **La FIEL y la CIEC nunca llegan al escritorio.** Viven cifradas en el
-  servidor; la app solo manda usuario y contraseña.
+- **La llave privada de la e.firma y la CIEC viven cifradas en el servidor y
+  nunca se descargan al escritorio.** La CIEC se captura en el servidor. La
+  e.firma puede seleccionarse desde el escritorio para cargarla o reemplazarla
+  (H5-F5) en memoria con el diálogo nativo de Electron (sin escribirla en
+  disco, configuración ni almacenamiento local), y se envía sólo por HTTPS
+  (HTTP únicamente local) con autorización de dos personas y validación previa
+  del certificado, llave, contraseña, vigencia, tamaño y RFC de la empresa.
 - **La empresa sale del token de sesión**, nunca de un dato que mande la app.
 - **Lo sensible pide permiso aparte:** cambios de e.firma, CIEC, permisos o
   exportaciones masivas exigen segundo factor fresco y un token temporal de un

@@ -1,9 +1,10 @@
-const { app, BrowserWindow, ipcMain, safeStorage, shell, protocol, net } = require("electron");
+const { app, BrowserWindow, ipcMain, safeStorage, shell, protocol, net, dialog } = require("electron");
 const fs = require("node:fs");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 const { registrarOta } = require("./ota.cjs");
 const urls = require("./urls.cjs");
+const { leerArchivoFiel } = require("./boveda.cjs");
 
 let ventana = null;
 let ventanaPasskey = null;
@@ -236,6 +237,31 @@ ipcMain.handle("auth:abrir-passkey", (_evento, url) => {
   });
   ventanaPasskey.loadURL(destino.toString()).catch(() => { /* el usuario puede reintentar */ });
   return { ok: true };
+});
+// H5-F5: el diálogo nativo lo abre el proceso principal y lee el archivo
+// elegido por la persona. El renderer no manda rutas ni rutas arbitrarias:
+// sólo recibe el contenido en memoria para subirlo cifrado al servidor.
+ipcMain.handle("boveda:elegir-archivos", async () => {
+  if (!ventana || ventana.isDestroyed()) {
+    return { ok: false, error: "La ventana principal no está disponible." };
+  }
+  let seleccion;
+  try {
+    seleccion = await dialog.showOpenDialog(ventana, {
+      title: "Seleccionar archivo de e.firma",
+      properties: ["openFile"],
+      filters: [
+        { name: "e.firma (.cer o .key)", extensions: ["cer", "key"] },
+        { name: "Todos los archivos", extensions: ["*"] },
+      ],
+    });
+  } catch {
+    return { ok: false, error: "No se pudo abrir el selector de archivos." };
+  }
+  if (!seleccion || seleccion.canceled || !Array.isArray(seleccion.filePaths) || seleccion.filePaths.length !== 1) {
+    return { ok: true, cancelado: true };
+  }
+  return leerArchivoFiel(seleccion.filePaths[0]);
 });
 ipcMain.handle("auth:abrir-navegador", async (_evento, url) => {
   const destino = urls.urlExternaPermitida(url, origenesExternos());

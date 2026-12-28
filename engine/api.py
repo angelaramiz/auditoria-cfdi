@@ -818,11 +818,27 @@ def crear_autorizacion(entrada: AutorizacionEntrada, sesion: dict = Depends(sesi
     accion = accion_sensible(entrada.accion)
     if not accion:
         raise HTTPException(status_code=400, detail="Acción sensible no reconocida.")
+    if accion.codigo == "fiel:reemplazar" and sesion["rol"] not in ("administrador", "fiscalista"):
+        raise HTTPException(
+            status_code=403,
+            detail="Solo administrador o fiscalista pueden solicitar el alta o cambio de e.firma.",
+        )
     if not sesion["mfa_activo"]:
         raise HTTPException(status_code=400, detail="Active MFA antes de autorizar operaciones sensibles.")
     huella = (entrada.huella or "").strip().lower() or None
     if huella and not es_huella_valida(huella):
         raise HTTPException(status_code=400, detail="La huella debe ser un SHA-256 en hexadecimal de 64 caracteres.")
+    if accion.codigo == "fiel:reemplazar":
+        if not huella:
+            raise HTTPException(
+                status_code=400,
+                detail="La solicitud de e.firma debe incluir la huella SHA-256 de los archivos .cer y .key.",
+            )
+        if (entrada.recurso or "").strip() != "boveda:fiel":
+            raise HTTPException(
+                status_code=400,
+                detail="El recurso de la solicitud de e.firma debe ser boveda:fiel.",
+            )
     with conexion(sesion["tenant_id"]) as con:
         fila = con.execute(
             """
@@ -857,6 +873,79 @@ def crear_autorizacion(entrada: AutorizacionEntrada, sesion: dict = Depends(sesi
         "requiere_aprobador": fila["requiere_aprobador"],
         "descripcion": accion.descripcion,
     }
+
+
+@aplicacion.get("/api/v1/autorizaciones")
+def listar_autorizaciones(
+    estado: str | None = Query(default=None, max_length=30),
+    accion: str | None = Query(default=None, max_length=60),
+    sesion: dict = Depends(sesion_actual),
+) -> dict:
+    """Lista autorizaciones de la empresa para la bandeja de aprobaciones."""
+    if sesion["rol"] not in ("administrador", "fiscalista"):
+        raise HTTPException(status_code=403, detail="Solo administrador o fiscalista ven las autorizaciones.")
+    condiciones = []
+    parametros: list = []
+    if estado:
+        condiciones.append("a.estado = %s")
+        parametros.append(estado)
+    if accion:
+        if not accion_sensible(accion):
+            raise HTTPException(status_code=400, detail="Acción sensible no reconocida.")
+        condiciones.append("a.accion = %s")
+        parametros.append(accion)
+    where = (" WHERE " + " AND ".join(condiciones)) if condiciones else ""
+    with conexion(sesion["tenant_id"]) as con:
+        filas = con.execute(
+            f"""
+            SELECT a.*, u.email AS solicitante_email, u.nombre AS solicitante_nombre,
+                   ap.email AS aprobador_email, ap.nombre AS aprobador_nombre
+              FROM autorizaciones a
+              LEFT JOIN usuarios u ON u.id = a.usuario_id
+              LEFT JOIN usuarios ap ON ap.id = a.aprobada_por
+              {where}
+             ORDER BY a.creada_en DESC
+             LIMIT 100
+            """,
+            tuple(parametros),
+        ).fetchall()
+    salida = []
+    for a in filas:
+        propia = str(a["usuario_id"]) == str(sesion["usuario_id"])
+        salida.append({
+            "id": str(a["id"]),
+            "accion": a["accion"],
+            "recurso": a["recurso"],
+            "huella": a.get("huella"),
+            "proposito": a.get("proposito"),
+            "estado": a["estado"],
+            "requiere_aprobador": bool(a.get("requiere_aprobador")),
+            "solicitante": {
+                "id": str(a["usuario_id"]) if a.get("usuario_id") else None,
+                "email": a.get("solicitante_email"),
+                "nombre": a.get("solicitante_nombre"),
+            },
+            "aprobador": (
+                {
+                    "id": str(a["aprobada_por"]) if a.get("aprobada_por") else None,
+                    "email": a.get("aprobador_email"),
+                    "nombre": a.get("aprobador_nombre"),
+                }
+                if a.get("aprobada_por") else None
+            ),
+            "creada_en": a["creada_en"].isoformat() if a.get("creada_en") else None,
+            "expira_en": a["expira_en"].isoformat() if a.get("expira_en") else None,
+            "aprobada_en": a["aprobada_en"].isoformat() if a.get("aprobada_en") else None,
+            "usada_en": a["usada_en"].isoformat() if a.get("usada_en") else None,
+            "es_propia": propia,
+            "puede_aprobar": (
+                bool(a.get("requiere_aprobador"))
+                and a["estado"] == "espera_aprobacion"
+                and sesion["rol"] == "administrador"
+                and not propia
+            ),
+        })
+    return {"autorizaciones": salida}
 
 
 def _autorizacion_propia(con, sesion: dict, autorizacion_id: UUID) -> dict:
@@ -1121,8 +1210,15 @@ def emitir_token_autorizacion(autorizacion_id: UUID, sesion: dict = Depends(sesi
     }
 
 
-def _consumir_token(con, sesion: dict, token: str | None, accion: str, recurso: str) -> UUID:
-    """Marca la autorización como usada de forma atómica y devuelve su id."""
+def _consumir_token(
+    con, sesion: dict, token: str | None, accion: str, recurso: str, huella: str | None = None
+) -> UUID:
+    """Marca la autorización como usada de forma atómica y devuelve su id.
+
+    Si se indica ``huella``, la autorización debe haberse emitido exactamente
+    para esa huella de contenido (por ejemplo los archivos .cer y .key de la
+    e.firma); así un token no sirve para otro archivo.
+    """
     if not token:
         raise HTTPException(status_code=403, detail="Esta operación requiere una autorización temporal.")
     fila = con.execute(
@@ -1132,6 +1228,7 @@ def _consumir_token(con, sesion: dict, token: str | None, accion: str, recurso: 
          WHERE token_hash = %s AND estado = 'emitida' AND expira_en > now()
            AND accion = %s AND recurso = %s
            AND usuario_id = %s AND sesion_id = %s AND tenant_id = tenant_actual()
+           AND (%s::text IS NULL OR huella = %s)
          RETURNING id
         """,
         (
@@ -1140,12 +1237,14 @@ def _consumir_token(con, sesion: dict, token: str | None, accion: str, recurso: 
             recurso,
             sesion["usuario_id"],
             sesion["sesion_id"],
+            huella,
+            huella,
         ),
     ).fetchone()
     if not fila:
         raise HTTPException(
             status_code=403,
-            detail="La autorización no es válida, expiró, ya se usó o no corresponde a esta operación.",
+            detail="La autorización no es válida, expiró, ya se usó o no corresponde a esta operación o archivo.",
         )
     return fila["id"]
 

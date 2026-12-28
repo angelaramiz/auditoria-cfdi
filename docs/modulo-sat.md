@@ -104,14 +104,17 @@ JSON en bytes (se guarda cifrado en sobre híbrido) con:
 }
 ```
 
-Se sube con `PUT /api/v1/boveda/secretos/fiel` y un token temporal
-`X-Autorizacion` de la acción `fiel:reemplazar` (flujo de cuatro ojos de M1).
-Para armar el `contenido_base64` sin copiar la contraseña a mano se puede usar
-`fiel.cargar_fiel(cer, key, password, rfc).a_paquete()`; la función valida que
-la llave corresponda al certificado, que el RFC coincida y que la e.firma esté
-vigente. En el servidor, `fiel.cargar_fiel_boveda(tenant_id)` descifra el
-paquete, vuelve a validarlo y revisa que el RFC de la e.firma sea el de la
-empresa; nunca se registra la contraseña ni la llave en bitácora.
+Se sube con `PUT /api/v1/boveda/fiel` desde la pantalla **Bóveda e.firma** de
+las dos apps de escritorio (H5-F5): una persona administradora o fiscalista
+solicita con su MFA, otra administradora distinta aprueba con su MFA y la
+autorización temporal `X-Autorizacion` de la acción `fiel:reemplazar` queda
+atada a la huella SHA-256 de los archivos `.cer` y `.key`. El servidor valida
+pareja, contraseña, vigencia, tamaño y RFC de la empresa antes de cifrar y
+guardar; `fiel.cargar_fiel(...)` y `fiel.cargar_fiel_boveda(tenant_id)` siguen
+siendo la validación de referencia. Nunca se registra la contraseña ni la
+llave en bitácora. La ruta de soporte técnico para e.firma conserva su carga
+sin segundo aprobador como excepción documentada en
+[seguridad-pqc-mfa.md](seguridad-pqc-mfa.md).
 
 Para activar el modo real:
 
@@ -120,12 +123,11 @@ AUDITORIA_PAC_MODO=sat
 # opcionales: AUDITORIA_SAT_TIMEOUT=30 y AUDITORIA_SAT_VERIFICAR_TLS=1
 ```
 
-La e.firma se sube una vez por empresa con `scripts/cargar_fiel.py` (pide la
-contraseña de la llave por consola y usa `AUDITORIA_SESION` y
-`AUDITORIA_AUTORIZACION` del entorno) o armando el paquete con
-`fiel.cargar_fiel(...).a_paquete()` y enviándolo por
-`PUT /api/v1/boveda/secretos/fiel`. El script valida la pareja `.cer/.key` y
-la vigencia antes de enviarla; también acepta `--solo-validar`.
+La e.firma se sube una vez por empresa desde el escritorio o con
+`scripts/cargar_fiel.py` (pide la contraseña de la llave por consola y usa
+`AUDITORIA_SESION` y `AUDITORIA_AUTORIZACION` del entorno); el script valida
+la pareja `.cer/.key` y la vigencia antes de enviarla por
+`PUT /api/v1/boveda/fiel` y también acepta `--solo-validar`.
 
 Sin e.firma en la bóveda, `POST /api/v1/sat/descargas` y
 `POST /api/v1/sat/estatus/{uuid}` responden `503` con la explicación. La

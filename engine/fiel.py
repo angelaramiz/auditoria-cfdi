@@ -212,8 +212,8 @@ def cargar_fiel_boveda(tenant_id, dsn: str | None = None) -> Fiel:
         raise ErrorFiel(f"No se pudo consultar la bóveda de la empresa: {error}") from error
     if not fila:
         raise FielNoConfigurada(
-            "No hay e.firma guardada en la bóveda de esta empresa. Un administrador debe cargarla "
-            "con autorización temporal en /api/v1/boveda/secretos/fiel."
+            "No hay e.firma guardada en la bóveda de esta empresa. Un administrador o fiscalista "
+            "debe cargarla desde el escritorio con autorización de dos personas en /api/v1/boveda/fiel."
         )
     try:
         datos = boveda().descifrar(fila["contenido_cifrado"])

@@ -1,11 +1,12 @@
 """Carga la e.firma (.cer/.key) de un contribuyente en la bóveda por la API.
 
 La contraseña de la llave se pide por consola (no va en argumentos ni en el
-historial). El script valida localmente la pareja .cer/.key con ``fiel.py``,
-arma el paquete JSON que espera la bóveda y lo envía cifrado por HTTPS/HTTP a
-``PUT /api/v1/boveda/secretos/fiel``. Requiere una sesión con rol
-administrador o fiscalista y un token temporal ``X-Autorizacion`` de la acción
-``fiel:reemplazar`` (cuatro ojos).
+historial). El script valida localmente la pareja .cer/.key con ``fiel.py`` y
+envía los archivos a ``PUT /api/v1/boveda/fiel``, que vuelve a validar en el
+servidor antes de cifrar y guardar. Requiere una sesión con rol administrador
+o fiscalista y un token temporal ``X-Autorizacion`` de la acción
+``fiel:reemplazar`` (cuatro ojos) emitido para la huella SHA-256 de la pareja
+.cer/.key. El script no crea la solicitud ni el token.
 
 Uso::
 
@@ -69,22 +70,16 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
-    paquete = credencial.a_paquete()
     cuerpo = {
-        "nombre": f"e.firma {credencial.rfc}",
-        "contenido_base64": base64.b64encode(paquete).decode("ascii"),
-        "metadata": {
-            "rfc": credencial.rfc,
-            "titular": credencial.titular,
-            "numero_certificado": credencial.numero_serie,
-            "vigente_hasta": credencial.vigente_hasta.isoformat(),
-        },
+        "cer_base64": base64.b64encode(cer).decode("ascii"),
+        "key_base64": base64.b64encode(key).decode("ascii"),
+        "password": password,
     }
     try:
         import httpx
 
         respuesta = httpx.put(
-            f"{opciones.servidor.rstrip('/')}/api/v1/boveda/secretos/fiel",
+            f"{opciones.servidor.rstrip('/')}/api/v1/boveda/fiel",
             headers={
                 "Authorization": f"Bearer {sesion}",
                 "X-Autorizacion": autorizacion,
@@ -102,7 +97,7 @@ def main(argv: list[str] | None = None) -> int:
     datos = respuesta.json().get("secreto", {})
     print(
         f"e.firma guardada cifrada en la bóveda: tipo {datos.get('tipo')}, "
-        f"huella {datos.get('huella_sha256')}, actualizada {datos.get('actualizado_en')}."
+        f"huella {datos.get('huella_sha256')}."
     )
     return 0
 

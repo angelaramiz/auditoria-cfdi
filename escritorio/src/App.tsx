@@ -15,6 +15,7 @@ import {
 } from "./api";
 import { EtiquetaEstado, claseEstado, mensajeDe } from "./comun";
 import SatVista from "./SatVista";
+import EfirmaVista from "./EfirmaVista";
 import IvaVista from "./IvaVista";
 import IvaContabilidadVista from "./IvaContabilidadVista";
 import BancoVista from "./BancoVista";
@@ -33,12 +34,18 @@ import FacturasVista from "./FacturasVista";
 import OtaActualizacion from "./OtaActualizacion";
 import { ES_AUDITORIA, MARCA } from "./producto";
 
-type Vista = "facturas" | "flujo" | "carga" | "sat" | "iva" | "banco" | "contabilidad" | "puente" | "correo" | "webhooks" | "monitoreo" | "control" | "analisis";
+type Vista = "facturas" | "flujo" | "carga" | "sat" | "efirma" | "iva" | "banco" | "contabilidad" | "puente" | "correo" | "webhooks" | "monitoreo" | "control" | "analisis";
 
 const VISTA_INICIAL: Vista = ES_AUDITORIA ? "facturas" : "contabilidad";
 const SERVIDOR_INICIAL = MARCA.servidorLocal;
 
 const ICONOS_NAV: Record<Vista, ReactElement> = {
+  efirma: (
+    <>
+      <circle cx="8" cy="15" r="3.2" />
+      <path d="M10.4 12.6 19 4M15 8l2.5 2.5M12.5 10.5 14.5 12.5" />
+    </>
+  ),
   facturas: (
     <>
       <path d="M7 3h7l4 4v14H7z" />
@@ -1984,6 +1991,7 @@ export default function App() {
     analisis: { titulo: "Análisis por empresa y periodo", sub: "Volumen, aprobados, alertas, bloqueos, causas, proveedores y resolución automática o manual." },
     carga: { titulo: "Cargar archivos", sub: "XML, ZIP, PDF, Excel o CSV; el servidor decide y procesa." },
     sat: { titulo: "Módulo SAT / PAC", sub: "Descargas de CFDI emitidos y recibidos con e.firma, programación mensual y estatus." },
+    efirma: { titulo: "Bóveda de e.firma", sub: "Carga y reemplazo de la e.firma desde el escritorio con autorización de dos personas y MFA." },
     iva: { titulo: "Libro de IVA", sub: "IVA causado, acreditable y no acreditable del mes con evidencia." },
     banco: ES_AUDITORIA
       ? { titulo: "Conciliación bancaria", sub: "Cuentas, estados de cuenta y comparación del cruce bancario contra facturas y REP." }
@@ -2003,6 +2011,7 @@ export default function App() {
     { grupo: "Cierre mensual", clave: "iva", etiqueta: "Libro de IVA", descripcion: "IVA causado, acreditable y no acreditable", contador: "" },
     { grupo: "Cierre mensual", clave: "banco", etiqueta: "Banco", descripcion: "Conciliación bancaria de pagos", contador: "" },
     { grupo: "SAT", clave: "sat", etiqueta: "SAT / PAC", descripcion: "Descargas con e.firma, programación mensual y estatus", contador: "" },
+    { grupo: "SAT", clave: "efirma", etiqueta: "Bóveda e.firma", descripcion: "Cargar o reemplazar la e.firma con dos personas y MFA", contador: "" },
     { grupo: "Conexiones", clave: "puente", etiqueta: "Puente", descripcion: "Enlace con el servicio de Contabilidad", contador: "" },
     ...(puedeEditar
       ? [
@@ -2017,6 +2026,7 @@ export default function App() {
     { grupo: "Cierre mensual", clave: "banco", etiqueta: "Banco", descripcion: "Conciliación bancaria de solo lectura calculada en Auditoría", contador: "" },
     { grupo: "Día a día", clave: "carga", etiqueta: "Cargar archivo", descripcion: "Subir XML, ZIP o CSV de facturas", contador: "↑" },
     { grupo: "SAT", clave: "sat", etiqueta: "SAT / PAC", descripcion: "Descarga masiva con e.firma, programación mensual y estatus", contador: "" },
+    { grupo: "SAT", clave: "efirma", etiqueta: "Bóveda e.firma", descripcion: "Cargar o reemplazar la e.firma con dos personas y MFA", contador: "" },
     { grupo: "Conexiones", clave: "puente", etiqueta: "Puente", descripcion: "Enlace con el servicio de Auditoría", contador: "" },
   ];
   const navegacion = ES_AUDITORIA ? navegacionAuditoria : navegacionContabilidad;
@@ -2312,6 +2322,16 @@ export default function App() {
           <AnalisisVista servidor={config.servidor} token={sesion.token} recarga={recarga} />
         )}
         {vista === "sat" && <SatVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />}
+        {vista === "efirma" && (
+          <EfirmaVista
+            key={`${sesion.empresa.id}:${sesion.usuario.id}`}
+            servidor={config.servidor}
+            token={sesion.token}
+            rol={sesion.usuario.rol}
+            usuarioEmail={sesion.usuario.email}
+            recarga={recarga}
+          />
+        )}
         {vista === "iva" && (ES_AUDITORIA
           ? <IvaVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />
           : <IvaContabilidadVista servidor={config.servidor} token={sesion.token} recarga={recarga} />)}
