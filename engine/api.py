@@ -205,6 +205,8 @@ def conexion(
     *,
     aislamiento: str | None = None,
     bloqueo_sesion: int | None = None,
+    usuario_id: str | UUID | None = None,
+    rol: str | None = None,
 ) -> Iterator[dict]:
     """Transacción como rol_app con la empresa fijada. RLS hace el resto.
 
@@ -228,6 +230,10 @@ def conexion(
         con.execute("SET ROLE rol_app")
         if tenant_id:
             con.execute("SELECT set_config('app.tenant_id', %s, true)", (str(tenant_id),))
+        if usuario_id:
+            con.execute("SELECT set_config('app.usuario_id', %s, true)", (str(usuario_id),))
+        if rol:
+            con.execute("SELECT set_config('app.rol', %s, true)", (str(rol),))
         yield con
 
 

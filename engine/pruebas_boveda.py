@@ -187,11 +187,28 @@ def main() -> int:
                 "SELECT hash_previo, hash, firma FROM bitacora WHERE tenant_id = (SELECT id FROM tenants WHERE rfc=%s) ORDER BY id DESC LIMIT 1",
                 (RFC_A,),
             ).fetchone()
-            con.execute(
-                "UPDATE bitacora SET detalle = '{\"alterado\": true}'::jsonb WHERE id = (SELECT max(id) FROM bitacora WHERE tenant_id = (SELECT id FROM tenants WHERE rfc=%s))",
-                (RFC_A,),
-            )
         revisar(fila[0] and len(fila[0]) == 64 and len(fila[1]) == 64 and json.loads(fila[2])["alg"] == "Ed25519+ML-DSA-65", "cada evento lleva hash previo, hash y firma híbrida")
+        with psycopg.connect(DSN, autocommit=True) as con:
+            try:
+                con.execute(
+                    "UPDATE bitacora SET detalle = '{\"alterado\": true}'::jsonb "
+                    "WHERE id = (SELECT max(id) FROM bitacora WHERE tenant_id = (SELECT id FROM tenants WHERE rfc=%s))",
+                    (RFC_A,),
+                )
+                revisar(False, "la bitácora append-only rechaza el UPDATE directo")
+            except psycopg.Error:
+                revisar(True, "la bitácora append-only rechaza el UPDATE directo")
+            # Simula corrupción con privilegios de dueño desactivando el trigger;
+            # la verificación de la cadena debe detectarla.
+            con.execute("ALTER TABLE bitacora DISABLE TRIGGER bitacora_solo_agrega_fila_trg")
+            try:
+                con.execute(
+                    "UPDATE bitacora SET detalle = '{\"alterado\": true}'::jsonb "
+                    "WHERE id = (SELECT max(id) FROM bitacora WHERE tenant_id = (SELECT id FROM tenants WHERE rfc=%s))",
+                    (RFC_A,),
+                )
+            finally:
+                con.execute("ALTER TABLE bitacora ENABLE TRIGGER bitacora_solo_agrega_fila_trg")
         r_mal = cliente.get("/api/v1/bitacora/verificar", headers=cabecera(tok1))
         revisar(r_mal.status_code == 200 and r_mal.json()["valida"] is False and len(r_mal.json()["errores"]) >= 1, "alterar un evento rompe la verificación")
         r_b = cliente.get("/api/v1/bitacora/verificar", headers=cabecera(tok_b))
