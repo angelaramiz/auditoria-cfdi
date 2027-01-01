@@ -1,21 +1,15 @@
 # Blueprint de Render para el servicio de AUDITORÍA (plan gratuito).
 #
 # La misma imagen del Containerfile atiende los dos servicios del producto con
-# AUDITORIA_SERVICIO=auditoria|contabilidad. Este blueprint crea la base
-# gestionada y el servicio de Auditoría con su worker dentro del contenedor
-# (AUDITORIA_WORKER_EN_HILO=1); Render no comparte discos entre servicios.
+# AUDITORIA_SERVICIO=auditoria|contabilidad. Este blueprint gestiona el servicio
+# de Auditoría con su worker dentro del contenedor (AUDITORIA_WORKER_EN_HILO=1);
+# Render no comparte discos entre servicios. Las bases de los dos productos
+# viven en Supabase y ningún servicio toma su conexión de `auditoria-db`.
 #
 # ¿Qué pasa con Contabilidad?
-# El plan gratuito de Render solo permite UNA base PostgreSQL free activa
-# («cannot have more than one active free tier database»), así que
-# contabilidad-cfdi se crea como servicio web Docker aparte (mismo repo,
-# ./Containerfile, plan free) y su base lógica `contabilidad` vive como
-# segunda base dentro de la instancia `auditoria-db` (mismo servidor, base y
-# tablas propias; el usuario auditoria tiene CREATEDB). Ver docs/despliegues.md.
-#
-# Si prefieres que el blueprint cree los dos servicios con dos instancias de
-# base separadas, cambia `auditoria-db` a un plan pagado (o usa otro proveedor)
-# y descomenta el bloque del final.
+# contabilidad-cfdi es un servicio web Docker aparte, creado a mano (mismo repo,
+# ./Containerfile). Este archivo no lo gestiona: su despliegue automático y sus
+# variables se ajustan en su propio panel. Ver docs/despliegues.md.
 #
 # Plan gratuito: cada servicio se suspende por inactividad y su disco es
 # efímero (/datos/archivos se pierde al redesplegar; la base sí persiste).
@@ -42,7 +36,8 @@ services:
     dockerContext: .
     plan: free
     healthCheckPath: /salud
-    autoDeploy: true
+    # Fusionar no publica: cada despliegue se pide a mano en el panel.
+    autoDeploy: false
     envVars:
       - key: DATABASE_URL
         sync: false
@@ -84,7 +79,7 @@ services:
 #    dockerContext: .
 #    plan: starter
 #    healthCheckPath: /salud
-#    autoDeploy: true
+#    autoDeploy: false
 #    envVars:
 #      - key: DATABASE_URL
 #        sync: false
