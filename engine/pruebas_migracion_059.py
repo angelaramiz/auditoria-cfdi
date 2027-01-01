@@ -254,6 +254,42 @@ def main() -> int:
             revisar(repetible, "el SQL de 059 se puede ejecutar de nuevo sin error (idempotente)")
             _revisar_revocadas(dsn_nueva, "tras reejecutar 059")
 
+        print("Producción con REVOKE manual ya aplicado: 059 es no-op")
+        dsn_prod = crear_db("produccion")
+        _aplicar(dsn_prod, resto)
+        with psycopg.connect(dsn_prod) as con:
+            con.execute("REVOKE ALL ON TABLE public.cuarentena_canal FROM rol_app")
+            con.execute("REVOKE ALL ON TABLE public.cuarentena_canal FROM PUBLIC")
+            con.execute("REVOKE ALL ON TABLE public.migraciones_aplicadas FROM rol_app")
+            con.execute("REVOKE ALL ON TABLE public.migraciones_aplicadas FROM PUBLIC")
+            con.commit()
+        _revisar_revocadas(dsn_prod, "estado producción con REVOKE manual")
+        if nombre_059:
+            salida_prod = _aplicar(dsn_prod, migraciones)
+            aplicadas_prod = [
+                linea.removeprefix("aplicada  ").strip()
+                for linea in salida_prod.splitlines()
+                if linea.startswith("aplicada  ")
+            ]
+            revisar(
+                aplicadas_prod == [nombre_059],
+                f"con el REVOKE manual ya aplicado, aplicar.py registra solo la 059 sin error ({aplicadas_prod})",
+            )
+            _revisar_revocadas(dsn_prod, "producción tras aplicar 059")
+            salida_prod2 = _aplicar(dsn_prod, migraciones)
+            revisar("Nada pendiente." in salida_prod2, "después de la 059 en producción la corrida siguiente es no-op")
+            sql_059 = (MIGRACIONES / nombre_059).read_text(encoding="utf-8")
+            try:
+                with psycopg.connect(dsn_prod) as con:
+                    con.execute(sql_059)
+                    con.commit()
+                noop = True
+            except Exception as error:  # noqa: BLE001
+                noop = False
+                print(f"    (error al reejecutar 059 en producción: {type(error).__name__}: {str(error)[:200]})")
+            revisar(noop, "reejecutar 059 sobre tablas ya revocadas no falla (no-op)")
+            _revisar_revocadas(dsn_prod, "producción tras reejecutar 059")
+
         print("Tablas internas recreadas después de las migraciones")
         dsn_recrea = crear_db("recrea")
         _aplicar(dsn_recrea, resto, filtro=lambda a: not a.name.startswith("059_"))
