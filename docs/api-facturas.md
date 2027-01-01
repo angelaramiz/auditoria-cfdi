@@ -108,8 +108,9 @@ auditoría, lo cual permite comparar corridas.
 - La base guarda la ruta y la huella de cada original, no su contenido. Si el
   disco es efímero, los originales se pierden al reiniciar o publicar; con
   `AUDITORIA_ALMACEN=s3` quedan en el bucket privado.
-- Si el almacén no responde, no se importa nada y se pide reintentar. No se
-  reporta como archivo perdido.
+- Si el almacén no responde, o aún no se confirma que el bucket sea privado, no
+  se importa nada y se pide reintentar. No se reporta como archivo perdido, y lo
+  que ya estaba en la cola se reintenta solo.
 - Si un original se recibió y ya no está, o cambió, se dice con su nombre en la
   Fuente de verdad, en el reproceso, en los bloqueos de pólizas y en el trabajo
   fallido. Nunca se confunde con un archivo que no se recibió.

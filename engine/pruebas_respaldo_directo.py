@@ -18,6 +18,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import zipfile
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 import psycopg
@@ -26,6 +29,9 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 RAIZ = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(RAIZ / "scripts"))
+sys.path.insert(0, str(RAIZ / "engine"))
+import almacen_s3  # noqa: E402
+import pruebas_almacen_s3 as s3  # noqa: E402
 import respaldo_directo as rd  # noqa: E402
 
 FALLAS: list[str] = []
@@ -48,7 +54,10 @@ def ejecutar(*args, origen: str | None = None, destino: str | None = None, llave
             os.environ[variable] = valor
     salida = io.StringIO()
     with contextlib.redirect_stdout(salida), contextlib.redirect_stderr(salida):
-        codigo = rd.main([str(a) for a in args])
+        try:
+            codigo = rd.main([str(a) for a in args])
+        except SystemExit as error:  # argparse
+            codigo = int(error.code or 0)
     return codigo, salida.getvalue()
 
 
@@ -223,7 +232,9 @@ def main() -> int:
             quedaron = con.execute("SELECT count(*) FROM pg_class WHERE relnamespace = 'public'::regnamespace").fetchone()[0]
         revisar(codigo == 2 and "falló" in salida and quedaron == 0, "si la carga falla a la mitad no deja nada")
 
-        print("\n[5] Conexiones y secretos")
+        probar_bucket(t, base, origen, cliente)
+
+        print("\n[6] Conexiones y secretos")
         revisar(ejecutar("crear", "--salida", t / "x.pqc", origen="postgresql://u:p@db.ejemplo.invalid:6543/b")[0] == 2, "rechaza el pooler por transacción")
         codigo, salida = ejecutar("crear", "--salida", t / "x.pqc", origen="postgresql://u:ClaveVisible@db.ejemplo.invalid/b?sslmode=disable")
         revisar(codigo == 2 and "sin cifrado" in salida and "ClaveVisible" not in salida, "rechaza conexión remota sin cifrar")
@@ -245,6 +256,156 @@ def main() -> int:
 
     print(f"\n{TOTAL - len(FALLAS)}/{TOTAL} comprobaciones correctas")
     return 1 if FALLAS else 0
+
+
+def _ver(pqc: Path) -> tuple[dict, dict[str, bytes]]:
+    """Abre el paquete por su cuenta: manifiesto y contenido de cada original."""
+    import tarfile
+
+    paquete = zipfile.ZipFile(io.BytesIO(rd._boveda().descifrar(pqc.read_text(encoding="utf-8").strip())))
+    with tarfile.open(fileobj=io.BytesIO(paquete.read("archivos.tar"))) as tar:
+        archivos = {m.name.removeprefix("archivos/"): tar.extractfile(m).read() for m in tar if m.isfile()}
+    return json.loads(paquete.read("manifiesto.json")), archivos
+
+
+def _alterar(pqc: Path, destino: Path, cambio, en_manifiesto=lambda m: None) -> None:
+    """Rehace el paquete con la llave correcta pero con los originales cambiados."""
+    import tarfile
+
+    paquete = zipfile.ZipFile(io.BytesIO(rd._boveda().descifrar(pqc.read_text(encoding="utf-8").strip())))
+    manifiesto, archivos = _ver(pqc)
+    cambio(archivos)
+    en_manifiesto(manifiesto)
+    memoria, interior = io.BytesIO(), io.BytesIO()
+    with tarfile.open(fileobj=interior, mode="w") as tar:
+        for nombre, datos in archivos.items():
+            miembro = tarfile.TarInfo(f"archivos/{nombre}")
+            miembro.size = len(datos)
+            tar.addfile(miembro, io.BytesIO(datos))
+    with zipfile.ZipFile(memoria, "w") as nuevo:
+        nuevo.writestr("manifiesto.json", json.dumps(manifiesto))
+        nuevo.writestr("base_datos.dump", paquete.read("base_datos.dump"))
+        nuevo.writestr("archivos.tar", interior.getvalue())
+    destino.write_text(rd._boveda().cifrar(memoria.getvalue()), encoding="utf-8")
+
+
+def probar_bucket(t: Path, base, origen: str, cliente: list[str]) -> None:
+    """Base y originales juntos: del bucket al respaldo y del respaldo a otro bucket."""
+    print("\n[5] Originales en un bucket")
+    with psycopg.connect(origen) as con:  # lo que dejó la sección anterior no se puede restaurar
+        con.execute("DROP TABLE zz_ultima")
+    Servidor = s3.Servidor
+    servidor = ThreadingHTTPServer(("127.0.0.1", 0), Servidor)
+    threading.Thread(target=servidor.serve_forever, daemon=True).start()
+    almacen_s3.PAUSAS_REINTENTO = (0.01, 0.01)
+    simulado = {"ENDPOINT": f"http://127.0.0.1:{servidor.server_port}/storage/v1/s3", "REGION": "local",
+                "BUCKET": "originales", "ACCESS_KEY_ID": s3.LLAVE, "SECRET_ACCESS_KEY": s3.SECRETO}
+    originales = {f"{B}/{n}": c for n, c in (("integro.xml", b"<a/>"), ("alterado.xml", b"<b/>"), ("sin_huella.xml", b"<c/>"))}
+    salidas: list[str] = []
+
+    def correr(*args, **kwargs):
+        codigo, salida = ejecutar(*args, *(cliente if args[0] != "revisar" else []), **kwargs)
+        salidas.append(salida)
+        return codigo, salida
+
+    def sin_tablas(dsn: str) -> bool:
+        with psycopg.connect(dsn) as con:
+            return con.execute("SELECT count(*) FROM pg_class WHERE relnamespace = 'public'::regnamespace").fetchone()[0] == 0
+
+    def ida_y_vuelta(titulo: str, cfg: dict, destino: str) -> Path:
+        s3.configurar_listo(cfg)
+        for clave, datos in originales.items():
+            almacen_s3.DepositoS3().escribir(clave, datos)
+        Servidor.vistas = []
+        pqc = t / f"{titulo}.pqc"
+        codigo, salida = correr("crear", "--salida", pqc, "--bucket", origen=origen)
+        revisar(codigo == 0 and pqc.is_file(), f"{titulo}: crea el respaldo con los originales del bucket")
+        if codigo:
+            print(salida)
+            return pqc
+        revisar(all(v[0] == "GET" for v in Servidor.vistas), f"{titulo}: respaldar no escribe en el bucket")
+        manifiesto, archivos = _ver(pqc)
+        revisar(archivos == originales and manifiesto.get("objetos") == {
+            c: {"bytes": len(d), "sha256": hashlib.sha256(d).hexdigest()} for c, d in originales.items()
+        }, f"{titulo}: el manifiesto trae la huella de cada objeto")
+        revisar("2 íntegro(s), 1 sin archivo y 1 con contenido distinto" in salida, f"{titulo}: avisa cuáles ya faltaban o habían cambiado")
+        os.environ["AUDITORIA_S3_BUCKET"] = destino
+        nueva = base(f"b{len(salidas)}")
+        codigo, salida = correr("restaurar", "--entrada", pqc, "--bucket-destino", destino=nueva)
+        revisar(codigo == 0 and "3 original(es) comprobado(s)" in salida, f"{titulo}: restaura base y originales en otro bucket")
+        if codigo:
+            print(salida)
+        with psycopg.connect(nueva) as con:
+            citados = con.execute("SELECT parametros->>'ruta_relativa', trim(sha256) FROM trabajos").fetchall()
+        bien = [r for r, sha in citados if r in originales and sha
+                and hashlib.sha256(almacen_s3.DepositoS3().leer(r)).hexdigest() == sha]
+        revisar({c: almacen_s3.DepositoS3().leer(c) for c in originales} == originales and bien == [f"{B}/integro.xml"],
+                f"{titulo}: cada objeto restaurado es idéntico y la base restaurada lo reconoce por su huella")
+        return pqc
+
+    try:
+        pqc = ida_y_vuelta("simulado", simulado, "restaurados")
+        prefijo = "/storage/v1/s3/"
+        nueva = base("bucket")
+        codigo, salida = correr("restaurar", "--entrada", pqc, "--archivos-destino", t / "del-bucket", destino=nueva)
+        revisar(codigo == 0 and "3 original(es) comprobado(s)" in salida
+                and {c: (t / "del-bucket" / "archivos" / c).read_bytes() for c in originales} == originales,
+                "también se pueden restaurar en una carpeta, con sus huellas comprobadas")
+
+        vacia = base("intacta")
+        for texto, preparar, motivo in (
+            ("público", lambda: setattr(Servidor, "publico", True), "PÚBLICO"),
+            ("que no responde", lambda: setattr(Servidor, "siempre", "corte"), "no responde"),
+            ("con otro contenido en la misma clave", lambda: Servidor.objetos.update({f"{prefijo}nuevo/{B}/integro.xml": b"ajeno"}), "otro contenido"),
+        ):
+            s3.configurar(**{**simulado, "BUCKET": "nuevo"})
+            s3.limpiar()
+            for clave in [k for k in Servidor.objetos if k.startswith(f"{prefijo}nuevo/")]:
+                del Servidor.objetos[clave]
+            preparar()
+            codigo, salida = correr("restaurar", "--entrada", pqc, "--bucket-destino", destino=vacia)
+            revisar(codigo == 2 and motivo in salida and sin_tablas(vacia), f"un bucket {texto} detiene la restauración antes de tocar la base")
+        revisar(Servidor.objetos[f"{prefijo}nuevo/{B}/integro.xml"] == b"ajeno", "restaurar nunca pisa un objeto")
+
+        s3.configurar(**simulado)
+        for texto, falla in (("caído", "corte"), ("con la llave vencida", (403, "InvalidAccessKeyId"))):
+            s3.limpiar(siempre=falla)
+            codigo, salida = correr("crear", "--salida", t / "x.pqc", "--bucket", origen=origen)
+            revisar(codigo == 2 and not (t / "x.pqc").exists() and "Traceback" not in salida, f"con el bucket {texto} no deja un respaldo incompleto")
+        s3.limpiar()
+        codigo, salida = correr("crear", "--salida", t / "auto.pqc", origen=origen)
+        revisar(codigo == 0 and len(_ver(t / "auto.pqc")[1]) == 3, "con AUDITORIA_ALMACEN=s3 incluye el bucket sin pedirlo")
+        os.environ.pop("AUDITORIA_ALMACEN")
+        codigo, salida = correr("crear", "--salida", t / "sin.pqc", origen=origen)
+        revisar(codigo == 0 and "no incluye" in salida, "sin originales el respaldo lo advierte")
+        os.environ["AUDITORIA_BOVEDA_LLAVE"] = "llave-inventada-de-prueba"
+        clave = f"{B}/integro.xml"
+        for texto, cambio in (("cambiado", lambda a: a.update({clave: b"<z/>"})), ("quitado", lambda a: a.pop(clave)),
+                              ("agregado", lambda a: a.update({f"{B}/extra.xml": b"<x/>"}))):
+            _alterar(pqc, t / "cambiado.pqc", cambio)
+            codigo, salida = correr("revisar", "--entrada", t / "cambiado.pqc")
+            revisar(codigo == 2 and "no coinciden" in salida, f"rechaza un respaldo con un original {texto}")
+            os.environ["AUDITORIA_BOVEDA_LLAVE"] = "llave-inventada-de-prueba"
+
+        _alterar(pqc, t / "anterior.pqc", lambda a: None, lambda m: m.pop("objetos"))
+        codigo, _ = correr("revisar", "--entrada", t / "anterior.pqc")
+        revisar(codigo == 0, "un respaldo anterior, sin huella por original, todavía abre")
+        maximo, rd.MAXIMO_PAQUETE = rd.MAXIMO_PAQUETE, 1000
+        codigo, salida = correr("crear", "--salida", t / "enorme.pqc", origen=origen)
+        rd.MAXIMO_PAQUETE = maximo
+        revisar(codigo == 2 and "2 GB" in salida and not (t / "enorme.pqc").exists(), "si no cabe en un respaldo lo dice y no lo crea")
+
+        reales = {n: os.environ.get(f"AUDITORIA_PRUEBA_S3_{n}", "") for n in s3.VARIABLES[:5]}
+        otro = os.environ.get("AUDITORIA_PRUEBA_S3_BUCKET_DESTINO")
+        if otro and all(reales.values()):
+            ida_y_vuelta("servidor real", reales, otro)
+            salidas = [x.replace(reales["SECRET_ACCESS_KEY"], s3.SECRETO).replace(reales["ACCESS_KEY_ID"], s3.LLAVE) for x in salidas]
+        todo = "".join(salidas)
+        revisar(s3.SECRETO not in todo and s3.LLAVE not in todo, "las llaves del bucket nunca se imprimen")
+    finally:
+        for variable in [v for v in os.environ if v.startswith(("AUDITORIA_S3_", "AUDITORIA_ALMACEN"))]:
+            os.environ.pop(variable)
+        servidor.shutdown()
 
 
 def _sslmode_remoto() -> str | None:

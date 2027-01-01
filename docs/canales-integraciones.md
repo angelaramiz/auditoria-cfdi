@@ -196,7 +196,9 @@ Detalles de correo:
   - **Commit por mensaje antes de marcar leído:** al confirmar cada mensaje se
     hace `commit` y solo después `\Seen`. Si un mensaje posterior falla, los
     anteriores quedan confirmados y marcados; el que falló sigue `UNSEEN` y el
-    reintento no duplica gracias al SHA-256. Tras el commit se reafirma
+    reintento no duplica gracias al SHA-256. Lo mismo pasa si el almacén de
+    originales no responde o el disco está lleno: ese mensaje se deshace completo
+    y se lee en la siguiente revisión. Tras el commit se reafirma
     `app.tenant_id` a nivel de sesión para que la cuarentena y la bitácora
     sigan pasando `FORCE RLS`.
 - **Sondeo automático**: el bucle del worker encola la revisión de cada buzón

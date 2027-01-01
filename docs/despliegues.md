@@ -240,19 +240,32 @@ variables todo sigue en el disco.
   Auditoría y Contabilidad pueden compartir bucket: los identificadores no se
   repiten.
 - Las llaves S3 de Supabase abren **todos** los buckets del proyecto y no pasan
-  por RLS. Solo viven en el servidor: la app de escritorio no las recibe. No se
-  generan direcciones públicas ni firmadas, y hoy ninguna pantalla descarga
-  originales.
-- Si falta una variable, el servicio no arranca y dice cuál. Al arrancar se
-  comprueba en segundo plano que el bucket guarde, lea y no sea público; si es
-  público, no se guarda nada hasta corregirlo. También se puede comprobar a mano:
+  por RLS. Solo viven en el servidor, como variables secretas: nunca en la app
+  de escritorio, en los registros ni en las respuestas. Lo vigila
+  `engine/pruebas_almacen_s3.py` (`probar_llaves_fuera` y `probar_procesos`).
+- Pendiente futuro: direcciones firmadas de corta duración. Hoy no se generan,
+  ni públicas ni firmadas, porque ninguna pantalla descarga originales.
+- Si falta una variable, el servicio no arranca y dice cuál.
+- **No se guarda ningún original hasta confirmar que el bucket es privado.** Cada
+  proceso (API y worker) lo comprueba al arrancar y cada 10 minutos: guarda y lee
+  un archivo de prueba y confirma que sin llaves no se puede leer. Si falla,
+  deja de guardar y reintenta cada 20 segundos. A mano:
   `python engine/almacen_s3.py comprobar`.
+- Mientras tanto la API responde `503` a los archivos nuevos y la cola espera;
+  `/salud` lo explica en `worker.ultimo_error`. Una importación interrumpida por
+  una caída del bucket vuelve sola a la cola un minuto después.
 - Cada archivo se lee de vuelta y se compara su huella antes de darlo por
   guardado, y otra vez cada que se lee.
-- Los originales que sigan en el disco se suben solos al arrancar, sin borrar
-  nada. `python engine/subir_originales.py` dice qué falta y `--aplicar` lo sube.
-- El respaldo de `scripts/` copia la base y la carpeta del disco. **No incluye
-  el bucket**: hay que respaldarlo aparte.
+- Los originales que sigan en el disco se suben solos al arrancar, antes de
+  atender la cola y sin borrar ni reemplazar nada: si la clave ya existe, el
+  servicio rechaza la escritura (`If-None-Match: *`). `python engine/subir_originales.py` dice qué falta y `--aplicar` lo sube.
+- Antes de activar: Supabase no documenta `If-None-Match` en su compatibilidad S3
+  y las versiones viejas de Storage lo ignoran. Se probó con la 1.112.57. En el
+  proyecto real hay que confirmar que escribir dos veces la misma clave con ese
+  encabezado responde `412` la segunda vez.
+- El respaldo de los originales va junto con el de la base: ver
+  [Bases publicadas](#bases-publicadas-respaldo-por-conexión-directa).
+  `scripts/respaldo.py` (Docker Compose) solo copia la carpeta del disco.
 - Para regresar al disco se quita `AUDITORIA_ALMACEN`. Lo guardado en el bucket
   mientras tanto se mostrará como ausente hasta volver a activarlo.
 
@@ -327,12 +340,35 @@ python scripts/respaldo_directo.py restaurar --entrada respaldos/auditoria-AAAAM
 
 1. **Crear** solo lee. El volcado y las huellas salen de la misma foto de la
    base. Muestra tablas, filas, última migración y cuántos archivos originales
-   cita la base; con `--archivos CARPETA` también los incluye.
-2. **Revisar** comprueba que abre y está completo, sin conectarse.
+   cita la base. Los incluye con `--bucket` (o solo, si `AUDITORIA_ALMACEN=s3`)
+   o con `--archivos CARPETA`, y anota en el manifiesto la huella SHA-256 de cada
+   uno. Si el bucket no responde, no hay respaldo.
+2. **Revisar** comprueba que abre, que está completo y que cada original tiene
+   la huella de su manifiesto, sin conectarse.
 3. **Restaurar** se niega si la base de destino tiene algo: nunca borra ni
    reemplaza. Carga todo o nada, repone permisos, quita los que el destino haya
    agregado por su cuenta y compara con el origen tablas, filas, numeración,
    reglas, aislamiento entre empresas, funciones y permisos.
+   Los originales van a una carpeta vacía (`--archivos-destino`) o a otro bucket
+   privado (`--bucket-destino`), y se vuelven a leer para comparar su huella. En
+   el bucket nunca se reemplaza un objeto.
+
+#### Base y originales en un bucket
+
+Las variables `AUDITORIA_S3_*` (las de la sección de Render) se ponen también
+solo en el entorno de la terminal. Al respaldar apuntan al bucket de origen; al
+restaurar, al de **destino**:
+
+```bash
+# AUDITORIA_S3_BUCKET = bucket en uso (solo se lee)
+python scripts/respaldo_directo.py crear --salida respaldos/auditoria-AAAAMMDD.pqc --bucket --imagen postgres:17
+# AUDITORIA_S3_BUCKET = bucket nuevo, vacío y privado
+python scripts/respaldo_directo.py restaurar --entrada respaldos/auditoria-AAAAMMDD.pqc --bucket-destino --imagen postgres:17 --crear-roles
+```
+
+Primero se suben los originales y después se carga la base: si el bucket es
+público, no responde o ya tiene otro contenido en una clave, termina en `2` con
+la base todavía vacía y se puede repetir.
 
 Códigos de salida: `0` igual al origen; `1` cargó pero **no es igual, no la
 uses**; `2` no se hizo. El respaldo solo cuenta como bueno cuando una
@@ -343,9 +379,10 @@ el código `0`, pon la conexión nueva en el servicio con la misma
 `AUDITORIA_BOVEDA_LLAVE` y revisa `/salud`. Haz lo mismo con las tres bases, con
 respaldos de la misma hora: cada archivo es una foto independiente.
 
-Límites: el respaldo se arma en memoria (pensado para bases de cientos de MB) y
-no contiene los archivos originales si no se indica `--archivos`. Solo cubre el
-esquema `public`. Pruebas: `engine/pruebas_respaldo_directo.py`.
+Límites: el respaldo se arma en memoria, con un máximo de 2 GB entre la base y
+los originales; si se pasa, no se crea. Del bucket copia los archivos que cita la
+base, no los demás. Un original que ya faltaba o había cambiado en el origen se
+avisa, pero no impide el respaldo. Solo cubre el esquema `public`. Pruebas: `engine/pruebas_respaldo_directo.py`.
 
 ## Qué se verificó en esta máquina
 
