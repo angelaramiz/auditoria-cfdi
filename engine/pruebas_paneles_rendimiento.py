@@ -86,12 +86,13 @@ def referencia() -> float:
 
 @contextlib.contextmanager
 def capturar():
-    """Anota las lecturas que hace la API, con sus parámetros."""
+    """Anota las lecturas que hace la API, con sus parámetros y si iban con JIT."""
     original, vistas = psycopg.Connection.execute, []
 
     def espia(con, consulta, parametros=None, **extra):
         if isinstance(consulta, str) and consulta.lstrip().upper().startswith(("SELECT", "WITH")):
-            vistas.append((consulta, parametros))
+            jit = original(con, "SELECT current_setting('jit') AS jit").fetchone()
+            vistas.append((consulta, parametros, jit["jit"] if isinstance(jit, dict) else jit[0]))
         return original(con, consulta, parametros, **extra)
 
     psycopg.Connection.execute = espia
@@ -114,7 +115,7 @@ def filas_recorridas(tenant: str, vistas: list) -> int:
         con.execute("SET jit = off")
         con.execute("SET ROLE rol_app")
         con.execute("SELECT set_config('app.tenant_id', %s, false)", (tenant,))
-        for consulta, parametros in vistas:
+        for consulta, parametros, _ in vistas:
             if "set_config" in consulta or "pg_advisory" in consulta:
                 continue
             plan = con.execute("EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) " + consulta, parametros).fetchone()[0]
@@ -208,6 +209,7 @@ def main() -> int:
                     f"O-6: {nombre} usa poco procesador ({median(esfuerzo):.1f} veces la referencia, tope {MAX_ESFUERZO:.0f})")
             revisar(0 < len(vistas) <= MAX_CONSULTAS, f"O-6: {nombre} no consulta factura por factura ({len(vistas)} lecturas)")
             revisar(0 < filas <= MAX_FILAS, f"O-6: {nombre} recorre pocas filas en la base ({filas:,} de {MAX_FILAS:,})")
+            revisar({v[2] for v in vistas} == {"off"}, f"O-6: {nombre} lee sin que PostgreSQL compile al vuelo (JIT)")
             print(f"        informativo: {nombre} tardó de {min(reloj):.3f} a {max(reloj):.3f} s de reloj")
     finally:
         with psycopg.connect(DSN, autocommit=True) as con:

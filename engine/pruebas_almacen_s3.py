@@ -746,6 +746,14 @@ def probar_lecturas_con_corte(empresa: str, dsn: str) -> None:
             "WHERE h.clave = 'huella_xml' AND f.uuid_cfdi = %s", folio)]
         revisar(hechas == 1 and len(motivos) == 1 and "no respondió" in motivos[0] and "ya no está" not in motivos[0],
                 "guardar un estatus o un pago no falla por el almacén, y el motivo no dice que el archivo se perdió")
+        lote = consulta("INSERT INTO importaciones (tenant_id, origen) VALUES (%s, 'prueba') RETURNING id", empresa)[0]["id"]
+        consulta("INSERT INTO importacion_archivos (tenant_id, importacion_id, nombre, sha256, estado, uuid_cfdi) "
+                 "VALUES (%s, %s, 'uno.xml', %s, 'ACEPTADO', %s)", empresa, lote, sha, folio)
+        try:
+            hechas = verdad.verificar_importacion(dsn, empresa, lote)
+        except almacen.ErrorAlmacen:
+            hechas = None
+        revisar(hechas == 1, "una importación ya guardada no falla si el almacén se corta al verificarla")
 
         comp = {"id": str(uuid.uuid4()), "uuid_rep": str(uuid.uuid4()), "fechas_pago": None}
         with psycopg.connect(dsn, row_factory=dict_row) as con:
