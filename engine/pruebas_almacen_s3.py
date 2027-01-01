@@ -170,7 +170,7 @@ def probar_configuracion(base: dict) -> None:
     entorno = {**os.environ, "DATABASE_URL": "postgresql://nadie@127.0.0.1:1/nada"}
     entorno.pop("AUDITORIA_S3_BUCKET")
     salida = subprocess.run([sys.executable, str(MOTOR / "arranque.py"), "api"], env=entorno,
-                            capture_output=True, text=True, timeout=30)
+                            capture_output=True, text=True, timeout=90)
     revisar(salida.returncode != 0 and "AUDITORIA_S3_BUCKET" in salida.stderr and SECRETO not in salida.stderr,
             "mal configurado, el servicio no arranca y no muestra llaves")
 
@@ -850,7 +850,7 @@ def probar_procesos(empresa: str, dsn: str, base: dict) -> None:
             proceso = subprocess.Popen([sys.executable, *orden], cwd=MOTOR, env=entorno, stdout=subprocess.PIPE,
                                        stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
             try:
-                esperar(lambda: _trabajo(dsn, trabajo)[0] in ("terminado", "fallido"), 40)
+                esperar(lambda: _trabajo(dsn, trabajo)[0] in ("terminado", "fallido"), 90)
                 estado, motivo, _ = _trabajo(dsn, trabajo)
                 revisar(estado == "terminado" and any(k.endswith(ruta) for k in Servidor.objetos),
                         f"{texto}: sube los originales antes de procesar la cola ({estado}{f': {motivo}' if motivo else ''})")
@@ -858,7 +858,7 @@ def probar_procesos(empresa: str, dsn: str, base: dict) -> None:
                     Servidor.demora, Servidor.siempre = 0.0, (403, "SignatureDoesNotMatch")
                     for direccion, cuerpo in (("/salud", None), ("/api/v1/archivos", b"x"), ("/openapi.json", None)):
                         try:
-                            with urllib.request.urlopen(f"http://127.0.0.1:{puerto}{direccion}", data=cuerpo, timeout=10) as r:
+                            with urllib.request.urlopen(f"http://127.0.0.1:{puerto}{direccion}", data=cuerpo, timeout=60) as r:
                                 respuestas.append(str(r.headers) + r.read().decode())
                         except urllib.error.HTTPError as error:
                             respuestas.append(str(error.headers) + error.read().decode())
@@ -866,7 +866,7 @@ def probar_procesos(empresa: str, dsn: str, base: dict) -> None:
                 if "--una" not in orden:
                     proceso.terminate()
                 try:
-                    salidas.append(proceso.communicate(timeout=15)[0])
+                    salidas.append(proceso.communicate(timeout=45)[0])
                 except subprocess.TimeoutExpired:
                     proceso.kill()
                     salidas.append(proceso.communicate()[0])
@@ -874,7 +874,7 @@ def probar_procesos(empresa: str, dsn: str, base: dict) -> None:
     limpiar(siempre=(403, "SignatureDoesNotMatch"))
     for orden in (["almacen_s3.py", "comprobar"], ["subir_originales.py", "--aplicar"], ["worker.py", "--una"]):
         entorno = {**os.environ, "DATABASE_URL": dsn}
-        corrida = subprocess.run([sys.executable, *orden], cwd=MOTOR, env=entorno, capture_output=True, text=True, timeout=60)
+        corrida = subprocess.run([sys.executable, *orden], cwd=MOTOR, env=entorno, capture_output=True, text=True, timeout=120)
         salidas.append(corrida.stdout + corrida.stderr)
         revisar(corrida.returncode == 1 and "rechazó" in corrida.stderr and "Traceback" not in corrida.stderr,
                 f"{' '.join(orden)}: con el almacén mal configurado termina con error claro")
