@@ -134,8 +134,8 @@ def probar_procedencia_alterada(con, tenant: str, raiz: pathlib.Path, trabajo) -
         con.commit()
         return tid, raiz / ruta
 
-    def procedencia(folio: str):
-        fila = {"id": str(uuid.uuid4()), "xml_hash": None, "uuid_cfdi": folio, "procedencia": None,
+    def procedencia(folio: str, xml_hash: str | None = None):
+        fila = {"id": str(uuid.uuid4()), "xml_hash": xml_hash, "uuid_cfdi": folio, "procedencia": None,
                 "desglose_impuestos": False}
         try:
             return paneles_control._procedencia_para_reproceso(con, tenant, fila)
@@ -180,6 +180,18 @@ def probar_procedencia_alterada(con, tenant: str, raiz: pathlib.Path, trabajo) -
     registrar("resumen2.csv", f"Folio fiscal,Total\n{folio},1160.00\n".encode(), folio)
     disco.write_bytes(_zip({"a.csv": f"Folio fiscal\n{folio}\ncambio\n".encode()}))
     revisar(rechaza(procedencia(folio), "lote.zip"), "de un ZIP cambiado no se supone qué traía")
+
+    folio = str(uuid.uuid4())
+    cfdi = (FIX / "01_pue_correcta.xml").read_bytes().replace(UUID_F.encode(), folio.encode())
+    sha = hashlib.sha256(cfdi).hexdigest()
+    hoja = f"Folio fiscal,Total\n{folio},1160.00\n".encode()
+    _, disco = registrar("entrega.zip", _zip({"factura.xml": cfdi}), folio)
+    disco.write_bytes(_zip({"factura.xml": cfdi, "hoja.csv": hoja}))
+    revisar(procedencia(folio, sha) == "xml", "un ZIP reempacado con el XML exacto de la factura sí comprueba su origen")
+    disco.write_bytes(_zip({"factura.xml": cfdi + b"\n", "hoja.csv": hoja}))
+    revisar(rechaza(procedencia(folio, sha), "entrega.zip"), "si el XML de adentro también cambió, se rechaza")
+    disco.write_bytes(b"PK\x03\x04 roto")
+    revisar(rechaza(procedencia(folio, sha), "entrega.zip"), "si el ZIP cambiado ni siquiera abre, se rechaza sin tronar")
 
 
 def probar_rep_alterado(con, tenant: str, raiz: pathlib.Path, trabajo) -> None:

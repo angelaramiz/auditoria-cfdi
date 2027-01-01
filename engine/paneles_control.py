@@ -2888,8 +2888,9 @@ def _candidatos_guardados(con, tenant_id: str, fila: dict, problemas: list[dict]
     ``problemas`` recibe los originales registrados que faltan, no se pudieron
     leer o cambiaron, para que quien llama lo diga en vez de omitirlos.
 
-    De un original cambiado no se usa el contenido: sólo queda la clase que
-    indica el nombre con el que se recibió.
+    De un original cambiado sólo vale el documento que siga siendo, byte por
+    byte, el de la factura (``xml_hash``). Si no lo trae, queda nada más la clase
+    que indica el nombre con el que se recibió.
     """
     xml_hash = str(fila.get("xml_hash") or "").strip().lower()
     uuid_cfdi = str(fila.get("uuid_cfdi") or "").strip()
@@ -2942,10 +2943,17 @@ def _candidatos_guardados(con, tenant_id: str, fila: dict, problemas: list[dict]
         if esperada and almacen.huella(datos_archivo) != esperada:
             if problemas is not None:
                 problemas.append({**problema, "estado": "alterado"})
+            try:
+                exacta = next((
+                    _CLASES_PROCEDENCIA.get(clase) for _, datos, clase in _entradas_documento(nombre_archivo, datos_archivo)
+                    if xml_hash and hashlib.sha256(datos).hexdigest() == xml_hash
+                ), None)
+            except Exception:  # noqa: BLE001 - lo que quedó en su lugar puede estar dañado
+                exacta = None
             candidatos.append({
-                "alterado": True,
-                "clase_final": _clase_por_nombre(nombre_archivo),
-                "coincide_hash": False,
+                "alterado": exacta is None,
+                "clase_final": exacta or _clase_por_nombre(nombre_archivo),
+                "coincide_hash": exacta is not None,
                 "uuid_presente": False,
                 "sospechoso": False,
             })
