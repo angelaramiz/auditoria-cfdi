@@ -367,6 +367,23 @@ def probar_bucket(t: Path, base, origen: str, cliente: list[str]) -> None:
             revisar(codigo == 2 and motivo in salida and sin_tablas(vacia), f"un bucket {texto} detiene la restauración antes de tocar la base")
         revisar(Servidor.objetos[f"{prefijo}nuevo/{B}/integro.xml"] == b"ajeno", "restaurar nunca pisa un objeto")
 
+        for clave in [k for k in Servidor.objetos if k.startswith(f"{prefijo}nuevo/")]:
+            del Servidor.objetos[clave]
+        s3.limpiar()
+        subir = rd._subir
+
+        def subir_y_danar(*args) -> None:
+            subir(*args)
+            Servidor.objetos[f"{prefijo}nuevo/{B}/integro.xml"] = b"roto"
+            del Servidor.objetos[f"{prefijo}nuevo/{B}/sin_huella.xml"]
+
+        rd._subir = subir_y_danar
+        codigo, salida = correr("restaurar", "--entrada", pqc, "--bucket-destino", destino=vacia)
+        rd._subir = subir
+        revisar(codigo == 1 and f"original: {B}/integro.xml" in salida and f"original: {B}/sin_huella.xml" in salida
+                and f"original: {B}/alterado.xml" not in salida,
+                "si un original se daña o se pierde después de subirlo, termina en 1 y dice cuál")
+
         s3.configurar(**simulado)
         for texto, falla in (("caído", "corte"), ("con la llave vencida", (403, "InvalidAccessKeyId"))):
             s3.limpiar(siempre=falla)
