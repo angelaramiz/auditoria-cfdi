@@ -7,12 +7,15 @@ tres lectores (Fuente de verdad, reproceso y pólizas), el worker y la reposici�
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import pathlib
 import sys
 import tempfile
 import uuid
+import zipfile
+from datetime import date
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
@@ -92,6 +95,153 @@ def probar_almacen(raiz: pathlib.Path) -> None:
     finally:
         almacen._DEPOSITOS.pop("memoria", None)
         os.environ.pop("AUDITORIA_ALMACEN", None)
+
+
+def _zip(archivos: dict[str, bytes]) -> bytes:
+    salida = io.BytesIO()
+    with zipfile.ZipFile(salida, "w") as paquete:
+        for nombre, datos in archivos.items():
+            paquete.writestr(nombre, datos)
+    return salida.getvalue()
+
+
+def _xlsx(folio: str, extra: str = "") -> bytes:
+    from muestras import crear_xlsx
+
+    with tempfile.TemporaryDirectory() as carpeta:
+        filas = [["Folio fiscal", "Total"], [folio, "1160.00"], [extra, ""]]
+        return pathlib.Path(crear_xlsx(pathlib.Path(carpeta) / "libro.xlsx", filas)).read_bytes()
+
+
+def probar_procedencia_alterada(con, tenant: str, raiz: pathlib.Path, trabajo) -> None:
+    """H5F3-1: un original cambiado no decide de dónde vino la factura."""
+    import paneles_control
+
+    print("Reproceso con originales cambiados")
+
+    def registrar(nombre: str, datos: bytes, folio: str) -> tuple[str, pathlib.Path]:
+        tid, ruta = trabajo(con, nombre, datos)
+        lote = con.execute(
+            "INSERT INTO importaciones (tenant_id, origen, archivos) VALUES (%s, 'prueba', 1) RETURNING id", (tenant,)
+        ).fetchone()["id"]
+        con.execute(
+            "INSERT INTO importacion_archivos (tenant_id, importacion_id, nombre, sha256, estado, uuid_cfdi) "
+            "VALUES (%s, %s, %s, %s, 'ACEPTADO', %s)",
+            (tenant, lote, nombre, hashlib.sha256(datos).hexdigest(), folio),
+        )
+        con.execute("UPDATE trabajos SET resultado = jsonb_build_object('importacion_id', %s::text) WHERE id = %s",
+                    (str(lote), tid))
+        con.commit()
+        return tid, raiz / ruta
+
+    def procedencia(folio: str):
+        fila = {"id": str(uuid.uuid4()), "xml_hash": None, "uuid_cfdi": folio, "procedencia": None,
+                "desglose_impuestos": False}
+        try:
+            return paneles_control._procedencia_para_reproceso(con, tenant, fila)
+        except paneles_control.ErrorPanel as error:
+            return error
+
+    def rechaza(resultado, nombre: str) -> bool:
+        return (isinstance(resultado, paneles_control.ErrorPanel) and resultado.status == 409
+                and f"«{nombre}»" in str(resultado) and "ya no es el mismo" in str(resultado))
+
+    for clase, hacer in (
+        ("excel", _xlsx),
+        ("csv", lambda folio, extra="": f"Folio fiscal,Total\n{folio},1160.00\n{extra}".encode()),
+        ("pdf", lambda folio, extra="": f"%PDF-1.4\n{folio}\n{extra}".encode()),
+    ):
+        nombre = f"libro.{'xlsx' if clase == 'excel' else clase}"
+        folio = str(uuid.uuid4())
+        datos = hacer(folio)
+        _, disco = registrar(nombre, datos, folio)
+        revisar(procedencia(folio) == clase, f"{clase}: con el original íntegro se sabe el origen")
+        disco.write_bytes(hacer(folio, "cambio"))
+        revisar(rechaza(procedencia(folio), nombre),
+                f"{clase}: un original cambiado que conserva el folio se rechaza y se nombra")
+        fila = {"xml_hash": None, "uuid_cfdi": folio}
+        revisar(paneles_control._recuperar_procedencia_guardada(con, tenant, fila) is None,
+                f"{clase}: tampoco se usa si quien llama no pide el detalle")
+        _, copia = registrar(f"copia-{nombre}", hacer(folio, "otra copia"), folio)
+        revisar(procedencia(folio) == clase, f"{clase}: una copia íntegra gana a la cambiada")
+        copia.unlink()
+        disco.write_bytes(datos)
+        revisar(procedencia(folio) == clase, f"{clase}: al restaurar los bytes se vuelve a saber el origen")
+
+    folio = str(uuid.uuid4())
+    cfdi = (FIX / "01_pue_correcta.xml").read_bytes().replace(UUID_F.encode(), folio.encode())
+    _, disco = registrar("factura.xml", cfdi, folio)
+    registrar("resumen.csv", f"Folio fiscal,Total\n{folio},1160.00\n".encode(), folio)
+    disco.write_bytes(b"ya no es un xml")
+    revisar(rechaza(procedencia(folio), "factura.xml"),
+            "un XML cambiado no deja que un CSV íntegro del mismo folio decida el origen")
+    folio = str(uuid.uuid4())
+    _, disco = registrar("lote.zip", _zip({"a.csv": f"Folio fiscal\n{folio}\n".encode()}), folio)
+    registrar("resumen2.csv", f"Folio fiscal,Total\n{folio},1160.00\n".encode(), folio)
+    disco.write_bytes(_zip({"a.csv": f"Folio fiscal\n{folio}\ncambio\n".encode()}))
+    revisar(rechaza(procedencia(folio), "lote.zip"), "de un ZIP cambiado no se supone qué traía")
+
+
+def probar_rep_alterado(con, tenant: str, raiz: pathlib.Path, trabajo) -> None:
+    """H5F3-2: las fechas de pago no salen de un complemento cambiado."""
+    import polizas_contables
+
+    print("Complemento de pago con el original cambiado")
+    base = (FIX / "08_rep_pago.xml").read_bytes()
+
+    def caso(nombre: str, envolver, alterar) -> None:
+        uuid_rep = str(uuid.uuid4())
+        rep = base.replace(b"88888888-8888-8888-8888-888888888888", uuid_rep.encode())
+        datos = envolver(rep)
+        _, ruta = trabajo(con, nombre, datos, uuid_cfdi=uuid_rep)
+        disco = raiz / ruta
+
+        def fechas():
+            comp = {"id": str(uuid.uuid4()), "uuid_rep": uuid_rep, "fechas_pago": None}
+            faltantes: list[dict] = []
+            salida = polizas_contables._fechas_pago_complemento(con, tenant, comp, faltantes)
+            propios = [f for f in faltantes if f["archivo"] == nombre]
+            return salida, propios, faltantes
+
+        bien = [date(2026, 11, 25)]
+        salida, propios, _ = fechas()
+        revisar(salida == bien and not propios, f"{nombre}: con el original íntegro se leen las fechas")
+        for texto, cambiado in alterar(rep):
+            disco.write_bytes(cambiado)
+            salida, propios, faltantes = fechas()
+            revisar(salida is None and [f.get("estado") for f in propios] == ["alterado"],
+                    f"{nombre}: {texto}, no se usan sus fechas")
+            motivo, detalle = polizas_contables._motivo_fechas_sin_comprobar(con, tenant, uuid_rep, faltantes)
+            revisar(f"«{nombre}» ya no es el mismo que se recibió" in motivo and detalle.get("original") == "alterado",
+                    f"{nombre}: {texto}, el motivo dice que cambió")
+        _, ruta_copia = trabajo(con, f"copia-{nombre}", envolver(rep + b"\n"), uuid_cfdi=uuid_rep)
+        revisar(fechas()[0] == bien, f"{nombre}: una copia íntegra sí da las fechas")
+        (raiz / ruta_copia).unlink()
+        disco.write_bytes(datos)
+        revisar(fechas()[0] == bien, f"{nombre}: al restaurar los bytes vuelven las fechas correctas")
+
+    def otra_fecha(rep: bytes) -> bytes:
+        return rep.replace(b'FechaPago="2026-11-25', b'FechaPago="2026-11-03')
+
+    caso("pago.xml", lambda rep: rep, lambda rep: (
+        ("cambiado con las mismas fechas", rep + b" "),
+        ("cambiado con otra fecha", otra_fecha(rep)),
+        ("cambiado sin el folio", b"<otro/>"),
+    ))
+    caso("pagos.zip", lambda rep: _zip({"rep.xml": rep}), lambda rep: (
+        ("ZIP cambiado con otra fecha", _zip({"rep.xml": otra_fecha(rep)})),
+        ("ZIP dañado", _zip({"rep.xml": rep})[:-40]),
+    ))
+
+    uuid_rep = str(uuid.uuid4())
+    trabajo(con, "danado.zip", b"PK\x03\x04 no es un paquete", uuid_cfdi=uuid_rep)
+    faltantes: list[dict] = []
+    comp = {"id": str(uuid.uuid4()), "uuid_rep": uuid_rep, "fechas_pago": None}
+    revisar(polizas_contables._fechas_pago_complemento(con, tenant, comp, faltantes) is None
+            and [f.get("estado") for f in faltantes if f["archivo"] == "danado.zip"] == ["ilegible"],
+            "un ZIP que llegó dañado se registra como ilegible")
+    motivo, _ = polizas_contables._motivo_fechas_sin_comprobar(con, tenant, uuid_rep, faltantes)
+    revisar("«danado.zip» no se pudo leer" in motivo, "y el motivo dice que no se pudo leer")
 
 
 def probar_con_base(raiz: pathlib.Path) -> None:
@@ -184,6 +334,9 @@ def probar_con_base(raiz: pathlib.Path) -> None:
             texto, detalle = polizas_contables._motivo_fechas_sin_comprobar(con, tenant, uuid_rep, [])
             revisar(texto == "No se pudieron comprobar las fechas de pago; vuelve a cargar el XML." and not detalle,
                     "sin originales perdidos el bloqueo no cambia")
+
+            probar_procedencia_alterada(con, tenant, raiz, trabajo)
+            probar_rep_alterado(con, tenant, raiz, trabajo)
 
             print("Volver a subir")
             antes = con.execute("SELECT count(*) AS n FROM trabajos").fetchone()["n"]

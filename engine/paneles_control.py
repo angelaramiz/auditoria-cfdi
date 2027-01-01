@@ -2868,11 +2868,28 @@ def _entradas_documento(nombre: str, datos: bytes) -> list[tuple[str, bytes, str
     return []
 
 
+def _clase_por_nombre(nombre: str) -> str | None:
+    """Clase que dice la extensión; None si no basta para saberlo (ZIP u otra)."""
+    extension = "." + nombre.rsplit(".", 1)[-1].lower() if "." in nombre else ""
+    if extension in cargador.EXT_XML:
+        return "xml"
+    if extension in cargador.EXT_PDF:
+        return "pdf"
+    if extension in cargador.EXT_IMAGEN:
+        return "ocr"
+    if extension in cargador.EXT_HOJA:
+        return "csv" if extension in (".csv", ".tsv") else "excel"
+    return None
+
+
 def _candidatos_guardados(con, tenant_id: str, fila: dict, problemas: list[dict] | None = None) -> list[dict]:
     """Documentos guardados que podrían ser el original de la factura.
 
     ``problemas`` recibe los originales registrados que faltan, no se pudieron
     leer o cambiaron, para que quien llama lo diga en vez de omitirlos.
+
+    De un original cambiado no se usa el contenido: sólo queda la clase que
+    indica el nombre con el que se recibió.
     """
     xml_hash = str(fila.get("xml_hash") or "").strip().lower()
     uuid_cfdi = str(fila.get("uuid_cfdi") or "").strip()
@@ -2921,8 +2938,18 @@ def _candidatos_guardados(con, tenant_id: str, fila: dict, problemas: list[dict]
             if problemas is not None:
                 problemas.append({**problema, "estado": "ilegible"})
             continue
-        if problemas is not None and trabajo.get("sha256") and almacen.huella(datos_archivo) != trabajo["sha256"]:
-            problemas.append({**problema, "estado": "alterado"})
+        esperada = str(trabajo.get("sha256") or "").strip().lower()
+        if esperada and almacen.huella(datos_archivo) != esperada:
+            if problemas is not None:
+                problemas.append({**problema, "estado": "alterado"})
+            candidatos.append({
+                "alterado": True,
+                "clase_final": _clase_por_nombre(nombre_archivo),
+                "coincide_hash": False,
+                "uuid_presente": False,
+                "sospechoso": False,
+            })
+            continue
         for nombre, datos, clase in _entradas_documento(nombre_archivo, datos_archivo):
             digest = hashlib.sha256(datos).hexdigest()
             candidatos.append({
@@ -2942,7 +2969,8 @@ def _recuperar_procedencia_guardada(
 
     Orden: primero el documento cuyo sha256 coincide con xml_hash (el XML
     original); si no hay, hojas/CSV/PDF cuyo folio aparezca en sus filas, solo
-    si no hay ambigüedad ni un XML sustituido. Ante duda devuelve None (409).
+    si no hay ambigüedad ni un XML sustituido. Un original cambiado no cuenta
+    como prueba, y si era de otra clase deja duda. Ante duda devuelve None (409).
     """
     candidatos = _candidatos_guardados(con, tenant_id, fila, problemas)
     for candidato in candidatos:
@@ -2955,7 +2983,8 @@ def _recuperar_procedencia_guardada(
         for c in candidatos
         if c.get("clase_final") in ("excel", "csv", "pdf", "ocr") and c.get("uuid_presente")
     }
-    if len(validos) == 1:
+    alterados = {c["clase_final"] for c in candidatos if c.get("alterado")}
+    if len(validos) == 1 and alterados <= validos:
         return next(iter(validos))
     return None
 

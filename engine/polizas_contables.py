@@ -24,8 +24,10 @@ Centavos enteros en todo el módulo; nunca se redondea dentro de sumas.
 from __future__ import annotations
 
 import calendar
+import io
 import json
 import uuid as uuidlib
+import zipfile
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 
@@ -1658,7 +1660,7 @@ def _generar_retenciones_liberadas(con, tenant_id, anio: int, mes: int, cuentas:
 # ---------------------------------------------------------------------------
 
 def _motivo_fechas_sin_comprobar(con, tenant_id, uuid_rep: str, faltantes: list[dict]) -> tuple[str, dict]:
-    """Distingue el REP cuyo original se perdió del que no trae fechas válidas."""
+    """Distingue el REP cuyo original se perdió, cambió o no se pudo leer del que no trae fechas."""
     base = "No se pudieron comprobar las fechas de pago"
     if not faltantes:
         return f"{base}; vuelve a cargar el XML.", {}
@@ -1677,15 +1679,24 @@ def _motivo_fechas_sin_comprobar(con, tenant_id, uuid_rep: str, faltantes: list[
     }
     suyos = [f for f in faltantes if f["trabajo_id"] in propios]
     if suyos:
-        nombres = ", ".join(f"«{n}»" for n in dict.fromkeys(f["archivo"] for f in suyos[:5]))
+        textos = {
+            "ausente": "ya no está en el almacén",
+            "alterado": "ya no es el mismo que se recibió",
+            "ilegible": "no se pudo leer",
+        }
+        vistos = list(dict.fromkeys((f["archivo"], f["estado"]) for f in suyos))
+        partes = [f"«{archivo}» {textos[estado]}" for archivo, estado in vistos[:5]]
+        if len(vistos) > 5:
+            partes.append(f"y {len(vistos) - 5} más")
+        alterado = any(f["estado"] == "alterado" for f in suyos)
         return (
-            f"{base}: el archivo original {nombres} se recibió, pero el almacén ya no lo tiene o no lo pudo "
-            "leer. Vuelve a cargar el XML original.",
-            {"original": "no_disponible", "archivos": [f["archivo"] for f in suyos[:20]]},
+            f"{base}: el archivo original " + "; ".join(partes) + ". Vuelve a cargar el XML original.",
+            {"original": "alterado" if alterado else "no_disponible",
+             "archivos": [f["archivo"] for f in suyos[:20]]},
         )
     return (
-        f"{base}: no se encontró el XML y la empresa tiene {len(faltantes)} archivos originales que ya no "
-        "están disponibles. Vuelve a cargar el XML del complemento.",
+        f"{base}: no se encontró el XML y la empresa tiene {len(faltantes)} archivos originales que "
+        "faltan, cambiaron o no se pudieron leer. Vuelve a cargar el XML del complemento.",
         {"original": "no_localizado", "originales_no_disponibles": len(faltantes)},
     )
 
@@ -1698,8 +1709,9 @@ def _fechas_pago_complemento(
     Devuelve None si no se pueden comprobar las fechas: no supone la primera
     fecha del complemento cuando falta el archivo o no trae fechas válidas.
     Revisa todos los trabajos de la empresa, sin tope, y abre los ZIP de lote;
-    un ZIP ilegible se omite y se sigue con el siguiente archivo. ``faltantes``
-    recibe los originales registrados que el almacén ya no pudo entregar.
+    un ZIP ilegible se omite y se sigue con el siguiente archivo. De un original
+    que ya no es el que se recibió no se toma ninguna fecha. ``faltantes`` recibe
+    los originales que faltan, cambiaron o no se pudieron leer, con su ``estado``.
     """
     crudas = comp.get("fechas_pago")
     if isinstance(crudas, str):
@@ -1721,7 +1733,8 @@ def _fechas_pago_complemento(
         return None
     filas = con.execute(
         """
-        SELECT parametros->>'ruta_relativa' AS ruta, id, parametros->>'nombre_original' AS nombre
+        SELECT parametros->>'ruta_relativa' AS ruta, id, parametros->>'nombre_original' AS nombre,
+               sha256
           FROM trabajos
          WHERE tenant_id = %s AND parametros->>'ruta_relativa' IS NOT NULL
          ORDER BY creado_en DESC
@@ -1733,31 +1746,44 @@ def _fechas_pago_complemento(
 
     aguja = uuid_rep.lower().encode("utf-8")
     for fila in filas:
-        ruta, trabajo_id, original = (
-            (fila["ruta"], fila["id"], fila["nombre"]) if isinstance(fila, dict) else fila
+        ruta, trabajo_id, original, sha = (
+            (fila["ruta"], fila["id"], fila["nombre"], fila["sha256"]) if isinstance(fila, dict) else fila
         )
         if not ruta:
             continue
         nombre_archivo = str(ruta).rsplit("/", 1)[-1]
+
+        def anotar(estado: str, trabajo_id=trabajo_id, archivo=original or nombre_archivo) -> None:
+            if faltantes is not None:
+                faltantes.append({"trabajo_id": str(trabajo_id), "archivo": archivo, "estado": estado})
+
         try:
-            contenido = almacen.leer(str(ruta))
+            contenido = almacen.leer(str(ruta), sha)
         except almacen.ErrorAlmacen as error:
             # Sin almacén no se sabe si falta el original: no se registra un
             # bloqueo que pida volver a cargarlo.
             raise ErrorContabilidad(
                 "El almacén de archivos originales no responde; no se generaron pólizas. Inténtalo de nuevo."
             ) from error
+        except almacen.ArchivoAusente:
+            anotar("ausente")
+            continue
+        except almacen.ArchivoAlterado:
+            anotar("alterado")
+            continue
         except (OSError, ValueError):
-            if faltantes is not None:
-                faltantes.append({"trabajo_id": str(trabajo_id), "archivo": original or nombre_archivo})
+            anotar("ilegible")
             continue
         es_zip = contenido[:2] == b"PK"
         if not es_zip and aguja not in contenido.lower():
             continue
         if es_zip:
             try:
+                if not zipfile.is_zipfile(io.BytesIO(contenido)):
+                    raise zipfile.BadZipFile
                 documentos = paneles_control._entradas_documento(nombre_archivo, contenido)
             except Exception:  # noqa: BLE001 - ZIP cifrado, compresión no soportada o dañado
+                anotar("ilegible")
                 continue
         else:
             documentos = [(nombre_archivo, contenido, "xml")]
