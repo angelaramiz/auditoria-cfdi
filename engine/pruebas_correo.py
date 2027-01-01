@@ -679,7 +679,9 @@ def probar_con_base() -> None:
             "el mensaje con un XML repetido queda como duplicado",
         )
         revisar(
-            (m5.get("fecha_correo") or "").startswith("2026-12-22T10:00:00") and m5.get("message_id") == "<reenvio-105@proveedor.mx>",
+            # El mismo instante, sea cual sea la zona horaria de la sesión de PostgreSQL.
+            datetime.fromisoformat(m5.get("fecha_correo") or "1970-01-01T00:00:00+00:00") == datetime(2026, 12, 22, 10, tzinfo=timezone.utc)
+            and m5.get("message_id") == "<reenvio-105@proveedor.mx>",
             "el mensaje guarda la fecha del correo y su Message-ID",
         )
         revisar(cliente.get(f"/api/v1/canales/correo/{cfg_id}/mensajes", headers=cab(tok_fiscal)).status_code == 200, "el fiscalista también ve la bandeja")

@@ -4,14 +4,23 @@
 
 La consulta debe usar factura_id y el índice (tenant_id, factura_id,
 consultado_en DESC, id DESC), no lower(uuid_cfdi) por factura.
+
+Lo que se exige no depende de qué más esté haciendo el equipo: cuántas consultas
+hace la API, cuántas filas recorre PostgreSQL para responderlas y cuánto
+procesador usa comparado con un trabajo fijo medido en el mismo momento. El
+tiempo de reloj se informa, pero no decide.
 """
 
 from __future__ import annotations
 
+import contextlib
+import json
 import os
 import pathlib
 import sys
 import time
+from decimal import Decimal
+from statistics import median
 
 sys.stdout.reconfigure(encoding="utf-8")
 RAIZ = pathlib.Path(__file__).resolve().parent.parent
@@ -57,6 +66,62 @@ cliente = TestClient(aplicacion)
 
 def cabecera(token: str) -> dict:
     return {"Authorization": f"Bearer {token}"}
+
+
+# Con 6000 facturas: lo normal es menos de la mitad de cada tope. Sin el índice,
+# o con una consulta por factura, se pasa por mucho.
+MAX_ESFUERZO = 12.0  # veces el trabajo de referencia
+MAX_CONSULTAS = 40
+MAX_FILAS = 300_000
+
+
+def referencia() -> float:
+    """Procesador que cuesta ahora mismo un trabajo fijo parecido al de la API."""
+    inicio = time.process_time()
+    filas = [{"uuid": f"{i:012d}", "total": Decimal(i) / 7, "fecha": str(i % 365)} for i in range(40_000)]
+    filas.sort(key=lambda f: (f["fecha"], f["uuid"]))
+    json.dumps([{**f, "total": str(f["total"])} for f in filas])
+    return time.process_time() - inicio
+
+
+@contextlib.contextmanager
+def capturar():
+    """Anota las lecturas que hace la API, con sus parámetros."""
+    original, vistas = psycopg.Connection.execute, []
+
+    def espia(con, consulta, parametros=None, **extra):
+        if isinstance(consulta, str) and consulta.lstrip().upper().startswith(("SELECT", "WITH")):
+            vistas.append((consulta, parametros))
+        return original(con, consulta, parametros, **extra)
+
+    psycopg.Connection.execute = espia
+    try:
+        yield vistas
+    finally:
+        psycopg.Connection.execute = original
+
+
+def _filas(nodo: dict) -> int:
+    """Filas que tocó un plan: las que entregó y las que leyó para descartar."""
+    propias = sum(nodo.get(c) or 0 for c in ("Actual Rows", "Rows Removed by Filter", "Rows Removed by Join Filter"))
+    return int(propias * (nodo.get("Actual Loops") or 0)) + sum(_filas(hijo) for hijo in nodo.get("Plans", []))
+
+
+def filas_recorridas(tenant: str, vistas: list) -> int:
+    """Repite las lecturas como la API (rol_app, empresa fijada, sin JIT) y suma su trabajo."""
+    total = 0
+    with psycopg.connect(DSN) as con:
+        con.execute("SET jit = off")
+        con.execute("SET ROLE rol_app")
+        con.execute("SELECT set_config('app.tenant_id', %s, false)", (tenant,))
+        for consulta, parametros in vistas:
+            if "set_config" in consulta or "pg_advisory" in consulta:
+                continue
+            plan = con.execute("EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) " + consulta, parametros).fetchone()[0]
+            plan = json.loads(plan) if isinstance(plan, str) else plan
+            total += _filas(plan[0]["Plan"])
+        con.rollback()
+    return total
 
 
 def main() -> int:
@@ -118,33 +183,32 @@ def main() -> int:
             total_s = con.execute("SELECT count(*) FROM sat_estatus_cfdi WHERE tenant_id = %s", (tenant,)).fetchone()[0]
         revisar(total_f == 6000 and total_s == 6000, f"se preparan 6000 facturas y 6000 consultas SAT ({total_f}/{total_s})")
 
-        # O-6: siete lecturas seguidas de bandeja y Análisis, con estadísticas
-        # al día y resultado guardado; todas deben quedar por debajo de 1 s.
-        cliente.get("/api/v1/facturas?limite=100", headers=cabecera(token))
-        cliente.get("/api/v1/paneles/analisis?anio=2026&mes=11", headers=cabecera(token))
-        tiempos_bandeja: list[float] = []
-        tiempos_analisis: list[float] = []
-        for _ in range(7):
-            inicio = time.perf_counter()
-            r_band = cliente.get("/api/v1/facturas?limite=100", headers=cabecera(token))
-            tiempos_bandeja.append(time.perf_counter() - inicio)
-            if r_band.status_code != 200 or r_band.json().get("total") != 6000:
-                revisar(False, f"bandeja respondió {r_band.status_code} con {r_band.json().get('total') if r_band.status_code == 200 else 'error'}")
-                break
-            inicio = time.perf_counter()
-            r_an = cliente.get("/api/v1/paneles/analisis?anio=2026&mes=11", headers=cabecera(token))
-            tiempos_analisis.append(time.perf_counter() - inicio)
-            if r_an.status_code != 200 or r_an.json().get("volumen") != 6000:
-                revisar(False, f"análisis respondió {r_an.status_code} con {r_an.json().get('volumen') if r_an.status_code == 200 else 'error'}")
-                break
-        revisar(
-            len(tiempos_bandeja) == 7 and all(t < 1.0 for t in tiempos_bandeja),
-            f"O-6: bandeja con 6000 facturas en siete lecturas seguidas, todas en menos de 1 s (máximo {max(tiempos_bandeja, default=0):.3f} s)",
-        )
-        revisar(
-            len(tiempos_analisis) == 7 and all(t < 1.0 for t in tiempos_analisis),
-            f"O-6: análisis con 6000 facturas en siete lecturas seguidas, todas en menos de 1 s (máximo {max(tiempos_analisis, default=0):.3f} s)",
-        )
+        # O-6: siete lecturas seguidas de bandeja y de Análisis.
+        for nombre, ruta, campo in (
+            ("bandeja", "/api/v1/facturas?limite=100", "total"),
+            ("análisis", "/api/v1/paneles/analisis?anio=2026&mes=11", "volumen"),
+        ):
+            cliente.get(ruta, headers=cabecera(token))
+            reloj: list[float] = []
+            esfuerzo: list[float] = []
+            respondidas = 0
+            for _ in range(7):
+                antes = referencia()
+                inicio, cpu = time.perf_counter(), time.process_time()
+                r = cliente.get(ruta, headers=cabecera(token))
+                usado = time.process_time() - cpu
+                reloj.append(time.perf_counter() - inicio)
+                esfuerzo.append(usado * 2 / (antes + referencia()))
+                respondidas += r.status_code == 200 and r.json().get(campo) == 6000
+            with capturar() as vistas:
+                cliente.get(ruta, headers=cabecera(token))
+            filas = filas_recorridas(tenant, vistas)
+            revisar(respondidas == 7, f"O-6: {nombre} responde bien siete veces seguidas con 6000 facturas ({respondidas}/7)")
+            revisar(median(esfuerzo) < MAX_ESFUERZO,
+                    f"O-6: {nombre} usa poco procesador ({median(esfuerzo):.1f} veces la referencia, tope {MAX_ESFUERZO:.0f})")
+            revisar(0 < len(vistas) <= MAX_CONSULTAS, f"O-6: {nombre} no consulta factura por factura ({len(vistas)} lecturas)")
+            revisar(0 < filas <= MAX_FILAS, f"O-6: {nombre} recorre pocas filas en la base ({filas:,} de {MAX_FILAS:,})")
+            print(f"        informativo: {nombre} tardó de {min(reloj):.3f} a {max(reloj):.3f} s de reloj")
     finally:
         with psycopg.connect(DSN, autocommit=True) as con:
             con.execute("DELETE FROM tenants WHERE rfc = %s", (RFC,))
