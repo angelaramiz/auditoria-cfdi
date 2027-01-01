@@ -475,19 +475,21 @@ def probar_bucket(t: Path, base, origen: str, cliente: list[str]) -> None:
         rd.MAXIMO_PAQUETE = maximo
         revisar(codigo == 2 and "2 GB" in salida and not (t / "enorme.pqc").exists(), "si no cabe en un respaldo lo dice y no lo crea")
 
+        reales = {n: os.environ.get(f"AUDITORIA_PRUEBA_S3_{n}", "") for n in s3.VARIABLES[:5]}
+        otro = os.environ.get("AUDITORIA_PRUEBA_S3_BUCKET_DESTINO")
+        if otro and all(reales.values()):
+            ida_y_vuelta("servidor real", reales, otro)
+            salidas = [x.replace(reales["SECRET_ACCESS_KEY"], s3.SECRETO).replace(reales["ACCESS_KEY_ID"], s3.LLAVE) for x in salidas]
+
         with psycopg.connect(origen) as con:
             con.execute("DELETE FROM trabajos WHERE parametros->>'ruta_relativa' ~ '(alterado|ausente)'")
+        s3.configurar_listo(simulado)
         os.environ["AUDITORIA_ALMACEN"] = "s3"
         codigo, salida = correr("crear", "--salida", t / "completo.pqc", "--bucket", origen=origen)
         revisar(codigo == 0 and "INCOMPLETO" not in salida and "AVISO" not in salida, "con todos los originales íntegros termina en 0 sin avisos")
         codigo, salida = correr("revisar", "--entrada", t / "completo.pqc")
         revisar(codigo == 0 and "está completo" in salida, "y revisar dice que está completo")
 
-        reales = {n: os.environ.get(f"AUDITORIA_PRUEBA_S3_{n}", "") for n in s3.VARIABLES[:5]}
-        otro = os.environ.get("AUDITORIA_PRUEBA_S3_BUCKET_DESTINO")
-        if otro and all(reales.values()):
-            ida_y_vuelta("servidor real", reales, otro)
-            salidas = [x.replace(reales["SECRET_ACCESS_KEY"], s3.SECRETO).replace(reales["ACCESS_KEY_ID"], s3.LLAVE) for x in salidas]
         todo = "".join(salidas)
         revisar(s3.SECRETO not in todo and s3.LLAVE not in todo, "las llaves del bucket nunca se imprimen")
     finally:
