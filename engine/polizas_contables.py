@@ -41,7 +41,7 @@ import contabilidad_base
 import iva
 import paneles_control
 import segunda_revision
-from contabilidad import ConflictoContable, ErrorContabilidad, NoEncontrado
+from contabilidad import AlmacenSinRespuesta, ConflictoContable, ErrorContabilidad, NoEncontrado
 from resultados import a_centavos, fmt_centavos
 
 # Catálogo base de balance para pólizas (C1/C2 del plan). Los códigos son
@@ -1762,7 +1762,7 @@ def _fechas_pago_complemento(
         except almacen.ErrorAlmacen as error:
             # Sin almacén no se sabe si falta el original: no se registra un
             # bloqueo que pida volver a cargarlo.
-            raise ErrorContabilidad(
+            raise AlmacenSinRespuesta(
                 "El almacén de archivos originales no responde; no se generaron pólizas. Inténtalo de nuevo."
             ) from error
         except almacen.ArchivoAusente:

@@ -447,6 +447,8 @@ def _procesar_reproceso(trabajo: dict, dsn: str) -> dict:
         resultado = paneles_control.ejecutar_reproceso_trabajo(dsn, trabajo)
         _marcar(dsn, tenant_id, trabajo_id, "terminado", progreso=100, resultado=resultado, error=None)
         return {"id": trabajo_id, "tenant_id": tenant_id, "estado": "terminado", "resultado": resultado, "error": None}
+    except almacen.ErrorAlmacen as error:
+        return _aplazar(dsn, tenant_id, trabajo_id, str(error)[:1000])
     except Exception as error:  # noqa: BLE001
         mensaje = f"{type(error).__name__}: {error}"[:1000]
         _marcar(dsn, tenant_id, trabajo_id, "fallido", progreso=0, resultado=None, error=mensaje)

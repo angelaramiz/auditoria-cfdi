@@ -272,12 +272,18 @@ def _intervalo_mes(anio: int, mes: int) -> tuple[date, date]:
 # Fuentes de evidencia
 # ---------------------------------------------------------------------------
 
-def localizar_xml(con, tenant_id, factura: dict[str, Any] | Any) -> tuple[bytes | None, dict[str, Any] | None]:
+def localizar_xml(
+    con, tenant_id, factura: dict[str, Any] | Any, *, exigir_almacen: bool = True
+) -> tuple[bytes | None, dict[str, Any] | None]:
     """Busca el XML original de la factura en el almacén por huella o UUID.
 
     Revisa todos los envíos del mismo archivo: si uno se perdió y se volvió a
     subir, usa el que sí está. Sin XML devuelve ``(None, {"falta": ...})`` si hay
     constancia de que existió, y ``(None, None)`` si no la hay.
+
+    Si el almacén no responde y ninguna copia íntegra se pudo leer, no se sabe si
+    el original falta: lanza ``ErrorAlmacen``. Con ``exigir_almacen=False`` lo
+    anota como ``{"falta": "sin_respuesta"}`` para quien sólo refresca de paso.
     """
     filas = []
     if factura.get("xml_hash"):
@@ -306,6 +312,7 @@ def localizar_xml(con, tenant_id, factura: dict[str, Any] | Any) -> tuple[bytes 
         ).fetchall()
     alterado = None
     falta = None
+    sin_respuesta: tuple[almacen.ErrorAlmacen, dict[str, Any]] | None = None
     for fila in filas:
         parametros = fila.get("parametros") or {}
         if isinstance(parametros, str):
@@ -322,6 +329,11 @@ def localizar_xml(con, tenant_id, factura: dict[str, Any] | Any) -> tuple[bytes 
         except FileNotFoundError:
             falta = falta or {"falta": "ausente", "archivo": nombre, "trabajo_id": str(fila["id"])}
             continue
+        except almacen.ErrorAlmacen as error:
+            sin_respuesta = sin_respuesta or (
+                error, {"falta": "sin_respuesta", "archivo": nombre, "trabajo_id": str(fila["id"])}
+            )
+            continue
         except (ValueError, OSError):
             falta = falta or {"falta": "ilegible", "archivo": nombre, "trabajo_id": str(fila["id"])}
             continue
@@ -336,8 +348,12 @@ def localizar_xml(con, tenant_id, factura: dict[str, Any] | Any) -> tuple[bytes 
         # Un archivo cambiado sólo se usa si no hay otro íntegro; la comparación
         # de huellas lo señala después.
         alterado = alterado or (datos, origen)
+    if sin_respuesta and exigir_almacen:
+        raise sin_respuesta[0]
     if alterado:
         return alterado
+    if sin_respuesta:
+        return None, sin_respuesta[1]
     return None, falta
 
 
@@ -351,6 +367,11 @@ def _motivo_sin_xml(falta: dict[str, Any] | None) -> str:
     nombre = f" «{falta['archivo']}»" if falta.get("archivo") else ""
     if falta["falta"] == "ilegible":
         return f"El archivo XML original{nombre} se recibió, pero el almacén no lo pudo leer; {cierre}"
+    if falta["falta"] == "sin_respuesta":
+        return (
+            f"El almacén de archivos originales no respondió al buscar el XML original{nombre}. El archivo no se da "
+            f"por perdido: vuelve a verificar la factura en unos minutos; mientras tanto {cierre}"
+        )
     return (
         f"No se encontró el archivo XML original{nombre}: se recibió, pero ya no está en el almacén. "
         f"Vuelve a subir el mismo archivo; mientras tanto {cierre}"
@@ -1823,12 +1844,12 @@ def _hecho_contabilidad(con, tenant_id, factura, factura_xml, empresa_rfc: str |
 
 def construir_hechos(
     con, tenant_id, factura, empresa_rfc: str | None = None, ahora: datetime | None = None,
-    cache: dict | None = None,
+    cache: dict | None = None, exigir_almacen: bool = True,
 ) -> list[dict[str, Any]]:
     """Arma los hechos verificables de una factura sin escribir en la base."""
     momento = _ahora(ahora)
     hechos: list[dict[str, Any]] = []
-    datos, origen = localizar_xml(con, tenant_id, factura)
+    datos, origen = localizar_xml(con, tenant_id, factura, exigir_almacen=exigir_almacen)
     factura_xml = None
     if datos is None:
         hechos.append(
@@ -2053,15 +2074,23 @@ def verificar_factura(
     ahora: datetime | None = None,
     persistir: bool = True,
     cache: dict | None = None,
+    exigir_almacen: bool = True,
 ) -> dict[str, Any]:
-    """Recalcula el expediente de verdad de una factura y lo devuelve."""
+    """Recalcula el expediente de verdad de una factura y lo devuelve.
+
+    Con el almacén de originales caído lanza ``ErrorAlmacen`` sin guardar nada.
+    Los procesos que sólo refrescan el expediente de paso usan
+    ``exigir_almacen=False``: su trabajo principal no se pierde por eso.
+    """
     uuid_norm = _normalizar_uuid(factura_uuid)
     factura = con.execute("SELECT * FROM facturas WHERE lower(uuid_cfdi) = lower(%s)", (uuid_norm,)).fetchone()
     if not factura:
         raise NoEncontrada("Factura no encontrada en la empresa.")
     empresa = con.execute("SELECT rfc FROM tenants WHERE id = %s", (str(tenant_id),)).fetchone()
     empresa_rfc = empresa["rfc"] if empresa else None
-    hechos = construir_hechos(con, tenant_id, factura, empresa_rfc=empresa_rfc, ahora=ahora, cache=cache)
+    hechos = construir_hechos(
+        con, tenant_id, factura, empresa_rfc=empresa_rfc, ahora=ahora, cache=cache, exigir_almacen=exigir_almacen
+    )
 
     if not persistir:
         resumen = resumir_hechos(hechos)
@@ -2165,7 +2194,7 @@ def reabrir_hecho(con, tenant_id, factura_uuid: str, clave: str) -> dict[str, An
     return verificar_factura(con, tenant_id, uuid_norm)
 
 
-def verificar_periodo(con, tenant_id, anio: int, mes: int) -> dict[str, Any]:
+def verificar_periodo(con, tenant_id, anio: int, mes: int, *, exigir_almacen: bool = True) -> dict[str, Any]:
     """Verifica todas las facturas del mes y devuelve el resumen persistido."""
     desde, hasta = _intervalo_mes(anio, mes)
     filas = con.execute(
@@ -2174,7 +2203,7 @@ def verificar_periodo(con, tenant_id, anio: int, mes: int) -> dict[str, Any]:
     ).fetchall()
     cache: dict = {}  # el libro de IVA y la contabilidad se calculan una vez por mes
     for fila in filas:
-        verificar_factura(con, tenant_id, fila["uuid_cfdi"], cache=cache)
+        verificar_factura(con, tenant_id, fila["uuid_cfdi"], cache=cache, exigir_almacen=exigir_almacen)
     return resumen_periodo(con, tenant_id, anio, mes)
 
 
@@ -2296,7 +2325,7 @@ def verificar_importacion(dsn: str, tenant_id, importacion_id) -> int:
         verificadas = 0
         for fila in filas:
             try:
-                verificar_factura(con, tenant_id, fila["uuid_cfdi"])
+                verificar_factura(con, tenant_id, fila["uuid_cfdi"], exigir_almacen=False)
                 verificadas += 1
             except NoEncontrada:
                 continue
@@ -2329,7 +2358,7 @@ def refrescar_objetivo(con, tenant_id, tipo_objetivo: str, objetivo_uuid: str) -
     actualizadas = 0
     for uuid_cfdi in uuids:
         try:
-            verificar_factura(con, tenant_id, uuid_cfdi)
+            verificar_factura(con, tenant_id, uuid_cfdi, exigir_almacen=False)
             actualizadas += 1
         except NoEncontrada:
             continue

@@ -59,6 +59,19 @@ from paneles import (
     validar_uuid,
 )
 
+
+class AlmacenSinRespuesta(ErrorPanel, almacen.ErrorAlmacen):
+    """El almacén de originales no responde: no se sabe si el original falta (503)."""
+
+    def __init__(self, archivo: str):
+        super().__init__(
+            f"El almacén de archivos originales no respondió al buscar «{archivo}». El archivo no se da por perdido y "
+            "no se creó una auditoría nueva; inténtalo de nuevo en unos minutos.",
+            503,
+            "almacen_sin_respuesta",
+        )
+
+
 NOMBRES_IMP = {"001": "ISR", "002": "IVA", "003": "IEPS", "004": "IEH"}
 ESTADOS_RESULTADO = ("LISTO", "EXCEPCION")
 _CODIGOS_CIERRE_DEFINITIVOS = ("periodo_cerrado",)
@@ -2935,6 +2948,10 @@ def _candidatos_guardados(con, tenant_id: str, fila: dict, problemas: list[dict]
             if problemas is not None:
                 problemas.append({**problema, "estado": "ausente"})
             continue
+        except almacen.ErrorAlmacen:
+            if problemas is not None:
+                problemas.append({**problema, "estado": "sin_respuesta"})
+            continue
         except (ValueError, OSError):
             if problemas is not None:
                 problemas.append({**problema, "estado": "ilegible"})
@@ -2979,11 +2996,16 @@ def _recuperar_procedencia_guardada(
     original); si no hay, hojas/CSV/PDF cuyo folio aparezca en sus filas, solo
     si no hay ambigüedad ni un XML sustituido. Un original cambiado no cuenta
     como prueba, y si era de otra clase deja duda. Ante duda devuelve None (409).
+    Si el almacén no respondió y lo leído no basta, lanza ``AlmacenSinRespuesta``.
     """
+    problemas = problemas if problemas is not None else []
     candidatos = _candidatos_guardados(con, tenant_id, fila, problemas)
     for candidato in candidatos:
         if candidato["coincide_hash"] and candidato["clase_final"]:
             return candidato["clase_final"]
+    for problema in problemas:
+        if problema["estado"] == "sin_respuesta":
+            raise AlmacenSinRespuesta(problema["archivo"])
     if any(c.get("sospechoso") for c in candidatos):
         return None
     validos = {
@@ -3015,7 +3037,7 @@ def _mensaje_originales(problemas: list[dict]) -> str:
 
 
 def _procedencia_para_reproceso(con, tenant_id: str, fila: dict) -> str:
-    """Procedencia real para reprocesar; rechaza con 409 si no se puede saber."""
+    """Procedencia real para reprocesar; 409 si no se puede saber, 503 si el almacén no responde."""
     actual = fila.get("procedencia")
     if actual:
         return str(actual).strip().lower()

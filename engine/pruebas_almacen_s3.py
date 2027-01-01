@@ -549,6 +549,7 @@ def probar_con_base(base: dict) -> None:
         limpiar()
         probar_api(empresa, dsn)
         probar_aplazado(empresa, dsn)
+        probar_lecturas_con_corte(empresa, dsn)
         probar_procesos(empresa, dsn, base)
     finally:
         limpiar()
@@ -667,6 +668,140 @@ def probar_aplazado(empresa: str, dsn: str) -> None:
         con.execute("UPDATE trabajos SET parametros = parametros || jsonb_build_object('no_antes_de', now() - interval '1 second') WHERE id = %s", (trabajo,))
     resultado = worker.procesar_siguiente(dsn=dsn, tenant_id=empresa)
     revisar(bool(resultado) and resultado["estado"] == "terminado", "al volver el almacén, termina solo")
+
+
+def probar_lecturas_con_corte(empresa: str, dsn: str) -> None:
+    """O-55: sin almacén no se sabe si falta el original; es un 503 que se reintenta, no un 409."""
+    import psycopg
+    from fastapi.testclient import TestClient
+    from psycopg.rows import dict_row
+
+    import api
+    import api_contabilidad
+    import paneles_control
+    import polizas_contables
+    import verdad
+    import worker
+
+    print("Lecturas con el almacén caído (O-55)")
+    folio = str(uuid.uuid4())
+    datos = FACTURA.read_bytes()
+    sha = hashlib.sha256(datos).hexdigest()
+    limpiar()
+    almacen_s3.DepositoS3().comprobar()
+    rutas = [almacen.guardar(empresa, str(uuid.uuid4()), n, datos)["ruta_relativa"] for n in ("uno.xml", "dos.xml")]
+
+    def consulta(orden: str, *valores):
+        with psycopg.connect(dsn, row_factory=dict_row) as con:
+            con.execute("SELECT set_config('app.tenant_id', %s, false)", (empresa,))
+            cursor = con.execute(orden, valores)
+            return cursor.fetchall() if cursor.description else None
+
+    def registrar(ruta: str) -> None:
+        consulta("INSERT INTO trabajos (tenant_id, tipo, origen, estado, sha256, parametros) "
+                 "VALUES (%s, 'importacion', 'api', 'terminado', %s, %s::jsonb)",
+                 empresa, sha, json.dumps({"ruta_relativa": ruta, "nombre_original": ruta.rsplit("/", 1)[-1]}))
+
+    consulta("DELETE FROM trabajos WHERE tenant_id = %s", empresa)
+    usuario = consulta("INSERT INTO usuarios (tenant_id, email, nombre, rol, password_hash) "
+                       "VALUES (%s, 'almacen@prueba.mx', 'Prueba', 'administrador', 'x') RETURNING id", empresa)[0]["id"]
+    consulta("INSERT INTO facturas (tenant_id, uuid_cfdi, tipo, rfc_emisor, nombre_emisor, rfc_receptor, fecha, metodo_pago, forma_pago, "
+             "subtotal, total, xml_hash, desglose_impuestos, procedencia) VALUES (%s, %s, 'I', 'AAA010101AAA', 'Proveedor', 'ALS3240516A1', "
+             "'2026-11-15', 'PUE', '03', 100, 116, %s, false, NULL)", empresa, folio, sha)
+    registrar(rutas[0])
+
+    async def sesion() -> dict:
+        return {"tenant_id": empresa, "usuario_id": str(usuario), "rol": "administrador"}
+
+    def expedientes() -> int:
+        return consulta("SELECT count(*) AS n FROM verdad_expedientes e JOIN facturas f ON f.id = e.factura_id "
+                        "WHERE f.uuid_cfdi = %s", folio)[0]["n"]
+
+    def reprocesos() -> int:
+        return consulta("SELECT count(*) AS n FROM trabajos WHERE tipo = 'reproceso_factura'")[0]["n"]
+
+    api.aplicacion.dependency_overrides[api.sesion_actual] = sesion
+    cliente = TestClient(api.aplicacion, raise_server_exceptions=False)
+    reproceso = (f"/api/v1/paneles/control/facturas/{folio}/reprocesar", {"desde_etapa": "recepcion", "motivo": "Prueba del almacén"})
+    casos = (
+        ("abrir la Fuente de verdad", lambda: cliente.get(f"/api/v1/verdad/facturas/{folio}")),
+        ("verificar la factura", lambda: cliente.post(f"/api/v1/verdad/facturas/{folio}/verificar")),
+        ("verificar el mes", lambda: cliente.post("/api/v1/verdad/periodo/verificar", json={"anio": 2026, "mes": 11})),
+        ("pedir el reproceso", lambda: cliente.post(reproceso[0], json=reproceso[1])),
+    )
+    try:
+        for falla in ("corte", (503, "SlowDown")):
+            limpiar(siempre=falla)
+            for texto, pedir in casos:
+                r = pedir()
+                revisar(r.status_code == 503 and "no se da por perdido" in r.text and s3_sin_llaves(r.text),
+                        f"{texto} con el almacén caído responde 503 ({r.status_code})")
+        revisar(expedientes() == 0 and reprocesos() == 0, "y no guarda ningún veredicto ni encola nada")
+
+        with psycopg.connect(dsn, row_factory=dict_row) as con:
+            con.execute("SELECT set_config('app.tenant_id', %s, false)", (empresa,))
+            hechas = verdad.refrescar_objetivo(con, empresa, "estatus", folio)
+        motivos = [f["motivo"] for f in consulta(
+            "SELECT h.motivo FROM verdad_hechos h JOIN facturas f ON f.id = h.factura_id "
+            "WHERE h.clave = 'huella_xml' AND f.uuid_cfdi = %s", folio)]
+        revisar(hechas == 1 and len(motivos) == 1 and "no respondió" in motivos[0] and "ya no está" not in motivos[0],
+                "guardar un estatus o un pago no falla por el almacén, y el motivo no dice que el archivo se perdió")
+
+        comp = {"id": str(uuid.uuid4()), "uuid_rep": str(uuid.uuid4()), "fechas_pago": None}
+        with psycopg.connect(dsn, row_factory=dict_row) as con:
+            con.execute("SELECT set_config('app.tenant_id', %s, false)", (empresa,))
+            error = lanza(polizas_contables.ErrorContabilidad, polizas_contables._fechas_pago_complemento, con, empresa, comp, [])
+        revisar(error is not None and api_contabilidad._cortar(error).status_code == 503, "generar pólizas también responde 503")
+
+        limpiar()
+        r = cliente.post(reproceso[0], json=reproceso[1])
+        revisar(r.status_code == 202, f"al volver el almacén, el reproceso se acepta ({r.status_code})")
+        consulta("UPDATE facturas SET procedencia = NULL WHERE uuid_cfdi = %s", folio)
+        limpiar(siempre="corte")
+        resultado = worker.procesar_siguiente(dsn=dsn, tenant_id=empresa)
+        fila = consulta("SELECT estado, error, intentos FROM trabajos WHERE tipo = 'reproceso_factura'")[0]
+        revisar(resultado["estado"] == "pendiente" and fila["estado"] == "pendiente" and "no respondió" in (fila["error"] or "")
+                and fila["intentos"] == 0, f"un reproceso en cola se aplaza, no falla ({fila['estado']})")
+        limpiar()
+        consulta("UPDATE trabajos SET parametros = parametros || jsonb_build_object('no_antes_de', now() - interval '1 second') "
+                 "WHERE tipo = 'reproceso_factura'")
+        resultado = worker.procesar_siguiente(dsn=dsn, tenant_id=empresa)
+        revisar(bool(resultado) and resultado["estado"] == "terminado", "y termina solo cuando vuelve")
+        r = cliente.get(f"/api/v1/verdad/facturas/{folio}")
+        revisar(r.status_code == 200 and expedientes() == 1, f"la Fuente de verdad vuelve a responder ({r.status_code})")
+
+        registrar(rutas[1])
+        leer = almacen.leer
+
+        def solo_dos(ruta, *resto):
+            if ruta == rutas[0]:
+                raise almacen_s3.AlmacenSinRespuesta("El almacén de originales no responde; inténtalo en unos segundos.")
+            return leer(ruta, *resto)
+
+        consulta("UPDATE facturas SET procedencia = NULL WHERE uuid_cfdi = %s", folio)
+        almacen.leer = solo_dos
+        try:
+            r = cliente.get(f"/api/v1/verdad/facturas/{folio}")
+            with psycopg.connect(dsn, row_factory=dict_row) as con:
+                con.execute("SELECT set_config('app.tenant_id', %s, false)", (empresa,))
+                fila = con.execute("SELECT * FROM facturas WHERE uuid_cfdi = %s", (folio,)).fetchone()
+                origen = paneles_control._procedencia_para_reproceso(con, empresa, fila)
+                con.rollback()
+        finally:
+            almacen.leer = leer
+        revisar(r.status_code == 200 and origen == "xml", "si otra copia íntegra sí se puede leer, se usa esa")
+
+        for clave in [k for k in Servidor.objetos if k.endswith(tuple(rutas))]:
+            del Servidor.objetos[clave]
+        r = cliente.post(reproceso[0], json=reproceso[1])
+        revisar(r.status_code == 409 and "ya no está en el almacén" in r.text, f"un original realmente perdido sigue dando 409 ({r.status_code})")
+    finally:
+        api.aplicacion.dependency_overrides.clear()
+        limpiar()
+
+
+def s3_sin_llaves(texto: str) -> bool:
+    return LLAVE not in texto and SECRETO not in texto
 
 
 def probar_procesos(empresa: str, dsn: str, base: dict) -> None:

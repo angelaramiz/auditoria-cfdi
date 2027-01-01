@@ -227,6 +227,8 @@ def _cortar(error: contabilidad.ErrorContabilidad) -> HTTPException:
         return HTTPException(status_code=404, detail=str(error))
     if isinstance(error, contabilidad.ConflictoContable):
         return HTTPException(status_code=409, detail=str(error))
+    if isinstance(error, contabilidad.AlmacenSinRespuesta):
+        return HTTPException(status_code=503, detail=str(error))
     return HTTPException(status_code=400, detail=str(error))
 
 

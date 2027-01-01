@@ -63,6 +63,10 @@ class ErrorContabilidad(Exception):
     """Error de validación o de negocio de contabilidad."""
 
 
+class AlmacenSinRespuesta(ErrorContabilidad):
+    """El almacén de archivos originales no responde; se puede reintentar."""
+
+
 class NoEncontrado(ErrorContabilidad):
     """El recurso no existe en la empresa de la sesión."""
 
