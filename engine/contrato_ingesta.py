@@ -51,15 +51,34 @@ def recibir_archivo(
     extra = {k: v for k, v in (extra_parametros or {}).items() if v is not None}
     ctx = dict(contexto or {})
 
+    def reponer_original(trabajo_id, ruta) -> bool | None:
+        # Mismo archivo: no se vuelve a importar, pero si el original se perdió o
+        # cambió en el almacén, se aprovecha para reponerlo.
+        # Si no se puede reponer, el duplicado se acepta igual y el fallo se dice.
+        if not ruta:
+            return None
+        try:
+            repuesto = almacen.reponer(str(tenant_id), ruta, sha, datos) or None
+        except (OSError, ValueError):
+            repuesto = False
+        if repuesto is not None and bitacora:
+            bitacora(
+                con, tenant_id, usuario_id,
+                "archivo_original_repuesto" if repuesto else "archivo_original_no_repuesto",
+                {"sha256": sha, "trabajo_id": str(trabajo_id), "origen": origen, **ctx},
+            )
+        return repuesto
+
     existente = con.execute(
         """
-        SELECT id, estado FROM trabajos
+        SELECT id, estado, parametros->>'ruta_relativa' AS ruta FROM trabajos
         WHERE sha256 = %s AND estado IN ('pendiente', 'procesando', 'terminado')
         ORDER BY creado_en DESC LIMIT 1
         """,
         (sha,),
     ).fetchone()
     if existente:
+        repuesto = reponer_original(existente["id"], existente["ruta"])
         if bitacora:
             bitacora(
                 con, tenant_id, usuario_id, "archivo_canal_duplicado",
@@ -71,6 +90,7 @@ def recibir_archivo(
             "trabajo_id": str(existente["id"]),
             "estado": existente["estado"],
             "sha256": sha,
+            **({} if repuesto is None else {"original_repuesto": repuesto}),
         }
 
     previa = con.execute(
@@ -82,6 +102,17 @@ def recibir_archivo(
         (sha,),
     ).fetchone()
     if previa:
+        # Ya se importó, pero su trabajo no quedó vigente (por ejemplo, falló
+        # después de importar): su original también se repone.
+        guardado = con.execute(
+            """
+            SELECT id, parametros->>'ruta_relativa' AS ruta FROM trabajos
+             WHERE sha256 = %s AND parametros->>'ruta_relativa' IS NOT NULL
+             ORDER BY creado_en DESC LIMIT 1
+            """,
+            (sha,),
+        ).fetchone()
+        repuesto = reponer_original(guardado["id"], guardado["ruta"]) if guardado else None
         if bitacora:
             bitacora(
                 con, tenant_id, usuario_id, "archivo_canal_duplicado",
@@ -94,6 +125,7 @@ def recibir_archivo(
             "archivo": previa["nombre"],
             "estado": previa["estado"],
             "sha256": sha,
+            **({} if repuesto is None else {"original_repuesto": repuesto}),
         }
 
     uuid_cfdi = uuid_de_cfdi(datos) if origen == "sat" else None

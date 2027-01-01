@@ -62,6 +62,62 @@ comparten archivos y no hace falta separar servicios (Render no comparte discos
 entre servicios). La misma imagen atiende los dos productos con
 `AUDITORIA_SERVICIO=auditoria|contabilidad`.
 
+### Variables de base en el Blueprint de Render (24 dic 2026)
+
+Producción ya usa Supabase, no `auditoria-db`, pero `render.yaml` seguía
+tomando `DATABASE_URL` de `fromDatabase: auditoria-db` y no declaraba
+`AUDITORIA_IDENTIDAD_URL`. El cambio de configuración deja así las cosas:
+
+- `auditoria-cfdi` (único servicio activo del Blueprint): `DATABASE_URL` y
+  `AUDITORIA_IDENTIDAD_URL` se declaran con `sync: false` y sin valor. Se
+  capturan a mano en el panel de Render con el session pooler IPv4 de
+  Supabase; el repo no guarda cadenas de conexión ni contraseñas.
+- `contabilidad-cfdi` es un servicio web Docker **independiente**, creado a
+  mano y no gestionado por el `render.yaml` activo (el bloque del final está
+  comentado). Sus `DATABASE_URL` y `AUDITORIA_IDENTIDAD_URL` se revisan y
+  fijan a mano en su propio panel. El bloque comentado queda alineado a
+  `sync: false` por si algún día se incorpora al Blueprint.
+- `auditoria-db` se deja declarada en `render.yaml` como respaldo temporal
+  hasta el 17-ene-2027, aunque ya no la use `DATABASE_URL`. No se quita todavía.
+
+Comportamiento de Render que respalda el cambio (documentación oficial):
+
+- `sync: false` solo pide valor al crear el Blueprint por primera vez; al
+  actualizar un Blueprint existente Render **ignora** las variables con
+  `sync: false` y hay que capturarlas a mano en el panel
+  ([Blueprint YAML Reference, "Prompting for secret values"](https://render.com/docs/blueprint-spec.md#prompting-for-secret-values)).
+  Render además **conserva** las variables existentes aunque se omitan del
+  archivo ([Blueprint YAML Reference, "Setting environment variables"](https://render.com/docs/blueprint-spec.md#setting-environment-variables)).
+  Por tanto, pasar `DATABASE_URL` de `fromDatabase` a `sync: false` no borra
+  el valor actual: deja de gestionarlo el Blueprint y hay que comprobar en el
+  panel que cada servicio tenga el de Supabase antes de sincronizar.
+- Quitar una definición de `render.yaml` **no borra** el recurso; los recursos
+  existentes permanecen salvo excepciones como réplicas de lectura
+  ([Blueprints, "Deleting resources"](https://render.com/docs/infrastructure-as-code.md#deleting-resources)).
+- El Blueprint sincroniza solo al hacer push a su rama ligada y redespliega
+  los servicios afectados salvo que se desactive *Auto Sync* en la página de
+  ajustes del Blueprint
+  ([Blueprints, "Disabling automatic sync"](https://render.com/docs/infrastructure-as-code.md#disabling-automatic-sync)).
+- `autoDeploy: false` en el servicio equivale al campo actual
+  `autoDeployTrigger: off`: un commit nuevo no publica por sí solo
+  ([Blueprint YAML Reference, `autoDeployTrigger`](https://render.com/docs/blueprint-spec.md#autodeploytrigger)).
+
+**Fusionar no publica (1 ene 2027).** `render.yaml` lleva `autoDeploy: false` en
+el servicio activo y en el bloque comentado de Contabilidad. El archivo solo no
+alcanza; **antes de fusionarlo** hay que dejar así el panel de Render:
+
+1. Blueprint: *Auto Sync: No*. Con la sincronización activa, el propio cambio de
+   `render.yaml` puede volver a desplegar.
+2. `auditoria-cfdi`: *Auto-Deploy: Off*. Mientras no se sincronice el Blueprint
+   manda lo que diga el panel, no el archivo.
+3. `contabilidad-cfdi`: *Auto-Deploy: Off*. El Blueprint no lo gestiona.
+4. En los dos servicios, `DATABASE_URL` y `AUDITORIA_IDENTIDAD_URL` tienen el
+   valor de Supabase.
+
+Desde entonces cada publicación se pide con *Manual Deploy* en cada servicio, y
+la app aplica sus migraciones al arrancar. `engine/pruebas_render.py` avisa si
+el archivo vuelve a publicar solo o a tomar la conexión de `auditoria-db`.
+
 **Instancias desplegadas (actualizado el 22 dic 2026, plan gratuito):**
 
 | Servicio | URL | `/salud` verificado | Base lógica |
@@ -220,6 +276,55 @@ La imagen descarga los XSD oficiales del SAT durante la construcción
 del borde lo pone Render; el TLS híbrido post-cuántico depende de que su
 balanceador negocie X25519MLKEM768.
 
+### Originales en un bucket privado (Supabase Storage)
+
+El disco de Render es efímero en el plan gratuito. Con `AUDITORIA_ALMACEN=s3`
+los originales se guardan en un bucket **privado** por protocolo S3. Sin estas
+variables todo sigue en el disco.
+
+| Variable | Valor |
+|---|---|
+| `AUDITORIA_ALMACEN` | `s3` |
+| `AUDITORIA_S3_ENDPOINT` | `https://<ref>.storage.supabase.co/storage/v1/s3` |
+| `AUDITORIA_S3_REGION` | Región del proyecto |
+| `AUDITORIA_S3_BUCKET` | Nombre del bucket, creado como privado |
+| `AUDITORIA_S3_ACCESS_KEY_ID` | Secreto (`sync: false`) |
+| `AUDITORIA_S3_SECRET_ACCESS_KEY` | Secreto (`sync: false`) |
+| `AUDITORIA_S3_MAX_MB` | Opcional; 50 por omisión (tope del plan gratuito) |
+
+- Van en los dos servicios. Cada archivo queda en `<empresa>/<trabajo>/<nombre>`.
+  Auditoría y Contabilidad pueden compartir bucket: los identificadores no se
+  repiten.
+- Las llaves S3 de Supabase abren **todos** los buckets del proyecto y no pasan
+  por RLS. Solo viven en el servidor, como variables secretas: nunca en la app
+  de escritorio, en los registros ni en las respuestas. Lo vigila
+  `engine/pruebas_almacen_s3.py` (`probar_llaves_fuera` y `probar_procesos`).
+- Pendiente futuro: direcciones firmadas de corta duración. Hoy no se generan,
+  ni públicas ni firmadas, porque ninguna pantalla descarga originales.
+- Si falta una variable, el servicio no arranca y dice cuál.
+- **No se guarda ningún original hasta confirmar que el bucket es privado.** Cada
+  proceso (API y worker) lo comprueba al arrancar y cada 10 minutos: guarda y lee
+  un archivo de prueba y confirma que sin llaves no se puede leer. Si falla,
+  deja de guardar y reintenta cada 20 segundos. A mano:
+  `python engine/almacen_s3.py comprobar`.
+- Mientras tanto la API responde `503` a los archivos nuevos y la cola espera;
+  `/salud` lo explica en `worker.ultimo_error`. Una importación interrumpida por
+  una caída del bucket vuelve sola a la cola un minuto después.
+- Cada archivo se lee de vuelta y se compara su huella antes de darlo por
+  guardado, y otra vez cada que se lee.
+- Los originales que sigan en el disco se suben solos al arrancar, antes de
+  atender la cola y sin borrar ni reemplazar nada: si la clave ya existe, el
+  servicio rechaza la escritura (`If-None-Match: *`). `python engine/subir_originales.py` dice qué falta y `--aplicar` lo sube.
+- Antes de activar: Supabase no documenta `If-None-Match` en su compatibilidad S3
+  y las versiones viejas de Storage lo ignoran. Se probó con la 1.112.57. En el
+  proyecto real hay que confirmar que escribir dos veces la misma clave con ese
+  encabezado responde `412` la segunda vez.
+- El respaldo de los originales va junto con el de la base: ver
+  [Bases publicadas](#bases-publicadas-respaldo-por-conexión-directa).
+  `scripts/respaldo.py` (Docker Compose) solo copia la carpeta del disco.
+- Para regresar al disco se quita `AUDITORIA_ALMACEN`. Lo guardado en el bucket
+  mientras tanto se mostrará como ausente hasta volver a activarlo.
+
 ## 3. VPS
 
 ```bash
@@ -263,8 +368,92 @@ python scripts/humo.py --url https://auditoria.tudominio.mx
   temporal. Con `--archivos-destino` extrae también los archivos.
 - `deploy/respaldo.sh` y `deploy/restaurar-prueba.sh` son la variante shell
   para cron/systemd (AES-256-CBC con PBKDF2 y frase `RESPALDO_CLAVE` separada).
+- Estos programas solo sirven para las bases de Docker Compose. Las bases
+  publicadas usan `scripts/respaldo_directo.py` (sección siguiente).
 - Frecuencia recomendada: diaria a las 02:00 (cron o Task Scheduler), retención
   30 días, copia fuera del servidor y prueba de restauración mensual.
+
+### Bases publicadas: respaldo por conexión directa
+
+`scripts/respaldo_directo.py` respalda y restaura cualquiera de las tres bases
+(`auditoria`, `contabilidad`, `identidad`), una por archivo. Requiere el cliente
+de PostgreSQL de la versión del servidor o mayor; con Docker o Podman basta
+agregar `--imagen postgres:17`.
+
+Las conexiones y la llave se ponen **solo en el entorno** de la terminal:
+
+| Variable | Para qué |
+|---|---|
+| `RESPALDO_DSN` | Base que se respalda. Conexión directa o pooler por sesión (puerto 5432); el 6543 se rechaza |
+| `RESTAURACION_DSN` | Base **nueva y vacía** donde se restaura |
+| `AUDITORIA_BOVEDA_LLAVE` | La misma llave del servidor. Guárdala aparte del respaldo: sin ella no se abre, y los secretos guardados en la base tampoco |
+
+```bash
+python scripts/respaldo_directo.py crear --salida respaldos/auditoria-AAAAMMDD.pqc --imagen postgres:17
+python scripts/respaldo_directo.py revisar --entrada respaldos/auditoria-AAAAMMDD.pqc
+python scripts/respaldo_directo.py restaurar --entrada respaldos/auditoria-AAAAMMDD.pqc --imagen postgres:17 --crear-roles
+```
+
+1. **Crear** solo lee. El volcado y las huellas salen de la misma foto de la
+   base. Muestra tablas, filas, última migración y cuántos archivos originales
+   cita la base. Los incluye con `--bucket` (o solo, si `AUDITORIA_ALMACEN=s3`)
+   o con `--archivos CARPETA`, y anota en el manifiesto la huella SHA-256 de cada
+   uno. Si el bucket no responde, no hay respaldo. Si un original falta o
+   cambió, o si no le dijiste de dónde copiarlos, guarda lo que sí pudo copiar,
+   dice `INCOMPLETO` con la lista y termina en `1`. Para respaldar solo la base
+   a propósito usa `--sin-originales`.
+2. **Revisar** comprueba que abre, que está completo y que cada original tiene
+   la huella de su manifiesto, sin conectarse. Un respaldo `INCOMPLETO` termina
+   en `1`.
+3. **Restaurar** se niega si la base de destino tiene algo: nunca borra ni
+   reemplaza. Carga todo o nada, repone permisos, quita los que el destino haya
+   agregado por su cuenta y compara con el origen tablas, filas, numeración,
+   reglas, aislamiento entre empresas, funciones y permisos.
+   Los originales van a una carpeta vacía (`--archivos-destino`) o a otro bucket
+   privado (`--bucket-destino`), y se vuelven a leer para comparar su huella. En
+   el bucket nunca se reemplaza un objeto.
+
+#### Base y originales en un bucket
+
+Las variables `AUDITORIA_S3_*` (las de la sección de Render) se ponen también
+solo en el entorno de la terminal. Al respaldar apuntan al bucket de origen; al
+restaurar, al de **destino**:
+
+```bash
+# AUDITORIA_S3_BUCKET = bucket en uso (solo se lee)
+python scripts/respaldo_directo.py crear --salida respaldos/auditoria-AAAAMMDD.pqc --bucket --imagen postgres:17
+# AUDITORIA_S3_BUCKET = bucket nuevo, vacío y privado
+python scripts/respaldo_directo.py restaurar --entrada respaldos/auditoria-AAAAMMDD.pqc --bucket-destino --imagen postgres:17 --crear-roles
+```
+
+Primero se suben los originales y después se carga la base: si el bucket es
+público, no responde o ya tiene otro contenido en una clave, termina en `2` con
+la base todavía vacía y se puede repetir.
+
+Si los originales fallan **después** de cargar la base (por ejemplo, no se
+pudieron escribir o no coinciden al releerlos), dice `ESTADO PARCIAL`, qué quedó
+y qué no (base sí, originales no), los pasos para terminar, y sale en `1`.
+
+Códigos de salida:
+
+| Código | `crear` y `revisar` | `restaurar` |
+|---|---|---|
+| `0` | Completo | Igual al origen |
+| `1` | El archivo existe, pero está `INCOMPLETO` | Cargó, pero **no es igual o quedó parcial: no la uses** |
+| `2` | No se hizo | No se hizo; la base sigue vacía |
+
+Una tarea programada debe avisar con cualquier código distinto de `0`. El
+respaldo solo cuenta como bueno cuando una restauración terminó en `0`.
+
+Para volver a operar tras una pérdida: crea la base vacía, restaura, confirma
+el código `0`, pon la conexión nueva en el servicio con la misma
+`AUDITORIA_BOVEDA_LLAVE` y revisa `/salud`. Haz lo mismo con las tres bases, con
+respaldos de la misma hora: cada archivo es una foto independiente.
+
+Límites: el respaldo se arma en memoria, con un máximo de 2 GB entre la base y
+los originales; si se pasa, no se crea. Del bucket copia los archivos que cita la
+base, no los demás. Un original que ya faltaba o había cambiado en el origen
+deja el respaldo `INCOMPLETO`: se guarda, pero termina en `1`. Solo cubre el esquema `public`. Pruebas: `engine/pruebas_respaldo_directo.py`.
 
 ## Qué se verificó en esta máquina
 

@@ -22,6 +22,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import psycopg
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
 import almacen
@@ -546,7 +547,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
         if not datos:
             raise HTTPException(status_code=400, detail="El archivo está vacío.")
         if len(datos) > limite:
-            raise HTTPException(status_code=413, detail="El archivo supera el tamaño máximo permitido.")
+            raise HTTPException(status_code=413, detail=almacen.texto_maximo())
         plantilla = (mapeo or "").strip() or None
         if plantilla:
             if len(plantilla) > 80:
@@ -560,9 +561,17 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
                 raise HTTPException(status_code=404, detail=f"Plantilla de mapeo no encontrada: {plantilla}.")
         trabajo_id = uuid4()
         try:
-            meta = almacen.guardar(str(sesion["tenant_id"]), str(trabajo_id), nombre, datos)
+            # El almacén puede estar en la red: guardar no detiene a los demás.
+            meta = await run_in_threadpool(
+                almacen.guardar, str(sesion["tenant_id"]), str(trabajo_id), nombre, datos
+            )
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
+        except OSError as error:
+            raise HTTPException(
+                status_code=503,
+                detail="No se pudo guardar el archivo original; no se importó nada. Inténtalo de nuevo.",
+            ) from error
         parametros = {
             "ruta_relativa": meta["ruta_relativa"],
             "nombre_original": meta["nombre_original"],

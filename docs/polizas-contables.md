@@ -26,7 +26,8 @@ póliza de origen de las líneas).
 | `POST /api/v1/contabilidad/polizas/pue-pendiente/confirmar` | fiscalista, administrador | Confirma una PUE pendiente con motivo e importe (capturista recibe 403) |
 
 Los errores de negocio responden 400/404/409; los triggers de integridad se
-traducen a 409 y nunca a 500. Cada generación, captura, aprobación, reversa,
+traducen a 409 y nunca a 500. Si el almacén de originales no responde, la
+respuesta es 503 y se puede reintentar: el archivo no se da por perdido. Cada generación, captura, aprobación, reversa,
 confirmación y carga de catálogo queda en la bitácora firmada.
 
 ## Catálogo base de pólizas
@@ -157,7 +158,9 @@ es el que se reproduce y prueba en esta entrega.
   todos los `trabajos` de la empresa, sin tope de cargas posteriores y abriendo
   también los ZIP de lote. Un ZIP ilegible (con contraseña, compresión no
   soportada o datos dañados) se omite y se sigue con el siguiente archivo; no
-  detiene la generación del mes. Si el archivo ya no está o no se pueden
+  detiene la generación del mes. De un original que ya no es el mismo que se
+  recibió (otra huella) no se toma ninguna fecha; si hay otra copia íntegra se
+  usa esa. Si el archivo ya no está, cambió o no se pueden
   comprobar las fechas, el complemento se bloquea con
   `rep_fechas_pago_sin_comprobar` y el motivo «No se pudieron comprobar las
   fechas de pago; vuelve a cargar el XML.», sin suponer la primera fecha y sin
@@ -193,7 +196,7 @@ código y motivo para la bandeja y el cierre:
 | `total_cero_o_factura_propia_pendiente_criterio_d11` | D11 | Total cero o emisor = receptor |
 | `redondeo_pendiente_criterio_d16` | D16 | Diferencia de un centavo entre líneas, base, IVA y total; el sistema no inventa cuenta de redondeo |
 | `rep_multipago_otro_mes_pendiente_criterio` | D27 | El REP trae pagos en fechas de meses distintos (fechas guardadas al cargar o revisadas desde su XML, incluso dentro de ZIP); se bloquea el complemento completo sin póliza parcial |
-| `rep_fechas_pago_sin_comprobar` | D27 | No se pudieron comprobar las fechas de pago del REP: falta el archivo, no se localizó su XML o no trae fechas válidas; se bloquea sin suponer la primera fecha y se pide volver a cargar el XML |
+| `rep_fechas_pago_sin_comprobar` | D27 | No se pudieron comprobar las fechas de pago del REP: falta el archivo, no se localizó su XML o no trae fechas válidas; se bloquea sin suponer la primera fecha y se pide volver a cargar el XML. Si el original se recibió y ya no está, cambió o no se pudo leer, el motivo lo nombra y dice cuál de los tres casos es |
 
 D27 sigue pendiente de David/fiscalista. El parser guarda la fecha de cada
 nodo Pago en `complementos_pago.fechas_pago`; dos pagos del mismo mes se

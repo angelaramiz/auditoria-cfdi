@@ -36,8 +36,10 @@ try:  # FastAPI solo hace falta para el servidor HTTP, no para el motor.
 except ImportError as error:  # pragma: no cover
     raise SystemExit("Faltan dependencias de la API: pip install fastapi uvicorn") from error
 
+import almacen
 import identidad
 import ota
+import subir_originales
 import webauthn as W
 from bitacora import hash_evento as _hash_bitacora, registrar_evento as _bitacora
 from boveda import cifrar_secreto, descifrar_secreto, es_sobre
@@ -148,6 +150,7 @@ def _worker_en_hilo_con_latido(info_worker: dict) -> bool:
 @asynccontextmanager
 async def _ciclo_vida(_aplicacion):
     _iniciar_worker_si_configurado()
+    subir_originales.iniciar_en_hilo()
     yield
 
 
@@ -183,6 +186,19 @@ def _respuesta_validacion_segura(error: RequestValidationError) -> JSONResponse:
 @aplicacion.exception_handler(RequestValidationError)
 async def _manejador_validacion(_request, error: RequestValidationError) -> JSONResponse:
     return _respuesta_validacion_segura(error)
+
+
+@aplicacion.exception_handler(almacen.ErrorAlmacen)
+async def _manejador_almacen(_request, error: almacen.ErrorAlmacen) -> JSONResponse:
+    """Almacén de originales caído: es pasajero, no un conflicto ni un archivo perdido."""
+    print(f"Almacén de originales: {error}", file=sys.stderr, flush=True)
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "El almacén de archivos originales no responde; el archivo no se da por perdido. "
+                           "Inténtalo de nuevo en unos minutos."},
+    )
+
+
 # El escritorio Electron usa el esquema propio `app://<producto>` y Vite en
 # desarrollo los orígenes de localhost. `null` (file://, iframes sandbox) ya
 # no se acepta: la sesión viaja en Authorization y no debe leerla un origen

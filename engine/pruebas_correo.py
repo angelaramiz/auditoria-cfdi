@@ -679,7 +679,9 @@ def probar_con_base() -> None:
             "el mensaje con un XML repetido queda como duplicado",
         )
         revisar(
-            (m5.get("fecha_correo") or "").startswith("2026-12-22T10:00:00") and m5.get("message_id") == "<reenvio-105@proveedor.mx>",
+            # El mismo instante, sea cual sea la zona horaria de la sesión de PostgreSQL.
+            datetime.fromisoformat(m5.get("fecha_correo") or "1970-01-01T00:00:00+00:00") == datetime(2026, 12, 22, 10, tzinfo=timezone.utc)
+            and m5.get("message_id") == "<reenvio-105@proveedor.mx>",
             "el mensaje guarda la fecha del correo y su Message-ID",
         )
         revisar(cliente.get(f"/api/v1/canales/correo/{cfg_id}/mensajes", headers=cab(tok_fiscal)).status_code == 200, "el fiscalista también ve la bandeja")
@@ -1080,6 +1082,78 @@ def probar_con_base() -> None:
         revisar(len(procesos_mapeado) == 1 and procesos_mapeado[0]["estado"] == "terminado", "el worker procesa la factura de la tabla mapeada")
         bandeja = cliente.get("/api/v1/facturas", headers=cab(tok_admin)).json()
         revisar(uuid_cuerpo_mapeado in {f["uuid_cfdi"] for f in bandeja["facturas"]} and bandeja["total"] == 7, "la tabla mapeada del cuerpo queda auditada como una factura más")
+
+        print("El almacén de originales falla a mitad de la revisión")
+        import almacen
+
+        def factura(n: int) -> bytes:
+            return xml1.replace(UUID1.encode(), f"88888888-8888-8888-8888-88888888888{n}".encode())
+
+        buzon_caido = BuzonFalso({
+            "601": mensaje_mime("facturas@proveedor.mx", "Antes del corte", [("uno.xml", factura(1), "application", "xml")]),
+            "602": mensaje_mime("facturas@proveedor.mx", "Durante el corte", [("dos.xml", factura(2), "application", "xml"), ("tres.xml", factura(3), "application", "xml")]),
+            "603": mensaje_mime("facturas@proveedor.mx", "Después del corte", [("cuatro.xml", factura(4), "application", "xml")]),
+        })
+        correo.abrir_buzon_imap = lambda _c: buzon_caido
+        guardar_real = almacen.guardar
+
+        def guardar_con_corte(tenant, trabajo, nombre, datos):
+            if nombre == "tres.xml":
+                raise almacen.ErrorAlmacen("El almacén de originales no responde (respuesta 503); inténtalo en unos segundos.")
+            return guardar_real(tenant, trabajo, nombre, datos)
+
+        def importaciones() -> list[str]:
+            with psycopg.connect(dsn) as con:
+                return sorted(f[0] for f in con.execute(
+                    "SELECT parametros->>'nombre_original' FROM trabajos WHERE tenant_id = %s AND tipo = 'importacion' "
+                    "AND parametros->>'mensaje_uid' IN ('601', '602', '603')", (str(tenant_a),)).fetchall())
+
+        def trabajo_correo() -> tuple:
+            with psycopg.connect(dsn) as con:
+                return con.execute("SELECT estado, error, intentos FROM trabajos WHERE id = %s", (rev_caido,)).fetchone()
+
+        r_activo = cliente.put("/api/v1/canales/configuracion", json={"id": cfg_id, "tipo": "imap", "nombre": NOMBRE_RENOMBRADO, "config": {**config_imap, "mapeo": None}, "activo": True}, headers=cab(tok_admin))
+        rev_caido = cliente.post(f"/api/v1/canales/correo/{cfg_id}/revisar", headers=cab(tok_admin)).json()["trabajo"]["id"]
+        almacen.guardar = guardar_con_corte
+        try:
+            res_caido = worker.procesar_trabajo(worker.reclamar_trabajo(tenant_id=str(tenant_a)))
+        finally:
+            almacen.guardar = guardar_real
+        estado_caido, error_caido, intentos_caido = trabajo_correo()
+        revisar(r_activo.status_code == 200 and importaciones() == ["uno.xml"] and buzon_caido.leidos == ["601"],
+                "con el almacén caído se conserva lo confirmado y el mensaje interrumpido no deja trabajos ni se marca leído")
+        revisar(res_caido["estado"] == "pendiente" and estado_caido == "pendiente" and intentos_caido == 0,
+                f"la revisión queda aplazada, no fallida ({estado_caido})")
+        with psycopg.connect(dsn) as con:
+            aviso_buzon = con.execute("SELECT ultimo_error FROM canales_config WHERE id = %s", (cfg_id,)).fetchone()[0] or ""
+        revisar("almacén de originales no responde" in (error_caido or "") and "siguen sin leer" in aviso_buzon,
+                "el motivo nombra al almacén y avisa que los mensajes siguen sin leer")
+        with psycopg.connect(dsn) as con:
+            espera_caido = con.execute("SELECT (parametros->>'no_antes_de')::timestamptz > now() FROM trabajos WHERE id = %s", (rev_caido,)).fetchone()[0]
+            con.execute("UPDATE trabajos SET estado = 'terminado' WHERE tenant_id = %s AND tipo = 'importacion' AND estado = 'pendiente'", (str(tenant_a),))
+        revisar(bool(espera_caido) and worker.reclamar_trabajo(tenant_id=str(tenant_a)) is None, "no se vuelve a intentar de inmediato")
+        with psycopg.connect(dsn) as con:
+            con.execute("UPDATE trabajos SET parametros = parametros || jsonb_build_object('no_antes_de', now() - interval '1 second') WHERE id = %s", (rev_caido,))
+        trabajo_vuelta = worker.reclamar_trabajo(tenant_id=str(tenant_a))
+        res_vuelta = worker.procesar_trabajo(trabajo_vuelta) if trabajo_vuelta else {}
+        revisar(res_vuelta.get("estado") == "terminado" and importaciones() == ["cuatro.xml", "dos.xml", "tres.xml", "uno.xml"]
+                and sorted(buzon_caido.leidos) == ["601", "602", "603"], "al volver el almacén la misma revisión importa todo una sola vez")
+
+        buzon_disco = BuzonFalso({"604": mensaje_mime("facturas@proveedor.mx", "Disco lleno", [("cinco.xml", factura(5), "application", "xml")])})
+
+        def disco_lleno(*_a):
+            raise OSError(28, "No space left on device", "/ruta/interna")
+
+        almacen.guardar = disco_lleno
+        error_disco = ""
+        try:
+            revisar_directo(buzon_disco)
+        except correo.ErrorCorreo as error:
+            error_disco = str(error)
+        finally:
+            almacen.guardar = guardar_real
+        revisar("siguen sin leer" in error_disco and "/ruta/interna" not in error_disco and not buzon_disco.leidos,
+                "con el disco lleno también se reintenta y el motivo no muestra rutas del servidor")
     finally:
         correo.abrir_buzon_imap = original_fabrica
         limpiar()

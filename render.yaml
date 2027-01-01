@@ -1,27 +1,27 @@
 # Blueprint de Render para el servicio de AUDITORÍA (plan gratuito).
 #
 # La misma imagen del Containerfile atiende los dos servicios del producto con
-# AUDITORIA_SERVICIO=auditoria|contabilidad. Este blueprint crea la base
-# gestionada y el servicio de Auditoría con su worker dentro del contenedor
-# (AUDITORIA_WORKER_EN_HILO=1); Render no comparte discos entre servicios.
+# AUDITORIA_SERVICIO=auditoria|contabilidad. Este blueprint gestiona el servicio
+# de Auditoría con su worker dentro del contenedor (AUDITORIA_WORKER_EN_HILO=1);
+# Render no comparte discos entre servicios. Las bases de los dos productos
+# viven en Supabase y ningún servicio toma su conexión de `auditoria-db`.
 #
 # ¿Qué pasa con Contabilidad?
-# El plan gratuito de Render solo permite UNA base PostgreSQL free activa
-# («cannot have more than one active free tier database»), así que
-# contabilidad-cfdi se crea como servicio web Docker aparte (mismo repo,
-# ./Containerfile, plan free) y su base lógica `contabilidad` vive como
-# segunda base dentro de la instancia `auditoria-db` (mismo servidor, base y
-# tablas propias; el usuario auditoria tiene CREATEDB). Ver docs/despliegues.md.
-#
-# Si prefieres que el blueprint cree los dos servicios con dos instancias de
-# base separadas, cambia `auditoria-db` a un plan pagado (o usa otro proveedor)
-# y descomenta el bloque del final.
+# contabilidad-cfdi es un servicio web Docker aparte, creado a mano (mismo repo,
+# ./Containerfile). Este archivo no lo gestiona: su despliegue automático y sus
+# variables se ajustan en su propio panel. Ver docs/despliegues.md.
 #
 # Plan gratuito: cada servicio se suspende por inactividad y su disco es
 # efímero (/datos/archivos se pierde al redesplegar; la base sí persiste).
 # Para producción: planes starter / basic-256mb, disco persistente en
 # /datos/archivos (1 GB o más) o almacenamiento S3.
 
+# La base auditoria-db ya no es la base de producción (producción usa Supabase
+# desde el 21-dic-2026). Se conserva declarada como respaldo temporal hasta el
+# 17-ene-2027: quitar una definición de render.yaml no borra el recurso, pero
+# mientras no se decida retirarla no se toca. DATABASE_URL y
+# AUDITORIA_IDENTIDAD_URL se declaran con sync: false y sin valor: se fijan a
+# mano en el panel de cada servicio (Supabase, session pooler IPv4).
 databases:
   - name: auditoria-db
     databaseName: auditoria
@@ -36,12 +36,13 @@ services:
     dockerContext: .
     plan: free
     healthCheckPath: /salud
-    autoDeploy: true
+    # Fusionar no publica: cada despliegue se pide a mano en el panel.
+    autoDeploy: false
     envVars:
       - key: DATABASE_URL
-        fromDatabase:
-          name: auditoria-db
-          property: connectionString
+        sync: false
+      - key: AUDITORIA_IDENTIDAD_URL
+        sync: false
       - key: AUDITORIA_SERVICIO
         value: auditoria
       - key: AUDITORIA_ARCHIVOS
@@ -60,6 +61,10 @@ services:
         sync: false
 
 # --- Contabilidad con instancia de base propia (requiere plan pagado) ------
+# contabilidad-cfdi es un servicio web Docker independiente creado a mano
+# (no lo gestiona este Blueprint). Si algún día se añade aquí, sus variables
+# DATABASE_URL y AUDITORIA_IDENTIDAD_URL también van con sync: false y se
+# capturan a mano en el panel; nunca con valores en el repo.
 # Descomenta y sincroniza cuando el workspace pueda tener dos bases activas.
 #
 #  - name: contabilidad-db
@@ -74,12 +79,12 @@ services:
 #    dockerContext: .
 #    plan: starter
 #    healthCheckPath: /salud
-#    autoDeploy: true
+#    autoDeploy: false
 #    envVars:
 #      - key: DATABASE_URL
-#        fromDatabase:
-#          name: contabilidad-db
-#          property: connectionString
+#        sync: false
+#      - key: AUDITORIA_IDENTIDAD_URL
+#        sync: false
 #      - key: AUDITORIA_SERVICIO
 #        value: contabilidad
 #      - key: AUDITORIA_ARCHIVOS

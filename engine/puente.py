@@ -1220,7 +1220,7 @@ def sincronizar(conexion, tenant_id, usuario_id, anio: int, mes: int) -> dict:
             import verdad
 
             resultado = importar_paquete_contabilidad(con, tenant_id, paquete)
-            resumen = verdad.verificar_periodo(con, tenant_id, anio, mes)
+            resumen = verdad.verificar_periodo(con, tenant_id, anio, mes, exigir_almacen=False)
             resultado["verdad"] = {
                 "facturas": resumen.get("facturas"),
                 "veredictos": resumen.get("veredictos"),

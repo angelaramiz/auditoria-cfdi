@@ -25,8 +25,9 @@ from typing import Any
 import psycopg
 from psycopg.rows import dict_row
 
+import almacen
 import correo
-from almacen import resolver
+from almacen import como_archivo
 from bitacora import registrar_evento
 from boveda import descifrar_secreto
 from cargador import cargar
@@ -36,8 +37,12 @@ from ingesta import guardar_lote
 from repositorio import Repositorio
 import sat
 from servicio import NOMBRES, es_contabilidad, servicio_actual
+import subir_originales
 import verdad
 import webhooks
+
+# Segundos que espera un trabajo aplazado porque el almacén de originales falló.
+ESPERA_ALMACEN = 60
 
 DSN_POR_OMISION = "postgresql://auditoria:auditoria@127.0.0.1:5433/auditoria"
 
@@ -85,6 +90,7 @@ def estado_worker() -> dict:
 
 def _hilo_worker(intervalo: float, dsn: str | None) -> None:
     """Corre el bucle del worker dentro del proceso de la API y lo reinicia si falla."""
+    almacen.al_usar(_latir)
     while True:
         try:
             bucle(intervalo=intervalo, dsn=dsn)
@@ -154,6 +160,7 @@ def reclamar_trabajo(dsn: str | None = None, tenant_id: str | None = None) -> di
             SELECT * FROM trabajos
             WHERE estado = 'pendiente'
               AND (%s::uuid IS NULL OR tenant_id = %s::uuid)
+              AND COALESCE((parametros->>'no_antes_de')::timestamptz <= now(), true)
               AND (
                   tipo = 'reproceso_factura'
                   OR NOT EXISTS (
@@ -199,6 +206,28 @@ def _marcar(dsn: str, tenant_id: str, trabajo_id: str, estado: str, *, progreso:
                 trabajo_id,
             ),
         )
+
+
+def _aplazar(dsn: str, tenant_id: str, trabajo_id: str, mensaje: str) -> dict:
+    """Regresa a la cola un trabajo sano cuando lo que falló fue el almacén de originales.
+
+    No cuenta como intento: una caída larga no debe agotar los que sirven para
+    detectar trabajos que tumban al worker.
+    """
+    with psycopg.connect(dsn, row_factory=dict_row) as con:
+        con.execute("SET ROLE rol_app")
+        con.execute("SELECT set_config('app.tenant_id', %s, true)", (str(tenant_id),))
+        con.execute(
+            """
+            UPDATE trabajos
+               SET estado = 'pendiente', progreso = 0, error = %s, iniciado_en = NULL, terminado_en = NULL,
+                   intentos = GREATEST(intentos - 1, 0),
+                   parametros = parametros || jsonb_build_object('no_antes_de', now() + make_interval(secs => %s))
+             WHERE id = %s
+            """,
+            (mensaje, ESPERA_ALMACEN, trabajo_id),
+        )
+    return {"id": trabajo_id, "tenant_id": tenant_id, "estado": "pendiente", "resultado": None, "error": mensaje}
 
 
 def _mapeo_de_trabajo(con, parametros: dict) -> dict | None:
@@ -255,7 +284,8 @@ def _procesar_correo(trabajo: dict, dsn: str) -> dict:
         _marcar(dsn, tenant_id, trabajo_id, "terminado", progreso=100, resultado=resultado, error=None)
         return {"id": trabajo_id, "tenant_id": tenant_id, "estado": "terminado", "resultado": resultado, "error": None}
     except Exception as error:  # noqa: BLE001
-        mensaje = f"{type(error).__name__}: {error}"[:1000]
+        reintentable = isinstance(error, correo.ErrorCorreoReintentable)
+        mensaje = (str(error) if reintentable else f"{type(error).__name__}: {error}")[:1000]
         if config_id:
             try:
                 with psycopg.connect(dsn, row_factory=dict_row) as con:
@@ -267,6 +297,8 @@ def _procesar_correo(trabajo: dict, dsn: str) -> dict:
                     )
             except Exception:  # noqa: BLE001
                 pass
+        if reintentable:
+            return _aplazar(dsn, tenant_id, trabajo_id, mensaje)
         _marcar(dsn, tenant_id, trabajo_id, "fallido", progreso=0, resultado=None, error=mensaje)
         return {"id": trabajo_id, "tenant_id": tenant_id, "estado": "fallido", "resultado": None, "error": mensaje}
 
@@ -415,6 +447,8 @@ def _procesar_reproceso(trabajo: dict, dsn: str) -> dict:
         resultado = paneles_control.ejecutar_reproceso_trabajo(dsn, trabajo)
         _marcar(dsn, tenant_id, trabajo_id, "terminado", progreso=100, resultado=resultado, error=None)
         return {"id": trabajo_id, "tenant_id": tenant_id, "estado": "terminado", "resultado": resultado, "error": None}
+    except almacen.ErrorAlmacen as error:
+        return _aplazar(dsn, tenant_id, trabajo_id, str(error)[:1000])
     except Exception as error:  # noqa: BLE001
         mensaje = f"{type(error).__name__}: {error}"[:1000]
         _marcar(dsn, tenant_id, trabajo_id, "fallido", progreso=0, resultado=None, error=mensaje)
@@ -562,7 +596,6 @@ def procesar_trabajo(trabajo: dict, dsn: str | None = None) -> dict:
         parametros = json.loads(parametros)
     observador = flujo.ObservadorFlujo(dsn, tenant_id, trabajo_id)
     try:
-        ruta = resolver(parametros.get("ruta_relativa", ""))
         with psycopg.connect(dsn, row_factory=dict_row) as con:
             con.execute("SET ROLE rol_app")
             con.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
@@ -570,13 +603,14 @@ def procesar_trabajo(trabajo: dict, dsn: str | None = None) -> dict:
             mapeo = _mapeo_de_trabajo(con, parametros)
         if not empresa:
             raise ValueError("La empresa del trabajo ya no existe.")
-        lote = cargar(
-            str(ruta),
-            tenant_rfc=empresa["rfc"],
-            usar_ia=bool(parametros.get("usar_ia", False)),
-            mapeo=mapeo,
-        )
-        lote.origen = parametros.get("nombre_original") or str(ruta)
+        with como_archivo(parametros.get("ruta_relativa", ""), parametros.get("sha256")) as ruta:
+            lote = cargar(
+                str(ruta),
+                tenant_rfc=empresa["rfc"],
+                usar_ia=bool(parametros.get("usar_ia", False)),
+                mapeo=mapeo,
+            )
+            lote.origen = parametros.get("nombre_original") or ruta.name
         repo = Repositorio(dsn)
         resumen = guardar_lote(
             repo,
@@ -647,6 +681,10 @@ def procesar_trabajo(trabajo: dict, dsn: str | None = None) -> dict:
         observador.cerrar()
         _marcar(dsn, tenant_id, trabajo_id, "terminado", progreso=100, resultado=resultado, error=None)
         return {"id": trabajo_id, "tenant_id": tenant_id, "estado": "terminado", "resultado": resultado, "error": None}
+    except almacen.ErrorAlmacen as error:
+        # El original no se pudo leer, pero tampoco está perdido.
+        observador.abortar()
+        return _aplazar(dsn, tenant_id, trabajo_id, str(error)[:1000])
     except Exception as error:  # noqa: BLE001
         mensaje = f"{type(error).__name__}: {error}"[:1000]
         observador.abortar()
@@ -798,6 +836,7 @@ def bucle(intervalo: float = 2.0, dsn: str | None = None) -> None:
     ultimo_barrido = 0.0
     ultimo_ciclo = 0.0
     ultimo_latido_db = 0.0
+    subir_originales.iniciar_en_hilo()
 
     def latir_en_lote() -> None:
         nonlocal ultimo_latido_db
@@ -844,7 +883,10 @@ def bucle(intervalo: float = 2.0, dsn: str | None = None) -> None:
                 except Exception as error:  # noqa: BLE001
                     print(f"Worker: no se pudieron encolar solicitudes SAT: {error}", file=sys.stderr, flush=True)
                 ejecutar_pasadas_panel_si_pendientes(dsn, latido=latir_en_lote)
-            resultado = procesar_siguiente(dsn=dsn)
+            # Un original que sólo está en el disco parecería perdido: la cola
+            # espera a que termine la primera subida al almacén externo.
+            preparado = subir_originales.listo()
+            resultado = procesar_siguiente(dsn=dsn) if preparado else None
             # El ciclo de segunda revisión alterna con la cola: después de un
             # trabajo (o cuando la cola está vacía) avanza un lote limitado,
             # sin acaparar el hilo del worker.
@@ -852,7 +894,9 @@ def bucle(intervalo: float = 2.0, dsn: str | None = None) -> None:
                 ultimo_ciclo = time.monotonic()
                 ejecutar_ciclo_segunda_revision_si_aplica(dsn, latido=latir_en_lote)
             if resultado is None:
-                _actualizar_estado(ultimo_error=None)
+                _actualizar_estado(
+                    ultimo_error=None if preparado else "La cola espera a que el almacén de originales esté listo."
+                )
                 time.sleep(intervalo)
             else:
                 with _ESTADO_LOCK:
@@ -889,6 +933,11 @@ def main(argv: list[str] | None = None) -> int:
     analizador.add_argument("--tenant", default=None, help="Limita a una empresa (UUID) para diagnóstico")
     opciones = analizador.parse_args(argv)
     if opciones.una:
+        try:
+            subir_originales.preparar()
+        except (OSError, ValueError) as error:
+            print(f"Almacén de originales: {error}", file=sys.stderr)
+            return 1
         resultado = procesar_siguiente(tenant_id=opciones.tenant)
         if resultado is None:
             print("No hay trabajos pendientes.")

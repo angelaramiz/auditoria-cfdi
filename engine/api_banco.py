@@ -75,7 +75,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
         if not datos:
             raise HTTPException(status_code=400, detail="El archivo está vacío.")
         if len(datos) > limite:
-            raise HTTPException(status_code=413, detail="El archivo supera el tamaño máximo permitido.")
+            raise HTTPException(status_code=413, detail=almacen.texto_maximo())
         return nombre, datos
 
     # --- cuentas ------------------------------------------------------------

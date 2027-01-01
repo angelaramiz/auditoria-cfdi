@@ -1055,6 +1055,47 @@ def probar_p6_aceptacion(dsn: str) -> None:
             "P-6 aceptación 5 (ZIP mismo mes): las fechas se recuperaron del ZIP",
         )
 
+        # Caso 6: el original guardado cambió pero conserva el folio (XML suelto y en ZIP).
+        for letra, nombre, envolver in (
+            ("1", "rep_cambiado.xml", lambda x: x),
+            ("2", "rep_cambiado.zip", lambda x: _zip_con_archivos({"rep.xml": x})),
+        ):
+            ctx = _nueva(dsn)
+            tenant = ctx["tenant_id"]
+            u_fac = f"e6f{letra}0000-0000-4000-8000-000000000001"
+            rep = f"f6f{letra}0000-0000-4000-8000-000000000001"
+            _preparar_factura_p6(dsn, ctx, u_fac)
+            datos = envolver(_xml_rep_dos_pagos(rep, u_fac, date(2026, 11, 10), date(2026, 11, 25)))
+            trabajo_id = _subir_y_procesar_api(dsn, ctx, nombre, datos)
+            _dejar_complemento_legado(dsn, tenant, rep)
+            disco = almacen.resolver(_sql(
+                dsn, tenant, "SELECT parametros->>'ruta_relativa' AS ruta FROM trabajos WHERE id = %s", (trabajo_id,),
+            )[0]["ruta"])
+            disco.write_bytes(envolver(_xml_rep_dos_pagos(rep, u_fac, date(2026, 11, 3), date(2026, 11, 4))))
+            base._generar(ctx, 2026, 11)
+            bloqueo = next((b for b in base._bloqueos(ctx, 2026, 11)
+                            if b["codigo"] == "rep_fechas_pago_sin_comprobar"), None)
+            guardadas = _sql(dsn, tenant, "SELECT fechas_pago FROM complementos_pago WHERE uuid_rep = %s",
+                             (rep,))[0]["fechas_pago"]
+            revisar(
+                len(base._buscar(base._polizas(ctx, anio=2026, mes=11), tipo="pago")) == 0 and not guardadas,
+                f"P-6 aceptación 6 ({nombre}): con el original cambiado no hay pólizas ni se guardan sus fechas",
+            )
+            revisar(
+                bloqueo is not None and f"«{nombre}» ya no es el mismo que se recibió" in bloqueo["motivo"],
+                f"P-6 aceptación 6 ({nombre}): el bloqueo dice qué archivo cambió",
+            )
+            disco.write_bytes(datos)
+            base._generar(ctx, 2026, 11)
+            pagos = base._buscar(base._polizas(ctx, anio=2026, mes=11), tipo="pago")
+            guardadas = _sql(dsn, tenant, "SELECT fechas_pago FROM complementos_pago WHERE uuid_rep = %s",
+                             (rep,))[0]["fechas_pago"]
+            revisar(
+                len(pagos) == 2 and not base._bloqueos(ctx, 2026, 11)
+                and sorted(str(f)[:10] for f in guardadas or []) == ["2026-11-10", "2026-11-25"],
+                f"P-6 aceptación 6 ({nombre}): con el original de vuelta salen las fechas correctas",
+            )
+
 
 # ---------------------------------------------------------------------------
 # P-13

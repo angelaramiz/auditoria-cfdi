@@ -59,6 +59,19 @@ from paneles import (
     validar_uuid,
 )
 
+
+class AlmacenSinRespuesta(ErrorPanel, almacen.ErrorAlmacen):
+    """El almacén de originales no responde: no se sabe si el original falta (503)."""
+
+    def __init__(self, archivo: str):
+        super().__init__(
+            f"El almacén de archivos originales no respondió al buscar «{archivo}». El archivo no se da por perdido y "
+            "no se creó una auditoría nueva; inténtalo de nuevo en unos minutos.",
+            503,
+            "almacen_sin_respuesta",
+        )
+
+
 NOMBRES_IMP = {"001": "ISR", "002": "IVA", "003": "IEPS", "004": "IEH"}
 ESTADOS_RESULTADO = ("LISTO", "EXCEPCION")
 _CODIGOS_CIERRE_DEFINITIVOS = ("periodo_cerrado",)
@@ -2868,12 +2881,35 @@ def _entradas_documento(nombre: str, datos: bytes) -> list[tuple[str, bytes, str
     return []
 
 
-def _candidatos_guardados(con, tenant_id: str, fila: dict) -> list[dict]:
+def _clase_por_nombre(nombre: str) -> str | None:
+    """Clase que dice la extensión; None si no basta para saberlo (ZIP u otra)."""
+    extension = "." + nombre.rsplit(".", 1)[-1].lower() if "." in nombre else ""
+    if extension in cargador.EXT_XML:
+        return "xml"
+    if extension in cargador.EXT_PDF:
+        return "pdf"
+    if extension in cargador.EXT_IMAGEN:
+        return "ocr"
+    if extension in cargador.EXT_HOJA:
+        return "csv" if extension in (".csv", ".tsv") else "excel"
+    return None
+
+
+def _candidatos_guardados(con, tenant_id: str, fila: dict, problemas: list[dict] | None = None) -> list[dict]:
+    """Documentos guardados que podrían ser el original de la factura.
+
+    ``problemas`` recibe los originales registrados que faltan, no se pudieron
+    leer o cambiaron, para que quien llama lo diga en vez de omitirlos.
+
+    De un original cambiado sólo vale el documento que siga siendo, byte por
+    byte, el de la factura (``xml_hash``). Si no lo trae, queda nada más la clase
+    que indica el nombre con el que se recibió.
+    """
     xml_hash = str(fila.get("xml_hash") or "").strip().lower()
     uuid_cfdi = str(fila.get("uuid_cfdi") or "").strip()
     trabajos = con.execute(
         """
-        SELECT t.id, t.parametros, t.estado
+        SELECT t.id, t.parametros, t.estado, t.sha256
           FROM trabajos t
          WHERE t.tenant_id = %s AND t.tipo = 'importacion'
            AND t.estado <> 'fallido'
@@ -2904,12 +2940,42 @@ def _candidatos_guardados(con, tenant_id: str, fila: dict) -> list[dict]:
         ruta_relativa = parametros.get("ruta_relativa") if isinstance(parametros, dict) else None
         if not ruta_relativa:
             continue
+        nombre_archivo = str(ruta_relativa).rsplit("/", 1)[-1]
+        problema = {"archivo": parametros.get("nombre_original") or nombre_archivo, "trabajo_id": str(trabajo["id"])}
         try:
-            ruta = almacen.resolver(str(ruta_relativa))
-            datos_archivo = ruta.read_bytes()
-        except (FileNotFoundError, ValueError, OSError):
+            datos_archivo = almacen.leer(str(ruta_relativa))
+        except FileNotFoundError:
+            if problemas is not None:
+                problemas.append({**problema, "estado": "ausente"})
             continue
-        for nombre, datos, clase in _entradas_documento(ruta.name, datos_archivo):
+        except almacen.ErrorAlmacen:
+            if problemas is not None:
+                problemas.append({**problema, "estado": "sin_respuesta"})
+            continue
+        except (ValueError, OSError):
+            if problemas is not None:
+                problemas.append({**problema, "estado": "ilegible"})
+            continue
+        esperada = str(trabajo.get("sha256") or "").strip().lower()
+        if esperada and almacen.huella(datos_archivo) != esperada:
+            if problemas is not None:
+                problemas.append({**problema, "estado": "alterado"})
+            try:
+                exacta = next((
+                    _CLASES_PROCEDENCIA.get(clase) for _, datos, clase in _entradas_documento(nombre_archivo, datos_archivo)
+                    if xml_hash and hashlib.sha256(datos).hexdigest() == xml_hash
+                ), None)
+            except Exception:  # noqa: BLE001 - lo que quedó en su lugar puede estar dañado
+                exacta = None
+            candidatos.append({
+                "alterado": exacta is None,
+                "clase_final": exacta or _clase_por_nombre(nombre_archivo),
+                "coincide_hash": exacta is not None,
+                "uuid_presente": False,
+                "sospechoso": False,
+            })
+            continue
+        for nombre, datos, clase in _entradas_documento(nombre_archivo, datos_archivo):
             digest = hashlib.sha256(datos).hexdigest()
             candidatos.append({
                 "clase": clase,
@@ -2921,17 +2987,25 @@ def _candidatos_guardados(con, tenant_id: str, fila: dict) -> list[dict]:
     return candidatos
 
 
-def _recuperar_procedencia_guardada(con, tenant_id: str, fila: dict) -> str | None:
+def _recuperar_procedencia_guardada(
+    con, tenant_id: str, fila: dict, problemas: list[dict] | None = None
+) -> str | None:
     """Recupera el origen real del archivo original sin adivinar.
 
     Orden: primero el documento cuyo sha256 coincide con xml_hash (el XML
     original); si no hay, hojas/CSV/PDF cuyo folio aparezca en sus filas, solo
-    si no hay ambigüedad ni un XML sustituido. Ante duda devuelve None (409).
+    si no hay ambigüedad ni un XML sustituido. Un original cambiado no cuenta
+    como prueba, y si era de otra clase deja duda. Ante duda devuelve None (409).
+    Si el almacén no respondió y lo leído no basta, lanza ``AlmacenSinRespuesta``.
     """
-    candidatos = _candidatos_guardados(con, tenant_id, fila)
+    problemas = problemas if problemas is not None else []
+    candidatos = _candidatos_guardados(con, tenant_id, fila, problemas)
     for candidato in candidatos:
         if candidato["coincide_hash"] and candidato["clase_final"]:
             return candidato["clase_final"]
+    for problema in problemas:
+        if problema["estado"] == "sin_respuesta":
+            raise AlmacenSinRespuesta(problema["archivo"])
     if any(c.get("sospechoso") for c in candidatos):
         return None
     validos = {
@@ -2939,25 +3013,46 @@ def _recuperar_procedencia_guardada(con, tenant_id: str, fila: dict) -> str | No
         for c in candidatos
         if c.get("clase_final") in ("excel", "csv", "pdf", "ocr") and c.get("uuid_presente")
     }
-    if len(validos) == 1:
+    alterados = {c["clase_final"] for c in candidatos if c.get("alterado")}
+    if len(validos) == 1 and alterados <= validos:
         return next(iter(validos))
     return None
 
 
+def _mensaje_originales(problemas: list[dict]) -> str:
+    textos = {
+        "ausente": "se recibió, pero ya no está en el almacén",
+        "alterado": "está en el almacén, pero ya no es el mismo que se recibió",
+        "ilegible": "se recibió, pero el almacén no lo pudo leer",
+    }
+    vistos = list(dict.fromkeys((p["archivo"], p["estado"]) for p in problemas))
+    partes = [f"«{archivo}» {textos[estado]}" for archivo, estado in vistos[:5]]
+    if len(vistos) > 5:
+        partes.append(f"y {len(vistos) - 5} más")
+    return (
+        "No se puede saber si esta factura vino de XML, Excel, CSV o PDF porque falta su archivo original: "
+        + "; ".join(partes)
+        + ". Vuelve a subir el mismo archivo y reintenta el reproceso; no se creó una auditoría nueva."
+    )
+
+
 def _procedencia_para_reproceso(con, tenant_id: str, fila: dict) -> str:
-    """Procedencia real para reprocesar; rechaza con 409 si no se puede saber."""
+    """Procedencia real para reprocesar; 409 si no se puede saber, 503 si el almacén no responde."""
     actual = fila.get("procedencia")
     if actual:
         return str(actual).strip().lower()
     if fila.get("desglose_impuestos"):
         return "xml"
-    recuperada = _recuperar_procedencia_guardada(con, tenant_id, fila)
+    problemas: list[dict] = []
+    recuperada = _recuperar_procedencia_guardada(con, tenant_id, fila, problemas)
     if recuperada:
         con.execute(
             "UPDATE facturas SET procedencia = %s WHERE tenant_id = %s AND id = %s",
             (recuperada, str(tenant_id), str(fila["id"])),
         )
         return recuperada
+    if problemas:
+        raise ErrorPanel(_mensaje_originales(problemas), 409, "procedencia_desconocida")
     raise ErrorPanel(
         "Esta factura es anterior a la migración de procedencia y no se encontró su archivo original "
         "guardado para saber si vino de XML, Excel, CSV o PDF. Vuelve a cargar el archivo original "
