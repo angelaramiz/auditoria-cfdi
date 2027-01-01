@@ -32,6 +32,7 @@ import hashlib
 import json
 import os
 import pathlib
+import secrets
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -83,15 +84,16 @@ from api_boveda import huella_archivos_fiel  # noqa: E402
 RFC_A = "HFA260101AA1"
 RFC_B = "HFB260101BB2"
 RFC_C = "HFFC260101CC3"
-PWD = "Clave-H5F5-2026"
+PWD = secrets.token_hex(8)
 REPRESENTANTE_FALSO = "REPA260101AA1"
 CURP_FALSA = "HFA260101HDFXXX01"
 TEC_EMAIL = "tecnico.h5f5@example.mx"
-SECRETO_CER = "Certificado-H5F5-NoEco-2026"
-SECRETO_KEY = "LlavePrivada-H5F5-NoEco-2026"
-SECRETO_PWD = "Contrasena-H5F5-NoEco-2026"
-SECRETO_PWD_LARGA = SECRETO_PWD + "x" * 300
-SECRETOS = (SECRETO_CER, SECRETO_KEY, SECRETO_PWD, SECRETO_PWD_LARGA)
+# Señuelos falsos y de baja entropía: solo sirven para comprobar que un 422 no los devuelve.
+SENUELO_CER = "falso-cer"
+SENUELO_KEY = "falso-key"
+SENUELO_PWD = "falso-pwd"
+SENUELO_PWD_LARGA = SENUELO_PWD + "x" * 300
+SENUELOS = (SENUELO_CER, SENUELO_KEY, SENUELO_PWD, SENUELO_PWD_LARGA)
 CLIENTE = TestClient(aplicacion)
 
 
@@ -229,7 +231,7 @@ def extraer_campos(r) -> dict:
     return r.json() if r.status_code == 200 else {"detail": r.json().get("detail") if r.headers.get("content-type", "").startswith("application/json") else r.text}
 
 
-def sin_eco_422(respuesta, secretos: tuple[str, ...] = SECRETOS) -> bool:
+def sin_eco_422(respuesta, secretos: tuple[str, ...] = SENUELOS) -> bool:
     """422 con detalle por campo/motivo, sin input, ctx ni valores secretos."""
     if respuesta.status_code != 422:
         return False
@@ -298,11 +300,22 @@ def main() -> int:
             raise RuntimeError(f"No se pudo iniciar sesión de soporte: {r_sop.status_code} {r_sop.text[:300]}")
         tok_soporte = r_sop.json()["token"]
 
-        cer_a, key_a, cert_a = generar_fiel(RFC_A, "Clave-FIEL-Uno-2026", "TITULAR UNO H5F5")
-        cer_b, key_b, cert_b = generar_fiel(RFC_B, "Clave-FIEL-Beta-2026", "TITULAR BETA H5F5")
-        cer_a2, key_a2, cert_a2 = generar_fiel(RFC_A, "Clave-FIEL-Dos-2026", "TITULAR DOS H5F5")
-        cer_v, key_v, _ = generar_fiel(RFC_A, "Clave-FIEL-Vencida-2026", "TITULAR VENCIDO", desde=timedelta(days=-400), hasta=timedelta(days=-1))
-        cer_mala, key_mala, _ = generar_fiel(RFC_A, "Clave-FIEL-Mala-2026", "TITULAR OTRO")
+        pw_a = secrets.token_hex(8)
+        pw_b = secrets.token_hex(8)
+        pw_a2 = secrets.token_hex(8)
+        pw_v = secrets.token_hex(8)
+        pw_mala = secrets.token_hex(8)
+        pw_incorrecta = secrets.token_hex(8)
+        pw_reintento_mala = secrets.token_hex(8)
+        pw_c = secrets.token_hex(8)
+        pw_repr = secrets.token_hex(8)
+        pw_sin = secrets.token_hex(8)
+        pw_leg = secrets.token_hex(8)
+        cer_a, key_a, cert_a = generar_fiel(RFC_A, pw_a, "TITULAR UNO H5F5")
+        cer_b, key_b, cert_b = generar_fiel(RFC_B, pw_b, "TITULAR BETA H5F5")
+        cer_a2, key_a2, cert_a2 = generar_fiel(RFC_A, pw_a2, "TITULAR DOS H5F5")
+        cer_v, key_v, _ = generar_fiel(RFC_A, pw_v, "TITULAR VENCIDO", desde=timedelta(days=-400), hasta=timedelta(days=-1))
+        cer_mala, key_mala, _ = generar_fiel(RFC_A, pw_mala, "TITULAR OTRO")
 
         print("H5-F5: estado inicial, permisos y solicitud")
         r = CLIENTE.get("/api/v1/boveda/fiel", headers=cabecera(tok_fiscal))
@@ -314,9 +327,9 @@ def main() -> int:
         revisar(CLIENTE.post("/api/v1/autorizaciones", json={"accion": "fiel:reemplazar", "recurso": "boveda:fiel", "huella": h}, headers=cabecera(tok_auditor)).status_code == 403, "un auditor no puede solicitar cambio de e.firma (403)")
         revisar(CLIENTE.post("/api/v1/autorizaciones", json={"accion": "fiel:reemplazar", "recurso": "boveda:fiel"}, headers=cabecera(tok_fiscal)).status_code == 400, "la solicitud de e.firma exige huella de los archivos")
         revisar(CLIENTE.post("/api/v1/autorizaciones", json={"accion": "fiel:reemplazar", "recurso": "otra:cosa", "huella": h}, headers=cabecera(tok_fiscal)).status_code == 400, "la solicitud de e.firma exige recurso boveda:fiel")
-        revisar(subir_fiel(tok_fiscal, None, cer_a, key_a, "Clave-FIEL-Uno-2026").status_code == 403, "cargar e.firma sin autorización temporal da 403")
-        revisar(subir_fiel(tok_captura, "x", cer_a, key_a, "Clave-FIEL-Uno-2026").status_code == 403, "un capturista no carga e.firma aunque mande token (403)")
-        revisar(subir_fiel(tok_auditor, "x", cer_a, key_a, "Clave-FIEL-Uno-2026").status_code == 403, "un auditor no carga e.firma aunque mande token (403)")
+        revisar(subir_fiel(tok_fiscal, None, cer_a, key_a, pw_a).status_code == 403, "cargar e.firma sin autorización temporal da 403")
+        revisar(subir_fiel(tok_captura, "x", cer_a, key_a, pw_a).status_code == 403, "un capturista no carga e.firma aunque mande token (403)")
+        revisar(subir_fiel(tok_auditor, "x", cer_a, key_a, pw_a).status_code == 403, "un auditor no carga e.firma aunque mande token (403)")
         revisar(CLIENTE.put("/api/v1/boveda/secretos/fiel", json={"nombre": "fiel", "contenido_base64": b64(b"x")}, headers=cabecera(tok_fiscal)).status_code in (400, 403), "la ruta genérica ya no permite saltar la autorización de e.firma")
 
         print("H5-F5: una persona solicita y otra administradora distinta aprueba")
@@ -336,23 +349,23 @@ def main() -> int:
 
         print("H5-F5: validación en servidor antes de guardar y conservación de la anterior")
         _, tok = solicitar_token(tok_fiscal, sec_fiscal, tok_admin2, sec_admin2, cer_a, key_a)
-        r = subir_fiel(tok_fiscal, tok, cer_a, key_a, "Clave-FIEL-Uno-2026")
+        r = subir_fiel(tok_fiscal, tok, cer_a, key_a, pw_a)
         meta1 = (r.json().get("fiel") or {}) if r.status_code == 200 else {}
         revisar(r.status_code == 200 and meta1.get("rfc") == RFC_A and meta1.get("titular") == "TITULAR UNO H5F5" and str(meta1.get("vigente_hasta", "")).startswith(str(cert_a.not_valid_after_utc.year)), "carga válida: RFC, titular y vigencia salen del certificado")
-        revisar("PRIVATE KEY" not in r.text and "Clave-FIEL-Uno-2026" not in r.text and "cer_base64" not in r.text, "la respuesta no devuelve llave, contraseña ni contenido")
+        revisar("PRIVATE KEY" not in r.text and pw_a not in r.text and "cer_base64" not in r.text, "la respuesta no devuelve llave, contraseña ni contenido")
         with psycopg.connect(DSN) as con:
             fila = con.execute(
                 "SELECT huella_sha256, contenido_cifrado, metadata FROM secretos_boveda WHERE tenant_id=(SELECT id FROM tenants WHERE rfc=%s) AND tipo='fiel'",
                 (RFC_A,),
             ).fetchone()
-        revisar(bool(fila) and fila[0] == h and fila[1].startswith("pqc1:") and "Clave-FIEL-Uno-2026" not in fila[1] and "PRIVATE KEY" not in fila[1], "en base vive cifrada y la huella guardada es la de los archivos, no la contraseña")
+        revisar(bool(fila) and fila[0] == h and fila[1].startswith("pqc1:") and pw_a not in fila[1] and "PRIVATE KEY" not in fila[1], "en base vive cifrada y la huella guardada es la de los archivos, no la contraseña")
 
         casos = [
-            ("pareja que no corresponde", cer_a, key_mala, "Clave-FIEL-Mala-2026", 400, "no corresponde"),
-            ("contraseña incorrecta", cer_a, key_a, "Clave-Incorrecta-2026", 400, "contraseña"),
-            ("e.firma vencida", cer_v, key_v, "Clave-FIEL-Vencida-2026", 400, "vencida"),
-            ("e.firma de otra empresa", cer_b, key_b, "Clave-FIEL-Beta-2026", 400, "otra empresa"),
-            ("certificado demasiado grande", b"x" * (512 * 1024 + 1), key_a, "Clave-FIEL-Uno-2026", 413, "tamaño máximo"),
+            ("pareja que no corresponde", cer_a, key_mala, pw_mala, 400, "no corresponde"),
+            ("contraseña incorrecta", cer_a, key_a, pw_incorrecta, 400, "contraseña"),
+            ("e.firma vencida", cer_v, key_v, pw_v, 400, "vencida"),
+            ("e.firma de otra empresa", cer_b, key_b, pw_b, 400, "otra empresa"),
+            ("certificado demasiado grande", b"x" * (512 * 1024 + 1), key_a, pw_a, 413, "tamaño máximo"),
         ]
         for etiqueta, cer_caso, key_caso, pw_caso, status_esperado, texto_esperado in casos:
             if etiqueta == "certificado demasiado grande":
@@ -367,23 +380,23 @@ def main() -> int:
 
         print("H5-F5: reintento tras fallo de validación y autorización de un solo uso")
         _, tok_reintento = solicitar_token(tok_fiscal, sec_fiscal, tok_admin2, sec_admin2, cer_a, key_a)
-        r_falla = subir_fiel(tok_fiscal, tok_reintento, cer_a, key_a, "Contraseña-Incorrecta-Reintento")
+        r_falla = subir_fiel(tok_fiscal, tok_reintento, cer_a, key_a, pw_reintento_mala)
         revisar(r_falla.status_code == 400 and "contraseña" in (extraer_campos(r_falla).get("detail") or "").lower(), "un fallo de validación responde 400 sin revelar la contraseña")
-        r_ok = subir_fiel(tok_fiscal, tok_reintento, cer_a, key_a, "Clave-FIEL-Uno-2026")
+        r_ok = subir_fiel(tok_fiscal, tok_reintento, cer_a, key_a, pw_a)
         revisar(r_ok.status_code == 200 and ((r_ok.json().get("fiel") or {}).get("huella_sha256") == h), "tras el fallo la e.firma anterior queda intacta y el reintento válido con el mismo token funciona")
         _, tok_bueno = solicitar_token(tok_fiscal, sec_fiscal, tok_admin2, sec_admin2, cer_a2, key_a2)
-        r = subir_fiel(tok_fiscal, tok_bueno, cer_a, key_a, "Clave-FIEL-Uno-2026")
+        r = subir_fiel(tok_fiscal, tok_bueno, cer_a, key_a, pw_a)
         revisar(r.status_code == 403 and "archivo" in (extraer_campos(r).get("detail") or ""), "un token emitido para otros archivos se rechaza (huella)")
-        r = subir_fiel(tok_fiscal, tok_bueno, cer_a2, key_a2, "Clave-FIEL-Dos-2026")
+        r = subir_fiel(tok_fiscal, tok_bueno, cer_a2, key_a2, pw_a2)
         revisar(r.status_code == 200 and (r.json().get("fiel") or {}).get("titular") == "TITULAR DOS H5F5", "el mismo token sigue sirviendo para los archivos que autorizó")
-        r = subir_fiel(tok_fiscal, tok_bueno, cer_a2, key_a2, "Clave-FIEL-Dos-2026")
+        r = subir_fiel(tok_fiscal, tok_bueno, cer_a2, key_a2, pw_a2)
         revisar(r.status_code == 403 and "usó" in (extraer_campos(r).get("detail") or ""), "el token ya usado se rechaza al repetir")
         revisar(fiel_guardada(tok_fiscal).get("titular") == "TITULAR DOS H5F5", "el reintento con token usado no daña la e.firma guardada")
 
         _, tok_otro_usuario = solicitar_token(tok_fiscal, sec_fiscal, tok_admin2, sec_admin2, cer_a, key_a)
-        revisar(subir_fiel(tok_admin1, tok_otro_usuario, cer_a, key_a, "Clave-FIEL-Uno-2026").status_code == 403, "otro usuario de la misma empresa no puede usar el token ajeno")
-        revisar(subir_fiel(tok_b, tok_otro_usuario, cer_a, key_a, "Clave-FIEL-Uno-2026").status_code == 403, "otra empresa no puede usar el token")
-        revisar(subir_fiel(tok_fiscal, tok_otro_usuario, cer_a, key_a, "Clave-FIEL-Uno-2026").status_code == 200, "el usuario y empresa dueños sí pueden usar el token vigente")
+        revisar(subir_fiel(tok_admin1, tok_otro_usuario, cer_a, key_a, pw_a).status_code == 403, "otro usuario de la misma empresa no puede usar el token ajeno")
+        revisar(subir_fiel(tok_b, tok_otro_usuario, cer_a, key_a, pw_a).status_code == 403, "otra empresa no puede usar el token")
+        revisar(subir_fiel(tok_fiscal, tok_otro_usuario, cer_a, key_a, pw_a).status_code == 200, "el usuario y empresa dueños sí pueden usar el token vigente")
 
         _, tok_vencer = solicitar_token(tok_fiscal, sec_fiscal, tok_admin2, sec_admin2, cer_a, key_a)
         with psycopg.connect(DSN, autocommit=True) as con:
@@ -391,7 +404,7 @@ def main() -> int:
                 "UPDATE autorizaciones SET expira_en = now() - interval '1 second' WHERE token_hash = %s",
                 (S.huella_token(tok_vencer),),
             )
-        r = subir_fiel(tok_fiscal, tok_vencer, cer_a, key_a, "Clave-FIEL-Uno-2026")
+        r = subir_fiel(tok_fiscal, tok_vencer, cer_a, key_a, pw_a)
         revisar(r.status_code == 403 and "expiró" in (extraer_campos(r).get("detail") or ""), "un token vencido se rechaza")
         revisar(fiel_guardada(tok_fiscal).get("huella_sha256") == h, "el token vencido no modifica la e.firma anterior")
 
@@ -399,10 +412,11 @@ def main() -> int:
         r = CLIENTE.get("/api/v1/boveda/fiel", headers=cabecera(tok_auditor))
         revisar(r.status_code == 200 and "contenido" not in r.text.lower() and "PRIVATE KEY" not in r.text, "la consulta de e.firma solo devuelve metadatos")
         r = CLIENTE.get("/api/v1/boveda/secretos", headers=cabecera(tok_admin1))
-        revisar(r.status_code == 200 and "PRIVATE KEY" not in r.text and "contenido_cifrado" not in r.text and "Clave-FIEL" not in r.text, "el listado de bóveda no devuelve contenido ni contraseñas")
+        claves_prueba = (pw_a, pw_b, pw_a2, pw_v, pw_mala, pw_c, pw_repr, pw_sin, pw_leg)
+        revisar(r.status_code == 200 and "PRIVATE KEY" not in r.text and "contenido_cifrado" not in r.text and all(pw not in r.text for pw in claves_prueba), "el listado de bóveda no devuelve contenido ni contraseñas")
         r = CLIENTE.get("/api/v1/bitacora", params={"limite": 500}, headers=cabecera(tok_admin1))
         texto = r.text
-        revisar(r.status_code == 200 and "Clave-FIEL" not in texto and "PRIVATE KEY" not in texto and "cer_base64" not in texto, "la bitácora no contiene contraseña ni llave privada")
+        revisar(r.status_code == 200 and all(pw not in texto for pw in claves_prueba) and "PRIVATE KEY" not in texto and "cer_base64" not in texto, "la bitácora no contiene contraseña ni llave privada")
         eventos = r.json().get("eventos", [])
         guardados = [e for e in eventos if e["evento"] == "secreto_boveda_guardado"]
         revisar(bool(guardados) and all("rfc" in e["detalle"] and "titular" in e["detalle"] and "huella_sha256" in e["detalle"] for e in guardados), "la bitácora de e.firma registra usuario, empresa, RFC, titular y huella")
@@ -410,50 +424,50 @@ def main() -> int:
 
         print("H5-F5: doble envío y reemplazo atómico")
         _, tok_doble = solicitar_token(tok_fiscal, sec_fiscal, tok_admin2, sec_admin2, cer_a, key_a)
-        r1 = subir_fiel(tok_fiscal, tok_doble, cer_a, key_a, "Clave-FIEL-Uno-2026")
-        r2 = subir_fiel(tok_fiscal, tok_doble, cer_a, key_a, "Clave-FIEL-Uno-2026")
+        r1 = subir_fiel(tok_fiscal, tok_doble, cer_a, key_a, pw_a)
+        r2 = subir_fiel(tok_fiscal, tok_doble, cer_a, key_a, pw_a)
         revisar(r1.status_code == 200 and r2.status_code == 403, "doble clic con el mismo token: un solo guardado y el segundo se rechaza")
         actual = fiel_guardada(tok_fiscal)
         revisar(actual.get("rfc") == RFC_A and str(actual.get("vigente_hasta", "")).startswith(str(cert_a.not_valid_after_utc.year)), "tras el doble envío la e.firma queda consistente y completa")
 
         print("H5-F5 H-1: RFC con formato del SAT en la app y en soporte")
         _, tok_moral = solicitar_token(tok_fiscal, sec_fiscal, tok_admin2, sec_admin2, cer_a, key_a)
-        r = subir_fiel(tok_fiscal, tok_moral, cer_a, key_a, "Clave-FIEL-Uno-2026")
+        r = subir_fiel(tok_fiscal, tok_moral, cer_a, key_a, pw_a)
         revisar(r.status_code == 200 and (r.json().get("fiel") or {}).get("rfc") == RFC_A, "[H-1] app acepta certificado formato SAT de persona moral de la empresa correcta")
-        r = soporte_subir_fiel(tok_soporte, RFC_A, cer_a, key_a, "Clave-FIEL-Uno-2026")
+        r = soporte_subir_fiel(tok_soporte, RFC_A, cer_a, key_a, pw_a)
         revisar(r.status_code == 200 and ((r.json().get("secreto") or {}).get("metadata") or {}).get("rfc") == RFC_A, "[H-1] soporte acepta certificado formato SAT de persona moral de la empresa correcta")
         huella_ref = fiel_guardada(tok_fiscal).get("huella_sha256")
 
-        cer_c, key_c, _ = generar_fiel(RFC_C, "Clave-FIEL-Fisica-2026", "TITULAR FISICA H5F5", sat=f"{RFC_C} / {CURP_FALSA}", serial=CURP_FALSA)
+        cer_c, key_c, _ = generar_fiel(RFC_C, pw_c, "TITULAR FISICA H5F5", sat=f"{RFC_C} / {CURP_FALSA}", serial=CURP_FALSA)
         _, tok_c = solicitar_token(tok_c1, sec_c1, tok_c2, sec_c2, cer_c, key_c)
-        r = subir_fiel(tok_c1, tok_c, cer_c, key_c, "Clave-FIEL-Fisica-2026")
+        r = subir_fiel(tok_c1, tok_c, cer_c, key_c, pw_c)
         revisar(r.status_code == 200 and (r.json().get("fiel") or {}).get("rfc") == RFC_C, "[H-1] app acepta certificado formato SAT de persona física de la empresa correcta")
-        r = soporte_subir_fiel(tok_soporte, RFC_C, cer_c, key_c, "Clave-FIEL-Fisica-2026")
+        r = soporte_subir_fiel(tok_soporte, RFC_C, cer_c, key_c, pw_c)
         revisar(r.status_code == 200 and ((r.json().get("secreto") or {}).get("metadata") or {}).get("rfc") == RFC_C, "[H-1] soporte acepta certificado formato SAT de persona física de la empresa correcta")
 
-        r = soporte_subir_fiel(tok_soporte, RFC_A, cer_b, key_b, "Clave-FIEL-Beta-2026")
+        r = soporte_subir_fiel(tok_soporte, RFC_A, cer_b, key_b, pw_b)
         detalle = str(extraer_campos(r).get("detail") or "")
-        revisar(r.status_code == 400 and RFC_B in detalle and "Clave-FIEL-Beta-2026" not in r.text, "[H-1] soporte rechaza certificado formato SAT de otra empresa (400)")
+        revisar(r.status_code == 400 and RFC_B in detalle and pw_b not in r.text, "[H-1] soporte rechaza certificado formato SAT de otra empresa (400)")
         revisar(fiel_guardada(tok_fiscal).get("huella_sha256") == huella_ref, "[H-1] tras rechazo de otra empresa en soporte, la e.firma anterior queda intacta")
         r_boveda = CLIENTE.get(f"/api/v1/soporte/empresas/{RFC_A}/boveda", headers=cabecera(tok_soporte))
         secretos_boveda = (r_boveda.json().get("secretos") or []) if r_boveda.status_code == 200 else []
         fiel_boveda = next((s for s in secretos_boveda if s.get("tipo") == "fiel"), {})
         revisar(fiel_boveda.get("huella_sha256") == huella_ref and (fiel_boveda.get("metadata") or {}).get("rfc") == RFC_A, "[H-1] la bóveda de soporte conserva la e.firma anterior de la empresa")
 
-        cer_repr, key_repr, _ = generar_fiel(RFC_B, "Clave-FIEL-Repr-2026", "TITULAR REPRESENTANTE", sat=f"{RFC_B} / {RFC_A}", serial=CURP_FALSA)
+        cer_repr, key_repr, _ = generar_fiel(RFC_B, pw_repr, "TITULAR REPRESENTANTE", sat=f"{RFC_B} / {RFC_A}", serial=CURP_FALSA)
         _, tok_repr = solicitar_token(tok_fiscal, sec_fiscal, tok_admin2, sec_admin2, cer_repr, key_repr)
-        r = subir_fiel(tok_fiscal, tok_repr, cer_repr, key_repr, "Clave-FIEL-Repr-2026")
+        r = subir_fiel(tok_fiscal, tok_repr, cer_repr, key_repr, pw_repr)
         detalle = str(extraer_campos(r).get("detail") or "")
         revisar(r.status_code == 400 and RFC_B in detalle, "[H-1] app rechaza el RFC de la empresa si solo aparece como representante de otra (400)")
         revisar(fiel_guardada(tok_fiscal).get("huella_sha256") == huella_ref, "[H-1] tras rechazo del representante en la app, la e.firma anterior queda intacta")
-        r = soporte_subir_fiel(tok_soporte, RFC_A, cer_repr, key_repr, "Clave-FIEL-Repr-2026")
+        r = soporte_subir_fiel(tok_soporte, RFC_A, cer_repr, key_repr, pw_repr)
         detalle = str(extraer_campos(r).get("detail") or "")
         revisar(r.status_code == 400 and RFC_B in detalle, "[H-1] soporte rechaza el RFC de la empresa si solo aparece como representante de otra (400)")
         revisar(fiel_guardada(tok_fiscal).get("huella_sha256") == huella_ref, "[H-1] tras rechazo del representante en soporte, la e.firma anterior queda intacta")
 
-        cer_sin, key_sin, _ = generar_fiel(RFC_A, "Clave-FIEL-SinRfc-2026", "TITULAR SIN RFC", sat="", serial=CURP_FALSA)
+        cer_sin, key_sin, _ = generar_fiel(RFC_A, pw_sin, "TITULAR SIN RFC", sat="", serial=CURP_FALSA)
         try:
-            modulo_fiel.cargar_fiel(cer_sin, key_sin, "Clave-FIEL-SinRfc-2026", rfc=RFC_A)
+            modulo_fiel.cargar_fiel(cer_sin, key_sin, pw_sin, rfc=RFC_A)
             directo_rechaza = False
             mensaje_directo = ""
         except modulo_fiel.ErrorFiel as error:
@@ -461,46 +475,46 @@ def main() -> int:
             mensaje_directo = str(error)
         revisar(directo_rechaza and "indícalo" not in mensaje_directo.lower(), "[H-1] cargar_fiel rechaza un certificado sin RFC aunque se indique un RFC")
         _, tok_sin = solicitar_token(tok_fiscal, sec_fiscal, tok_admin2, sec_admin2, cer_sin, key_sin)
-        r = subir_fiel(tok_fiscal, tok_sin, cer_sin, key_sin, "Clave-FIEL-SinRfc-2026")
+        r = subir_fiel(tok_fiscal, tok_sin, cer_sin, key_sin, pw_sin)
         detalle = str(extraer_campos(r).get("detail") or "")
         revisar(r.status_code == 400 and "indícalo" not in detalle.lower(), "[H-1] app rechaza certificado sin RFC (400)")
         revisar(fiel_guardada(tok_fiscal).get("huella_sha256") == huella_ref, "[H-1] tras rechazo de certificado sin RFC en la app, la e.firma anterior queda intacta")
-        r = soporte_subir_fiel(tok_soporte, RFC_A, cer_sin, key_sin, "Clave-FIEL-SinRfc-2026")
+        r = soporte_subir_fiel(tok_soporte, RFC_A, cer_sin, key_sin, pw_sin)
         revisar(r.status_code == 400, "[H-1] soporte rechaza certificado sin RFC aunque la ruta indique el RFC de la empresa (400)")
         revisar(fiel_guardada(tok_fiscal).get("huella_sha256") == huella_ref, "[H-1] tras rechazo de certificado sin RFC en soporte, la e.firma anterior queda intacta")
 
-        cer_leg, key_leg, _ = generar_fiel(RFC_A, "Clave-FIEL-Legado-2026", "TITULAR LEGADO", sat="", serial=RFC_A)
+        cer_leg, key_leg, _ = generar_fiel(RFC_A, pw_leg, "TITULAR LEGADO", sat="", serial=RFC_A)
         try:
-            rfc_legado = modulo_fiel.cargar_fiel(cer_leg, key_leg, "Clave-FIEL-Legado-2026").rfc
+            rfc_legado = modulo_fiel.cargar_fiel(cer_leg, key_leg, pw_leg).rfc
         except modulo_fiel.ErrorFiel:
             rfc_legado = None
         revisar(rfc_legado == RFC_A, "[H-1] 2.5.4.5 se usa solo cuando contiene un RFC (certificado legado)")
 
         print("H5-F5 H-2: respuestas 422 sin contraseña ni llave")
-        base_app_fiel = {"cer_base64": b64(b"certificado"), "key_base64": b64(b"llave"), "password": SECRETO_PWD}
+        base_app_fiel = {"cer_base64": b64(b"certificado"), "key_base64": b64(b"llave"), "password": SENUELO_PWD}
         casos_app_fiel = [
-            ("falta cer", {"key_base64": base_app_fiel["key_base64"], "password": SECRETO_PWD}),
-            ("falta key", {"cer_base64": base_app_fiel["cer_base64"], "password": SECRETO_PWD}),
-            ("cer tipo incorrecto", {**base_app_fiel, "cer_base64": [SECRETO_CER]}),
-            ("key tipo incorrecto", {**base_app_fiel, "key_base64": {"valor": SECRETO_KEY}}),
-            ("password tipo incorrecto", {**base_app_fiel, "password": {"valor": SECRETO_PWD}}),
+            ("falta cer", {"key_base64": base_app_fiel["key_base64"], "password": SENUELO_PWD}),
+            ("falta key", {"cer_base64": base_app_fiel["cer_base64"], "password": SENUELO_PWD}),
+            ("cer tipo incorrecto", {**base_app_fiel, "cer_base64": [SENUELO_CER]}),
+            ("key tipo incorrecto", {**base_app_fiel, "key_base64": {"valor": SENUELO_KEY}}),
+            ("password tipo incorrecto", {**base_app_fiel, "password": {"valor": SENUELO_PWD}}),
             ("cuerpo lista", [base_app_fiel]),
-            ("contraseña larga", {**base_app_fiel, "password": SECRETO_PWD_LARGA}),
+            ("contraseña larga", {**base_app_fiel, "password": SENUELO_PWD_LARGA}),
         ]
         for etiqueta, cuerpo in casos_app_fiel:
             r = CLIENTE.put("/api/v1/boveda/fiel", json=cuerpo, headers=cabecera(tok_fiscal))
             revisar(sin_eco_422(r), f"[H-2] PUT /boveda/fiel ({etiqueta}): 422 sin contraseña ni llave")
 
-        base_sop_fiel = {"cer_base64": b64(b"certificado"), "key_base64": b64(b"llave"), "password": SECRETO_PWD}
+        base_sop_fiel = {"cer_base64": b64(b"certificado"), "key_base64": b64(b"llave"), "password": SENUELO_PWD}
         casos_sop_fiel = [
-            ("falta cer", {"key_base64": base_sop_fiel["key_base64"], "password": SECRETO_PWD}),
-            ("falta key", {"cer_base64": base_sop_fiel["cer_base64"], "password": SECRETO_PWD}),
+            ("falta cer", {"key_base64": base_sop_fiel["key_base64"], "password": SENUELO_PWD}),
+            ("falta key", {"cer_base64": base_sop_fiel["cer_base64"], "password": SENUELO_PWD}),
             ("falta password", {"cer_base64": base_sop_fiel["cer_base64"], "key_base64": base_sop_fiel["key_base64"]}),
-            ("cer tipo incorrecto", {**base_sop_fiel, "cer_base64": [SECRETO_CER]}),
-            ("key tipo incorrecto", {**base_sop_fiel, "key_base64": {"valor": SECRETO_KEY}}),
-            ("password tipo incorrecto", {**base_sop_fiel, "password": {"valor": SECRETO_PWD}}),
+            ("cer tipo incorrecto", {**base_sop_fiel, "cer_base64": [SENUELO_CER]}),
+            ("key tipo incorrecto", {**base_sop_fiel, "key_base64": {"valor": SENUELO_KEY}}),
+            ("password tipo incorrecto", {**base_sop_fiel, "password": {"valor": SENUELO_PWD}}),
             ("cuerpo lista", [base_sop_fiel]),
-            ("contraseña larga", {**base_sop_fiel, "password": SECRETO_PWD_LARGA}),
+            ("contraseña larga", {**base_sop_fiel, "password": SENUELO_PWD_LARGA}),
         ]
         for etiqueta, cuerpo in casos_sop_fiel:
             r = CLIENTE.put(f"/api/v1/soporte/empresas/{RFC_A}/boveda/fiel", json=cuerpo, headers=cabecera(tok_soporte))
@@ -508,37 +522,37 @@ def main() -> int:
 
         base_secreto = {
             "nombre": "ciec",
-            "contenido_base64": b64(SECRETO_KEY.encode("utf-8")),
-            "metadata": {"nota": SECRETO_PWD},
+            "contenido_base64": b64(SENUELO_KEY.encode("utf-8")),
+            "metadata": {"nota": SENUELO_PWD},
         }
         casos_secreto = [
-            ("falta nombre", {"contenido_base64": base_secreto["contenido_base64"], "metadata": {"nota": SECRETO_PWD}}),
-            ("falta contenido", {"nombre": "ciec", "metadata": {"nota": SECRETO_PWD}}),
-            ("nombre tipo incorrecto", {**base_secreto, "nombre": [SECRETO_CER]}),
-            ("contenido tipo incorrecto", {**base_secreto, "contenido_base64": {"valor": SECRETO_KEY}}),
-            ("metadata tipo incorrecto", {**base_secreto, "metadata": [SECRETO_PWD]}),
+            ("falta nombre", {"contenido_base64": base_secreto["contenido_base64"], "metadata": {"nota": SENUELO_PWD}}),
+            ("falta contenido", {"nombre": "ciec", "metadata": {"nota": SENUELO_PWD}}),
+            ("nombre tipo incorrecto", {**base_secreto, "nombre": [SENUELO_CER]}),
+            ("contenido tipo incorrecto", {**base_secreto, "contenido_base64": {"valor": SENUELO_KEY}}),
+            ("metadata tipo incorrecto", {**base_secreto, "metadata": [SENUELO_PWD]}),
             ("cuerpo lista", [base_secreto]),
-            ("nombre largo", {**base_secreto, "nombre": "x" * 121 + SECRETO_CER}),
+            ("nombre largo", {**base_secreto, "nombre": "x" * 121 + SENUELO_CER}),
         ]
         for etiqueta, cuerpo in casos_secreto:
             r = CLIENTE.put("/api/v1/boveda/secretos/ciec", json=cuerpo, headers=cabecera(tok_fiscal))
             revisar(sin_eco_422(r), f"[H-2] PUT /boveda/secretos/{{tipo}} ({etiqueta}): 422 sin contraseña ni llave")
 
         rutas_acceso = [
-            ("/api/v1/sesiones", {"empresa": RFC_A, "email": "fiscal@h5.mx", "password": SECRETO_PWD}),
-            ("/api/v1/cuenta/sesiones", {"email": "fiscal@h5.mx", "password": SECRETO_PWD}),
-            ("/api/v1/soporte/sesiones", {"email": TEC_EMAIL, "password": SECRETO_PWD}),
-            ("/api/v1/cuenta/registro", {"email": "nuevo.h5@example.mx", "nombre": "Nuevo H5", "password": SECRETO_PWD}),
+            ("/api/v1/sesiones", {"empresa": RFC_A, "email": "fiscal@h5.mx", "password": SENUELO_PWD}),
+            ("/api/v1/cuenta/sesiones", {"email": "fiscal@h5.mx", "password": SENUELO_PWD}),
+            ("/api/v1/soporte/sesiones", {"email": TEC_EMAIL, "password": SENUELO_PWD}),
+            ("/api/v1/cuenta/registro", {"email": "nuevo.h5@example.mx", "nombre": "Nuevo H5", "password": SENUELO_PWD}),
         ]
         for ruta, base in rutas_acceso:
             casos = [
                 ("falta password", {k: v for k, v in base.items() if k != "password"}),
-                ("password tipo incorrecto", {**base, "password": {"valor": SECRETO_PWD}}),
+                ("password tipo incorrecto", {**base, "password": {"valor": SENUELO_PWD}}),
                 ("cuerpo lista", [base]),
-                ("contraseña larga", {**base, "password": SECRETO_PWD_LARGA}),
+                ("contraseña larga", {**base, "password": SENUELO_PWD_LARGA}),
             ]
             if "email" in base and ruta != "/api/v1/cuenta/registro":
-                casos.append(("falta email", {"password": SECRETO_PWD}))
+                casos.append(("falta email", {"password": SENUELO_PWD}))
             for etiqueta, cuerpo in casos:
                 r = CLIENTE.post(ruta, json=cuerpo)
                 revisar(sin_eco_422(r), f"[H-2] POST {ruta} ({etiqueta}): 422 sin contraseña ni llave")

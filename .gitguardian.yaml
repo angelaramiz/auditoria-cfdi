@@ -1,0 +1,5 @@
+version: 2
+secret:
+  ignored_paths:
+    - 'engine/pruebas_*.py'
+    - 'escritorio/e2e/**'

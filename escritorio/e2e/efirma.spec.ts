@@ -1,7 +1,7 @@
 import { test, expect } from "@playwright/test";
 import { _electron as electron, type ElectronApplication, type Page } from "playwright";
 import { spawnSync } from "node:child_process";
-import { createHmac } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -250,7 +250,7 @@ test("H5-F5: Contabilidad CFDI también carga y reemplaza la e.firma desde el es
   const servidor = servidorDe(producto);
   await verificarServicio(servidor, producto);
   const datos = prepararProducto(producto);
-  const password = "Clave-FIEL-Contab-2026";
+  const password = randomBytes(12).toString("hex");
   const titular = "TITULAR CONTABILIDAD H5F5";
   const certs = generarCertificados(datos.rfc, password, perfilTemporal, titular);
   try {
@@ -309,7 +309,7 @@ test("H5-F5: dos personas cargan la e.firma desde el escritorio y el formulario 
   const servidor = servidorDe(producto);
   await verificarServicio(servidor, producto);
   const datos = prepararProducto(producto);
-  const password = "Clave-FIEL-E2E-2026";
+  const password = randomBytes(12).toString("hex");
   const certs = generarCertificados(datos.rfc, password, perfilTemporal);
   try {
     const primera = await abrirApp("fiscalista", producto);
@@ -385,7 +385,7 @@ test("H5-F5: dos personas cargan la e.firma desde el escritorio y el formulario 
     await page1.getByRole("button", { name: "Elegir .cer", exact: true }).click();
     await simularDialogo(app1, certs.key);
     await page1.getByRole("button", { name: "Elegir .key", exact: true }).click();
-    await page1.getByLabel("Contraseña de la llave .key").fill("Otra-Clave-Efimera");
+    await page1.getByLabel("Contraseña de la llave .key").fill(randomBytes(9).toString("hex"));
     await page1.getByRole("button", { name: "Cancelar y limpiar", exact: true }).click();
     await expect(page1.getByLabel("Contraseña de la llave .key")).toHaveValue("");
     await expect(page1.getByRole("button", { name: "Elegir .cer", exact: true })).toBeVisible();
