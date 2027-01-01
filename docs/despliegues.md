@@ -98,17 +98,25 @@ Comportamiento de Render que respalda el cambio (documentación oficial):
   los servicios afectados salvo que se desactive *Auto Sync* en la página de
   ajustes del Blueprint
   ([Blueprints, "Disabling automatic sync"](https://render.com/docs/infrastructure-as-code.md#disabling-automatic-sync)).
-- `autoDeploy: true` en el servicio equivale al campo actual
-  `autoDeployTrigger: commit`: fusionar a la rama ligada publica y la app
-  aplica migraciones al arrancar
+- `autoDeploy: false` en el servicio equivale al campo actual
+  `autoDeployTrigger: off`: un commit nuevo no publica por sí solo
   ([Blueprint YAML Reference, `autoDeployTrigger`](https://render.com/docs/blueprint-spec.md#autodeploytrigger)).
 
-**Opción para separar fusionar de publicar (no aplicada, la decide Angel):**
-poner `autoDeployTrigger: off` en el servicio y *Auto Sync: No* en el
-Blueprint; así un merge a `master` queda en Git sin desplegar ni migrar hasta
-que se pulse un despliegue manual. Alternativa sin tocar el Blueprint: usar
-una rama de producción distinta de la de desarrollo. Cualquiera de las dos
-complica el flujo actual de publicación y queda como propuesta.
+**Fusionar no publica (1 ene 2027).** `render.yaml` lleva `autoDeploy: false` en
+el servicio activo y en el bloque comentado de Contabilidad. El archivo solo no
+alcanza; **antes de fusionarlo** hay que dejar así el panel de Render:
+
+1. Blueprint: *Auto Sync: No*. Con la sincronización activa, el propio cambio de
+   `render.yaml` puede volver a desplegar.
+2. `auditoria-cfdi`: *Auto-Deploy: Off*. Mientras no se sincronice el Blueprint
+   manda lo que diga el panel, no el archivo.
+3. `contabilidad-cfdi`: *Auto-Deploy: Off*. El Blueprint no lo gestiona.
+4. En los dos servicios, `DATABASE_URL` y `AUDITORIA_IDENTIDAD_URL` tienen el
+   valor de Supabase.
+
+Desde entonces cada publicación se pide con *Manual Deploy* en cada servicio, y
+la app aplica sus migraciones al arrancar. `engine/pruebas_render.py` avisa si
+el archivo vuelve a publicar solo o a tomar la conexión de `auditoria-db`.
 
 **Instancias desplegadas (actualizado el 22 dic 2026, plan gratuito):**
 
@@ -390,9 +398,13 @@ python scripts/respaldo_directo.py restaurar --entrada respaldos/auditoria-AAAAM
    base. Muestra tablas, filas, última migración y cuántos archivos originales
    cita la base. Los incluye con `--bucket` (o solo, si `AUDITORIA_ALMACEN=s3`)
    o con `--archivos CARPETA`, y anota en el manifiesto la huella SHA-256 de cada
-   uno. Si el bucket no responde, no hay respaldo.
+   uno. Si el bucket no responde, no hay respaldo. Si un original falta o
+   cambió, o si no le dijiste de dónde copiarlos, guarda lo que sí pudo copiar,
+   dice `INCOMPLETO` con la lista y termina en `1`. Para respaldar solo la base
+   a propósito usa `--sin-originales`.
 2. **Revisar** comprueba que abre, que está completo y que cada original tiene
-   la huella de su manifiesto, sin conectarse.
+   la huella de su manifiesto, sin conectarse. Un respaldo `INCOMPLETO` termina
+   en `1`.
 3. **Restaurar** se niega si la base de destino tiene algo: nunca borra ni
    reemplaza. Carga todo o nada, repone permisos, quita los que el destino haya
    agregado por su cuenta y compara con el origen tablas, filas, numeración,
@@ -418,9 +430,20 @@ Primero se suben los originales y después se carga la base: si el bucket es
 público, no responde o ya tiene otro contenido en una clave, termina en `2` con
 la base todavía vacía y se puede repetir.
 
-Códigos de salida: `0` igual al origen; `1` cargó pero **no es igual, no la
-uses**; `2` no se hizo. El respaldo solo cuenta como bueno cuando una
-restauración terminó en `0`.
+Si los originales fallan **después** de cargar la base (por ejemplo, no se
+pudieron escribir o no coinciden al releerlos), dice `ESTADO PARCIAL`, qué quedó
+y qué no (base sí, originales no), los pasos para terminar, y sale en `1`.
+
+Códigos de salida:
+
+| Código | `crear` y `revisar` | `restaurar` |
+|---|---|---|
+| `0` | Completo | Igual al origen |
+| `1` | El archivo existe, pero está `INCOMPLETO` | Cargó, pero **no es igual o quedó parcial: no la uses** |
+| `2` | No se hizo | No se hizo; la base sigue vacía |
+
+Una tarea programada debe avisar con cualquier código distinto de `0`. El
+respaldo solo cuenta como bueno cuando una restauración terminó en `0`.
 
 Para volver a operar tras una pérdida: crea la base vacía, restaura, confirma
 el código `0`, pon la conexión nueva en el servicio con la misma
@@ -429,8 +452,8 @@ respaldos de la misma hora: cada archivo es una foto independiente.
 
 Límites: el respaldo se arma en memoria, con un máximo de 2 GB entre la base y
 los originales; si se pasa, no se crea. Del bucket copia los archivos que cita la
-base, no los demás. Un original que ya faltaba o había cambiado en el origen se
-avisa, pero no impide el respaldo. Solo cubre el esquema `public`. Pruebas: `engine/pruebas_respaldo_directo.py`.
+base, no los demás. Un original que ya faltaba o había cambiado en el origen
+deja el respaldo `INCOMPLETO`: se guarda, pero termina en `1`. Solo cubre el esquema `public`. Pruebas: `engine/pruebas_respaldo_directo.py`.
 
 ## Qué se verificó en esta máquina
 

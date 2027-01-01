@@ -26,7 +26,8 @@ póliza de origen de las líneas).
 | `POST /api/v1/contabilidad/polizas/pue-pendiente/confirmar` | fiscalista, administrador | Confirma una PUE pendiente con motivo e importe (capturista recibe 403) |
 
 Los errores de negocio responden 400/404/409; los triggers de integridad se
-traducen a 409 y nunca a 500. Cada generación, captura, aprobación, reversa,
+traducen a 409 y nunca a 500. Si el almacén de originales no responde, la
+respuesta es 503 y se puede reintentar: el archivo no se da por perdido. Cada generación, captura, aprobación, reversa,
 confirmación y carga de catálogo queda en la bitácora firmada.
 
 ## Catálogo base de pólizas

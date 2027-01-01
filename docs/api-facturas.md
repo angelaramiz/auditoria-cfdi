@@ -111,6 +111,9 @@ auditoría, lo cual permite comparar corridas.
 - Si el almacén no responde, o aún no se confirma que el bucket sea privado, no
   se importa nada y se pide reintentar. No se reporta como archivo perdido, y lo
   que ya estaba en la cola se reintenta solo.
+- Consultar la Fuente de verdad, reprocesar o armar pólizas con el almacén sin
+  responder da `503` y pide reintentar en unos minutos; el `409` queda para el
+  archivo que de verdad falta o cambió. Si otra copia intacta sí responde, se usa.
 - Si un original se recibió y ya no está, o cambió, se dice con su nombre en la
   Fuente de verdad, en el reproceso, en los bloqueos de pólizas y en el trabajo
   fallido. Nunca se confunde con un archivo que no se recibió.
