@@ -15,6 +15,9 @@ Variables de entorno, todas obligatorias salvo la última:
 Nunca se escriben en los mensajes de error ni en los registros. El módulo no
 genera URLs públicas ni borra objetos.
 
+No se guarda ningún original hasta que ``comprobar`` confirma, en este proceso,
+que el bucket es privado. Si una revisión posterior falla, se deja de guardar.
+
     python almacen_s3.py comprobar   # guarda, lee y confirma que no es público
 """
 
@@ -43,8 +46,14 @@ CLAVE_PRUEBA = "_comprobacion/prueba.txt"
 
 _hilo = threading.local()
 _caido_hasta = 0.0
-# Direcciones de bucket que la comprobación encontró públicas: ahí no se guarda.
+# Buckets cuya última comprobación pasó. Sólo en ellos se guarda.
+_verificados: set[str] = set()
+# Buckets que la última comprobación encontró públicos, para explicar el rechazo.
 _publicos: set[str] = set()
+
+
+class AlmacenSinRespuesta(ErrorAlmacen):
+    """El servicio no respondió: el mismo guardado puede funcionar más tarde."""
 
 
 class Configuracion(NamedTuple):
@@ -79,6 +88,11 @@ def configuracion() -> Configuracion:
         raise ErrorAlmacen("AUDITORIA_S3_ENDPOINT debe ser una dirección https sin usuario ni parámetros.")
     if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{1,62}", valores["BUCKET"]):
         raise ErrorAlmacen("AUDITORIA_S3_BUCKET no es un nombre de bucket válido.")
+    # Un salto de línea pegado por error haría que la biblioteca HTTP mostrara
+    # la llave en su mensaje.
+    for nombre in ("REGION", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY"):
+        if not re.fullmatch(r"[\x21-\x7e]+", valores[nombre]):
+            raise ErrorAlmacen(f"AUDITORIA_S3_{nombre} tiene espacios o caracteres no válidos.")
     return Configuracion(
         partes.scheme, partes.netloc, partes.path.rstrip("/"), valores["REGION"],
         valores["BUCKET"], valores["ACCESS_KEY_ID"], valores["SECRET_ACCESS_KEY"],
@@ -143,20 +157,30 @@ class DepositoS3:
     def _ruta(self, clave: str) -> str:
         return f"{self.cfg.ruta_base}/{quote(self.cfg.bucket)}/{quote(clave, safe='/-_.~')}"
 
-    def _pedir(self, metodo: str, clave: str, datos: bytes = b"") -> tuple[int, str, bytes]:
-        """Hace la petición con reintentos. Repetir un guardado deja lo mismo."""
+    def _pedir(self, metodo: str, clave: str, datos: bytes = b"", si_no_existe: bool = False) -> tuple[int, str, bytes]:
+        """Hace una petición firmada. Repetir un guardado deja lo mismo."""
+        ruta, sha = self._ruta(clave), huella(datos)
+
+        def encabezados() -> dict[str, str]:
+            firmados = firmar(self.cfg, metodo, ruta, sha, datetime.now(timezone.utc))
+            if metodo == "PUT":
+                firmados["content-type"] = "application/octet-stream"
+            if si_no_existe:
+                firmados["if-none-match"] = "*"
+            return firmados
+
+        return self._enviar(metodo, ruta, encabezados, datos)
+
+    def _enviar(self, metodo: str, ruta: str, armar, datos: bytes = b"") -> tuple[int, str, bytes]:
+        """Envía con reintentos; ``armar`` da los encabezados de cada intento."""
         global _caido_hasta
         if time.monotonic() < _caido_hasta:
-            raise ErrorAlmacen("El almacén de originales no responde; inténtalo en unos segundos.")
-        ruta, sha = self._ruta(clave), huella(datos)
+            raise AlmacenSinRespuesta("El almacén de originales no responde; inténtalo en unos segundos.")
         motivo = ""
         for pausa in (*PAUSAS_REINTENTO, None):
-            encabezados = firmar(self.cfg, metodo, ruta, sha, datetime.now(timezone.utc))
-            if metodo == "PUT":
-                encabezados["content-type"] = "application/octet-stream"
             try:
                 conexion = _conexion(self.cfg)
-                conexion.request(metodo, ruta, body=datos if metodo == "PUT" else None, headers=encabezados)
+                conexion.request(metodo, ruta, body=datos if metodo == "PUT" else None, headers=armar())
                 respuesta = conexion.getresponse()
                 cuerpo = respuesta.read()
                 estado = respuesta.status
@@ -170,16 +194,40 @@ class DepositoS3:
             if pausa is not None:
                 time.sleep(pausa)
         _caido_hasta = time.monotonic() + PAUSA_CAIDO
-        raise ErrorAlmacen(f"El almacén de originales no responde ({motivo}); inténtalo en unos segundos.")
+        raise AlmacenSinRespuesta(f"El almacén de originales no responde ({motivo}); inténtalo en unos segundos.")
+
+    def _bucket(self) -> str:
+        return f"{self.cfg.esquema}://{self.cfg.anfitrion}{self._ruta('')}"
+
+    def verificado(self) -> bool:
+        """True si la última comprobación de este proceso confirmó que es privado."""
+        return self._bucket() in _verificados
+
+    def _exigir_privado(self) -> None:
+        if self._bucket() in _publicos:
+            raise ErrorAlmacen("El bucket de originales es PÚBLICO; no se guarda nada hasta que sea privado.")
+        if not self.verificado():
+            raise AlmacenSinRespuesta(
+                "Aún no se confirma que el almacén de originales sea privado; inténtalo en unos segundos."
+            )
 
     def escribir(self, clave: str, datos: bytes) -> None:
-        if self._ruta("") in _publicos:
-            raise ErrorAlmacen("El bucket de originales es PÚBLICO; no se guarda nada hasta que sea privado.")
+        self._exigir_privado()
         self._guardar(clave, datos)
 
-    def _guardar(self, clave: str, datos: bytes) -> None:
+    def crear(self, clave: str, datos: bytes) -> bool:
+        """Guarda sólo si la clave no existe; lo decide el servicio, sin carreras.
+
+        Devuelve False si ya había un archivo, sea cual sea su contenido.
+        """
+        self._exigir_privado()
+        return self._guardar(clave, datos, si_no_existe=True)
+
+    def _guardar(self, clave: str, datos: bytes, si_no_existe: bool = False) -> bool:
         clave_valida(clave)
-        estado, codigo, _ = self._pedir("PUT", clave, datos)
+        estado, codigo, _ = self._pedir("PUT", clave, datos, si_no_existe)
+        if si_no_existe and estado in (409, 412):
+            return False
         if estado == 413 or codigo == "EntityTooLarge":
             raise ValueError("El archivo supera el máximo que admite el almacén de originales.")
         if estado != 200:
@@ -187,6 +235,7 @@ class DepositoS3:
         # Un original sólo cuenta como guardado si al leerlo es el mismo.
         if huella(self.leer(clave)) != huella(datos):
             raise ErrorAlmacen("El archivo no quedó igual en el almacén de originales; inténtalo de nuevo.")
+        return True
 
     def leer(self, clave: str) -> bytes:
         clave_valida(clave)
@@ -208,30 +257,39 @@ class DepositoS3:
 
     def _publico(self, clave: str) -> bool:
         """True si alguien sin llaves puede leer el archivo."""
-        rutas = [self._ruta(clave)]
+        estado, codigo, _ = self._enviar("GET", self._ruta(clave), dict)
+        # Si a un desconocido le contesta «no existe», le está dejando mirar.
+        if estado < 400 or codigo == "NoSuchKey":
+            return True
         if self.cfg.ruta_base.endswith("/s3"):  # Supabase: su dirección pública
             raiz = self.cfg.ruta_base.removesuffix("/s3")
-            rutas.append(f"{raiz}/object/public/{quote(self.cfg.bucket)}/{quote(clave, safe='/-_.~')}")
-        for ruta in rutas:
-            try:
-                conexion = _conexion(self.cfg)
-                conexion.request("GET", ruta)
-                respuesta = conexion.getresponse()
-                respuesta.read()
-            except (OSError, http.client.HTTPException) as error:
-                _soltar()
-                raise ErrorAlmacen("No se pudo comprobar que el bucket sea privado.") from error
-            if respuesta.status < 400:
-                return True
+            ruta = f"{raiz}/object/public/{quote(self.cfg.bucket)}/{quote(clave, safe='/-_.~')}"
+            # Aquí «no existe» no dice nada: contesta igual en un bucket privado.
+            return self._enviar("GET", ruta, dict)[0] < 400
         return False
 
     def comprobar(self) -> None:
-        """Guarda y lee un archivo de prueba y exige que el bucket sea privado."""
-        self._guardar(CLAVE_PRUEBA, b"Archivo de prueba del almacen de originales.\n")
-        if self._publico(CLAVE_PRUEBA):
-            _publicos.add(self._ruta(""))
+        """Guarda y lee un archivo de prueba y exige que el bucket sea privado.
+
+        Si algo falla, el bucket deja de estar verificado y no se guarda en él.
+        """
+        bucket = self._bucket()
+        try:
+            # Antes de escribir detecta el bucket público que ya se usó; después,
+            # el que todavía no tenía el archivo de prueba.
+            publico = self._publico(CLAVE_PRUEBA)
+            if not publico:
+                self._guardar(CLAVE_PRUEBA, b"Archivo de prueba del almacen de originales.\n")
+                publico = self._publico(CLAVE_PRUEBA)
+        except BaseException:
+            _verificados.discard(bucket)
+            raise
+        if publico:
+            _publicos.add(bucket)
+            _verificados.discard(bucket)
             raise ErrorAlmacen("El bucket de originales es PÚBLICO; debe ser privado.")
-        _publicos.discard(self._ruta(""))
+        _publicos.discard(bucket)
+        _verificados.add(bucket)
 
 
 def main(argv: list[str]) -> int:

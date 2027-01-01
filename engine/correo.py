@@ -95,6 +95,10 @@ class ErrorCorreo(ValueError):
     """Falla de configuración o del buzón con un mensaje legible."""
 
 
+class ErrorCorreoReintentable(ErrorCorreo):
+    """El correo está bien, pero no se pudieron guardar sus archivos todavía."""
+
+
 # --- configuración --------------------------------------------------------
 def _texto(valor, campo: str, *, requerido: bool = True, maximo: int = 500) -> str | None:
     if valor is None or valor == "":
@@ -1144,6 +1148,14 @@ def revisar_buzon(
                         contexto=extra_mensaje,
                         bitacora=bitacora,
                     )
+                except OSError as error:
+                    # No es culpa del adjunto: se deshace este mensaje, queda sin
+                    # leer y la siguiente revisión lo importa completo.
+                    con.rollback()
+                    motivo = str(error) if isinstance(error, almacen.ErrorAlmacen) else "No se pudo escribir en el servidor."
+                    raise ErrorCorreoReintentable(
+                        f"No se pudieron guardar los archivos del correo; los mensajes pendientes siguen sin leer. {motivo}"
+                    ) from error
                 except ValueError as error:
                     _cuarentena(con, tenant_id, "adjunto_invalido", etiqueta_adjunto, sha_adjunto, len(datos), bitacora, {**extra_mensaje, "detalle": str(error)[:200]})
                     rechazos_mensaje.append({"nombre": nombre, "motivo": "adjunto_invalido", "detalle": str(error)[:200]})

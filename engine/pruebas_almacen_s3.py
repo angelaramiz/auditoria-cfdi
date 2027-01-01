@@ -61,6 +61,9 @@ class Servidor(BaseHTTPRequestHandler):
     fallas: list = []  # (estado, código), "corte" o "altera", una por petición
     siempre = None
     publico = False
+    anonimo = None  # (estado, código) sólo para quien llega sin llaves
+    demora = 0.0
+    candado = threading.Lock()
     vistas: list[tuple] = []
 
     def log_message(self, *_):
@@ -74,6 +77,7 @@ class Servidor(BaseHTTPRequestHandler):
 
     def _atender(self) -> None:
         datos = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        time.sleep(Servidor.demora)
         firmada = "authorization" in self.headers
         Servidor.vistas.append((self.command, self.path, firmada, self.client_address))
         falla = Servidor.siempre or (Servidor.fallas.pop(0) if Servidor.fallas else None)
@@ -84,14 +88,19 @@ class Servidor(BaseHTTPRequestHandler):
         if isinstance(falla, tuple):
             self._responder(falla[0], f"<Error><Code>{falla[1]}</Code></Error>".encode() if falla[1] else b"")
             return
-        if not firmada and not Servidor.publico:
+        if not firmada and Servidor.anonimo:
+            self._responder(Servidor.anonimo[0], f"<Error><Code>{Servidor.anonimo[1]}</Code></Error>".encode())
+        elif not firmada and not Servidor.publico:
             self._responder(403, b"<Error><Code>AccessDenied</Code></Error>")
         elif self.command == "PUT":
             if hashlib.sha256(datos).hexdigest() != self.headers["x-amz-content-sha256"]:
                 self._responder(400, b"<Error><Code>XAmzContentSHA256Mismatch</Code></Error>")
                 return
-            Servidor.objetos[self.path] = datos + (b"!" if falla == "altera" else b"")
-            self._responder(200)
+            with Servidor.candado:
+                existe = self.headers.get("if-none-match") == "*" and self.path in Servidor.objetos
+                if not existe:
+                    Servidor.objetos[self.path] = datos + (b"!" if falla == "altera" else b"")
+            self._responder(412, b"<Error><Code>PreconditionFailed</Code></Error>") if existe else self._responder(200)
         elif self.path in Servidor.objetos:
             self._responder(200, Servidor.objetos[self.path])
         else:
@@ -108,11 +117,30 @@ def configurar(**valores: str) -> None:
         os.environ[f"AUDITORIA_S3_{nombre}"] = valor
     almacen_s3._caido_hasta = 0.0
     almacen_s3._publicos.clear()
+    almacen_s3._verificados.clear()
 
 
 def limpiar(siempre=None, fallas=()) -> None:
     Servidor.siempre, Servidor.fallas, Servidor.publico, Servidor.vistas = siempre, list(fallas), False, []
+    Servidor.anonimo, Servidor.demora = None, 0.0
     almacen_s3._caido_hasta = 0.0
+
+
+def configurar_listo(valores: dict) -> None:
+    """Configura el almacén y pasa la comprobación, como al arrancar el servicio."""
+    configurar(**valores)
+    limpiar()
+    almacen_s3.DepositoS3().comprobar()
+    limpiar()
+
+
+def esperar(condicion, segundos: float = 15.0) -> bool:
+    limite = time.monotonic() + segundos
+    while time.monotonic() < limite:
+        if condicion():
+            return True
+        time.sleep(0.05)
+    return bool(condicion())
 
 
 def probar_configuracion(base: dict) -> None:
@@ -125,9 +153,12 @@ def probar_configuracion(base: dict) -> None:
         ("usuario dentro de la dirección", {"ENDPOINT": "https://a:b@ejemplo.invalid/s3"}),
         ("puerto inválido", {"ENDPOINT": "https://ejemplo.invalid:abc/s3"}),
         ("bucket con ruta", {"BUCKET": "originales/../otro"}),
+        ("llave partida en dos líneas", {"ACCESS_KEY_ID": LLAVE + "\nx"}),
+        ("secreto con espacios", {"SECRET_ACCESS_KEY": SECRETO + " x"}),
     ):
         configurar(**{**base, **cambio})
-        revisar(lanza(almacen.ErrorAlmacen, almacen.comprobar_configuracion) is not None, f"se rechaza {texto}")
+        error = lanza(almacen.ErrorAlmacen, almacen.comprobar_configuracion)
+        revisar(error is not None and SECRETO not in str(error) and LLAVE not in str(error), f"se rechaza {texto}")
     configurar(**base)
     revisar(SECRETO not in repr(almacen_s3.configuracion()) and LLAVE not in repr(almacen_s3.configuracion()),
             "la configuración no muestra sus llaves")
@@ -192,9 +223,9 @@ def probar_contrato(titulo: str) -> None:
 
 
 def probar_real(reales: dict) -> None:
-    configurar(**reales)
+    configurar_listo(reales)
     probar_contrato("Servidor real")
-    configurar(**reales)
+    configurar_listo(reales)
     grande = os.urandom(1024) * (50 * 1024)
     inicio = time.monotonic()
     meta = almacen.guardar(str(uuid.uuid4()), str(uuid.uuid4()), "tope.zip", grande)
@@ -205,7 +236,7 @@ def probar_real(reales: dict) -> None:
     os.environ["AUDITORIA_S3_MAX_MB"] = "60"
     error = lanza(ValueError, almacen.guardar, str(uuid.uuid4()), str(uuid.uuid4()), "x.zip", grande + b"1")
     revisar(error is not None and "máximo" in str(error), "si el servicio lo rechaza por tamaño, el aviso es claro")
-    configurar(**reales)
+    os.environ.pop("AUDITORIA_S3_MAX_MB")
     inicio = time.monotonic()
     for _ in range(100):
         almacen.guardar(str(uuid.uuid4()), str(uuid.uuid4()), "a.xml", b"<a/>" * 1000)
@@ -219,8 +250,8 @@ def probar_real(reales: dict) -> None:
 
 def probar_fallas(base: dict) -> None:
     print("Cortes y respuestas raras")
-    configurar(**base)
     almacen_s3.PAUSAS_REINTENTO = (0.01, 0.01)
+    configurar_listo(base)
     limpiar(fallas=["corte", (503, "SlowDown")])
     meta = almacen.guardar("e", "t1", "a.xml", b"uno")
     revisar(almacen.leer(meta["ruta_relativa"], meta["sha256"]) == b"uno", "un corte y un 503 se reintentan solos")
@@ -274,8 +305,7 @@ def probar_fallas(base: dict) -> None:
 
 def probar_subida(base: dict) -> None:
     print("Subir originales del disco")
-    configurar(**base)
-    limpiar()
+    configurar_listo(base)
     Servidor.objetos.clear()
     with tempfile.TemporaryDirectory() as carpeta:
         raiz = pathlib.Path(carpeta)
@@ -307,21 +337,150 @@ def probar_subida(base: dict) -> None:
             nueva = f"{empresa}/{uuid.uuid4()}/nuevo.xml"
             (raiz / nueva).parent.mkdir()
             (raiz / nueva).write_bytes(b"nuevo")
-            Servidor.publico = True
-            with contextlib.redirect_stderr(io.StringIO()) as aviso:
-                subir_originales.iniciar_en_hilo().join(20)
-            revisar("PÚBLICO" in aviso.getvalue() and not any(nueva in k for k in Servidor.objetos),
-                    "al arrancar, con el bucket público avisa y no sube nada")
-            limpiar()
-            with contextlib.redirect_stdout(io.StringIO()):
-                subir_originales.iniciar_en_hilo().join(20)
-            revisar(almacen.leer(nueva) == b"nuevo", "al arrancar sube lo pendiente")
+            probar_vigilante(nueva)
+            probar_carrera(raiz, empresa)
             os.environ["AUDITORIA_ALMACEN"] = "local"
-            revisar(subir_originales.iniciar_en_hilo() is None, "con el disco como almacén no hace nada")
+            revisar(subir_originales.iniciar_en_hilo() is None and subir_originales.listo(),
+                    "con el disco como almacén no hace nada y el worker no espera")
         finally:
             os.environ["AUDITORIA_ARCHIVOS"] = anterior or ""
             if anterior is None:
                 os.environ.pop("AUDITORIA_ARCHIVOS")
+
+
+def probar_vigilante(nueva: str) -> None:
+    """El hilo de arranque insiste hasta que el bucket sea privado y responda."""
+    subir_originales.REINTENTO = subir_originales.REVISION = 0.1
+    subir_originales._subido.clear()
+    configurar(**{n: os.environ[f"AUDITORIA_S3_{n}"] for n in VARIABLES[:5]})
+    limpiar()
+    Servidor.publico = True
+    with contextlib.redirect_stderr(io.StringIO()) as aviso, contextlib.redirect_stdout(io.StringIO()):
+        hilo = subir_originales.iniciar_en_hilo()
+        revisar(subir_originales.iniciar_en_hilo() is hilo, "llamarlo dos veces no crea otro hilo")
+        revisar(esperar(lambda: "PÚBLICO" in aviso.getvalue()) and not any(nueva in k for k in Servidor.objetos)
+                and not subir_originales.listo(), "al arrancar, con el bucket público avisa y no sube nada")
+        time.sleep(0.5)
+        revisar(aviso.getvalue().count("PÚBLICO") == 1, "el mismo aviso no se repite en cada intento")
+        Servidor.publico, Servidor.siempre = False, "corte"
+        time.sleep(0.5)
+        revisar(hilo.is_alive() and not subir_originales.listo(), "si el almacén no responde, sigue intentando")
+        limpiar()
+        almacen_s3.PAUSA_CAIDO = 0.1
+        revisar(esperar(subir_originales.listo) and almacen.leer(nueva) == b"nuevo",
+                "cuando responde y es privado, sube lo pendiente sin reiniciar")
+        Servidor.publico = True
+        revisar(esperar(lambda: lanza(almacen.ErrorAlmacen, almacen.guardar, "emp-v", "t", "a.xml", b"<a/>") is not None),
+                "si el bucket se vuelve público, la revisión periódica bloquea los guardados")
+        limpiar()
+        revisar(esperar(lambda: almacen_s3.DepositoS3().verificado()), "y los permite al volver a ser privado")
+        os.environ["AUDITORIA_ALMACEN"] = "local"
+        hilo.join(5)
+        os.environ["AUDITORIA_ALMACEN"] = "s3"
+    revisar(not hilo.is_alive(), "el hilo termina si el almacén deja de ser externo")
+    almacen_s3.PAUSA_CAIDO = 15.0
+
+
+def probar_carrera(raiz: pathlib.Path, empresa: str) -> None:
+    """Dos procesos suben a la vez contenidos distintos con la misma clave."""
+    limpiar()
+    almacen_s3.DepositoS3().comprobar()
+    Servidor.objetos.clear()
+    trabajo = str(uuid.uuid4())
+    clave = f"{empresa}/{trabajo}/carrera.xml"
+    carpetas, resumenes, original = {}, {}, almacen.carpeta_local
+    for nombre in ("uno", "dos"):
+        carpetas[nombre] = raiz / nombre
+        (carpetas[nombre] / clave).parent.mkdir(parents=True)
+        (carpetas[nombre] / clave).write_bytes(nombre.encode())
+    almacen.carpeta_local = lambda: carpetas[threading.current_thread().name]
+    barrera = threading.Barrier(2)
+    leer = almacen_s3.DepositoS3.leer
+
+    def leer_juntos(self, pedida):
+        try:
+            return leer(self, pedida)
+        except almacen.ArchivoAusente:
+            with contextlib.suppress(threading.BrokenBarrierError):
+                barrera.wait(5)  # los dos ya vieron que no existía
+            raise
+
+    almacen_s3.DepositoS3.leer = leer_juntos
+    try:
+        hilos = [threading.Thread(target=lambda n=n: resumenes.update({n: subir_originales.subir(aplicar=True)}), name=n)
+                 for n in carpetas]
+        for hilo in hilos:
+            hilo.start()
+        for hilo in hilos:
+            hilo.join(20)
+    finally:
+        almacen.carpeta_local, almacen_s3.DepositoS3.leer = original, leer
+    gana = [n for n, x in resumenes.items() if x["subidos"] == 1]
+    pierde = [n for n, x in resumenes.items() if x["distintos"] == [clave]]
+    revisar(len(gana) == 1 and len(pierde) == 1 and almacen.leer(clave) == gana[0].encode(),
+            "dos subidas a la vez con la misma clave: una escribe y la otra lo reporta como distinto")
+
+
+def probar_privacidad(base: dict) -> None:
+    print("Nada se guarda sin comprobar que el bucket es privado")
+    guardar = lambda: lanza(almacen.ErrorAlmacen, almacen.guardar, "emp-x", str(uuid.uuid4()), "a.xml", b"<a/>")  # noqa: E731
+    comprobar = lambda: lanza(almacen.ErrorAlmacen, almacen_s3.DepositoS3().comprobar)  # noqa: E731
+    configurar(**base)
+    limpiar()
+    Servidor.objetos.clear()
+    revisar(guardar() is not None and not Servidor.objetos and not Servidor.vistas,
+            "antes de la primera comprobación se rechaza sin enviar nada")
+    Servidor.publico = True
+    error = comprobar()
+    revisar(error is not None and "PÚBLICO" in str(error) and not Servidor.objetos,
+            "con el bucket público no se escribe ni el archivo de prueba")
+    revisar("PÚBLICO" in str(guardar()) and not Servidor.objetos, "y no se guarda ningún original")
+    for texto, preparar in (
+        ("el almacén no responde", lambda: limpiar(siempre="corte")),
+        ("la revisión pública falla por dentro", lambda: setattr(Servidor, "anonimo", (503, "SlowDown"))),
+        ("la revisión pública recibe un límite de uso", lambda: setattr(Servidor, "anonimo", (429, "TooManyRequests"))),
+    ):
+        configurar(**base)
+        limpiar()
+        Servidor.objetos.clear()
+        preparar()
+        revisar(comprobar() is not None, f"si {texto}, la comprobación no pasa")
+        limpiar()
+        revisar(guardar() is not None and not any("emp-x" in k for k in Servidor.objetos), "  y después tampoco se guarda")
+    limpiar()
+    revisar(comprobar() is None and guardar() is None, "sólo tras una comprobación correcta se guarda")
+    Servidor.objetos.clear()
+    Servidor.publico = True
+    revisar(comprobar() is not None and guardar() is not None and not Servidor.objetos,
+            "si después se vuelve público y se revisa, se bloquea otra vez")
+    limpiar()
+    comprobar()
+    Servidor.siempre = "corte"
+    comprobar()
+    limpiar()
+    revisar(guardar() is not None, "si una revisión posterior no se puede hacer, se bloquea")
+    comprobar()
+    limpiar(fallas=["corte"])
+    revisar(comprobar() is None, "un corte suelto al revisar se reintenta y no bloquea")
+
+
+def probar_llaves_fuera() -> None:
+    """Las llaves del bucket sólo se leen en el servidor."""
+    print("Las llaves no salen del servidor")
+    raiz = MOTOR.parent
+    lectores, escritorio = [], []
+    for ruta in subprocess.run(["git", "ls-files", "-co", "--exclude-standard"], cwd=raiz, capture_output=True,
+                               text=True, check=True).stdout.splitlines():
+        archivo = raiz / ruta
+        if not archivo.is_file() or archivo.suffix not in (".py", ".ts", ".tsx", ".js", ".mjs", ".cjs", ".json", ".html", ".yaml", ".yml", ".sh", ".ps1"):
+            continue
+        texto = archivo.read_text(encoding="utf-8", errors="replace")
+        if ruta.startswith("escritorio") and any(t in texto for t in ("AUDITORIA_S3", "AUDITORIA_ALMACEN", "SECRET_ACCESS_KEY", "ACCESS_KEY_ID")):
+            escritorio.append(ruta)
+        if "SECRET_ACCESS_KEY" in texto and not pathlib.PurePath(ruta).name.startswith("pruebas_"):
+            lectores.append(ruta)
+    revisar(not escritorio, f"la aplicación de escritorio no conoce el bucket ni sus llaves {escritorio or ''}".strip())
+    revisar(lectores == ["engine/almacen_s3.py"], f"un solo módulo del servidor lee las llaves ({', '.join(lectores)})")
 
 
 def probar_con_base(base: dict) -> None:
@@ -332,8 +491,7 @@ def probar_con_base(base: dict) -> None:
     import polizas_contables
 
     print("Con base de datos")
-    configurar(**base)
-    limpiar()
+    configurar_listo(base)
     dsn = os.environ["DATABASE_URL"]
     with psycopg.connect(dsn, autocommit=True) as con:
         con.execute("DELETE FROM tenants WHERE rfc = 'ALS3240516A1'")
@@ -390,6 +548,8 @@ def probar_con_base(base: dict) -> None:
 
         limpiar()
         probar_api(empresa, dsn)
+        probar_aplazado(empresa, dsn)
+        probar_procesos(empresa, dsn, base)
     finally:
         limpiar()
         with psycopg.connect(dsn, autocommit=True) as con:
@@ -443,13 +603,142 @@ def probar_api(empresa: str, dsn: str) -> None:
             os.environ.pop("AUDITORIA_S3_MAX_MB")
             limpiar(siempre="corte")
             caido = await cliente.post("/api/v1/archivos", files={"archivo": ("e.xml", b"<e/>")})
-            return bien, espera, grande, caido
+            limpiar()
+            almacen_s3._verificados.clear()
+            antes = len(Servidor.objetos)
+            sin = await cliente.post("/api/v1/archivos", files={"archivo": ("f.xml", b"<f/>")})
+            nuevos = len(Servidor.objetos) - antes
+            almacen_s3.DepositoS3().comprobar()
+            con = await cliente.post("/api/v1/archivos", files={"archivo": ("f.xml", b"<f/>")})
+            return bien, espera, grande, caido, sin, nuevos, con
 
-    bien, espera, grande, caido = asyncio.run(correr())
+    bien, espera, grande, caido, sin, nuevos, con = asyncio.run(correr())
+    revisar(sin.status_code == 503 and nuevos == 0 and con.status_code == 202,
+            f"sin comprobar la privacidad la subida da 503 y no crea objetos; después entra ({sin.status_code}, {con.status_code})")
     revisar(bien.status_code == 202, f"la subida manual guarda en el bucket ({bien.status_code})")
     revisar(espera < 0.5, "guardar despacio no detiene a los demás usuarios")
     revisar(grande.status_code == 413 and "1 MB" in grande.json()["detail"], "el rechazo por tamaño dice el máximo")
     revisar(caido.status_code == 503 and "no se importó nada" in caido.json()["detail"], "con el almacén caído responde 503 y lo explica")
+
+
+FACTURA = MOTOR / "fixtures_cfdi" / "01_pue_correcta.xml"
+
+
+def _encolar(empresa: str, dsn: str, ruta: str, datos: bytes) -> str:
+    import psycopg
+
+    with psycopg.connect(dsn) as con:
+        return str(con.execute(
+            "INSERT INTO trabajos (tenant_id, tipo, origen, estado, parametros) "
+            "VALUES (%s, 'importacion', 'api', 'pendiente', %s::jsonb) RETURNING id",
+            (empresa, json.dumps({"ruta_relativa": ruta, "sha256": hashlib.sha256(datos).hexdigest(),
+                                  "nombre_original": "factura.xml"})),
+        ).fetchone()[0])
+
+
+def _trabajo(dsn: str, trabajo: str) -> tuple:
+    import psycopg
+
+    with psycopg.connect(dsn) as con:
+        return con.execute("SELECT estado, error, intentos FROM trabajos WHERE id = %s", (trabajo,)).fetchone()
+
+
+def probar_aplazado(empresa: str, dsn: str) -> None:
+    """Un corte del almacén no da por perdido un trabajo con su original intacto."""
+    import psycopg
+
+    import worker
+
+    with psycopg.connect(dsn) as con:
+        con.execute("DELETE FROM trabajos WHERE tenant_id = %s", (empresa,))
+    limpiar()
+    almacen_s3.DepositoS3().comprobar()
+    datos = FACTURA.read_bytes()
+    meta = almacen.guardar(empresa, str(uuid.uuid4()), "factura.xml", datos)
+    trabajo = _encolar(empresa, dsn, meta["ruta_relativa"], datos)
+    limpiar(siempre="corte")
+    resultado = worker.procesar_siguiente(dsn=dsn, tenant_id=empresa)
+    estado, motivo, intentos = _trabajo(dsn, trabajo)
+    revisar(resultado["estado"] == "pendiente" and estado == "pendiente" and "no responde" in (motivo or "") and intentos == 0,
+            f"con el almacén caído la importación se aplaza, no falla ({estado})")
+    revisar(worker.procesar_siguiente(dsn=dsn, tenant_id=empresa) is None, "no se insiste de inmediato")
+    limpiar()
+    with psycopg.connect(dsn) as con:
+        con.execute("UPDATE trabajos SET parametros = parametros || jsonb_build_object('no_antes_de', now() - interval '1 second') WHERE id = %s", (trabajo,))
+    resultado = worker.procesar_siguiente(dsn=dsn, tenant_id=empresa)
+    revisar(bool(resultado) and resultado["estado"] == "terminado", "al volver el almacén, termina solo")
+
+
+def probar_procesos(empresa: str, dsn: str, base: dict) -> None:
+    """Servicios completos al arrancar con originales que sólo están en el disco."""
+    import socket
+    import urllib.error
+    import urllib.request
+
+    import psycopg
+
+    print("Al arrancar con originales sólo en el disco")
+    datos = FACTURA.read_bytes()
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        puerto = s.getsockname()[1]
+    respuestas: list[str] = []
+    salidas: list[str] = []
+    casos = (
+        ("el worker aparte", [str(MOTOR / "arranque.py"), "worker"]),
+        ("worker.py --una", [str(MOTOR / "worker.py"), "--una"]),
+        ("la API con worker", ["-m", "uvicorn", "api:aplicacion", "--host", "127.0.0.1", "--port", str(puerto)]),
+    )
+    for texto, orden in casos:
+        with tempfile.TemporaryDirectory() as carpeta:
+            with psycopg.connect(dsn) as con:
+                con.execute("DELETE FROM trabajos WHERE tenant_id = %s", (empresa,))
+            contenido = datos + b"\n" * (len(salidas) + 1)
+            ruta = f"{empresa}/{uuid.uuid4()}/factura.xml"
+            (pathlib.Path(carpeta) / ruta).parent.mkdir(parents=True)
+            (pathlib.Path(carpeta) / ruta).write_bytes(contenido)
+            trabajo = _encolar(empresa, dsn, ruta, contenido)
+            limpiar()
+            Servidor.demora = 0.3
+            entorno = {**os.environ, **{f"AUDITORIA_S3_{k}": v for k, v in base.items()}, "AUDITORIA_ALMACEN": "s3",
+                       "AUDITORIA_ARCHIVOS": carpeta, "DATABASE_URL": dsn, "AUDITORIA_MIGRAR": "0",
+                       "AUDITORIA_WORKER_EN_HILO": "1" if "uvicorn" in orden else "0", "AUDITORIA_WORKER_INTERVALO": "0.2",
+                       "AUDITORIA_SERVICIO": "auditoria", "PYTHONPATH": str(MOTOR), "PYTHONUNBUFFERED": "1"}
+            proceso = subprocess.Popen([sys.executable, *orden], cwd=MOTOR, env=entorno, stdout=subprocess.PIPE,
+                                       stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+            try:
+                esperar(lambda: _trabajo(dsn, trabajo)[0] in ("terminado", "fallido"), 40)
+                estado, motivo, _ = _trabajo(dsn, trabajo)
+                revisar(estado == "terminado" and any(k.endswith(ruta) for k in Servidor.objetos),
+                        f"{texto}: sube los originales antes de procesar la cola ({estado}{f': {motivo}' if motivo else ''})")
+                if "uvicorn" in orden:
+                    Servidor.demora, Servidor.siempre = 0.0, (403, "SignatureDoesNotMatch")
+                    for direccion, cuerpo in (("/salud", None), ("/api/v1/archivos", b"x"), ("/openapi.json", None)):
+                        try:
+                            with urllib.request.urlopen(f"http://127.0.0.1:{puerto}{direccion}", data=cuerpo, timeout=10) as r:
+                                respuestas.append(str(r.headers) + r.read().decode())
+                        except urllib.error.HTTPError as error:
+                            respuestas.append(str(error.headers) + error.read().decode())
+            finally:
+                if "--una" not in orden:
+                    proceso.terminate()
+                try:
+                    salidas.append(proceso.communicate(timeout=15)[0])
+                except subprocess.TimeoutExpired:
+                    proceso.kill()
+                    salidas.append(proceso.communicate()[0])
+                limpiar()
+    limpiar(siempre=(403, "SignatureDoesNotMatch"))
+    for orden in (["almacen_s3.py", "comprobar"], ["subir_originales.py", "--aplicar"], ["worker.py", "--una"]):
+        entorno = {**os.environ, "DATABASE_URL": dsn}
+        corrida = subprocess.run([sys.executable, *orden], cwd=MOTOR, env=entorno, capture_output=True, text=True, timeout=60)
+        salidas.append(corrida.stdout + corrida.stderr)
+        revisar(corrida.returncode == 1 and "rechazó" in corrida.stderr and "Traceback" not in corrida.stderr,
+                f"{' '.join(orden)}: con el almacén mal configurado termina con error claro")
+    limpiar()
+    todo = "\n".join(salidas + respuestas)
+    revisar(len(respuestas) == 3 and all(salidas[:2]) and SECRETO not in todo and LLAVE not in todo
+            and "AWS4-HMAC" not in todo, "ni los registros ni las respuestas muestran las llaves o la firma")
 
 
 def main() -> int:
@@ -462,10 +751,11 @@ def main() -> int:
     guardado = {k: v for k, v in os.environ.items() if k.startswith(("AUDITORIA_S3_", "AUDITORIA_ALMACEN"))}
     try:
         probar_configuracion(base)
-        configurar(**base)
-        limpiar()
+        probar_llaves_fuera()
+        configurar_listo(base)
         probar_contrato("Servidor simulado")
         probar_fallas(base)
+        probar_privacidad(base)
         probar_subida(base)
         if os.environ.get("DATABASE_URL"):
             probar_con_base(base)
