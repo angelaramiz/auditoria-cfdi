@@ -154,6 +154,13 @@ def reclamar_trabajo(dsn: str | None = None, tenant_id: str | None = None) -> di
             SELECT * FROM trabajos
             WHERE estado = 'pendiente'
               AND (%s::uuid IS NULL OR tenant_id = %s::uuid)
+              AND (
+                  tipo = 'reproceso_factura'
+                  OR NOT EXISTS (
+                      SELECT 1 FROM control_automatico_empresa c
+                       WHERE c.tenant_id = trabajos.tenant_id AND c.pausado
+                  )
+              )
             ORDER BY creado_en
             FOR UPDATE SKIP LOCKED
             LIMIT 1
@@ -388,6 +395,32 @@ def encolar_sat(dsn: str | None = None, ahora: datetime | None = None) -> int:
     return encolados
 
 
+def _registrar_latido(dsn: str) -> None:
+    """Publica el latido del worker para el panel de monitoreo (no crítico)."""
+    try:
+        import paneles
+
+        paneles.registrar_latido(_dsn(dsn))
+    except Exception as error:  # noqa: BLE001
+        print(f"Worker: no se pudo registrar el latido del panel: {error}", file=sys.stderr, flush=True)
+
+
+def _procesar_reproceso(trabajo: dict, dsn: str) -> dict:
+    """Reprocesa una factura desde una etapa sin tocar XML ni ajustes manuales."""
+    tenant_id = str(trabajo["tenant_id"])
+    trabajo_id = str(trabajo["id"])
+    try:
+        import paneles_control
+
+        resultado = paneles_control.ejecutar_reproceso_trabajo(dsn, trabajo)
+        _marcar(dsn, tenant_id, trabajo_id, "terminado", progreso=100, resultado=resultado, error=None)
+        return {"id": trabajo_id, "tenant_id": tenant_id, "estado": "terminado", "resultado": resultado, "error": None}
+    except Exception as error:  # noqa: BLE001
+        mensaje = f"{type(error).__name__}: {error}"[:1000]
+        _marcar(dsn, tenant_id, trabajo_id, "fallido", progreso=0, resultado=None, error=mensaje)
+        return {"id": trabajo_id, "tenant_id": tenant_id, "estado": "fallido", "resultado": None, "error": mensaje}
+
+
 def _entero_entorno(nombre: str, por_omision: int, minimo: int, maximo: int) -> int:
     try:
         valor = int(os.environ.get(nombre, str(por_omision)))
@@ -520,6 +553,8 @@ def procesar_trabajo(trabajo: dict, dsn: str | None = None) -> dict:
         return _procesar_correo(trabajo, dsn)
     if trabajo.get("tipo") == "sat_descarga":
         return _procesar_sat(trabajo, dsn)
+    if trabajo.get("tipo") == "reproceso_factura":
+        return _procesar_reproceso(trabajo, dsn)
     tenant_id = str(trabajo["tenant_id"])
     trabajo_id = str(trabajo["id"])
     parametros = trabajo.get("parametros") or {}
@@ -565,6 +600,7 @@ def procesar_trabajo(trabajo: dict, dsn: str | None = None) -> dict:
             "avisos_creados": resumen.get("avisos_creados", 0),
             "webhooks_encolados": resumen.get("webhooks_encolados", 0),
             "omitidos": lote.omitidos[:100],
+            "tardias": resumen.get("tardias") or [],
             "sha256": parametros.get("sha256"),
         }
         if parametros.get("mapeo"):
@@ -579,6 +615,26 @@ def procesar_trabajo(trabajo: dict, dsn: str | None = None) -> dict:
             except Exception as error:  # noqa: BLE001
                 resultado["contabilidad_error"] = f"{type(error).__name__}: {error}"[:300]
         else:
+            # Un complemento posterior puede introducir un bloqueo en una factura
+            # que ya estaba LISTO: se reaudita para que regrese a revisión.
+            try:
+                import paneles_control
+
+                afectadas = sorted({
+                    str(docto.uuid)
+                    for resultado in lote.resultados
+                    for complemento in (resultado.complementos or [])
+                    for docto in (complemento.doctos or [])
+                    if getattr(docto, "uuid", None)
+                })
+                if afectadas:
+                    reauditadas = paneles_control.reauditar_facturas_afectadas(
+                        dsn, tenant_id, afectadas, trabajo.get("usuario_id")
+                    )
+                    if reauditadas:
+                        resultado["facturas_reauditadas_complemento"] = reauditadas
+            except Exception as error:  # noqa: BLE001
+                resultado["reauditoria_complemento_error"] = f"{type(error).__name__}: {error}"[:300]
             # Fuente de verdad: cada factura importada estrena su expediente con el
             # XML original, el recálculo, el estatus SAT y los pagos disponibles. Un
             # fallo aquí no debe tumbar la importación ya guardada.
@@ -679,15 +735,82 @@ def _despachar_webhooks_en_hilo(dsn: str | None = None, limite: int = 50) -> boo
     return True
 
 
+def ejecutar_pasadas_panel_si_pendientes(dsn: str | None = None, latido=None) -> None:
+    """Corre la reauditoría de facturas LISTO históricas por bloques."""
+    if es_contabilidad():
+        return
+    try:
+        import paneles_control
+
+        resumen = paneles_control.ejecutar_pasada_posterior_migracion(
+            dsn or _dsn(None), latido=latido
+        )
+        if not resumen.get("omitida") and (
+            resumen.get("revisadas") or resumen.get("regresos") or resumen.get("interrumpida")
+        ):
+            print(
+                f"paneles: pasada histórica revisó {resumen.get('revisadas', 0)} factura(s), "
+                f"registró {resumen.get('regresos', 0)} regreso(s)"
+                + (f"; quedan {resumen.get('restantes', 0)} para la siguiente vuelta" if resumen.get("interrumpida") else ""),
+                flush=True,
+            )
+    except Exception as error:  # noqa: BLE001
+        print(f"Worker: no se pudo ejecutar la pasada de paneles: {error}", file=sys.stderr, flush=True)
+
+
+def ejecutar_ciclo_segunda_revision_si_aplica(
+    dsn: str | None = None, limite: int | None = None, latido=None
+) -> None:
+    """Inicia o pone al corriente la auditoría del sistema de la segunda revisión."""
+    if es_contabilidad():
+        return
+    try:
+        import paneles_control
+
+        if limite is None:
+            try:
+                limite = int(os.environ.get("AUDITORIA_CICLO_SEGUNDA_REVISION_LIMITE", "100"))
+            except ValueError:
+                limite = 100
+        resumen = paneles_control.ejecutar_ciclo_segunda_revision(
+            dsn or _dsn(None), limite=limite, latido=latido
+        )
+        if resumen.get("auditadas"):
+            print(
+                f"paneles: segunda revisión auditó {resumen['auditadas']} factura(s) con el sistema"
+                + (f"; quedan {resumen['restantes']} para la siguiente vuelta" if resumen.get("restantes") else ""),
+                flush=True,
+            )
+    except Exception as error:  # noqa: BLE001
+        print(f"Worker: no se pudo ejecutar el ciclo de segunda revisión: {error}", file=sys.stderr, flush=True)
+
+
 def bucle(intervalo: float = 2.0, dsn: str | None = None) -> None:
     print(f"Worker de {NOMBRES[servicio_actual()]} escuchando trabajos...", flush=True)
     try:
         barrido = max(2.0, float(os.environ.get("AUDITORIA_CORREO_BARRIDO", "30")))
     except ValueError:
         barrido = 30.0
+    try:
+        ciclo_intervalo = max(2.0, float(os.environ.get("AUDITORIA_CICLO_SEGUNDA_REVISION_SEGUNDOS", "15")))
+    except ValueError:
+        ciclo_intervalo = 15.0
     ultimo_barrido = 0.0
+    ultimo_ciclo = 0.0
+    ultimo_latido_db = 0.0
+
+    def latir_en_lote() -> None:
+        nonlocal ultimo_latido_db
+        _latir()
+        ahora = time.monotonic()
+        if ahora - ultimo_latido_db >= 2.0:
+            _registrar_latido(dsn or _dsn(None))
+            ultimo_latido_db = ahora
+
     while True:
         _latir()
+        _registrar_latido(dsn or _dsn(None))
+        ultimo_latido_db = time.monotonic()
         try:
             if time.monotonic() - ultimo_barrido >= barrido:
                 ultimo_barrido = time.monotonic()
@@ -720,7 +843,14 @@ def bucle(intervalo: float = 2.0, dsn: str | None = None) -> None:
                         print(f"sat: {encolados_sat} solicitud(es) de descarga encolada(s)", flush=True)
                 except Exception as error:  # noqa: BLE001
                     print(f"Worker: no se pudieron encolar solicitudes SAT: {error}", file=sys.stderr, flush=True)
+                ejecutar_pasadas_panel_si_pendientes(dsn, latido=latir_en_lote)
             resultado = procesar_siguiente(dsn=dsn)
+            # El ciclo de segunda revisión alterna con la cola: después de un
+            # trabajo (o cuando la cola está vacía) avanza un lote limitado,
+            # sin acaparar el hilo del worker.
+            if time.monotonic() - ultimo_ciclo >= ciclo_intervalo:
+                ultimo_ciclo = time.monotonic()
+                ejecutar_ciclo_segunda_revision_si_aplica(dsn, latido=latir_en_lote)
             if resultado is None:
                 _actualizar_estado(ultimo_error=None)
                 time.sleep(intervalo)

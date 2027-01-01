@@ -96,7 +96,7 @@ def _borrar_empresa(rfc: str) -> None:
         con.execute("DELETE FROM tenants WHERE rfc = %s", (rfc,))
 
 
-def _borrar_cuentas() -> None:
+def _borrar_cuentas(extras: list[tuple[str, str, str, str]] | None = None) -> None:
     sys.path.insert(0, str(MOTOR))
     os.environ["DATABASE_URL"] = _dsn()
     os.environ["AUDITORIA_SERVICIO"] = _servicio()
@@ -104,7 +104,7 @@ def _borrar_cuentas() -> None:
     import identidad
 
     with identidad.conexion() as ic:
-        for _, email, _, _ in USUARIOS:
+        for _, email, _, _ in list(USUARIOS) + list(extras or []):
             ic.execute("DELETE FROM cuentas WHERE email = %s", (email,))
 
 
@@ -142,14 +142,20 @@ def preparar(args: argparse.Namespace) -> dict:
     import seguridad
 
     rfc = args.rfc.strip().upper()
+    extras = {
+        "fiscalista": ("fiscalista", "fiscalista@e2e.mx", "Fiscalista E2E", "fiscalista"),
+        "auditor": ("auditor", "auditor@e2e.mx", "Auditor E2E", "auditor"),
+    }
+    roles_extra = [r.strip().lower() for r in (getattr(args, "roles_extra", "") or "").split(",") if r.strip()]
+    usuarios = list(USUARIOS) + [extras[rol] for rol in roles_extra]
     _borrar_empresa(rfc)
-    _borrar_cuentas()
+    _borrar_cuentas(usuarios)
     nombre = args.nombre or f"Prueba E2E {rfc}"
     tenant_id = api_cli.crear_empresa(nombre, rfc)
 
     correos: dict[str, str] = {}
     mfa: dict[str, str] = {}
-    for rol, email, nombre_usuario, rol_local in USUARIOS:
+    for rol, email, nombre_usuario, rol_local in usuarios:
         with identidad.conexion() as ic:
             cuenta = identidad.crear_cuenta(ic, email, nombre_usuario, PASSWORD)
             cid = str(cuenta["id"])
@@ -219,6 +225,113 @@ def preparar(args: argparse.Namespace) -> dict:
     }
 
 
+def preparar_segunda_revision(args: argparse.Namespace) -> dict:
+    """Completa la segunda revisión E2E con el flujo real del dominio.
+
+    Si la factura está en excepción, el administrador la marca LISTO con motivo
+    (primer LISTO de una persona), el sistema la reaudita y una fiscalista
+    distinta confirma con su propio motivo. No modifica el servidor ni relaja
+    ninguna regla: solo siembra los datos que la regla exige.
+    """
+    sys.path.insert(0, str(MOTOR))
+    os.environ["DATABASE_URL"] = _dsn()
+    os.environ["AUDITORIA_SERVICIO"] = _servicio()
+    import psycopg
+    from psycopg.rows import dict_row
+
+    import bitacora
+    import paneles
+    import paneles_control
+
+    rfc = args.rfc.strip().upper()
+    uuid_cfdi = args.uuid.strip()
+    with psycopg.connect(_dsn(), row_factory=dict_row) as con:
+        tenant = con.execute("SELECT id FROM tenants WHERE rfc = %s", (rfc,)).fetchone()
+        if not tenant:
+            raise SystemExit(f"No existe la empresa de prueba {rfc}. Corriste 'preparar' primero?")
+        tenant_id = str(tenant["id"])
+        con.execute("SET ROLE rol_app")
+        con.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
+        admin = con.execute(
+            "SELECT id, email, nombre, password_hash FROM usuarios "
+            "WHERE tenant_id = %s AND rol = 'administrador' ORDER BY creado_en LIMIT 1",
+            (tenant_id,),
+        ).fetchone()
+        if not admin:
+            raise SystemExit(f"La empresa {rfc} no tiene administrador para preparar la segunda revisión.")
+        fiscalista = con.execute(
+            "SELECT id, email, nombre FROM usuarios "
+            "WHERE tenant_id = %s AND rol = 'fiscalista' ORDER BY creado_en LIMIT 1",
+            (tenant_id,),
+        ).fetchone()
+        if not fiscalista:
+            fiscalista = con.execute(
+                "INSERT INTO usuarios (tenant_id, email, nombre, rol, password_hash) "
+                "VALUES (%s, %s, %s, 'fiscalista', %s) RETURNING id, email, nombre",
+                (tenant_id, "fiscalista@e2e.mx", "Fiscalista E2E", admin["password_hash"]),
+            ).fetchone()
+        factura = con.execute(
+            "SELECT * FROM facturas WHERE tenant_id = %s AND lower(uuid_cfdi) = lower(%s)",
+            (tenant_id, uuid_cfdi),
+        ).fetchone()
+        if not factura:
+            raise SystemExit(f"No existe la factura {uuid_cfdi} de {rfc} para la segunda revisión.")
+        factura = dict(factura)
+        registrar = bitacora.registrar_evento
+        automatico = paneles.auditoria_automatica(con, tenant_id, factura["id"])
+        ajustes = paneles.ajustes_vigentes(con, tenant_id, factura["id"])
+        regreso = paneles.regreso_vigente(con, tenant_id, factura["id"])
+        efectivo = paneles.resultado_efectivo(
+            automatico,
+            ajustes,
+            estatus_sat=factura.get("estatus_sat"),
+            regreso=regreso,
+            version_factura=factura.get("xml_hash"),
+        )
+        if efectivo.get("estado") != "LISTO":
+            paneles_control.crear_ajuste(
+                con,
+                registrar,
+                tenant_id,
+                admin["id"],
+                factura["uuid_cfdi"],
+                tipo="resultado",
+                valor="LISTO",
+                motivo="Acepto el bloqueo de la factura para los datos de prueba E2E.",
+            )
+        sistema = paneles_control.asegurar_auditoria_sistema(
+            con,
+            registrar,
+            tenant_id,
+            admin["id"],
+            "administrador",
+            factura["uuid_cfdi"],
+            motivo="Reauditoría del sistema para los datos de prueba E2E.",
+        )
+        confirmada = paneles_control.otorgar_segunda_revision(
+            con,
+            registrar,
+            tenant_id,
+            fiscalista["id"],
+            "fiscalista",
+            factura["uuid_cfdi"],
+            motivo="Segunda revisión E2E confirmada por la fiscalista.",
+        )
+        con.commit()
+        audit_sistema = (confirmada.get("auditoria_sistema") or sistema.get("auditoria_sistema") or {})
+        segunda = confirmada.get("segunda_revision") or {}
+        return {
+            "ok": True,
+            "rfc": rfc,
+            "uuid": factura["uuid_cfdi"],
+            "primer_listo_por": admin["email"],
+            "auditoria_sistema_id": str(audit_sistema.get("id") or ""),
+            "segunda_revision_id": str(segunda.get("id") or ""),
+            "confirmada_por": (segunda.get("otorgado_por") or {}).get("email"),
+            "segunda_revision_completa": True,
+        }
+
+
 def cambiar_iva(args: argparse.Namespace, valor: str) -> dict:
     rfc = args.rfc.strip().upper()
     with _conectar() as con:
@@ -240,6 +353,146 @@ def borrar_cuenta(args: argparse.Namespace) -> dict:
     with psycopg.connect(_identidad_url()) as con:
         con.execute("DELETE FROM cuentas WHERE email = %s", (correo,))
     return {"ok": True, "email": correo}
+
+
+def sembrar_facturas_hoja(args: argparse.Namespace) -> dict:
+    """Siembra facturas sintéticas clonadas para las hojas H4-F2 (solo E2E).
+
+    No sustituye el flujo real: parte de la factura ya cargada y le agrega
+    filas con fechas, tipos, monedas, importes y estados variados para probar
+    filtros, orden, totales y colores de la bandeja y de Monitoreo.
+    """
+    import uuid as uuidlib
+    from datetime import date, timedelta
+
+    rfc = args.rfc.strip().upper()
+    base_uuid = args.base_uuid.strip()
+    cantidad = max(1, min(int(args.cantidad), 60))
+    with _conectar() as con:
+        tenant_id = _tenant_id(con, rfc)
+        con.execute("SET ROLE rol_app")
+        con.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
+        base = con.execute(
+            "SELECT * FROM facturas WHERE tenant_id = %s AND lower(uuid_cfdi) = lower(%s)",
+            (tenant_id, base_uuid),
+        ).fetchone()
+        if not base:
+            raise SystemExit(f"No existe la factura base {base_uuid} para {rfc}.")
+        # Las filas sintéticas de la prueba no deben ser reauditadas por el
+        # ciclo de segunda revisión del worker mientras corre la E2E.
+        con.execute(
+            """
+            INSERT INTO control_automatico_empresa (tenant_id, pausado, motivo)
+            VALUES (%s, true, 'Prueba E2E H4-F2: filas sintéticas sin ciclo de segunda revisión')
+            ON CONFLICT (tenant_id) DO UPDATE
+               SET pausado = true, motivo = EXCLUDED.motivo, actualizado_en = now()
+            """,
+            (tenant_id,),
+        )
+        hoy = date.today()
+        periodo_futuro = date(hoy.year + 1, 1, 1)
+        filas: list[dict] = []
+        for i in range(cantidad):
+            uuid_cfdi = str(uuidlib.uuid5(uuidlib.NAMESPACE_URL, f"h4f2-{tenant_id}-{i}"))
+            fecha = periodo_futuro + timedelta(days=(i % 27))
+            emisor = f"EMISOR HOJA {i + 1:02d} SA DE CV"
+            rfc_emisor = f"HOF010101AB{i % 10}"
+            tipo = "E" if i % 7 == 0 else "I"
+            moneda = "USD" if i % 5 == 0 else "MXN"
+            total = f"{(i + 1) * 100}.00" if moneda == "MXN" else f"{(i + 1) * 10}.00"
+            estado = "LISTO" if i % 3 == 0 else ("EXCEPCION" if i % 3 == 1 else "SIN_AUDITORIA")
+            factura = con.execute(
+                """
+                INSERT INTO facturas (
+                    tenant_id, uuid_cfdi, tipo, rfc_emisor, nombre_emisor, rfc_receptor,
+                    nombre_receptor, fecha, moneda, tipo_cambio, metodo_pago, forma_pago,
+                    subtotal, descuento, total, iva_trasladado, iva_retenido, isr_retenido, ieps,
+                    estatus_sat, xml_hash, creado_en, fecha_hora, uso_cfdi, exportacion,
+                    regimen_emisor, regimen_receptor, desglose_impuestos, procedencia
+                )
+                SELECT tenant_id, %s, %s, %s, %s, rfc_receptor, nombre_receptor, %s, %s, 1,
+                       metodo_pago, forma_pago, %s, 0, %s, 0, 0, 0, 0, 'vigente', md5(%s),
+                       now(), NULL, uso_cfdi, exportacion, regimen_emisor, regimen_receptor,
+                       false, procedencia
+                  FROM facturas
+                 WHERE tenant_id = %s AND lower(uuid_cfdi) = lower(%s)
+                RETURNING id
+                """,
+                (uuid_cfdi, tipo, rfc_emisor, emisor, fecha, moneda, total, total, f"h4f2-{tenant_id}-{i}", tenant_id, base_uuid),
+            ).fetchone()
+            if not factura:
+                raise SystemExit("No se pudo clonar la factura base.")
+            factura_id = str(factura["id"])
+            if estado != "SIN_AUDITORIA":
+                con.execute(
+                    """
+                    INSERT INTO auditorias (tenant_id, factura_id, estado, cuenta, total, ejecutada_en)
+                    VALUES (%s, %s, %s, '610.01 Servicios', %s, now())
+                    """,
+                    (tenant_id, factura_id, estado, total),
+                )
+            if i % 6 == 0:
+                con.execute(
+                    """
+                    INSERT INTO flujo_eventos (tenant_id, uuid_cfdi, etapa, estado, etiqueta, detalle, datos, creado_en)
+                    VALUES (%s, %s, 'g2', 'alerta', 'Con alerta', 'Revisión pendiente', '{}'::jsonb, now() - interval '45 minutes')
+                    """,
+                    (tenant_id, uuid_cfdi),
+                )
+            else:
+                estado_etapa = "error" if i % 4 == 0 else "ok"
+                etiqueta = "Error" if estado_etapa == "error" else "Terminada"
+                detalle = "Revisión fallida" if estado_etapa == "error" else "CFDI procesado"
+                con.execute(
+                    """
+                    INSERT INTO flujo_eventos (tenant_id, uuid_cfdi, etapa, estado, etiqueta, detalle, datos, creado_en)
+                    VALUES (%s, %s, 'dictamen', %s, %s, %s, '{}'::jsonb, now())
+                    """,
+                    (tenant_id, uuid_cfdi, estado_etapa, etiqueta, detalle),
+                )
+            filas.append({
+                "uuid": uuid_cfdi,
+                "fecha": fecha.isoformat(),
+                "tipo": tipo,
+                "emisor": emisor,
+                "rfc_emisor": rfc_emisor,
+                "moneda": moneda,
+                "total": total,
+                "estado": estado,
+            })
+    return {
+        "ok": True,
+        "rfc": rfc,
+        "base_uuid": base_uuid,
+        "cantidad": cantidad,
+        "filas": filas,
+    }
+
+
+def ajustar_factura_e2e(args: argparse.Namespace) -> dict:
+    """Ajusta emisor/total de una factura E2E para probar fórmulas y negativos."""
+    rfc = args.rfc.strip().upper()
+    cambios: list[str] = []
+    valores: list[object] = []
+    if args.emisor is not None:
+        cambios.append("nombre_emisor = %s")
+        valores.append(args.emisor)
+    if args.total is not None:
+        cambios.append("total = %s")
+        valores.append(args.total)
+    if not cambios:
+        raise SystemExit("Indica --emisor o --total.")
+    with _conectar() as con:
+        tenant_id = _tenant_id(con, rfc)
+        con.execute("SET ROLE rol_app")
+        con.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
+        fila = con.execute(
+            f"UPDATE facturas SET {', '.join(cambios)} WHERE tenant_id = %s AND lower(uuid_cfdi) = lower(%s) RETURNING id",
+            (*valores, tenant_id, args.uuid.strip()),
+        ).fetchone()
+        if not fila:
+            raise SystemExit(f"No existe la factura {args.uuid} para {rfc}.")
+    return {"ok": True, "rfc": rfc, "uuid": args.uuid, "emisor": args.emisor, "total": args.total}
 
 
 def limpiar(args: argparse.Namespace) -> dict:
@@ -295,6 +548,42 @@ def sembrar_mensaje(args: argparse.Namespace) -> dict:
     return {"ok": True, "id": str(fila["id"]), "rfc": rfc, "uid": args.uid}
 
 
+def sembrar_revision_correo(args: argparse.Namespace) -> dict:
+    """Inserta una revision de buzon ya terminada para la lista de trabajos (solo E2E)."""
+    rfc = args.rfc.strip().upper()
+    with _conectar() as con:
+        tenant_id = _tenant_id(con, rfc)
+        buzon = con.execute(
+            "SELECT id, nombre FROM canales_config WHERE tenant_id = %s AND tipo = 'imap' AND nombre = %s",
+            (tenant_id, args.buzon),
+        ).fetchone()
+        if not buzon:
+            raise SystemExit(f"No existe el buzon {args.buzon!r} para {rfc}.")
+        resultado = {
+            "nombre": buzon["nombre"],
+            "correo_config_id": str(buzon["id"]),
+            "mensajes": args.mensajes,
+            "adjuntos": args.adjuntos,
+            "cuerpo": args.cuerpo,
+            "encolados": args.encolados,
+            "duplicados": args.duplicados,
+            "cuarentena": args.cuarentena,
+        }
+        fila = con.execute(
+            """
+            INSERT INTO trabajos (tenant_id, tipo, origen, estado, progreso, parametros, resultado, terminado_en)
+            VALUES (%s, 'correo', 'correo', 'terminado', 100, %s::jsonb, %s::jsonb, now())
+            RETURNING id
+            """,
+            (
+                tenant_id,
+                json.dumps({"config_id": str(buzon["id"])}),
+                json.dumps(resultado, ensure_ascii=False),
+            ),
+        ).fetchone()
+    return {"ok": True, "id": str(fila["id"]), "rfc": rfc, "buzon": buzon["nombre"]}
+
+
 def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -306,11 +595,27 @@ def main(argv: list[str] | None = None) -> int:
     p_prep.add_argument("--rfc", required=True)
     p_prep.add_argument("--nombre")
     p_prep.add_argument("--fixture", required=True)
+    p_prep.add_argument("--roles-extra", default="", help="Roles adicionales separados por coma: fiscalista,auditor")
 
     for nombre in ("alterar", "restaurar"):
         p_iva = ordenes.add_parser(nombre)
         p_iva.add_argument("--rfc", required=True)
         p_iva.add_argument("--uuid", required=True)
+
+    p_seg = ordenes.add_parser("segunda-revision")
+    p_seg.add_argument("--rfc", required=True)
+    p_seg.add_argument("--uuid", required=True)
+
+    p_hoja = ordenes.add_parser("sembrar-hoja")
+    p_hoja.add_argument("--rfc", required=True)
+    p_hoja.add_argument("--base-uuid", required=True)
+    p_hoja.add_argument("--cantidad", type=int, default=18)
+
+    p_ajuste = ordenes.add_parser("ajustar-factura")
+    p_ajuste.add_argument("--rfc", required=True)
+    p_ajuste.add_argument("--uuid", required=True)
+    p_ajuste.add_argument("--emisor", default=None)
+    p_ajuste.add_argument("--total", default=None)
 
     p_limpiar = ordenes.add_parser("limpiar")
     p_limpiar.add_argument("--rfc", required=True)
@@ -337,16 +642,34 @@ def main(argv: list[str] | None = None) -> int:
     p_mensaje.add_argument("--fecha", default="")
     p_mensaje.add_argument("--message-id", dest="message_id", default="")
 
+    p_rev = ordenes.add_parser("revision-correo")
+    p_rev.add_argument("--rfc", required=True)
+    p_rev.add_argument("--buzon", required=True)
+    p_rev.add_argument("--mensajes", type=int, default=2)
+    p_rev.add_argument("--adjuntos", type=int, default=0)
+    p_rev.add_argument("--cuerpo", type=int, default=0)
+    p_rev.add_argument("--encolados", type=int, default=0)
+    p_rev.add_argument("--duplicados", type=int, default=0)
+    p_rev.add_argument("--cuarentena", type=int, default=0)
+
     args = parser.parse_args(argv)
     try:
         if args.orden == "preparar":
             datos = preparar(args)
+        elif args.orden == "segunda-revision":
+            datos = preparar_segunda_revision(args)
+        elif args.orden == "sembrar-hoja":
+            datos = sembrar_facturas_hoja(args)
+        elif args.orden == "ajustar-factura":
+            datos = ajustar_factura_e2e(args)
         elif args.orden == "alterar":
             datos = cambiar_iva(args, "160.01")
         elif args.orden == "restaurar":
             datos = cambiar_iva(args, "160.00")
         elif args.orden == "mensaje":
             datos = sembrar_mensaje(args)
+        elif args.orden == "revision-correo":
+            datos = sembrar_revision_correo(args)
         elif args.orden == "borrar-cuenta":
             datos = borrar_cuenta(args)
         else:

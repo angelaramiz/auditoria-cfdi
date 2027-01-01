@@ -157,6 +157,183 @@ def main() -> int:
         cuerpo = det.json()
         revisar(len(cuerpo["conceptos"]) >= 1, "el detalle trae conceptos")
         revisar(cuerpo["auditoria"] is not None and [g["codigo"] for g in cuerpo["auditoria"]["gates"]] == ["G1", "G2", "G3", "G4", "G5", "G6"], "muestra las seis puertas")
+        puerta_g2 = next(g for g in cuerpo["auditoria"]["gates"] if g["codigo"] == "G2")
+        revisar(
+            puerta_g2["estado"] == "SIN_VERIFICAR" and cuerpo["auditoria"].get("verificado_sat_en") is None,
+            "G2 queda Sin verificar y no aprobada mientras no haya consulta al SAT con fecha",
+        )
+        with psycopg.connect(DSN) as con:
+            con.execute("SET ROLE rol_app")
+            con.execute("SELECT set_config('app.tenant_id', %s, true)", (str(empresa_a),))
+            con.execute(
+                """
+                INSERT INTO sat_estatus_cfdi
+                    (tenant_id, factura_id, uuid_cfdi, rfc_emisor, rfc_receptor, total, estado)
+                SELECT tenant_id, id, uuid_cfdi, rfc_emisor, rfc_receptor, total, 'vigente'
+                  FROM facturas WHERE uuid_cfdi = %s
+                """,
+                (UUID_01,),
+            )
+        cuerpo_sat = cliente.get(f"/api/v1/facturas/{UUID_01}", headers=cabecera(token_auditor)).json()
+        puerta_g2_sat = next(g for g in cuerpo_sat["auditoria"]["gates"] if g["codigo"] == "G2")
+        revisar(
+            puerta_g2_sat["estado"] == "PASA" and cuerpo_sat["auditoria"].get("verificado_sat_en"),
+            "G2 pasa a aprobada cuando existe una consulta al SAT con fecha",
+        )
+
+        def g2_actual() -> tuple[str, dict]:
+            detalle = cliente.get(f"/api/v1/facturas/{UUID_01}", headers=cabecera(token_auditor)).json()
+            puerta = next(g for g in detalle["auditoria"]["gates"] if g["codigo"] == "G2")
+            return puerta["estado"], detalle
+
+        def sat_sql(estado: str, estatus_factura: str) -> None:
+            with psycopg.connect(DSN) as con:
+                con.execute("SET ROLE rol_app")
+                con.execute("SELECT set_config('app.tenant_id', %s, true)", (str(empresa_a),))
+                con.execute(
+                    "UPDATE facturas SET estatus_sat = %s WHERE uuid_cfdi = %s",
+                    (estatus_factura, UUID_01),
+                )
+                con.execute(
+                    """
+                    INSERT INTO sat_estatus_cfdi
+                        (tenant_id, factura_id, uuid_cfdi, rfc_emisor, rfc_receptor, total, estado)
+                    SELECT tenant_id, id, uuid_cfdi, rfc_emisor, rfc_receptor, total, %s
+                      FROM facturas WHERE uuid_cfdi = %s
+                    """,
+                    (estado, UUID_01),
+                )
+
+        sat_sql("cancelado", "cancelada")
+        estado_g2, det_cancel = g2_actual()
+        revisar(
+            estado_g2 == "FALLA" and det_cancel["factura"]["estatus_sat"] == "cancelada",
+            "G2 falla cuando la última consulta al SAT dice cancelado (vigente a cancelado)",
+        )
+        sat_sql("vigente", "vigente")
+        estado_g2, _ = g2_actual()
+        revisar(estado_g2 == "PASA", "G2 vuelve a aprobada si la última consulta dice vigente")
+        sat_sql("no_encontrado", "no_encontrada")
+        estado_g2, det_nc = g2_actual()
+        revisar(
+            estado_g2 == "FALLA" and det_nc["factura"]["estatus_sat"] == "no_encontrada",
+            "G2 falla cuando la última consulta al SAT dice no encontrado",
+        )
+        with psycopg.connect(DSN) as con:
+            con.execute("SET ROLE rol_app")
+            con.execute("SELECT set_config('app.tenant_id', %s, true)", (str(empresa_a),))
+            con.execute(
+                "UPDATE facturas SET estatus_sat = 'cancelada' WHERE uuid_cfdi = %s",
+                (UUID_01,),
+            )
+        estado_g2, _ = g2_actual()
+        revisar(estado_g2 == "FALLA", "G2 falla si facturas.estatus_sat no es vigente aunque la consulta diga vigente")
+        with psycopg.connect(DSN) as con:
+            con.execute("SET ROLE rol_app")
+            con.execute("SELECT set_config('app.tenant_id', %s, true)", (str(empresa_a),))
+            con.execute(
+                "UPDATE facturas SET estatus_sat = 'vigente' WHERE uuid_cfdi = %s",
+                (UUID_01,),
+            )
+            con.execute(
+                """
+                UPDATE sat_estatus_cfdi
+                   SET estado = 'vigente', consultado_en = now() - interval '40 days'
+                 WHERE uuid_cfdi = %s
+                """,
+                (UUID_01,),
+            )
+        estado_g2, _ = g2_actual()
+        revisar(estado_g2 == "SIN_VERIFICAR", "G2 queda Sin verificar si la última consulta tiene 40 días (límite 30)")
+        with psycopg.connect(DSN) as con:
+            con.execute("SET ROLE rol_app")
+            con.execute("SELECT set_config('app.tenant_id', %s, true)", (str(empresa_a),))
+            con.execute(
+                "UPDATE sat_estatus_cfdi SET consultado_en = now() WHERE uuid_cfdi = %s",
+                (UUID_01,),
+            )
+        estado_g2, _ = g2_actual()
+        revisar(estado_g2 == "PASA", "G2 vuelve a aprobada con la consulta vigente reciente")
+
+        with psycopg.connect(DSN) as con:
+            con.execute("SET ROLE rol_app")
+            con.execute("SELECT set_config('app.tenant_id', %s, true)", (str(empresa_a),))
+            con.execute(
+                "UPDATE facturas SET estatus_sat = 'cancelada' WHERE uuid_cfdi = %s",
+                (UUID_01,),
+            )
+            con.execute(
+                "UPDATE sat_estatus_cfdi SET estado = 'vigente', consultado_en = now() - interval '40 days' "
+                "WHERE uuid_cfdi = %s",
+                (UUID_01,),
+            )
+        estado_g2, _ = g2_actual()
+        revisar(
+            estado_g2 == "FALLA",
+            "G2 falla si la factura está cancelada localmente aunque la consulta esté vencida",
+        )
+
+        with psycopg.connect(DSN) as con:
+            con.execute("SET ROLE rol_app")
+            con.execute("SELECT set_config('app.tenant_id', %s, true)", (str(empresa_a),))
+            con.execute(
+                "UPDATE facturas SET estatus_sat = 'vigente' WHERE uuid_cfdi = %s",
+                (UUID_01,),
+            )
+            con.execute(
+                "UPDATE sat_estatus_cfdi SET estado = 'cancelado', consultado_en = now() - interval '40 days' "
+                "WHERE uuid_cfdi = %s",
+                (UUID_01,),
+            )
+        estado_g2, _ = g2_actual()
+        revisar(
+            estado_g2 == "FALLA",
+            "G2 falla si la última consulta dice cancelado aunque esté vencida",
+        )
+
+        with psycopg.connect(DSN) as con:
+            con.execute("SET ROLE rol_app")
+            con.execute("SELECT set_config('app.tenant_id', %s, true)", (str(empresa_a),))
+            con.execute(
+                "UPDATE sat_estatus_cfdi SET estado = 'vigente', consultado_en = now() - interval '30 days 1 hour' "
+                "WHERE uuid_cfdi = %s",
+                (UUID_01,),
+            )
+        estado_g2, _ = g2_actual()
+        revisar(
+            estado_g2 == "PASA",
+            "G2 usa días completos: consulta vigente de 30 días y 1 hora sigue aprobada (igual que Fuente de verdad)",
+        )
+
+        with psycopg.connect(DSN) as con:
+            con.execute("SET ROLE rol_app")
+            con.execute("SELECT set_config('app.tenant_id', %s, true)", (str(empresa_a),))
+            con.execute(
+                "UPDATE facturas SET estatus_sat = 'cancelada' WHERE uuid_cfdi = %s",
+                (UUID_01,),
+            )
+            con.execute("DELETE FROM sat_estatus_cfdi WHERE uuid_cfdi = %s", (UUID_01,))
+        estado_g2, _ = g2_actual()
+        revisar(
+            estado_g2 == "FALLA",
+            "G2 falla si la factura está cancelada localmente y no hay consulta al SAT",
+        )
+        with psycopg.connect(DSN) as con:
+            con.execute("SET ROLE rol_app")
+            con.execute("SELECT set_config('app.tenant_id', %s, true)", (str(empresa_a),))
+            con.execute(
+                "UPDATE facturas SET estatus_sat = 'vigente' WHERE uuid_cfdi = %s",
+                (UUID_01,),
+            )
+            con.execute(
+                """
+                INSERT INTO sat_estatus_cfdi
+                    (tenant_id, factura_id, uuid_cfdi, rfc_emisor, rfc_receptor, total, estado)
+                SELECT tenant_id, id, uuid_cfdi, rfc_emisor, rfc_receptor, total, 'vigente'
+                  FROM facturas WHERE uuid_cfdi = %s
+                """,
+                (UUID_01,),
+            )
         revisar(len(cuerpo["trazabilidad"]) >= 1 and cuerpo["trazabilidad"][0]["estado"] == "ACEPTADO", "muestra de qué archivo vino")
         revisar(cliente.get(f"/api/v1/facturas/{UUID_01}", headers=cabecera(token_beta)).status_code == 404, "otra empresa no abre el detalle")
         revisar(cliente.get("/api/v1/facturas/00000000-0000-0000-0000-000000000000", headers=cabecera(token_admin)).status_code == 404, "UUID inexistente da 404")

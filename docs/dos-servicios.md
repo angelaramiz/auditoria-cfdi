@@ -620,3 +620,23 @@ npm run empaquetar         # release/auditoria y release/contabilidad
   e.firma está implementado y probado contra un SAT simulado; falta validarlo
   con un RFC y una e.firma reales. Ambos servicios exponen su propia bóveda y
   su propio módulo SAT para hacerlo cuando estén las credenciales.
+
+
+## Cierre y segunda revisión entre servicios (25-dic-2026)
+
+- **Contabilidad → Auditoría**: al cerrar un periodo, Contabilidad pide
+  `POST /api/v1/puente/segunda-revision/constancia` (token emitido por
+  Auditoría). La constancia es una reserva de corta vida: Auditoría rechaza
+  cambios del periodo mientras está vigente. Después del cierre exitoso
+  Contabilidad llama `POST /api/v1/puente/segunda-revision/constancia/{id}/usar`
+  y `POST /api/v1/puente/cierre/aviso` con estado `cerrado`; al reabrir envía
+  `abierto`.
+- **Auditoría → Contabilidad**: si Auditoría tiene conexión activa con
+  Contabilidad, consulta `GET /api/v1/puente/cierre/estado?anio=&mes=` antes de
+  permitir LISTO, deshacer o reproceso. Si no puede consultar con conexión
+  configurada, rechaza con `cierre_no_verificable`. Si no hay conexión inversa,
+  usa el aviso de cierre recibido de Contabilidad. Sin Contabilidad conectada
+  (solo Auditoría) no hay cierre que aplicar.
+- El paquete Auditoría → Contabilidad sigue llevando la confirmación vigente
+  como espejo de consulta, pero el cierre se valida con la constancia viva, no
+  con el espejo.

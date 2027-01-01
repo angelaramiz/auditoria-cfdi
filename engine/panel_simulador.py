@@ -74,7 +74,7 @@ LINEAS_BASE = {
 }
 
 REVISION = {
-    "prov": {"texto": "27/27 PROCEDE", "confirmados": 27, "total": 27, "revisada": True},
+    "prov": {"texto": "29/29 PROCEDE", "confirmados": 29, "total": 29, "revisada": True},
     "teso": {"texto": "9/9 PROCEDE", "confirmados": 9, "total": 9, "revisada": True},
     "fisc": {"texto": "4/4 PROCEDE", "confirmados": 4, "total": 4, "revisada": True},
     "sist": {"texto": "Validado por PM", "confirmados": 1, "total": 1, "revisada": True},
@@ -168,6 +168,10 @@ TITULOS_CORTOS = {
     "C02": "Honorarios con retenciones",
     "C03": "Servicio exento de IVA",
     "C04": "Nota de crédito con origen",
+    "C05": "Tasa 0% con IVA 0.00",
+    "C06": "Exento con IVA 0.00",
+    "C07": "Tasa 8% fronteriza",
+    "D22": "Exenta con IVA 160.00",
     "D01": "UUID con forma inválida",
     "D02": "RFC del emisor incompleto",
     "D03": "Fecha futura",
@@ -330,7 +334,7 @@ def _tiempo_salida(indice: int, categoria: str, geom: dict) -> float:
 def construir_datos(semilla: int | None = None) -> dict:
     """Corre el simulador de verdad y arma los datos del panel.
 
-    Sin semilla (o con 0) usa el tablero curado de 43 casos. Con otra semilla
+    Sin semilla (o con 0) usa el tablero curado de 47 casos. Con otra semilla
     usa la variante reproducible correspondiente.
     """
     es_base = semilla is None or int(semilla) == 0

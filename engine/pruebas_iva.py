@@ -51,6 +51,9 @@ def _dsn() -> str | None:
 
 
 FIX = pathlib.Path(__file__).resolve().parent / "fixtures_cfdi"
+FIX_NO_OBJETO = pathlib.Path(__file__).resolve().parent / "fixtures_no_objeto"
+FIX_OBJETO_IMP = pathlib.Path(__file__).resolve().parent / "fixtures_objeto_imp"
+UUID_01 = "11111111-1111-1111-1111-111111111111"
 UUID_06 = "66666666-6666-6666-6666-666666666666"
 UUID_09 = "99999999-9999-9999-9999-999999999999"
 UUID_13 = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
@@ -61,9 +64,16 @@ UUID_05 = "55555555-5555-5555-5555-555555555555"
 
 def probar_unidad() -> None:
     import iva
+    import iva_huella
 
     print("Aritmética de centavos y reparto")
     revisar(iva._cargos(Decimal("1379.310344827")) == 137931, "convierte 1379.3103 a 137931 centavos")
+    revisar(
+        iva_huella.BASE_FISCAL == "h1f2-20261227"
+        and iva_huella.serializar({"b": Decimal("1.20"), "a": date(2026, 11, 20)})
+        == '{"a":"2026-11-20","b":"1.20"}',
+        "la serialización canónica de la huella ordena claves y conserva decimales y fechas (base fiscal H1-F2)",
+    )
     revisar(iva._fmt(137931) == "1379.31" and iva._fmt(-16000) == "-160.00", "formatea centavos con signo")
     partes = iva._repartir(100, {"a": 1, "b": 1, "c": 1})
     revisar(partes == {"a": 34, "b": 33, "c": 33} and sum(partes.values()) == 100, "reparte centavos por mayor residuo sin perder ninguno")
@@ -91,6 +101,14 @@ def probar_unidad() -> None:
 
     print("Grupos por tasa y periodo")
     revisar(iva._grupo({"iva_exento": True, "tasa_iva": Decimal("0.1600")}) == ("exento", False), "exento va a su propio grupo")
+    revisar(
+        iva._grupo({"iva_exento": True, "tasa_iva": Decimal("0.0000"), "objeto_imp": "01"}) == ("no_objeto", False),
+        "ObjetoImp 01 va al grupo no_objeto y no se mezcla con exento",
+    )
+    revisar(
+        iva._grupo({"iva_exento": True, "tasa_iva": Decimal("0.0000"), "objeto_imp": "02"}) == ("exento", False),
+        "exento con ObjetoImp 02 sigue en exento",
+    )
     revisar(iva._grupo({"iva_exento": False, "tasa_iva": Decimal("0.1600")}) == ("16%", False), "16% se agrupa como 16%")
     revisar(iva._grupo({"iva_exento": False, "tasa_iva": Decimal("0.0800")}) == ("8%", False), "8% se agrupa como 8%")
     revisar(iva._grupo({"iva_exento": False, "tasa_iva": Decimal("0.0000")}) == ("0%", False), "0% se agrupa como 0%")
@@ -104,6 +122,33 @@ def probar_unidad() -> None:
         revisar(False, "rechaza mes 13")
     except ValueError:
         revisar(True, "rechaza mes 13")
+
+    print("Combustibles, REP y frontera (unidad H1-F2)")
+    from datetime import datetime
+    revisar(iva._es_combustible([{"clave_prod_serv": "15101505"}]), "diésel 15101505 es combustible")
+    revisar(iva._es_combustible([{"clave_prod_serv": "15101515"}]), "gasolina premium 15101515 es combustible")
+    revisar(iva._es_combustible([{"clave_prod_serv": "15111510"}]), "gas LP 15111510 es combustible ampliado")
+    revisar(iva._es_combustible([{"clave_prod_serv": "78181701"}]), "abastecimiento 78181701 es combustible ampliado")
+    revisar(not iva._es_combustible([{"clave_prod_serv": "83101601"}]), "83101601 gas natural de red queda fuera")
+    revisar(not iva._es_combustible([{"clave_prod_serv": "81111500"}]), "un servicio no es combustible")
+    revisar(iva._tiene_tasa_8([{"tasa_iva": "0.0800"}]), "detecta tasa 8%")
+    revisar(not iva._tiene_tasa_8([{"tasa_iva": "0.1600"}]), "16% no es tasa 8%")
+    revisar(iva._cp_fronterizo("22000") and iva._cp_fronterizo("88000"), "CP de Tijuana y Nuevo Laredo son frontera")
+    revisar(not iva._cp_fronterizo("64000") and not iva._cp_fronterizo(""), "Monterrey y CP vacío no son frontera")
+    rep_sin = {"complemento_id": "r1", "estatus_sat": None}
+    revisar(iva._info_rep(rep_sin, {})["clase"] == "sin_consultar" and iva._info_rep(rep_sin, {})["vigente"],
+            "REP sin consultar se acredita marcado (REP-3)")
+    rep_canc = {"complemento_id": "r2", "estatus_sat": "cancelado"}
+    revisar(not iva._info_rep(rep_canc, {})["vigente"], "REP cancelado no se acredita (REP-1)")
+    rep_ne = {"complemento_id": "r3", "estatus_sat": "no_encontrado"}
+    una = {"r3": [{"estado": "no_encontrado", "consultado_en": datetime(2026, 12, 1, 10)}]}
+    dos = {"r3": [{"estado": "no_encontrado", "consultado_en": datetime(2026, 12, 1, 10)},
+                  {"estado": "no_encontrado", "consultado_en": datetime(2026, 12, 2, 10)}]}
+    misma_fecha = {"r3": [{"estado": "no_encontrado", "consultado_en": datetime(2026, 12, 1, 10)},
+                          {"estado": "no_encontrado", "consultado_en": datetime(2026, 12, 1, 18)}]}
+    revisar(iva._info_rep(rep_ne, una)["vigente"], "REP no encontrado en primera consulta se acredita con alerta (REP-4)")
+    revisar(not iva._info_rep(rep_ne, dos)["vigente"], "REP no encontrado en segunda consulta en otra fecha no se acredita")
+    revisar(iva._info_rep(rep_ne, misma_fecha)["vigente"], "dos consultas el mismo día aún no bloquean el REP")
 
 
 def probar_con_base() -> None:
@@ -140,7 +185,12 @@ def probar_con_base() -> None:
         return {"Authorization": f"Bearer {token}"}
 
     def subir(token: str, nombre: str) -> None:
-        datos = (FIX / nombre).read_bytes()
+        ruta = FIX / nombre
+        if not ruta.exists():
+            ruta = FIX_NO_OBJETO / nombre
+        if not ruta.exists():
+            ruta = FIX_OBJETO_IMP / nombre
+        datos = ruta.read_bytes()
         respuesta = cliente.post(
             "/api/v1/archivos",
             files={"archivo": (nombre, datos, "application/xml")},
@@ -207,12 +257,12 @@ def probar_con_base() -> None:
         revisar(total_emi == 8 and total_rec == 10, "la factura sin timbre no se guarda como factura (8 y 10 filas)")
         revisar(reps == 2, "los dos complementos de pago quedan guardados para la receptora")
 
-        print("IVA causado de la emisora (noviembre 2026)")
+        print("IVA causado de la emisora (noviembre 2026, reglas H1-F2)")
         libro_emi = libro(tok_emi)
         causado = libro_emi["causado"]
-        revisar(causado["total_base"] == "29160.00" and causado["total_iva"] == "4630.00", "causado total: base 29,160.00 e IVA 4,630.00")
+        revisar(causado["total_base"] == "4160.00" and causado["total_iva"] == "630.00", "causado al cobro: base 4,160.00 e IVA 630.00 (las PPD sin cobro quedan pendientes)")
         grupos = causado["por_tasa"]
-        revisar(grupos.get("16%", {}).get("base") == "27000.00" and grupos.get("16%", {}).get("iva") == "4320.00" and grupos["16%"]["facturas"] == 6, "grupo 16%: base 27,000.00, IVA 4,320.00, seis facturas")
+        revisar(grupos.get("16%", {}).get("base") == "2000.00" and grupos.get("16%", {}).get("iva") == "320.00" and grupos["16%"]["facturas"] == 4, "grupo 16%: base 2,000.00, IVA 320.00, cuatro facturas")
         revisar(grupos.get("15%", {}).get("base") == "1000.00" and grupos.get("15%", {}).get("iva") == "150.00", "grupo 15% marcado para revisión con su importe")
         revisar(grupos.get("sin_desglose", {}).get("base") == "1160.00" and grupos.get("sin_desglose", {}).get("iva") == "160.00", "factura sin conceptos se reporta como sin_desglose")
         filas_emi = causado["filas"]
@@ -225,20 +275,22 @@ def probar_con_base() -> None:
         fila_02 = next((f for f in filas_emi if f["factura_uuid"].startswith("22222222")), None)
         revisar(fila_02 is not None and fila_02["grupo"] == "15%" and fila_02["revisar"] is True and "Tasa" in (fila_02["motivo"] or ""), "la tasa inválida queda marcada con motivo")
         revisar(libro_emi["cuadre"]["cuadra"] is True and libro_emi["cuadre"]["diferencia_causado"] == "0.00", "el causado cuadra al centavo contra las cabeceras")
-        revisar(libro_emi["cuadre"]["causado_declarado"] == "4630.00" and libro_emi["cuadre"]["causado_libro"] == "4630.00", "cuadre muestra declarado y libro del causado")
+        revisar(libro_emi["cuadre"]["causado_declarado"] == "630.00" and libro_emi["cuadre"]["causado_libro"] == "630.00", "cuadre muestra declarado y libro del causado")
         revisar(any(c["factura_uuid"] == UUID_13 for c in libro_emi["cuadre"]["conceptos_no_cuadran"]), "el cuadre denuncia la factura sin conceptos")
         revisar(libro_emi["acreditable"]["total_iva"] == "0.00" and libro_emi["pendiente_ppd"] == [], "la emisora no tiene IVA acreditable ni PPD pendiente")
+        revisar(libro_emi["pendiente_causar_iva"] == "4000.00" and len(libro_emi["pendiente_causar"]) == 2
+                and {p["factura_uuid"] for p in libro_emi["pendiente_causar"]} == {UUID_09, UUID_14},
+                "las PPD emitidas sin cobro quedan en pendiente de causar por 4,000.00")
         revisar(libro_emi["excluidas"] == [], "la emisora no tiene facturas excluidas por moneda")
 
         print("IVA acreditable de la receptora (noviembre 2026)")
         libro_rec = libro(tok_admin)
         acreditable = libro_rec["acreditable"]
-        revisar(acreditable["total_base"] == "27091.03" and acreditable["total_iva"] == "4138.97", "acreditable total: base 27,091.03 e IVA 4,138.97")
+        revisar(acreditable["total_base"] == "12931.03" and acreditable["total_iva"] == "1908.97", "acreditable total: base 12,931.03 e IVA 1,908.97 (PUE sin pago quedan pendientes)")
         grupos_acc = acreditable["por_tasa"]
-        revisar(grupos_acc.get("16%", {}).get("base") == "23931.03" and grupos_acc.get("16%", {}).get("iva") == "3828.97", "grupo 16%: base 23,931.03, IVA 3,828.97")
-        revisar(grupos_acc.get("15%", {}).get("iva") == "150.00" and grupos_acc.get("15%", {}).get("base") == "1000.00", "grupo 15% de la factura con tasa inválida")
+        revisar(grupos_acc.get("16%", {}).get("base") == "11931.03" and grupos_acc.get("16%", {}).get("iva") == "1908.97", "grupo 16%: base 11,931.03, IVA 1,908.97")
+        revisar("15%" not in grupos_acc and "sin_desglose" not in grupos_acc, "las PUE sin pago comprobado no se acreditan todavía")
         revisar(grupos_acc.get("exento", {}).get("base") == "1000.00" and grupos_acc.get("exento", {}).get("iva") == "0.00", "grupo exento con IVA en cero")
-        revisar(grupos_acc.get("sin_desglose", {}).get("base") == "1160.00" and grupos_acc.get("sin_desglose", {}).get("iva") == "160.00", "grupo sin desglose de la factura sin conceptos")
         filas_acc = acreditable["filas"]
         pago_09 = next((f for f in filas_acc if f["factura_uuid"] == UUID_09 and f["origen"] == "pago_ppd"), None)
         revisar(pago_09 is not None and pago_09["momento"] == "pago" and pago_09["metodo_pago"] == "PPD", "el pago PPD de la factura 09 aparece como fila de pago")
@@ -246,8 +298,13 @@ def probar_con_base() -> None:
         revisar(pago_09 is not None and pago_09["pago"]["uuid_rep"].startswith("88888888") and pago_09["pago"]["fecha_pago"] == "2026-11-25" and pago_09["pago"]["imp_pagado"] == "10000.00" and pago_09["pago"]["num_parcialidad"] == 1, "la fila PPD abre al REP, fecha, importe y parcialidad")
         pago_14 = next((f for f in filas_acc if f["factura_uuid"] == UUID_14 and f["origen"] == "pago_ppd"), None)
         revisar(pago_14 is not None and pago_14["base"] == "4310.34" and pago_14["iva"] == "689.66" and pago_14["pago"]["uuid_rep"].startswith("dddddddd"), "pago de 5,000 de la factura 14: base 4,310.34 e IVA 689.66")
-        fila_01_acc = next((f for f in filas_acc if f["factura_uuid"].startswith("11111111")), None)
-        revisar(fila_01_acc is not None and fila_01_acc["momento"] == "factura" and fila_01_acc["pago"] is None and fila_01_acc["concepto_id"] is not None, "la factura PUE abre a su concepto sin pago")
+        fila_exenta = next((f for f in filas_acc if f["factura_uuid"].startswith("33333333")), None)
+        revisar(fila_exenta is not None and fila_exenta["momento"] == "factura" and fila_exenta["pago"] is None and fila_exenta["concepto_id"] is not None, "una PUE exenta abre a su concepto sin pago")
+        pendientes_pue = {p["factura_uuid"]: p for p in libro_rec["pendiente_pue"]}
+        revisar({UUID_01, "22222222-2222-2222-2222-222222222222", "44444444-4444-4444-4444-444444444444", UUID_13, UUID_16} <= set(pendientes_pue)
+                and pendientes_pue[UUID_01]["iva_pendiente"] == "160.00"
+                and libro_rec["pendiente_pue_iva"] == "2230.00",
+                "las cinco PUE sin pago ni banco del mes quedan pendientes de comprobar por 2,230.00")
         nota_acc = next((f for f in filas_acc if f["factura_uuid"] == UUID_06), None)
         revisar(nota_acc is not None and nota_acc["signo"] == -1 and nota_acc["iva"] == "-160.00" and nota_acc["base"] == "-1000.00", "la nota de crédito recibida resta del IVA acreditable")
         pendientes = {p["factura_uuid"]: p for p in libro_rec["pendiente_ppd"]}
@@ -256,20 +313,28 @@ def probar_con_base() -> None:
         revisar(pendientes[UUID_14]["iva_total"] == "800.00" and pendientes[UUID_14]["pagado_acumulado"] == "5000.00" and pendientes[UUID_14]["iva_acreditable_acumulado"] == "689.66" and pendientes[UUID_14]["iva_pendiente"] == "110.34", "pendiente de la factura 14: 110.34")
         revisar(libro_rec["no_acreditable"]["total_iva"] == "0.00" and libro_rec["no_acreditable"]["filas"] == [], "sin tratamiento especial no hay IVA no acreditable")
         revisar(len(libro_rec["excluidas"]) == 1 and libro_rec["excluidas"][0]["factura_uuid"] == UUID_05 and "moneda extranjera" in libro_rec["excluidas"][0]["motivo"], "la factura en dólares queda excluida con motivo visible")
+        excluida_usd = libro_rec["excluidas"][0]
+        revisar(
+            excluida_usd.get("fecha") == "2026-11-23"
+            and excluida_usd.get("moneda") == "USD"
+            and excluida_usd.get("importe") == "1160.00",
+            "la factura excluida trae fecha, moneda e importe para mostrar el motivo y avisar que el total está incompleto",
+        )
         cuadre = libro_rec["cuadre"]
         revisar(cuadre["cuadra"] is True, "el libro de la receptora cuadra")
-        revisar(cuadre["pue_declarado"] == "2070.00" and cuadre["pue_libro"] == "2070.00" and cuadre["diferencia_pue"] == "0.00", "PUE: libro y cabeceras cuadran en 2,070.00")
+        revisar(cuadre["pue_declarado"] == "-160.00" and cuadre["pue_libro"] == "-160.00" and cuadre["diferencia_pue"] == "0.00", "PUE y nota: libro y cabeceras cuadran en -160.00")
         revisar(cuadre["ppd_pagos_iva"] == "2068.97" and cuadre["ppd_libro"] == "2068.97" and cuadre["diferencia_ppd"] == "0.00", "PPD: IVA de pagos del periodo cuadra en 2,068.97")
-        revisar(cuadre["facturas_causado"] == 0 and cuadre["facturas_recibidas_pue"] == 7 and cuadre["pagos_ppd_periodo"] == 2, "conteos del cuadre: 0 causadas, 7 PUE y 2 pagos PPD")
+        revisar(cuadre["facturas_causado"] == 0 and cuadre["facturas_recibidas_pue"] == 1 and cuadre["facturas_pendientes_pue"] == 5 and cuadre["pagos_ppd_periodo"] == 2, "conteos del cuadre: 0 causadas, 1 PUE acreditada, 5 pendientes y 2 pagos PPD")
         revisar(any(c["factura_uuid"] == UUID_13 for c in cuadre["conceptos_no_cuadran"]), "el cuadre marca la factura sin conceptos de la receptora")
 
         print("Meses vecinos y aislamiento")
         libro_dic = libro(tok_admin, mes=12)
-        revisar(libro_dic["acreditable"]["total_iva"] == "0.00" and libro_dic["causado"]["total_iva"] == "0.00", "diciembre no tiene movimientos nuevos")
+        revisar(libro_dic["acreditable"]["total_iva"] == "0.00" and libro_dic["causado"]["total_iva"] == "0.00", "diciembre no tiene movimientos nuevos sin banco conciliado")
         revisar(libro_dic["pendiente_ppd_iva"] == "1931.03" and len(libro_dic["pendiente_ppd"]) == 2, "el pendiente PPD sigue visible en diciembre sin acreditarse dos veces")
+        revisar(libro_dic["pendiente_pue_iva"] == "2230.00" and len(libro_dic["pendiente_pue"]) == 5, "el pendiente PUE sigue visible en diciembre mientras no haya pago")
         libro_oct = libro(tok_admin, mes=10)
         revisar(libro_oct["acreditable"]["total_iva"] == "0.00" and libro_oct["pendiente_ppd"] == [] and libro_oct["excluidas"] == [], "octubre está vacío y sin pendientes")
-        revisar(libro(tok_auditor)["acreditable"]["total_iva"] == "4138.97", "el auditor puede leer el libro de su empresa")
+        revisar(libro(tok_auditor)["acreditable"]["total_iva"] == "1908.97", "el auditor puede leer el libro de su empresa")
         libro_b = libro(tok_b)
         revisar(libro_b["causado"]["total_iva"] == "0.00" and libro_b["acreditable"]["total_iva"] == "0.00" and libro_b["causado"]["filas"] == [], "otra empresa no ve movimientos ajenos")
         revisar(cliente.get("/api/v1/iva/libro", params={"anio": 2026, "mes": 11}).status_code == 401, "sin sesión el libro responde 401")
@@ -284,21 +349,24 @@ def probar_con_base() -> None:
         r_trat = cliente.put(f"/api/v1/iva/facturas/{UUID_16}/tratamiento", json={"tratamiento": "no_acreditable", "motivo": "Gasto sin relación con la actividad"}, headers=cab(tok_fiscal))
         revisar(r_trat.status_code == 200 and r_trat.json()["tratamiento"] == "no_acreditable", "el fiscalista marca la factura como no acreditable")
         libro_trat = libro(tok_admin)
-        revisar(libro_trat["acreditable"]["total_iva"] == "3978.97" and libro_trat["acreditable"]["total_base"] == "26091.03", "el IVA de la factura 16 sale del acreditable (3,978.97 y 26,091.03)")
+        revisar(libro_trat["acreditable"]["total_iva"] == "1908.97" and libro_trat["acreditable"]["total_base"] == "12931.03", "la PUE marcada no acreditable no estaba acreditada: el acreditable no cambia")
         revisar(libro_trat["no_acreditable"]["total_iva"] == "160.00" and libro_trat["no_acreditable"]["total_base"] == "1000.00", "el IVA no acreditable se muestra aparte por 160.00")
         fila_na = libro_trat["no_acreditable"]["filas"][0] if libro_trat["no_acreditable"]["filas"] else {}
         revisar(fila_na.get("factura_uuid") == UUID_16 and fila_na.get("iva") == "160.00" and "Gasto sin relación" in (fila_na.get("motivo") or ""), "la fila no acreditable explica el motivo y la factura")
+        revisar(libro_trat["pendiente_pue_iva"] == "2070.00" and all(p["factura_uuid"] != UUID_16 for p in libro_trat["pendiente_pue"]), "al marcarla no acreditable sale del pendiente PUE")
         revisar(libro_trat["cuadre"]["cuadra"] is True and libro_trat["cuadre"]["diferencia_pue"] == "0.00", "el cuadre sigue en cero con el tratamiento especial")
         revisar(cliente.delete(f"/api/v1/iva/facturas/{UUID_16}/tratamiento", headers=cab(tok_captura)).status_code == 403, "un capturista no restablece el tratamiento")
         revisar(cliente.delete(f"/api/v1/iva/facturas/{UUID_16}/tratamiento", headers=cab(tok_fiscal)).status_code == 200, "el fiscalista restablece el tratamiento")
         libro_reset = libro(tok_admin)
-        revisar(libro_reset["acreditable"]["total_iva"] == "4138.97" and libro_reset["no_acreditable"]["total_iva"] == "0.00", "al restablecer, el IVA vuelve al acreditable")
+        revisar(libro_reset["acreditable"]["total_iva"] == "1908.97" and libro_reset["no_acreditable"]["total_iva"] == "0.00"
+                and libro_reset["pendiente_pue_iva"] == "2230.00",
+                "al restablecer, el IVA vuelve al acreditable y la PUE regresa a pendiente")
 
         print("Tratamiento no acreditable de una factura PPD")
         r_ppd = cliente.put(f"/api/v1/iva/facturas/{UUID_09}/tratamiento", json={"tratamiento": "no_acreditable", "motivo": "Operación no deducible"}, headers=cab(tok_admin))
         revisar(r_ppd.status_code == 200, "el administrador marca la factura PPD 09 como no acreditable")
         libro_ppd = libro(tok_admin)
-        revisar(libro_ppd["acreditable"]["total_iva"] == "2759.66" and libro_ppd["acreditable"]["total_base"] == "18470.34", "el pago PPD de la factura 09 sale del acreditable (2,759.66)")
+        revisar(libro_ppd["acreditable"]["total_iva"] == "529.66" and libro_ppd["acreditable"]["total_base"] == "4310.34", "el pago PPD de la factura 09 sale del acreditable (529.66)")
         revisar(libro_ppd["no_acreditable"]["total_iva"] == "1379.31" and libro_ppd["no_acreditable"]["total_base"] == "8620.69", "el pago PPD no acreditable conserva su importe proporcional")
         fila_ppd_na = next((f for f in libro_ppd["no_acreditable"]["filas"] if f["origen"] == "pago_ppd"), None)
         revisar(fila_ppd_na is not None and fila_ppd_na["factura_uuid"] == UUID_09 and fila_ppd_na["pago"]["uuid_rep"].startswith("88888888") and "Operación no deducible" in (fila_ppd_na["motivo"] or ""), "la fila PPD no acreditable conserva pago, REP y motivo")
@@ -306,12 +374,400 @@ def probar_con_base() -> None:
         revisar(libro_ppd["cuadre"]["cuadra"] is True and libro_ppd["cuadre"]["diferencia_ppd"] == "0.00", "el cuadre PPD sigue en cero tras el cambio de tratamiento")
         revisar(cliente.delete(f"/api/v1/iva/facturas/{UUID_09}/tratamiento", headers=cab(tok_fiscal)).status_code == 200, "se restablece el tratamiento de la factura PPD")
         libro_final = libro(tok_admin)
-        revisar(libro_final["acreditable"]["total_iva"] == "4138.97" and libro_final["pendiente_ppd_iva"] == "1931.03", "el libro vuelve a sus totales originales")
+        revisar(libro_final["acreditable"]["total_iva"] == "1908.97" and libro_final["pendiente_ppd_iva"] == "1931.03", "el libro vuelve a sus totales originales")
+
+        print("Avisos de PUE en otro mes, pagos, REP y tasa 8%")
+        libro_sin_banco = libro(tok_admin)
+        revisar(
+            any(a.get("tipo") == "pue_sin_pago_conciliado" and a.get("factura_uuid") == UUID_01
+                and a.get("motivo_sin_pago") == "sin_estado_de_cuenta" and a.get("en_pendiente_pue") is True
+                for a in libro_sin_banco["avisos"]),
+            "sin estado de cuenta del mes, una PUE recibida queda pendiente con aviso",
+        )
+        libro_emi_sin_banco = libro(tok_emi)
+        revisar(
+            any(a.get("tipo") == "pue_sin_cobro_confirmado" and a.get("factura_uuid", "").startswith("11111111")
+                for a in libro_emi_sin_banco["avisos"]),
+            "sin estado de cuenta del mes, una PUE emitida se causa con aviso",
+        )
+        import uuid as uuid_mod
+
+        def banco_movimiento(
+            tenant: str, fecha: str, importe: str, factura_id: str | None = None, *,
+            importe_objetivo: str | None = None, diferencia: str = "0.00", tipo: str = "cargo",
+        ) -> str:
+            cuenta_id = str(uuid_mod.uuid4())
+            extracto_id = str(uuid_mod.uuid4())
+            movimiento_id = str(uuid_mod.uuid4())
+            with psycopg.connect(dsn, autocommit=True) as con:
+                con.execute(
+                    "INSERT INTO cuentas_bancarias (id, tenant_id, banco, nombre, cuenta) VALUES (%s, %s, 'BBVA', 'Prueba', %s)",
+                    (cuenta_id, tenant, cuenta_id.replace("-", "")[:12]),
+                )
+                con.execute(
+                    "INSERT INTO extractos_bancarios (id, tenant_id, cuenta_id, archivo, sha256, periodo_desde, periodo_hasta) "
+                    "VALUES (%s, %s, %s, 'prueba.csv', %s, %s, %s)",
+                    (extracto_id, tenant, cuenta_id, uuid_mod.uuid4().hex + uuid_mod.uuid4().hex, fecha, fecha),
+                )
+                con.execute(
+                    "INSERT INTO movimientos_bancarios (id, tenant_id, cuenta_id, extracto_id, fecha, tipo, importe, moneda, descripcion, referencia, huella) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, 'MXN', 'PAGO PRUEBA', 'REF-PUE', %s)",
+                    (movimiento_id, tenant, cuenta_id, extracto_id, fecha, tipo, importe,
+                     uuid_mod.uuid4().hex + uuid_mod.uuid4().hex),
+                )
+                if factura_id:
+                    con.execute(
+                        "INSERT INTO conciliaciones_bancarias (tenant_id, movimiento_id, tipo_objetivo, objetivo_id, origen, importe_objetivo, diferencia) "
+                        "VALUES (%s, %s, 'factura', %s, 'manual', %s, %s)",
+                        (tenant, movimiento_id, factura_id, importe_objetivo or importe, diferencia),
+                    )
+            return movimiento_id
+
+        def crear_pue(tenant: str, uuid_cfdi: str, fecha: str, subtotal: str, iva: str, total: str) -> str:
+            factura_id = str(uuid_mod.uuid4())
+            with psycopg.connect(dsn, autocommit=True) as con:
+                con.execute(
+                    """
+                    INSERT INTO facturas (
+                        id, tenant_id, uuid_cfdi, tipo, rfc_emisor, nombre_emisor,
+                        rfc_receptor, fecha, moneda, tipo_cambio, metodo_pago, forma_pago,
+                        subtotal, descuento, total, iva_trasladado, estatus_sat
+                    ) VALUES (%s, %s, %s, 'I', 'NDI150203K21', 'NUBE DIGITAL SA DE CV',
+                              'GHA180912Q34', %s, 'MXN', 1, 'PUE', '03',
+                              %s, 0, %s, %s, 'vigente')
+                    """,
+                    (factura_id, tenant, uuid_cfdi, fecha, subtotal, total, iva),
+                )
+            return factura_id
+
+        with psycopg.connect(dsn, autocommit=True) as con:
+            fact_rec = con.execute(
+                "SELECT id FROM facturas WHERE tenant_id = %s AND uuid_cfdi = %s", (rec_id, UUID_01)
+            ).fetchone()[0]
+            fact_emi = con.execute(
+                "SELECT id FROM facturas WHERE tenant_id = %s AND uuid_cfdi = %s",
+                (emi_id, "11111111-1111-1111-1111-111111111111"),
+            ).fetchone()[0]
+
+        banco_movimiento(rec_id, "2026-12-01", "100.00")
+        banco_movimiento(emi_id, "2026-12-01", "100.00", tipo="abono")
+        libro_sin_extracto_nov = libro(tok_admin)
+        revisar(
+            any(a.get("tipo") == "pue_sin_pago_conciliado" and a.get("factura_uuid") == UUID_01
+                and a.get("motivo_sin_pago") == "sin_estado_de_cuenta" for a in libro_sin_extracto_nov["avisos"]),
+            "un extracto de otro mes no cubre noviembre: falta estado de cuenta de noviembre",
+        )
+
+        banco_movimiento(rec_id, "2026-12-15", "1160.00", fact_rec, importe_objetivo="1160.00", diferencia="0.00")
+        banco_movimiento(emi_id, "2026-12-16", "1160.00", fact_emi, importe_objetivo="1160.00", diferencia="0.00", tipo="abono")
+        libro_mov = libro(tok_admin)
+        aviso_mov = next((a for a in libro_mov["avisos"] if a["factura_uuid"] == UUID_01), None)
+        revisar(
+            aviso_mov is not None and aviso_mov["tipo"] == "pue_pago_otro_mes"
+            and aviso_mov["fecha_pago"] == "2026-12-15"
+            and aviso_mov["importe_movimiento"] == "1160.00"
+            and aviso_mov["diferencia"] == "0.00" and aviso_mov["coincide_monto"] is True
+            and all(f["factura_uuid"] != UUID_01 for f in libro_mov["acreditable"]["filas"])
+            and all(p["factura_uuid"] != UUID_01 or p["iva_pendiente"] == "160.00" for p in libro_mov.get("pendiente_pue", [])),
+            "PUE recibida pagada en diciembre: noviembre no acredita, avisa y queda pendiente 160.00 (caso 3)",
+        )
+        libro_rec_dic = libro(tok_admin, mes=12)
+        revisar(
+            any(f["factura_uuid"] == UUID_01 and f["iva"] == "160.00" for f in libro_rec_dic["acreditable"]["filas"])
+            and all(p["factura_uuid"] != UUID_01 for p in libro_rec_dic["pendiente_pue"]),
+            "PUE recibida pagada en diciembre se acredita en diciembre por 160.00",
+        )
+        libro_emi_mov = libro(tok_emi)
+        aviso_emi = next(
+            (a for a in libro_emi_mov["avisos"] if a["factura_uuid"].startswith("11111111")), None
+        )
+        revisar(
+            aviso_emi is None
+            and libro_emi_mov["causado"]["total_iva"] == "470.00"
+            and all(f["factura_uuid"] != UUID_01 for f in libro_emi_mov["causado"]["filas"]),
+            "PUE emitida cobrada en diciembre sale del causado de noviembre (470.00) sin aviso de otro mes",
+        )
+        libro_emi_dic = libro(tok_emi, mes=12)
+        revisar(
+            libro_emi_dic["causado"]["total_iva"] == "160.00"
+            and any(
+                f["factura_uuid"] == UUID_01 and f["base"] == "1000.00" and f["iva"] == "160.00"
+                for f in libro_emi_dic["causado"]["filas"]
+            ),
+            "PUE emitida cobrada en diciembre se causa en diciembre por base 1,000.00 e IVA 160.00",
+        )
+
+        uuid_parcial = "77777777-7777-4777-8777-777777777777"
+        fact_parcial = crear_pue(rec_id, uuid_parcial, "2026-11-18", "2000.00", "320.00", "2320.00")
+        banco_movimiento(rec_id, "2026-12-15", "1160.00", fact_parcial, importe_objetivo="2320.00", diferencia="1160.00")
+        libro_parcial = libro(tok_admin)
+        aviso_parcial = next((a for a in libro_parcial["avisos"] if a["factura_uuid"] == uuid_parcial), None)
+        revisar(
+            aviso_parcial is not None and aviso_parcial["tipo"] == "pue_pago_otro_mes"
+            and aviso_parcial["importe_movimiento"] == "1160.00"
+            and aviso_parcial["diferencia"] == "1160.00"
+            and aviso_parcial["coincide_monto"] is False
+            and "no cubre el total" in aviso_parcial["mensaje"],
+            "una factura de 2 320.00 con pago parcial de 1 160.00 en otro mes avisa el importe y la diferencia",
+        )
+        libro_parcial_dic = libro(tok_admin, mes=12)
+        revisar(
+            any(f["factura_uuid"] == uuid_parcial and f["iva"] == "160.00" for f in libro_parcial_dic["acreditable"]["filas"])
+            and any(p["factura_uuid"] == uuid_parcial and p["iva_pendiente"] == "160.00" for p in libro_parcial_dic["pendiente_pue"]),
+            "pago parcial de PUE en diciembre acredita la mitad (160.00) y deja 160.00 pendiente",
+        )
+
+        uuid_sobrepago = "88888888-8888-4888-8888-888888888889"
+        fact_sobrepago = crear_pue(rec_id, uuid_sobrepago, "2026-11-21", "1000.00", "160.00", "1160.00")
+        banco_movimiento(rec_id, "2026-12-15", "1200.00", fact_sobrepago, importe_objetivo="1160.00", diferencia="-40.00")
+        libro_sobrepago = libro(tok_admin)
+        aviso_sobrepago = next((a for a in libro_sobrepago["avisos"] if a["factura_uuid"] == uuid_sobrepago), None)
+        revisar(
+            aviso_sobrepago is not None and aviso_sobrepago["tipo"] == "pue_pago_otro_mes"
+            and aviso_sobrepago["importe_movimiento"] == "1200.00"
+            and aviso_sobrepago["diferencia"] == "-40.00"
+            and aviso_sobrepago["coincide_monto"] is False
+            and "excede el total" in aviso_sobrepago["mensaje"]
+            and "no cubre" not in aviso_sobrepago["mensaje"],
+            "un pago de 1 200.00 contra una factura de 1 160.00 avisa que excede el total",
+        )
+
+        uuid_anterior = "88888888-8888-4888-8888-888888888888"
+        fact_anterior = crear_pue(rec_id, uuid_anterior, "2026-12-10", "1100.00", "176.00", "1276.00")
+        banco_movimiento(rec_id, "2026-11-05", "1276.00", fact_anterior, importe_objetivo="1276.00", diferencia="0.00")
+        libro_dic_aviso = libro(tok_admin, mes=12)
+        aviso_anterior = next((a for a in libro_dic_aviso["avisos"] if a["factura_uuid"] == uuid_anterior), None)
+        revisar(
+            aviso_anterior is not None and aviso_anterior["tipo"] == "pue_pago_otro_mes"
+            and aviso_anterior["fecha_pago"] == "2026-11-05"
+            and aviso_anterior["importe_movimiento"] == "1276.00"
+            and aviso_anterior["diferencia"] == "0.00"
+            and aviso_anterior["coincide_monto"] is True,
+            "una PUE de diciembre pagada en noviembre avisa en el mes de la factura con la fecha del pago anterior",
+        )
+        for tabla in ("conciliaciones_bancarias", "movimientos_bancarios", "extractos_bancarios", "cuentas_bancarias"):
+            with psycopg.connect(dsn, autocommit=True) as con:
+                con.execute(f"DELETE FROM {tabla} WHERE tenant_id IN (%s, %s)", (rec_id, emi_id))
+        with psycopg.connect(dsn, autocommit=True) as con:
+            con.execute(
+                "DELETE FROM facturas WHERE tenant_id = %s AND uuid_cfdi IN (%s, %s, %s)",
+                (rec_id, uuid_parcial, uuid_sobrepago, uuid_anterior),
+            )
 
         print("Bitácora de tratamientos")
         eventos = cliente.get("/api/v1/bitacora", params={"limite": 400}, headers=cab(tok_admin)).json()["eventos"]
         nombres = [e["evento"] for e in eventos]
         revisar("iva_tratamiento_cambiado" in nombres and "iva_tratamiento_restablecido" in nombres, "la bitácora registra los cambios de tratamiento de IVA")
+
+        print("No objeto separado de exento")
+        subir(tok_admin, "17_no_objeto.xml")
+        procesados_no_objeto = worker.procesar_todos(tenant_id=rec_id, limite=10)
+        revisar(
+            len(procesados_no_objeto) == 1 and procesados_no_objeto[0]["estado"] == "terminado",
+            "el XML no objeto se procesa",
+        )
+        libro_no_objeto = libro(tok_admin)
+        grupos_no_objeto = libro_no_objeto["acreditable"]["por_tasa"]
+        revisar(
+            grupos_no_objeto.get("no_objeto", {}).get("base") == "1000.00"
+            and grupos_no_objeto.get("no_objeto", {}).get("iva") == "0.00",
+            "la factura con ObjetoImp 01 aparece en el grupo no_objeto con IVA cero",
+        )
+        revisar(
+            grupos_no_objeto.get("exento", {}).get("base") == "1000.00"
+            and grupos_no_objeto.get("exento", {}).get("iva") == "0.00",
+            "el grupo exento conserva solo la factura exenta",
+        )
+        revisar(
+            libro_no_objeto["acreditable"]["total_iva"] == "1908.97"
+            and libro_no_objeto["acreditable"]["total_base"] == "13931.03",
+            "no objeto no altera el IVA acreditable y suma su base en su propio grupo",
+        )
+
+        print("Canceladas excluidas con motivo")
+        with psycopg.connect(dsn, autocommit=True) as con:
+            con.execute(
+                "UPDATE facturas SET estatus_sat = 'cancelada' WHERE tenant_id = %s AND uuid_cfdi = %s",
+                (rec_id, UUID_01),
+            )
+        libro_cancel = libro(tok_admin)
+        excluida_pue = next((e for e in libro_cancel["excluidas"] if e["factura_uuid"] == UUID_01), None)
+        revisar(
+            excluida_pue is not None and "cancelada" in excluida_pue["motivo"]
+            and excluida_pue["importe"] == "1160.00",
+            "una factura PUE recibida cancelada se lista como excluida con motivo",
+        )
+        revisar(
+            libro_cancel["acreditable"]["total_iva"] == "1908.97"
+            and libro_cancel["acreditable"]["total_base"] == "13931.03"
+            and all(f["factura_uuid"] != UUID_01 for f in libro_cancel["acreditable"]["filas"]),
+            "la factura cancelada sale del IVA acreditable y del detalle",
+        )
+
+        with psycopg.connect(dsn, autocommit=True) as con:
+            con.execute(
+                "UPDATE facturas SET estatus_sat = 'cancelada' WHERE tenant_id = %s AND uuid_cfdi = %s",
+                (rec_id, UUID_09),
+            )
+        libro_cancel_ppd = libro(tok_admin)
+        excluida_ppd = next((e for e in libro_cancel_ppd["excluidas"] if e["factura_uuid"] == UUID_09), None)
+        revisar(
+            excluida_ppd is not None and "cancelada" in excluida_ppd["motivo"],
+            "una factura PPD cancelada se lista como excluida con motivo",
+        )
+        revisar(
+            libro_cancel_ppd["acreditable"]["total_iva"] == "529.66"
+            and libro_cancel_ppd["acreditable"]["total_base"] == "5310.34"
+            and all(p["factura_uuid"] != UUID_09 for p in libro_cancel_ppd["pendiente_ppd"])
+            and libro_cancel_ppd["pendiente_ppd_iva"] == "110.34",
+            "la PPD cancelada sale del acreditable y del pendiente",
+        )
+
+        with psycopg.connect(dsn, autocommit=True) as con:
+            con.execute(
+                "UPDATE facturas SET estatus_sat = 'cancelada' WHERE tenant_id = %s AND uuid_cfdi = %s",
+                (emi_id, UUID_01),
+            )
+        libro_emi_cancel = libro(tok_emi)
+        excluida_emi = next((e for e in libro_emi_cancel["excluidas"] if e["factura_uuid"] == UUID_01), None)
+        revisar(
+            excluida_emi is not None and "cancelada" in excluida_emi["motivo"]
+            and libro_emi_cancel["causado"]["total_base"] == "3160.00"
+            and libro_emi_cancel["causado"]["total_iva"] == "470.00"
+            and all(f["factura_uuid"] != UUID_01 for f in libro_emi_cancel["causado"]["filas"]),
+            "una factura emitida cancelada se excluye con motivo y sale del causado",
+        )
+
+        print("Estatus cancelado y cancelada se normalizan en el libro")
+        for forma in ("cancelado", "cancelada"):
+            with psycopg.connect(dsn, autocommit=True) as con:
+                con.execute(
+                    "UPDATE facturas SET estatus_sat = %s WHERE tenant_id = %s AND uuid_cfdi = %s",
+                    (forma, rec_id, UUID_16),
+                )
+            libro_forma = libro(tok_admin)
+            excluida_forma = next((e for e in libro_forma["excluidas"] if e["factura_uuid"] == UUID_16), None)
+            revisar(
+                excluida_forma is not None and "cancelada" in excluida_forma["motivo"]
+                and all(f["factura_uuid"] != UUID_16 for f in libro_forma["acreditable"]["filas"]),
+                f"estatus_sat '{forma}' se trata como cancelada y sale del acreditable",
+            )
+            with psycopg.connect(dsn, autocommit=True) as con:
+                con.execute(
+                    "UPDATE facturas SET estatus_sat = 'vigente' WHERE tenant_id = %s AND uuid_cfdi = %s",
+                    (rec_id, UUID_16),
+                )
+
+        print("REP sin estatus SAT: advertencia visible sin cambiar cifras")
+        with psycopg.connect(dsn, autocommit=True) as con:
+            rep_14 = con.execute(
+                """
+                SELECT c.uuid_rep
+                  FROM complementos_pago c
+                  JOIN doctos_pago d ON d.complemento_id = c.id
+                 WHERE c.tenant_id = %s AND d.uuid_factura = %s
+                 ORDER BY d.num_parcialidad
+                 LIMIT 1
+                """,
+                (rec_id, UUID_14),
+            ).fetchone()[0]
+        libro_rep = libro(tok_admin)
+        aviso_rep = next(
+            (
+                a for a in libro_rep["avisos"]
+                if a.get("tipo") == "rep_estatus_sin_consultar" and a.get("uuid_rep") == rep_14
+            ),
+            None,
+        )
+        revisar(
+            aviso_rep is not None and aviso_rep.get("mensaje") == "Estatus del REP sin consultar en el SAT"
+            and aviso_rep.get("factura_uuid") == UUID_14,
+            "el Libro muestra «Estatus del REP sin consultar en el SAT» para el REP de la PPD",
+        )
+        revisar(
+            libro_rep["acreditable"]["total_iva"] == "529.66"
+            and libro_rep["pendiente_ppd_iva"] == "110.34",
+            "sin estatus SAT el REP no revierte cifras: la PPD sigue acreditada y el pendiente no cambia",
+        )
+
+        print("Huella de entradas: mismo periodo, extractos, movimientos y conciliaciones")
+        hash_inicial = libro(tok_admin)["procedencia"]["hash_entradas"]
+        revisar(
+            len(hash_inicial) == 64 and libro(tok_admin)["procedencia"]["hash_entradas"] == hash_inicial,
+            "la huella es SHA-256 estable para las mismas entradas",
+        )
+        mov_hash = banco_movimiento(rec_id, "2026-12-20", "10.00")
+        hash_con_extracto = libro(tok_admin)["procedencia"]["hash_entradas"]
+        revisar(hash_con_extracto != hash_inicial, "cargar un extracto bancario cambia hash_entradas del periodo")
+        with psycopg.connect(dsn, autocommit=True) as con:
+            extracto_hash = con.execute(
+                "SELECT extracto_id FROM movimientos_bancarios WHERE tenant_id = %s AND id = %s",
+                (rec_id, mov_hash),
+            ).fetchone()[0]
+            con.execute(
+                "UPDATE extractos_bancarios SET archivo = 'cambiado.csv' WHERE tenant_id = %s AND id = %s",
+                (rec_id, extracto_hash),
+            )
+        hash_extracto_editado = libro(tok_admin)["procedencia"]["hash_entradas"]
+        revisar(hash_extracto_editado != hash_con_extracto, "cambiar un extracto bancario cambia hash_entradas")
+        with psycopg.connect(dsn, autocommit=True) as con:
+            con.execute(
+                "DELETE FROM extractos_bancarios WHERE tenant_id = %s AND id = %s",
+                (rec_id, extracto_hash),
+            )
+        hash_sin_extracto = libro(tok_admin)["procedencia"]["hash_entradas"]
+        revisar(hash_sin_extracto != hash_extracto_editado and hash_sin_extracto == hash_inicial, "borrar el extracto cambia hash_entradas y vuelve a la huella sin banco")
+
+        uuid_huella_pue = "77777777-7777-4777-8777-777777777791"
+        fact_huella = crear_pue(rec_id, uuid_huella_pue, "2026-11-22", "1000.00", "160.00", "1160.00")
+        mov_conciliado = banco_movimiento(
+            rec_id, "2026-11-22", "1160.00", fact_huella, importe_objetivo="1160.00", diferencia="0.00"
+        )
+        hash_antes_conciliacion = libro(tok_admin)["procedencia"]["hash_entradas"]
+        with psycopg.connect(dsn, autocommit=True) as con:
+            con.execute(
+                "UPDATE conciliaciones_bancarias SET diferencia = 5.00 WHERE tenant_id = %s AND movimiento_id = %s",
+                (rec_id, mov_conciliado),
+            )
+        hash_con_diferencia = libro(tok_admin)["procedencia"]["hash_entradas"]
+        revisar(hash_con_diferencia != hash_antes_conciliacion, "cambiar la diferencia del movimiento conciliado cambia hash_entradas")
+        with psycopg.connect(dsn, autocommit=True) as con:
+            con.execute(
+                "UPDATE movimientos_bancarios SET fecha = '2026-11-23', importe = 1155.00 WHERE tenant_id = %s AND id = %s",
+                (rec_id, mov_conciliado),
+            )
+        hash_con_movimiento = libro(tok_admin)["procedencia"]["hash_entradas"]
+        revisar(hash_con_movimiento != hash_con_diferencia, "cambiar fecha e importe del movimiento conciliado cambia hash_entradas")
+        with psycopg.connect(dsn, autocommit=True) as con:
+            con.execute("DELETE FROM cuentas_bancarias WHERE tenant_id = %s", (rec_id,))
+            con.execute("DELETE FROM facturas WHERE tenant_id = %s AND uuid_cfdi = %s", (rec_id, uuid_huella_pue))
+
+        print("ObjetoImp 03 y 04 por la ingesta y la API")
+        subir(tok_admin, "18_objeto_imp_03_04.xml")
+        procesados_obj = worker.procesar_todos(tenant_id=rec_id, limite=10)
+        revisar(
+            len(procesados_obj) == 1 and procesados_obj[0]["estado"] == "terminado",
+            "el XML con ObjetoImp 03 y 04 se procesa por la API",
+        )
+        with psycopg.connect(dsn, autocommit=True) as con:
+            objetos = [
+                fila[0]
+                for fila in con.execute(
+                    "SELECT c.objeto_imp FROM conceptos c JOIN facturas f ON f.id = c.factura_id "
+                    "WHERE f.tenant_id = %s AND f.uuid_cfdi = %s ORDER BY c.id",
+                    (rec_id, "18181818-1818-1818-1818-181818181818"),
+                ).fetchall()
+            ]
+        revisar(objetos == ["03", "04"], "la ingesta conserva ObjetoImp 03 y 04 en conceptos sin perder la clave")
+        libro_obj = libro(tok_admin)
+        grupos_obj = libro_obj["acreditable"]["por_tasa"]
+        revisar(
+            grupos_obj.get("objeto_imp_03", {}).get("base") == "1000.00"
+            and grupos_obj.get("objeto_imp_03", {}).get("iva") == "0.00"
+            and grupos_obj.get("objeto_imp_04", {}).get("base") == "1000.00"
+            and grupos_obj.get("objeto_imp_04", {}).get("iva") == "0.00",
+            "el libro por API separa ObjetoImp 03 y 04 con base 1,000.00 e IVA 0.00 cada uno",
+        )
     finally:
         limpiar()
         shutil.rmtree(tmp, ignore_errors=True)

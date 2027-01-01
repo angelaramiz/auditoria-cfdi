@@ -370,12 +370,19 @@ def crear_router() -> APIRouter:
             raise HTTPException(status_code=409, detail="Ya existe una cuenta con ese correo.") from error
         return {"cuenta": identidad.cuenta_publica(cuenta), "detalle": _detalle_cuenta(str(cuenta["id"]))}
 
+    def _cuenta_id_o_404(cuenta_id: str) -> str:
+        canonico = identidad._normalizar_uuid(cuenta_id)
+        if not canonico:
+            raise HTTPException(status_code=404, detail="Cuenta no encontrada.")
+        return canonico
+
     @router.get("/cuentas/{cuenta_id}")
     def ver_cuenta(cuenta_id: str, tecnico: dict = Depends(tecnico_actual)) -> dict:
-        return _detalle_cuenta(cuenta_id)
+        return _detalle_cuenta(_cuenta_id_o_404(cuenta_id))
 
     @router.patch("/cuentas/{cuenta_id}")
     def actualizar_cuenta(cuenta_id: str, entrada: CuentaCambio, tecnico: dict = Depends(tecnico_actual)) -> dict:
+        cuenta_id = _cuenta_id_o_404(cuenta_id)
         try:
             with identidad.conexion() as ic:
                 identidad.actualizar_cuenta(ic, cuenta_id, nombre=entrada.nombre, activo=entrada.activo)
@@ -397,6 +404,7 @@ def crear_router() -> APIRouter:
         """Elimina una cuenta base y sus accesos sin tocar las empresas ni su e.firma."""
         if tecnico.get("rol") != "admin":
             raise HTTPException(status_code=403, detail="Solo un técnico con rol Admin puede eliminar una cuenta base.")
+        cuenta_id = _cuenta_id_o_404(cuenta_id)
         try:
             with identidad.conexion() as ic:
                 cuenta = identidad.obtener_cuenta(ic, cuenta_id)
@@ -425,6 +433,7 @@ def crear_router() -> APIRouter:
 
     @router.post("/cuentas/{cuenta_id}/password")
     def restablecer_password_cuenta(cuenta_id: str, entrada: PasswordEntrada, tecnico: dict = Depends(tecnico_actual)) -> dict:
+        cuenta_id = _cuenta_id_o_404(cuenta_id)
         try:
             with identidad.conexion() as ic:
                 identidad.restablecer_password_cuenta(ic, cuenta_id, entrada.password)
@@ -432,8 +441,26 @@ def crear_router() -> APIRouter:
             raise HTTPException(status_code=error.status, detail=error.mensaje) from error
         return {"ok": True, "cuenta_id": cuenta_id}
 
+    @router.post("/cuentas/{cuenta_id}/segundo-factor/restablecer")
+    def restablecer_segundo_factor_cuenta(cuenta_id: str, tecnico: dict = Depends(tecnico_actual)) -> dict:
+        """Revoca passkeys, dispositivos, TOTP y sesiones tras verificar al titular.
+
+        Deja la cuenta sin factores para que la persona pueda entrar con su
+        contraseña y registrar un factor nuevo. Solo para técnicos de Soporte
+        autenticados y queda en la bitácora de identidad.
+        """
+        cuenta_id = _cuenta_id_o_404(cuenta_id)
+        try:
+            with identidad.conexion() as ic:
+                return identidad.restablecer_segundo_factor_cuenta(
+                    ic, cuenta_id, tecnico_id=tecnico["tecnico_id"]
+                )
+        except identidad.ErrorIdentidad as error:
+            raise HTTPException(status_code=error.status, detail=error.mensaje) from error
+
     @router.post("/cuentas/{cuenta_id}/dispositivos", status_code=201)
     def generar_vinculacion(cuenta_id: str, entrada: DispositivoEntrada, tecnico: dict = Depends(tecnico_actual)) -> dict:
+        cuenta_id = _cuenta_id_o_404(cuenta_id)
         try:
             with identidad.conexion() as ic:
                 nombre = entrada.nombre
@@ -463,6 +490,7 @@ def crear_router() -> APIRouter:
 
     @router.delete("/cuentas/{cuenta_id}/dispositivos/{dispositivo_id}")
     def revocar_dispositivo(cuenta_id: str, dispositivo_id: str, tecnico: dict = Depends(tecnico_actual)) -> dict:
+        cuenta_id = _cuenta_id_o_404(cuenta_id)
         try:
             with identidad.conexion() as ic:
                 identidad.revocar_dispositivo(ic, cuenta_id, dispositivo_id)
@@ -474,6 +502,7 @@ def crear_router() -> APIRouter:
     @router.post("/cuentas/{cuenta_id}/servicios", status_code=201)
     def instalar_servicio(cuenta_id: str, entrada: ServicioEntrada, tecnico: dict = Depends(tecnico_actual)) -> dict:
         exigir_dev(tecnico)
+        cuenta_id = _cuenta_id_o_404(cuenta_id)
         try:
             with identidad.conexion() as ic:
                 identidad.instalar_servicio(ic, cuenta_id, entrada.servicio, tecnico, entrada.notas)
@@ -484,6 +513,7 @@ def crear_router() -> APIRouter:
     @router.delete("/cuentas/{cuenta_id}/servicios/{servicio}")
     def quitar_servicio(cuenta_id: str, servicio: str, tecnico: dict = Depends(tecnico_actual)) -> dict:
         exigir_dev(tecnico)
+        cuenta_id = _cuenta_id_o_404(cuenta_id)
         try:
             with identidad.conexion() as ic:
                 identidad.quitar_servicio(ic, cuenta_id, servicio)
@@ -498,6 +528,7 @@ def crear_router() -> APIRouter:
                 status_code=400,
                 detail=f"La operación de {servicio} se activa desde su propio panel: {identidad.url_servicio(servicio)}/soporte/.",
             )
+        cuenta_id = _cuenta_id_o_404(cuenta_id)
         detalle = _detalle_cuenta(cuenta_id)
         checklist = detalle["checklist"]
         if not any(s["servicio"] == servicio for s in detalle["servicios"]):
@@ -516,6 +547,7 @@ def crear_router() -> APIRouter:
     def pausar_servicio(cuenta_id: str, servicio: str, tecnico: dict = Depends(tecnico_actual)) -> dict:
         if servicio != servicio_actual():
             raise HTTPException(status_code=400, detail="Solo se pausa el servicio de este panel.")
+        cuenta_id = _cuenta_id_o_404(cuenta_id)
         try:
             with identidad.conexion() as ic:
                 identidad.pausar_servicio(ic, cuenta_id, servicio, tecnico)
@@ -527,6 +559,7 @@ def crear_router() -> APIRouter:
     def desvincular_empresa(cuenta_id: str, servicio: str, rfc: str, tecnico: dict = Depends(tecnico_actual)) -> dict:
         if servicio not in SERVICIOS:
             raise HTTPException(status_code=400, detail="Servicio inválido.")
+        cuenta_id = _cuenta_id_o_404(cuenta_id)
         empresa = _empresa_local_por_rfc(rfc) if servicio == servicio_actual() else None
         try:
             with identidad.conexion() as ic:
@@ -593,10 +626,11 @@ def crear_router() -> APIRouter:
             if rol not in ROLES:
                 raise HTTPException(status_code=400, detail=f"Rol inválido. Válidos: {', '.join(ROLES)}.")
             srv = servicio_actual()
+            cuenta_id = _cuenta_id_o_404(entrada.cuenta_id)
             try:
                 with identidad.conexion() as ic:
-                    cuenta = identidad.obtener_cuenta(ic, entrada.cuenta_id)
-                    servicios = identidad.listar_servicios(ic, entrada.cuenta_id)
+                    cuenta = identidad.obtener_cuenta(ic, cuenta_id)
+                    servicios = identidad.listar_servicios(ic, cuenta_id)
                     if not any(s["servicio"] == srv for s in servicios):
                         raise identidad.ErrorIdentidad(
                             f"Primero un técnico con rol Dev debe instalar {NOMBRES.get(srv, srv)} para esta cuenta.", 409
@@ -658,6 +692,7 @@ def crear_router() -> APIRouter:
             raise HTTPException(status_code=400, detail="El RFC debe tener 12 o 13 caracteres con el formato del SAT.")
         if rol not in ROLES:
             raise HTTPException(status_code=400, detail=f"Rol inválido. Válidos: {', '.join(ROLES)}.")
+        cuenta_id = _cuenta_id_o_404(cuenta_id)
         try:
             with identidad.conexion() as ic:
                 cuenta = identidad.obtener_cuenta(ic, cuenta_id)

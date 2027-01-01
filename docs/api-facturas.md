@@ -22,6 +22,46 @@ resto. El cliente no calcula importes ni reglas.
 El auditor es solo lectura: puede consultar todo, pero no cargar ni modificar
 excepciones. El capturista carga archivos y consulta; no modifica excepciones.
 
+## Bandeja y ajuste manual vigente
+
+`GET /api/v1/facturas` y `GET /api/v1/facturas/{uuid}` devuelven el resultado vigente: si hay un ajuste
+manual vigente en `flujo_ajustes_manuales`, `estado_auditoria` (y `cuenta` cuando es clasificación) es el
+valor manual y `fuente_estado`/`fuente_cuenta` indican `manual`; el resultado automático se conserva en
+`estado_automatico`, `cuenta_automatica` y en `auditoria`. Cada factura trae `ajuste_manual` con motivo,
+autor (`creado_por.email`) y fecha (`creado_en`).
+
+Campos de M5 (bloqueos nuevos después de un LISTO manual):
+
+| Campo | Significado |
+|---|---|
+| `cambio_despues_ajuste` | `true` si la auditoría automática actual tiene bloqueos que no estaban al crear el ajuste LISTO vigente |
+| `bloqueos_nuevos_despues_ajuste` | Cuántos bloqueos nuevos o distintos aparecieron; se suman a `bloqueos_abiertos` aunque el estado vigente siga siendo LISTO manual |
+| `bloqueos_nuevos_detalle` | Lista de esos bloqueos (gate, código, mensaje, esperado, encontrado) |
+| `aviso_cambio_ajuste` | Texto para mostrar el aviso «Cambio después del ajuste»; `null` si no hay cambios |
+
+`GET /api/v1/excepciones` y `/api/v1/hallazgos` marcan cada hallazgo con `factura_listo_manual`,
+`factura_estado_efectivo`, `factura_estado_automatico` y `factura_fuente_estado`. Los endpoints de agente
+(`/api/v1/agente/facturas` y `/api/v1/agente/facturas/{uuid}`) devuelven `estado_auditoria` efectivo,
+`estado_automatico` y `fuente_estado`.
+
+## Regreso a revisión por bloqueo posterior
+
+Todo LISTO (automático o manual) que después reciba un bloqueo regresa a `EXCEPCION`. Campos de
+`GET /api/v1/facturas` y del detalle:
+
+| Campo | Significado |
+|---|---|
+| `regreso_revision` | Objeto con `origen` (`automatico` o `manual`), `desde`, `estado_anterior`, `bloqueos_detalle` y `aviso`; `null` si no está en revisión |
+| `en_revision_por_bloqueo` | `true` cuando el estado efectivo es `EXCEPCION` por un bloqueo posterior a un LISTO |
+| `regresada_en` | Fecha y hora en que regresó a revisión |
+| `fuente_estado` | `manual`, `automatico`, `revision` o `sin_auditoria` |
+
+Tras revisar, `POST /api/v1/paneles/control/facturas/{uuid}/ajustes` con `tipo=resultado`,
+`valor=LISTO` y motivo cierra el regreso y respeta el LISTO con motivo. `GET /api/v1/facturas/{uuid}`
+y los endpoints de control, monitoreo y agente aceptan el UUID con cualquier combinación de
+mayúsculas/minúsculas y `urn:uuid:` sin cambiar el folio guardado. La lista de ajustes expone el
+historial con `estado` (`reemplazado`/`anulado`) y el detalle de control incluye `regresos`.
+
 ## Flujo de carga y cola
 
 ```text
@@ -92,3 +132,65 @@ desarrollo); por omisión ya están permitidos.
 ```powershell
 ..\.venv\Scripts\python.exe pruebas_m2.py
 ```
+
+
+## Segunda revisión obligatoria y cierre
+
+- `GET /api/v1/paneles/control/segunda-revision?anio=2026&mes=11` devuelve
+  `total`, `con_segunda_revision`, `faltan`, `porcentaje` y `facturas`; con
+  `solo_faltan=true` lista solo las pendientes. Cada factura trae
+  `segunda_revision` (`id`, `origen`, `otorgado_por`, `otorgado_en`, `motivo`) y
+  `motivo` de falta si aplica.
+- `POST /api/v1/paneles/control/facturas/{uuid}/segunda-revision` con
+  `{"motivo": "..."}` opcional registra el segundo LISTO. Solo sobre factura
+  LISTO, sin bloqueo posterior sin revisar y con rol administrador o fiscalista.
+- El cierre de mes (`POST /api/v1/contabilidad/periodos/{anio}/{mes}/cerrar`)
+  responde 409 `segunda_revision_faltante` con `faltantes: [{uuid_cfdi, motivo}]`
+  si alguna factura del periodo no tiene segunda revisión vigente o está en
+  revisión. La comprobación ocurre en la misma transacción del cierre.
+
+
+## Segunda revisión en dos pasos, calendario y cierre entre servicios (25-dic-2026)
+
+- `GET /api/v1/paneles/control/segunda-revision?anio=2026&mes=11(&solo_faltan=true)`
+  devuelve `total` (requeridas, sin excluidas), `total_facturas`,
+  `con_segunda_revision`, `faltan`, `porcentaje`, `pendientes_confirmar`,
+  `en_revision`, `atrasadas`, `excluidas`, `calendario` y `facturas`. Cada
+  factura trae `auditoria_sistema`, `segunda_revision`, `primer_listo`,
+  `lista_para_confirmar`, `misma_persona_que_primero`, `puede_confirmar`,
+  `requiere_motivo_confirmacion`, `falta`, `motivo` y `atrasada`. Los motivos
+  de falta son `sin_auditoria_sistema`, `sin_confirmacion`, `excepcion`,
+  `en_revision`, `sin_auditoria` o el estado en minúsculas.
+- `POST /api/v1/paneles/control/facturas/{uuid}/segunda-revision/sistema` con
+  `{"motivo": "..."}` opcional ejecuta (idempotente) la auditoría del sistema
+  para la segunda revisión. Requiere administrador o fiscalista, ventana de
+  segunda revisión iniciada, empresa no pausada, factura en LISTO y sin bloqueo
+  posterior sin revisar. Responde `auditoria_sistema` con `ejecutada_en`,
+  `version_reglas`, `resultado`, `resultado_efectivo`, `hallazgos`, `bloqueos`,
+  `huella_factura`, `estado` (`vigente` o `bloqueada`).
+- `POST /api/v1/paneles/control/facturas/{uuid}/segunda-revision` con
+  `{"motivo": "..."}` confirma la segunda revisión: exige auditoría del sistema
+  vigente para la versión actual y persona distinta de quien dio el primer
+  LISTO. Si el primer LISTO fue automático, puede confirmar cualquier
+  administrador o fiscalista. Responde 403 `misma_persona` si intenta confirmar
+  quien dio el primer LISTO manual; 409 `sin_auditoria_sistema` si falta la
+  auditoría del sistema o la factura cambió; 400 si falta el motivo propio en
+  una aceptación con motivo o si se copia el motivo de la primera revisión.
+- `GET /api/v1/paneles/control/calendario-cierre?anio=2026&mes=11` devuelve
+  fecha prevista, origen, días hábiles, inicio de la segunda revisión, días
+  restantes, si la ventana está iniciada y el historial.
+- `PUT /api/v1/paneles/control/calendario-cierre/{anio}/{mes}` con
+  `{"fecha_prevista": "2026-11-27", "dias_habiles": 7, "motivo": "..."}`
+  actualiza fecha y/o días (mínimo 5 caracteres de motivo) y registra quién y
+  los valores anterior y nuevo.
+- `POST /api/v1/contabilidad/periodos/{anio}/{mes}/cerrar` con puente activo
+  pide a Auditoría la constancia viva de segunda revisión. Si falta alguna
+  confirmación responde 409 `segunda_revision_faltante` con `faltantes:
+  [{uuid_cfdi, motivo}]` y `excluidas: [{uuid_cfdi, motivo}]`; si Auditoría no
+  responde responde 409 `segunda_revision_no_disponible`; si el dato está viejo
+  o la constancia vencida, 409 `segunda_revision_dato_vencido`.
+- Rutas de servicio con token de enlace:
+  `POST /api/v1/puente/segunda-revision/constancia` (Auditoría),
+  `POST /api/v1/puente/segunda-revision/constancia/{id}/usar|liberar`
+  (Auditoría), `POST /api/v1/puente/cierre/aviso` (Auditoría) y
+  `GET /api/v1/puente/cierre/estado?anio=&mes=` (Contabilidad).

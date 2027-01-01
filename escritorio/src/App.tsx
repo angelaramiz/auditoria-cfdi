@@ -1,11 +1,9 @@
-import { FormEvent, Fragment, ReactElement, useEffect, useState } from "react";
+import { FormEvent, Fragment, ReactElement, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   Config,
   DetalleFactura,
   Empresa,
   ErrorApi,
-  Excepcion,
-  Factura,
   Recordado,
   Trabajo,
   Usuario,
@@ -15,20 +13,27 @@ import {
   leerConfig,
   pedir,
 } from "./api";
-import { claseEstado, mensajeDe } from "./comun";
+import { EtiquetaEstado, claseEstado, mensajeDe } from "./comun";
 import SatVista from "./SatVista";
 import IvaVista from "./IvaVista";
+import IvaContabilidadVista from "./IvaContabilidadVista";
 import BancoVista from "./BancoVista";
+import BancoContabilidadVista from "./BancoContabilidadVista";
 import ContabilidadVista from "./ContabilidadVista";
-import VerdadVista from "./VerdadVista";
+import ComprobacionesVerdad from "./ComprobacionesVerdad";
+import ExplicacionEstadoBloque from "./ExplicacionEstado";
 import PuenteVista from "./PuenteVista";
 import FlujoVista from "./FlujoVista";
 import CorreoEntranteVista from "./CorreoEntranteVista";
 import WebhooksVista from "./WebhooksVista";
+import MonitoreoVista from "./MonitoreoVista";
+import ControlManualVista from "./ControlManualVista";
+import AnalisisVista from "./AnalisisVista";
+import FacturasVista from "./FacturasVista";
 import OtaActualizacion from "./OtaActualizacion";
 import { ES_AUDITORIA, MARCA } from "./producto";
 
-type Vista = "facturas" | "flujo" | "excepciones" | "carga" | "sat" | "iva" | "banco" | "contabilidad" | "verdad" | "puente" | "correo" | "webhooks";
+type Vista = "facturas" | "flujo" | "carga" | "sat" | "iva" | "banco" | "contabilidad" | "puente" | "correo" | "webhooks" | "monitoreo" | "control" | "analisis";
 
 const VISTA_INICIAL: Vista = ES_AUDITORIA ? "facturas" : "contabilidad";
 const SERVIDOR_INICIAL = MARCA.servidorLocal;
@@ -48,13 +53,6 @@ const ICONOS_NAV: Record<Vista, ReactElement> = {
       <circle cx="12" cy="18" r="2.2" />
       <circle cx="19" cy="12" r="2.2" />
       <path d="M7.1 11.1l2.8-3.2M7.1 12.9l2.8 3.2M14.1 7.2l2.8 3.7M14.1 16.8l2.8-3.7" />
-    </>
-  ),
-  excepciones: (
-    <>
-      <path d="M12 4l9 16H3z" />
-      <path d="M12 10v4" />
-      <circle cx="12" cy="17" r=".8" fill="currentColor" stroke="none" />
     </>
   ),
   carga: (
@@ -93,12 +91,6 @@ const ICONOS_NAV: Record<Vista, ReactElement> = {
       <path d="M9 8h6M9 11h4" />
     </>
   ),
-  verdad: (
-    <>
-      <path d="M12 3l8 3v6c0 4.5-3.2 7.6-8 9-4.8-1.4-8-4.5-8-9V6z" />
-      <path d="M8.5 12.2l2.4 2.4 4.6-4.8" />
-    </>
-  ),
   correo: (
     <>
       <path d="M4 6h16v12H4z" />
@@ -110,6 +102,28 @@ const ICONOS_NAV: Record<Vista, ReactElement> = {
       <circle cx="12" cy="12" r="2" />
       <path d="M8.2 8.2a5.4 5.4 0 0 0 0 7.6M15.8 8.2a5.4 5.4 0 0 1 0 7.6" />
       <path d="M5.3 5.3a9.5 9.5 0 0 0 0 13.4M18.7 5.3a9.5 9.5 0 0 1 0 13.4" />
+    </>
+  ),
+  monitoreo: (
+    <>
+      <rect x="3" y="4" width="18" height="13" rx="2" />
+      <path d="M6 12l2.5-3 2.5 4 2.5-2.5L16 13" />
+      <path d="M8 21h8M12 17v4" />
+    </>
+  ),
+  control: (
+    <>
+      <path d="M4 7h10M18 7h2M4 17h2M10 17h10" />
+      <circle cx="16" cy="7" r="2.2" />
+      <circle cx="8" cy="17" r="2.2" />
+      <path d="M4 12h16" />
+    </>
+  ),
+  analisis: (
+    <>
+      <path d="M4 20V4" />
+      <path d="M4 20h16" />
+      <path d="M8 16v-4M12 16V8M16 16v-6M20 16V6" />
     </>
   ),
   puente: (
@@ -1437,31 +1451,53 @@ function DetalleDrawer({
   token,
   detalle,
   rol,
+  recarga,
   alCerrar,
   alActualizar,
+  alAvisar,
 }: {
   servidor: string;
   token: string;
   detalle: DetalleFactura;
   rol: string;
+  recarga: number;
   alCerrar: () => void;
   alActualizar: () => void;
+  alAvisar?: (texto: string) => void;
 }) {
   const [notas, setNotas] = useState<Record<number, string>>({});
   const [guardando, setGuardando] = useState<number | null>(null);
   const [error, setError] = useState("");
+  const [avisoOk, setAvisoOk] = useState("");
   const puedeEditar = rol === "administrador" || rol === "fiscalista";
   const f = detalle.factura;
+  const drawerRef = useRef<HTMLElement | null>(null);
+  const alCerrarRef = useRef(alCerrar);
+  alCerrarRef.current = alCerrar;
+
+  useEffect(() => {
+    drawerRef.current?.focus({ preventScroll: true });
+    const alTeclear = (evento: KeyboardEvent) => {
+      if (evento.key === "Escape" && !document.querySelector(".ota-modal")) {
+        evento.preventDefault();
+        alCerrarRef.current();
+      }
+    };
+    window.addEventListener("keydown", alTeclear);
+    return () => window.removeEventListener("keydown", alTeclear);
+  }, []);
 
   async function cambiarEstado(id: number, estado: string) {
     setGuardando(id);
     setError("");
+    setAvisoOk("");
     try {
       const nota = (notas[id] || "").trim();
       await pedir(servidor, token, `/api/v1/excepciones/${id}`, {
         method: "PATCH",
         body: JSON.stringify(nota ? { estado, nota } : { estado }),
       });
+      setAvisoOk("Excepción actualizada.");
       alActualizar();
     } catch (e) {
       setError(mensajeDe(e));
@@ -1472,7 +1508,7 @@ function DetalleDrawer({
 
   return (
     <div className="drawer-fondo" onClick={alCerrar}>
-      <aside className="drawer" onClick={(e) => e.stopPropagation()}>
+      <aside ref={drawerRef} tabIndex={-1} className="drawer" role="dialog" aria-modal="true" aria-label={`Expediente de la factura ${f.uuid_cfdi}`} onClick={(e) => e.stopPropagation()}>
         <div className="drawer-cabecera">
           <div>
             <div className="etiqueta-seccion">Detalle trazable</div>
@@ -1484,28 +1520,94 @@ function DetalleDrawer({
           </button>
         </div>
         <div className="drawer-cuerpo">
+          <ExplicacionEstadoBloque explicacion={detalle.explicacion_estado} />
+
+          <ComprobacionesVerdad
+            servidor={servidor}
+            token={token}
+            rol={rol}
+            uuid={f.uuid_cfdi}
+            recarga={recarga}
+            alActualizar={alActualizar}
+            veredictoLista={f.verdad_veredicto}
+            alAvisar={alAvisar}
+          />
+
           <div className="resumen-factura">
-            <div><span>Estado</span><strong className={claseEstado(f.estado_auditoria)}>{f.estado_auditoria}</strong></div>
+            <div>
+              <span>Estado</span>
+              <strong>
+                <EtiquetaEstado
+                  valor={f.estado_auditoria}
+                  tono={f.estado_auditoria === "LISTO" ? "ok" : f.estado_auditoria === "EXCEPCION" ? "peligro" : "neutro"}
+                  etiqueta={f.estado_auditoria === "LISTO" ? "Listo" : f.estado_auditoria === "EXCEPCION" ? "Excepción" : "Sin auditoría"}
+                />
+                {f.fuente_estado === "manual" ? " · manual" : ""}
+              </strong>
+            </div>
             <div><span>Total</span><strong><Importe valor={f.total} moneda={f.moneda} /></strong></div>
             <div><span>Fecha</span><strong>{fechaCorta(f.fecha)}</strong></div>
             <div><span>Emisor</span><strong>{f.rfc_emisor}</strong></div>
             <div><span>Receptor</span><strong>{f.rfc_receptor}</strong></div>
-            <div><span>Cuenta</span><strong>{f.cuenta || "Sin asignar"}</strong></div>
+            <div><span>Cuenta</span><strong>{f.cuenta || "Sin asignar"}{f.ajuste_clasificacion ? " · manual" : ""}</strong></div>
           </div>
+
+          {f.regreso_revision && (
+            <div className="aviso aviso-error" role="alert">
+              <strong>Regresó a revisión (EXCEPCIÓN).</strong>{" "}
+              {f.regreso_revision.aviso || `Desde ${fechaHora(f.regreso_revision.desde)} por un bloqueo posterior al LISTO.`}
+              {(f.regreso_revision.bloqueos_detalle || []).length > 0 && (
+                <ul>
+                  {(f.regreso_revision.bloqueos_detalle || []).map((h, i) => (
+                    <li key={`${h.codigo}-${i}`}>{h.gate} · {h.codigo}: {h.mensaje}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+
+          {f.cambio_despues_ajuste && !f.regreso_revision && (() => {
+            const cambioBloquea =
+              Number(f.bloqueos_nuevos_despues_ajuste || 0) > 0 || f.estado_auditoria === "EXCEPCION";
+            return (
+              <div className={`aviso ${cambioBloquea ? "aviso-error" : "aviso-warn"}`} role={cambioBloquea ? "alert" : "status"}>
+                <strong>Cambio después del ajuste.</strong>{" "}
+                {f.aviso_cambio_ajuste || `Hay ${f.bloqueos_nuevos_despues_ajuste || 0} bloqueo(s) nuevo(s) después del LISTO manual.`}
+                {(f.bloqueos_nuevos_detalle || []).length > 0 && (
+                  <ul>
+                    {(f.bloqueos_nuevos_detalle || []).map((h, i) => (
+                      <li key={`${h.codigo}-${i}`}>{h.gate} · {h.codigo}: {h.mensaje}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            );
+          })()}
+
+          {f.ajuste_manual && (
+            <div className="aviso" role="status">
+              <strong>Resultado vigente: {f.ajuste_manual.valor_nuevo} (manual).</strong>{" "}
+              {f.ajuste_manual.valor_anterior || f.estado_automatico || "sin auditoría"} → {f.ajuste_manual.valor_nuevo} · Motivo: {f.ajuste_manual.motivo} ·{" "}
+              {f.ajuste_manual.creado_por?.email || f.ajuste_manual.creado_por?.nombre || "usuario"} · {fechaHora(f.ajuste_manual.creado_en)}.
+              El resultado automático se conserva ({f.estado_automatico}) y el XML no se modifica.
+            </div>
+          )}
 
           {detalle.auditoria ? (
             <section>
-              <h3>Puertas de auditoría</h3>
+              <h3>Puertas de auditoría (resultado automático: {detalle.auditoria.estado})</h3>
               <p className="nota">
                 Última corrida: {fechaHora(detalle.auditoria.ejecutada_en)}. Sin pasar una puerta, la factura no avanza.
               </p>
               <div className="puertas">
                 {detalle.auditoria.gates.map((gate) => (
-                  <div key={gate.codigo} className={`puerta ${gate.estado === "FALLA" ? "puerta-falla" : "puerta-pasa"}`}>
+                  <div key={gate.codigo} className={`puerta ${gate.estado === "FALLA" ? "puerta-falla" : gate.estado === "SIN_VERIFICAR" ? "puerta-sin-verificar" : "puerta-pasa"}`}>
                     <div className="puerta-cabecera">
                       <span className="puerta-codigo">{gate.codigo}</span>
                       <strong>{gate.nombre}</strong>
-                      <span className={gate.estado === "FALLA" ? "chip chip-bad" : "chip chip-ok"}>{gate.estado}</span>
+                      <span className={gate.estado === "FALLA" ? "chip chip-bad" : gate.estado === "SIN_VERIFICAR" ? "chip chip-warn" : "chip chip-ok"}>
+                        {gate.estado === "SIN_VERIFICAR" ? "Sin verificar" : gate.estado}
+                      </span>
                     </div>
                     {gate.hallazgos.length === 0 ? (
                       <div className="puerta-vacia">Sin hallazgos en esta puerta.</div>
@@ -1548,6 +1650,7 @@ function DetalleDrawer({
                   </div>
                 ))}
               </div>
+              {avisoOk && <div className="aviso aviso-info" role="status">{avisoOk}</div>}
               {error && <div className="aviso aviso-error">{error}</div>}
             </section>
           ) : (
@@ -1556,22 +1659,68 @@ function DetalleDrawer({
 
           <section>
             <h3>Conceptos</h3>
+            {!detalle.desglose_impuestos && (
+              <p className="nota">Sin desglose de impuestos por concepto en este origen.</p>
+            )}
             <table className="tabla tabla-compacta">
               <thead>
                 <tr><th>Descripción</th><th>Cant.</th><th>Val. unitario</th><th>IVA</th><th>Importe</th></tr>
               </thead>
               <tbody>
                 {detalle.conceptos.map((c, i) => (
-                  <tr key={`${c.clave_prod_serv}-${i}`}>
-                    <td>{c.descripcion}<div className="mono subtexto">{c.clave_prod_serv}</div></td>
-                    <td>{c.cantidad}</td>
-                    <td>{c.valor_unitario}</td>
-                    <td>{c.iva_exento ? "Exento" : `${(Number(c.tasa_iva) * 100).toFixed(0)}%`}</td>
-                    <td><Importe valor={c.importe} moneda={f.moneda} /></td>
-                  </tr>
+                  <Fragment key={`${c.clave_prod_serv}-${i}`}>
+                    <tr>
+                      <td>{c.descripcion}<div className="mono subtexto">{c.clave_prod_serv}</div></td>
+                      <td>{c.cantidad}</td>
+                      <td>{c.valor_unitario}</td>
+                      <td>{c.iva_exento ? "Exento" : `${(Number(c.tasa_iva) * 100).toFixed(0)}%`}</td>
+                      <td><Importe valor={c.importe} moneda={f.moneda} /></td>
+                    </tr>
+                    <tr>
+                      <td colSpan={5}>
+                        {(c.impuestos || []).length === 0 ? (
+                          <span className="subtexto">Sin impuestos declarados en el concepto.</span>
+                        ) : (
+                          <ul className="impuestos-concepto">
+                            {c.impuestos.map((imp) => (
+                              <li key={imp.id}>
+                                <strong>{imp.tipo === "retencion" ? "Retención" : "Traslado"} {imp.impuesto_nombre}</strong>
+                                {" · "}base {imp.base}
+                                {" · "}{imp.tipo_factor}
+                                {imp.tasa_o_cuota !== null ? ` · tasa/cuota ${imp.tasa_o_cuota}` : ""}
+                                {" · "}importe {imp.importe !== null ? imp.importe : "—"}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </td>
+                    </tr>
+                  </Fragment>
                 ))}
               </tbody>
             </table>
+          </section>
+
+          <section>
+            <h3>Retenciones por concepto y cabecera</h3>
+            {!detalle.desglose_impuestos ? (
+              <p className="nota">Sin desglose por concepto: no se comparan retenciones ni se inventan importes.</p>
+            ) : (
+              <>
+                <table className="tabla tabla-compacta">
+                  <thead>
+                    <tr><th>Retención</th><th>Cabecera</th><th>Por concepto</th><th>Diferencia (cabecera − concepto)</th></tr>
+                  </thead>
+                  <tbody>
+                    <tr><td>ISR</td><td>{detalle.retenciones.cabecera.isr_retenido}</td><td>{detalle.retenciones.concepto.isr_retenido}</td><td>{detalle.retenciones.diferencia.isr_retenido}</td></tr>
+                    <tr><td>IVA</td><td>{detalle.retenciones.cabecera.iva_retenido}</td><td>{detalle.retenciones.concepto.iva_retenido}</td><td>{detalle.retenciones.diferencia.iva_retenido}</td></tr>
+                  </tbody>
+                </table>
+                {!detalle.retenciones.coincide && (
+                  <p className="nota">Las retenciones por concepto y las de cabecera difieren; se muestran ambas sin elegir una.</p>
+                )}
+              </>
+            )}
           </section>
 
           <section>
@@ -1600,25 +1749,37 @@ export default function App() {
   const [listo, setListo] = useState(false);
   const [sesion, setSesion] = useState<{ token: string; usuario: Usuario; empresa: Empresa } | null>(null);
   const [vista, setVista] = useState<Vista>(VISTA_INICIAL);
-  const [facturas, setFacturas] = useState<Factura[]>([]);
   const [totalFacturas, setTotalFacturas] = useState(0);
-  const [filtroEstado, setFiltroEstado] = useState("");
-  const [texto, setTexto] = useState("");
-  const [textoAplicado, setTextoAplicado] = useState("");
-  const [excepciones, setExcepciones] = useState<Excepcion[]>([]);
-  const [filtroExcEstado, setFiltroExcEstado] = useState("abierto");
-  const [filtroCausante, setFiltroCausante] = useState("");
   const [trabajos, setTrabajos] = useState<Trabajo[]>([]);
   const [detalle, setDetalle] = useState<DetalleFactura | null>(null);
+  const focoPrevioDetalle = useRef<HTMLElement | null>(null);
+  const solicitudDetalleRef = useRef(0);
   const [recarga, setRecarga] = useState(0);
+
+  useLayoutEffect(() => {
+    if (detalle) return;
+    const previo = focoPrevioDetalle.current;
+    if (previo && previo.isConnected) {
+      previo.focus({ preventScroll: true });
+    }
+    focoPrevioDetalle.current = null;
+  }, [detalle]);
   const [recargaTrabajos, setRecargaTrabajos] = useState(0);
   const [aviso, setAviso] = useState("");
   const [cargando, setCargando] = useState(false);
   const [subiendo, setSubiendo] = useState(false);
-  const [notas, setNotas] = useState<Record<number, string>>({});
-  const [guardandoExc, setGuardandoExc] = useState<number | null>(null);
   const [menuColapsado, setMenuColapsado] = useState(false);
+  const [menuMovilAbierto, setMenuMovilAbierto] = useState(false);
   const [cuentaAbierta, setCuentaAbierta] = useState(false);
+
+  useEffect(() => {
+    if (!menuMovilAbierto) return;
+    const alTeclear = (evento: KeyboardEvent) => {
+      if (evento.key === "Escape" && !document.querySelector(".ota-modal")) setMenuMovilAbierto(false);
+    };
+    window.addEventListener("keydown", alTeclear);
+    return () => window.removeEventListener("keydown", alTeclear);
+  }, [menuMovilAbierto]);
 
   useEffect(() => {
     try {
@@ -1744,42 +1905,9 @@ export default function App() {
     await guardarConfig(nueva);
     setSesion(null);
     setDetalle(null);
-    setFacturas([]);
-    setExcepciones([]);
+    setTotalFacturas(0);
     setTrabajos([]);
   }
-
-  useEffect(() => {
-    if (!sesion) return;
-    let activo = true;
-    setAviso("");
-    if (vista === "facturas") {
-      setCargando(true);
-      const params = new URLSearchParams();
-      if (filtroEstado) params.set("estado", filtroEstado);
-      if (textoAplicado.trim()) params.set("texto", textoAplicado.trim());
-      pedir<{ facturas: Factura[]; total: number }>(config.servidor, sesion.token, `/api/v1/facturas?${params.toString()}`)
-        .then((datos) => {
-          if (!activo) return;
-          setFacturas(datos.facturas);
-          setTotalFacturas(datos.total);
-        })
-        .catch((e) => activo && setAviso(mensajeDe(e)))
-        .finally(() => activo && setCargando(false));
-    } else if (vista === "excepciones") {
-      setCargando(true);
-      const params = new URLSearchParams();
-      if (filtroExcEstado !== "todos") params.set("estado", filtroExcEstado);
-      if (filtroCausante) params.set("causante", filtroCausante);
-      pedir<{ excepciones: Excepcion[] }>(config.servidor, sesion.token, `/api/v1/excepciones?${params.toString()}`)
-        .then((datos) => activo && setExcepciones(datos.excepciones))
-        .catch((e) => activo && setAviso(mensajeDe(e)))
-        .finally(() => activo && setCargando(false));
-    }
-    return () => {
-      activo = false;
-    };
-  }, [sesion, vista, filtroEstado, textoAplicado, filtroExcEstado, filtroCausante, recarga, config.servidor]);
 
   useEffect(() => {
     if (!sesion || vista !== "carga") return;
@@ -1799,29 +1927,19 @@ export default function App() {
 
   async function abrirDetalle(uuid: string) {
     if (!sesion) return;
+    const solicitud = solicitudDetalleRef.current + 1;
+    solicitudDetalleRef.current = solicitud;
+    if (!detalle && document.activeElement instanceof HTMLElement) {
+      focoPrevioDetalle.current = document.activeElement;
+    }
     try {
-      const datos = await pedir<DetalleFactura>(config.servidor, sesion.token, `/api/v1/facturas/${uuid}`);
+      const huso = encodeURIComponent(Intl.DateTimeFormat().resolvedOptions().timeZone || "America/Mexico_City");
+      const datos = await pedir<DetalleFactura>(config.servidor, sesion.token, `/api/v1/facturas/${uuid}?huso=${huso}`);
+      if (solicitudDetalleRef.current !== solicitud) return;
       setDetalle(datos);
     } catch (e) {
+      if (solicitudDetalleRef.current !== solicitud) return;
       setAviso(mensajeDe(e));
-    }
-  }
-
-  async function actualizarExcepcion(id: number, estado: string) {
-    if (!sesion) return;
-    setGuardandoExc(id);
-    try {
-      const nota = (notas[id] || "").trim();
-      await pedir(config.servidor, sesion.token, `/api/v1/excepciones/${id}`, {
-        method: "PATCH",
-        body: JSON.stringify(nota ? { estado, nota } : { estado }),
-      });
-      setRecarga((r) => r + 1);
-      setAviso("Excepción actualizada.");
-    } catch (e) {
-      setAviso(mensajeDe(e));
-    } finally {
-      setGuardandoExc(null);
     }
   }
 
@@ -1831,14 +1949,16 @@ export default function App() {
     setAviso("");
     let subidos = 0;
     try {
+      let avisoPausa = "";
       for (const archivo of Array.from(archivos)) {
         const cuerpo = new FormData();
         cuerpo.append("archivo", archivo, archivo.name);
-        await pedir(config.servidor, sesion.token, "/api/v1/archivos", { method: "POST", body: cuerpo });
+        const respuesta = await pedir<{ aviso_pausa?: string | null }>(config.servidor, sesion.token, "/api/v1/archivos", { method: "POST", body: cuerpo });
+        if (respuesta?.aviso_pausa) avisoPausa = respuesta.aviso_pausa;
         subidos += 1;
       }
       setRecargaTrabajos((r) => r + 1);
-      setAviso(`${subidos} archivo(s) en cola. El worker los procesa en segundo plano.`);
+      setAviso(avisoPausa || `${subidos} archivo(s) en cola. El worker los procesa en segundo plano.`);
     } catch (e) {
       setAviso(subidos > 0 ? `Se subieron ${subidos} archivo(s), pero falló el siguiente: ${mensajeDe(e)}` : mensajeDe(e));
       setRecargaTrabajos((r) => r + 1);
@@ -1859,23 +1979,27 @@ export default function App() {
   const titulos: Record<Vista, { titulo: string; sub: string }> = {
     facturas: { titulo: "Bandeja de facturas", sub: "Facturas recibidas y su resultado en las seis puertas." },
     flujo: { titulo: "Flujo en vivo", sub: "Cómo avanza cada factura por las etapas y a qué responsable se avisa en tiempo real." },
-    excepciones: { titulo: "Excepciones", sub: "Bloqueos y alertas que necesitan a alguien del equipo." },
+    monitoreo: { titulo: "Monitoreo por etapa", sub: "En espera, en proceso, terminadas, alertas, errores, tiempos y CFDI atrasados de cada etapa." },
+    control: { titulo: "Control manual", sub: "Pausa por empresa, parámetros seguros, ajustes con motivo, deshacer y reproceso sin pisar el XML." },
+    analisis: { titulo: "Análisis por empresa y periodo", sub: "Volumen, aprobados, alertas, bloqueos, causas, proveedores y resolución automática o manual." },
     carga: { titulo: "Cargar archivos", sub: "XML, ZIP, PDF, Excel o CSV; el servidor decide y procesa." },
     sat: { titulo: "Módulo SAT / PAC", sub: "Descargas de CFDI emitidos y recibidos con e.firma, programación mensual y estatus." },
     iva: { titulo: "Libro de IVA", sub: "IVA causado, acreditable y no acreditable del mes con evidencia." },
-    banco: { titulo: "Conciliación bancaria", sub: "Cuentas, estados de cuenta y comparación del cruce bancario contra facturas y REP." },
+    banco: ES_AUDITORIA
+      ? { titulo: "Conciliación bancaria", sub: "Cuentas, estados de cuenta y comparación del cruce bancario contra facturas y REP." }
+      : { titulo: "Conciliación bancaria", sub: "Consulta de solo lectura de la conciliación bancaria calculada en Auditoría." },
     contabilidad: { titulo: "Contabilidad y resultados", sub: "Estado de resultados, pólizas del mes, cola de dudas, catálogo, reglas y alertas fiscales del mes." },
-    verdad: { titulo: "Fuente de verdad", sub: "Expediente por factura: sello, XML, SAT, pagos, banco, IVA y contabilidad; descarta falsos positivos con motivo." },
     puente: { titulo: "Puente entre servicios", sub: "Enlace con el servicio par: comparte facturas verificadas y la base contable del mes." },
     correo: { titulo: "Correo entrante", sub: "Buzones IMAP que reciben CFDI: configurar, revisar el estado y probar la conexión." },
     webhooks: { titulo: "Webhooks de salida", sub: "Avisa a tu ERP cuando una factura queda auditada: URLs, firma HMAC, prueba y entregas." },
   };
   const navegacionAuditoria: Array<{ grupo: string; clave: Vista; etiqueta: string; descripcion: string; contador: string | number }> = [
+    { grupo: "Paneles", clave: "monitoreo", etiqueta: "Monitoreo por etapa", descripcion: "Etapas, atrasos, alertas y recorrido de cada CFDI", contador: "●" },
+    { grupo: "Paneles", clave: "control", etiqueta: "Control manual", descripcion: "Pausa, parámetros seguros, ajustes con motivo y reproceso", contador: "⚙" },
+    { grupo: "Paneles", clave: "analisis", etiqueta: "Análisis", descripcion: "Cifras por empresa y periodo que abren sus CFDI", contador: "▤" },
     { grupo: "Día a día", clave: "facturas", etiqueta: "Facturas", descripcion: "Bandeja de facturas recibidas y su resultado", contador: vista === "facturas" ? totalFacturas : "→" },
     { grupo: "Día a día", clave: "flujo", etiqueta: "Flujo en vivo", descripcion: "Facturas recorriendo las etapas y avisos a responsables en tiempo real", contador: "●" },
-    { grupo: "Día a día", clave: "excepciones", etiqueta: "Excepciones", descripcion: "Bloqueos y alertas por resolver", contador: vista === "excepciones" ? excepciones.length : "→" },
     { grupo: "Día a día", clave: "carga", etiqueta: "Cargar archivo", descripcion: "Subir XML, ZIP, PDF, Excel o CSV", contador: "↑" },
-    { grupo: "Día a día", clave: "verdad", etiqueta: "Fuente de verdad", descripcion: "Expediente por factura, evidencia y descartes", contador: "" },
     { grupo: "Cierre mensual", clave: "iva", etiqueta: "Libro de IVA", descripcion: "IVA causado, acreditable y no acreditable", contador: "" },
     { grupo: "Cierre mensual", clave: "banco", etiqueta: "Banco", descripcion: "Conciliación bancaria de pagos", contador: "" },
     { grupo: "SAT", clave: "sat", etiqueta: "SAT / PAC", descripcion: "Descargas con e.firma, programación mensual y estatus", contador: "" },
@@ -1889,6 +2013,8 @@ export default function App() {
   ];
   const navegacionContabilidad: Array<{ grupo: string; clave: Vista; etiqueta: string; descripcion: string; contador: string | number }> = [
     { grupo: "Cierre mensual", clave: "contabilidad", etiqueta: "Resultados", descripcion: "Estado de resultados, pólizas, cola de dudas, catálogo, reglas y alertas", contador: "" },
+    { grupo: "Cierre mensual", clave: "iva", etiqueta: "Libro de IVA", descripcion: "Libro de IVA calculado en Auditoría, con su huella y avisos", contador: "" },
+    { grupo: "Cierre mensual", clave: "banco", etiqueta: "Banco", descripcion: "Conciliación bancaria de solo lectura calculada en Auditoría", contador: "" },
     { grupo: "Día a día", clave: "carga", etiqueta: "Cargar archivo", descripcion: "Subir XML, ZIP o CSV de facturas", contador: "↑" },
     { grupo: "SAT", clave: "sat", etiqueta: "SAT / PAC", descripcion: "Descarga masiva con e.firma, programación mensual y estatus", contador: "" },
     { grupo: "Conexiones", clave: "puente", etiqueta: "Puente", descripcion: "Enlace con el servicio de Auditoría", contador: "" },
@@ -1897,7 +2023,10 @@ export default function App() {
 
   return (
     <div className={menuColapsado ? "app menu-colapsado" : "app"}>
-      <aside className="lateral">
+      {menuMovilAbierto && (
+        <div className="menu-movil-fondo" role="presentation" onClick={() => setMenuMovilAbierto(false)} />
+      )}
+      <aside className={`lateral${menuMovilAbierto ? " lateral-movil-abierta" : ""}`} aria-label="Menú de secciones">
         <div className="lateral-cabecera">
           <div className="marca">
             <div className="logo">{MARCA.iniciales}</div>
@@ -1906,6 +2035,15 @@ export default function App() {
               <span>{MARCA.subtitulo}</span>
             </div>
           </div>
+          <button
+            type="button"
+            className="menu-movil-cerrar"
+            onClick={() => setMenuMovilAbierto(false)}
+            aria-label="Cerrar menú"
+            title="Cerrar menú"
+          >
+            ✕
+          </button>
           <button
             type="button"
             className="menu-toggle"
@@ -1927,7 +2065,10 @@ export default function App() {
               )}
               <button
                 className={vista === item.clave ? "nav-item activo" : "nav-item"}
-                onClick={() => setVista(item.clave)}
+                onClick={() => {
+                  setVista(item.clave);
+                  setMenuMovilAbierto(false);
+                }}
                 aria-label={item.etiqueta}
                 title={item.descripcion}
                 aria-current={vista === item.clave ? "page" : undefined}
@@ -2016,6 +2157,16 @@ export default function App() {
 
       <main className="principal">
         <header className="cabecera">
+          <button
+            type="button"
+            className="menu-movil-boton"
+            onClick={() => setMenuMovilAbierto(true)}
+            aria-label="Abrir menú"
+            aria-expanded={menuMovilAbierto}
+            title="Abrir menú de secciones"
+          >
+            <span aria-hidden="true">☰</span> Menú
+          </button>
           <div>
             <span className="migas">{MARCA.nombre} / {MARCA.subtitulo} / {titulos[vista].titulo}</span>
             <h1>{titulos[vista].titulo}</h1>
@@ -2029,146 +2180,15 @@ export default function App() {
         {aviso && <div className="aviso aviso-info">{aviso}</div>}
 
         {vista === "facturas" && (
-          <section className="panel">
-            <div className="filtros">
-              <div className="grupo-chips">
-                {[
-                  ["", "Todas"],
-                  ["EXCEPCION", "Con excepción"],
-                  ["LISTO", "Listas"],
-                  ["SIN_AUDITORIA", "Sin auditar"],
-                ].map(([valor, etiqueta]) => (
-                  <button key={valor} className={filtroEstado === valor ? "chip-filtro activo" : "chip-filtro"} onClick={() => setFiltroEstado(valor)}>
-                    {etiqueta}
-                  </button>
-                ))}
-              </div>
-              <form
-                className="buscador"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  setTextoAplicado(texto);
-                }}
-              >
-                <input value={texto} onChange={(e) => setTexto(e.target.value)} placeholder="Buscar por emisor, RFC o UUID" />
-                <button className="boton boton-secundario" type="submit">Buscar</button>
-              </form>
-            </div>
-            <div className="tabla-envoltura">
-              <table className="tabla">
-                <thead>
-                  <tr>
-                    <th>Fecha</th>
-                    <th>Proveedor</th>
-                    <th>UUID</th>
-                    <th className="der">Total</th>
-                    <th>Estado</th>
-                    <th className="der">Bloqueos</th>
-                    <th className="der">Hallazgos</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {facturas.map((f) => (
-                    <tr key={f.uuid_cfdi} className="fila-click" onClick={() => abrirDetalle(f.uuid_cfdi)}>
-                      <td>{fechaCorta(f.fecha)}</td>
-                      <td>
-                        <strong>{f.nombre_emisor}</strong>
-                        <div className="mono subtexto">{f.rfc_emisor}</div>
-                      </td>
-                      <td className="mono">{f.uuid_cfdi.slice(0, 8)}…</td>
-                      <td className="der"><Importe valor={f.total} moneda={f.moneda} /></td>
-                      <td><span className={claseEstado(f.estado_auditoria)}>{f.estado_auditoria.replace("_", " ")}</span></td>
-                      <td className="der">{f.bloqueos_abiertos > 0 ? <span className="chip chip-bad">{f.bloqueos_abiertos}</span> : <span className="chip chip-ok">0</span>}</td>
-                      <td className="der">{f.hallazgos}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-              {!cargando && facturas.length === 0 && (
-                <div className="vacio">
-                  <strong>No hay facturas con este filtro.</strong>
-                  <span>Sube un XML o ZIP desde «Cargar archivo» para empezar.</span>
-                </div>
-              )}
-            </div>
-          </section>
-        )}
-
-        {vista === "excepciones" && (
-          <section className="panel">
-            <div className="filtros">
-              <div className="grupo-chips">
-                {[
-                  ["abierto", "Abiertas"],
-                  ["en_revision", "En revisión"],
-                  ["resuelto", "Resueltas"],
-                  ["aceptado", "Aceptadas"],
-                  ["todos", "Todas"],
-                ].map(([valor, etiqueta]) => (
-                  <button key={valor} className={filtroExcEstado === valor ? "chip-filtro activo" : "chip-filtro"} onClick={() => setFiltroExcEstado(valor)}>
-                    {etiqueta}
-                  </button>
-                ))}
-              </div>
-              <select value={filtroCausante} onChange={(e) => setFiltroCausante(e.target.value)} className="select">
-                <option value="">Todos los responsables</option>
-                <option value="proveedor">Proveedor</option>
-                <option value="interno">Interno</option>
-                <option value="fiscalista">Fiscalista</option>
-                <option value="sistema">Sistema</option>
-              </select>
-            </div>
-            {!cargando && excepciones.length === 0 && (
-              <div className="vacio">
-                <strong>Sin excepciones en este estado.</strong>
-                <span>Buen momento para revisar la bandeja o tomar un café.</span>
-              </div>
-            )}
-            <div className="excepciones">
-              {excepciones.map((x) => (
-                <article key={x.id} className="excepcion-card">
-                  <div className="excepcion-cabecera">
-                    <div className="excepcion-titulo">
-                      <span className={claseEstado(x.gravedad)}>{x.gravedad}</span>
-                      <strong className="mono">{x.codigo}</strong>
-                      <span className="chip chip-muted">{x.gate}</span>
-                      <span className={claseEstado(x.estado)}>{x.estado.replace("_", " ")}</span>
-                    </div>
-                    <button className="boton boton-fantasma" onClick={() => abrirDetalle(x.factura.uuid_cfdi)}>
-                      Abrir factura →
-                    </button>
-                  </div>
-                  <p className="excepcion-mensaje">{x.mensaje}</p>
-                  <div className="excepcion-factura">
-                    <span><strong>{x.factura.nombre_emisor}</strong> · {x.factura.uuid_cfdi.slice(0, 8)}… · {fechaCorta(x.factura.fecha)}</span>
-                    <Importe valor={x.factura.total} moneda={x.factura.moneda} />
-                  </div>
-                  <dl className="excepcion-datos">
-                    <div><dt>Esperado</dt><dd>{x.esperado || "—"}</dd></div>
-                    <div><dt>Encontrado</dt><dd>{x.encontrado || "—"}</dd></div>
-                    <div><dt>Causante</dt><dd>{x.causante || "—"}</dd></div>
-                    {x.accion && <div><dt>Acción</dt><dd>{x.accion}</dd></div>}
-                    {x.nota && <div><dt>Nota</dt><dd>{x.nota}</dd></div>}
-                  </dl>
-                  {puedeEditar && (
-                    <div className="acciones-excepcion">
-                      <input
-                        placeholder="Nota para el expediente (opcional)"
-                        value={notas[x.id] || ""}
-                        onChange={(e) => setNotas({ ...notas, [x.id]: e.target.value })}
-                      />
-                      <button className="boton boton-secundario" disabled={guardandoExc === x.id} onClick={() => actualizarExcepcion(x.id, "en_revision")}>
-                        En revisión
-                      </button>
-                      <button className="boton boton-primario" disabled={guardandoExc === x.id} onClick={() => actualizarExcepcion(x.id, "resuelto")}>
-                        Resolver
-                      </button>
-                    </div>
-                  )}
-                </article>
-              ))}
-            </div>
-          </section>
+          <FacturasVista
+            servidor={config.servidor}
+            token={sesion.token}
+            rol={sesion.usuario.rol}
+            recarga={recarga}
+            alAbrirDetalle={(uuid) => void abrirDetalle(uuid)}
+            alCambiarTotal={setTotalFacturas}
+            alActualizar={() => setRecarga((r) => r + 1)}
+          />
         )}
 
         {vista === "carga" && (
@@ -2199,53 +2219,75 @@ export default function App() {
               </div>
             )}
             <div className="trabajos">
-              {trabajos.map((t) => (
-                <article key={t.id} className="trabajo-card">
-                  <div className="trabajo-fila">
-                    <div>
-                      <strong>{t.parametros.nombre_original || "Archivo"}</strong>
-                      <span className="subtexto"> · {fechaHora(t.creado_en)}</span>
+              {trabajos.map((t) => {
+                const esRevisionCorreo = t.tipo === "correo" || Boolean(t.resultado?.correo_config_id);
+                const tituloTrabajo = esRevisionCorreo
+                  ? `Revisión de correo · ${t.resultado?.nombre || "buzón"}`
+                  : t.parametros.nombre_original || "Archivo";
+                return (
+                  <article key={t.id} className="trabajo-card">
+                    <div className="trabajo-fila">
+                      <div>
+                        <strong>{tituloTrabajo}</strong>
+                        <span className="subtexto"> · {fechaHora(t.creado_en)}</span>
+                      </div>
+                      <span className={claseEstado(t.estado)}>{t.estado}</span>
                     </div>
-                    <span className={claseEstado(t.estado)}>{t.estado}</span>
-                  </div>
-                  {(t.estado === "pendiente" || t.estado === "procesando") && (
-                    <div className="barra"><div className="barra-relleno" style={{ width: `${Math.max(6, t.progreso)}%` }} /></div>
-                  )}
-                  {t.estado === "terminado" && t.resultado && (
-                    <div className="trabajo-resultado">
-                      <span><strong>{t.resultado.facturas_guardadas}</strong> factura(s)</span>
-                      {ES_AUDITORIA ? (
-                        <>
-                          <span><strong>{t.resultado.auditorias_guardadas}</strong> auditoría(s)</span>
-                          <span><strong>{t.resultado.hallazgos_guardados}</strong> hallazgo(s)</span>
-                        </>
-                      ) : (
-                        (t.resultado.contabilidad || []).slice(0, 2).map((p) => (
-                          <span key={`${p.anio}-${p.mes}`}>
-                            <strong>{p.preguntas_abiertas ?? 0}</strong> duda(s) · <strong>{p.pendientes ?? 0}</strong> pendiente(s) · {String(p.mes).padStart(2, "0")}/{p.anio}
-                          </span>
-                        ))
-                      )}
-                      {t.resultado.omitidos?.length > 0 && <span className="chip chip-warn">{t.resultado.omitidos.length} omitido(s)</span>}
-                      {t.resultado.facturas_guardadas > 0 && (
-                        <button
-                          className="boton boton-secundario"
-                          onClick={() => {
-                            setVista(ES_AUDITORIA ? "facturas" : "contabilidad");
-                            setRecarga((r) => r + 1);
-                          }}
-                        >
-                          {ES_AUDITORIA ? "Ver en bandeja →" : "Ver resultados →"}
-                        </button>
-                      )}
-                    </div>
-                  )}
-                  {t.estado === "fallido" && <div className="aviso aviso-error">{t.error || "El trabajo falló sin detalle."}</div>}
-                  {t.estado === "terminado" && t.resultado?.omitidos?.slice(0, 3).map((m, i) => (
-                    <div key={i} className="nota">Omitido: {m}</div>
-                  ))}
-                </article>
-              ))}
+                    {(t.estado === "pendiente" || t.estado === "procesando") && (
+                      <div className="barra"><div className="barra-relleno" style={{ width: `${Math.max(6, t.progreso)}%` }} /></div>
+                    )}
+                    {t.estado === "terminado" && t.resultado && (
+                      <div className="trabajo-resultado">
+                        {esRevisionCorreo ? (
+                          <>
+                            <span><strong>{t.resultado.mensajes ?? 0}</strong> mensaje(s) revisado(s)</span>
+                            {(t.resultado.encolados ?? 0) > 0 && <span><strong>{t.resultado.encolados}</strong> factura(s) encolada(s)</span>}
+                            {(t.resultado.cuarentena ?? 0) > 0 && <span><strong>{t.resultado.cuarentena}</strong> en cuarentena</span>}
+                          </>
+                        ) : (
+                          <>
+                            <span><strong>{t.resultado.facturas_guardadas}</strong> factura(s)</span>
+                            {ES_AUDITORIA ? (
+                              <>
+                                <span><strong>{t.resultado.auditorias_guardadas}</strong> auditoría(s)</span>
+                                <span><strong>{t.resultado.hallazgos_guardados}</strong> hallazgo(s)</span>
+                              </>
+                            ) : (
+                              (t.resultado.contabilidad || []).slice(0, 2).map((p) => (
+                                <span key={`${p.anio}-${p.mes}`}>
+                                  <strong>{p.preguntas_abiertas ?? 0}</strong> duda(s) · <strong>{p.pendientes ?? 0}</strong> pendiente(s) · {String(p.mes).padStart(2, "0")}/{p.anio}
+                                </span>
+                              ))
+                            )}
+                            {t.resultado.omitidos?.length > 0 && <span className="chip chip-warn">{t.resultado.omitidos.length} omitido(s)</span>}
+                            {(t.resultado.tardias?.length ?? 0) > 0 && <span className="chip chip-warn">{t.resultado.tardias?.length} tardía(s) de un periodo cerrado</span>}
+                            {t.resultado.facturas_guardadas > 0 && (
+                              <button
+                                className="boton boton-secundario"
+                                onClick={() => {
+                                  setVista(ES_AUDITORIA ? "facturas" : "contabilidad");
+                                  setRecarga((r) => r + 1);
+                                }}
+                              >
+                                {ES_AUDITORIA ? "Ver en bandeja →" : "Ver resultados →"}
+                              </button>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    )}
+                    {t.estado === "fallido" && <div className="aviso aviso-error">{t.error || "El trabajo falló sin detalle."}</div>}
+                    {t.estado === "terminado" && t.resultado?.omitidos?.slice(0, 3).map((m, i) => (
+                      <div key={i} className="nota">Omitido: {m}</div>
+                    ))}
+                    {t.estado === "terminado" && t.resultado?.tardias?.slice(0, 5).map((x, i) => (
+                      <div key={`tard-${i}`} className="nota">
+                        Tardía: {x.nombre} · {x.uuid_cfdi} · {x.motivo}
+                      </div>
+                    ))}
+                  </article>
+                );
+              })}
             </div>
           </section>
         )}
@@ -2260,11 +2302,23 @@ export default function App() {
             alAbrirFactura={abrirDetalle}
           />
         )}
+        {vista === "monitoreo" && ES_AUDITORIA && (
+          <MonitoreoVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />
+        )}
+        {vista === "control" && ES_AUDITORIA && (
+          <ControlManualVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />
+        )}
+        {vista === "analisis" && ES_AUDITORIA && (
+          <AnalisisVista servidor={config.servidor} token={sesion.token} recarga={recarga} />
+        )}
         {vista === "sat" && <SatVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />}
-        {vista === "iva" && <IvaVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />}
-        {vista === "banco" && <BancoVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />}
+        {vista === "iva" && (ES_AUDITORIA
+          ? <IvaVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />
+          : <IvaContabilidadVista servidor={config.servidor} token={sesion.token} recarga={recarga} />)}
+        {vista === "banco" && (ES_AUDITORIA
+          ? <BancoVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />
+          : <BancoContabilidadVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />)}
         {vista === "contabilidad" && <ContabilidadVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />}
-        {vista === "verdad" && <VerdadVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />}
         {vista === "puente" && <PuenteVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />}
         {vista === "correo" && ES_AUDITORIA && (
           <CorreoEntranteVista servidor={config.servidor} token={sesion.token} rol={sesion.usuario.rol} recarga={recarga} />
@@ -2280,7 +2334,9 @@ export default function App() {
           token={sesion.token}
           detalle={detalle}
           rol={sesion.usuario.rol}
+          recarga={recarga}
           alCerrar={() => {
+            solicitudDetalleRef.current += 1;
             setDetalle(null);
             setRecarga((r) => r + 1);
           }}
@@ -2288,6 +2344,7 @@ export default function App() {
             setRecarga((r) => r + 1);
             void abrirDetalle(detalle.factura.uuid_cfdi);
           }}
+          alAvisar={setAviso}
         />
       )}
     </div>

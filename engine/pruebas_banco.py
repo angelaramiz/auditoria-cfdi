@@ -911,7 +911,12 @@ def probar_con_base() -> None:
         pago_14 = next((f for f in filas_acc if f["factura_uuid"] == UUID_14 and f["origen"] == "pago_ppd"), None)
         respaldo_09 = (pago_09 or {}).get("pago", {}).get("respaldo_bancario")
         respaldo_14 = (pago_14 or {}).get("pago", {}).get("respaldo_bancario")
-        revisar(libro["acreditable"]["total_iva"] == "4138.97" and libro["pendiente_ppd_iva"] == "1931.03", "los totales del libro de IVA no cambian por la conciliación bancaria")
+        revisar(
+            libro["pendiente_ppd_iva"] == "1931.03"
+            and Decimal(libro["acreditable"]["total_iva"]) + Decimal(libro["pendiente_pue_iva"]) == Decimal("4138.97")
+            and {p["factura_uuid"] for p in libro.get("pendiente_pue", [])} == {UUID_04, UUID_16},
+            "las PUE sin respaldo (04 y 16) pasan a pendiente_pue; el neto acreditable y el pendiente PPD no cambian",
+        )
         revisar(isinstance(respaldo_09, dict) and respaldo_09.get("conciliado") is True and respaldo_09.get("importe_movimiento") == "10000.00" and respaldo_09.get("banco") == "BBVA" and respaldo_09.get("origen") == "automatica", "el pago PPD de 10,000.00 abre a su movimiento bancario conciliado")
         revisar(isinstance(respaldo_14, dict) and respaldo_14.get("importe_movimiento") == "5000.00" and respaldo_14.get("cuenta") == "0123456789", "el pago PPD de 5,000.00 abre a su movimiento en la cuenta operativa")
         revisar(libro["cuadre"]["ppd_pagos_con_respaldo_bancario"] == 2 and libro["cuadre"]["ppd_pagos_sin_respaldo_bancario"] == 0, "el cuadre del libro reporta 2 pagos PPD con respaldo bancario")

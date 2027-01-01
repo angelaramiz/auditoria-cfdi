@@ -27,13 +27,17 @@ el renglón queda pendiente con su pregunta. El sistema nunca adivina una cuenta
 | `POST /api/v1/contabilidad/vigilancia` | administrador, fiscalista | Agrega un RFC con motivo y fuente |
 | `DELETE /api/v1/contabilidad/vigilancia/{rfc}` | administrador, fiscalista | Quita un RFC de la lista |
 | `POST /api/v1/contabilidad/periodos/{anio}/{mes}/preparar` | administrador, fiscalista | Sincroniza la cola de dudas del mes con facturas, reglas y respuestas actuales |
-| `GET /api/v1/contabilidad/preguntas` | cualquier sesión de la empresa | Lista preguntas; filtros `estado` (`abierta` por omisión, `respondida`, `cerrada`, `todas`), `tipo`, `anio`, `mes` |
-| `POST /api/v1/contabilidad/preguntas/{pregunta_id}/responder` | administrador, fiscalista | Responde una pregunta abierta de clasificación o de contexto |
+| `GET /api/v1/contabilidad/contextos-gastos?anio=…&mes=…` | cualquier sesión de la empresa | Lista las facturas con gasto de vehículo y su contexto por factura (unidad, placas, uso, kilometraje, responsable) |
+| `PUT /api/v1/contabilidad/contextos-gastos/{factura_uuid}` | administrador, fiscalista | Guarda o actualiza el contexto de vehículo de una factura concreta |
+| `GET /api/v1/contabilidad/preguntas` | cualquier sesión de la empresa | Lista preguntas; filtros `estado` (`abierta` por omisión, `respondida`, `cerrada`, `todas`), `tipo` (`clasificacion`, `contexto`, `duplicado`), `anio`, `mes` |
+| `POST /api/v1/contabilidad/preguntas/{pregunta_id}/responder` | administrador, fiscalista | Responde una pregunta abierta de clasificación, de contexto o de posible duplicado |
 | `PUT /api/v1/contabilidad/clasificaciones` | administrador, fiscalista | Fija a mano la cuenta y justificación de un renglón de una factura, con regla recordada opcional |
 | `DELETE /api/v1/contabilidad/clasificaciones?factura_uuid=…&item_clave=…` | administrador, fiscalista | Borra la clasificación manual de un renglón |
 | `GET /api/v1/contabilidad/estado-resultados?anio=…&mes=…` | cualquier sesión de la empresa | Estado de resultados del mes con detalle, pendientes, cuadre y contexto |
-| `GET /api/v1/contabilidad/exportacion?anio=…&mes=…&tipo=polizas\|balanza&formato=csv\|json` | cualquier sesión de la empresa | Descarga pólizas o balanza de cuentas de resultados |
+| `GET /api/v1/contabilidad/exportacion?anio=…&mes=…&tipo=polizas\|balanza&formato=csv\|json\|xlsx` | administrador, fiscalista o auditor para CSV/XLSX; cualquier sesión para JSON | Descarga pólizas o balanza de cuentas de resultados; CSV y Excel quedan en bitácora. El capturista conserva la lectura JSON de pólizas para la pantalla de solo lectura. |
 | `GET /api/v1/contabilidad/alertas?anio=…&mes=…` | cualquier sesión de la empresa | Alertas fiscales del mes con evidencia y resumen |
+| `GET /api/v1/contabilidad/banco/conciliacion?anio=…&mes=…` | cualquier sesión de la empresa | Consulta de solo lectura de la conciliación bancaria calculada en Auditoría, con estados «En Contabilidad» por factura enlazada. No copia datos bancarios ni escribe en la base; responde `503` con `disponible: false` y motivo si Auditoría no está disponible. |
+| `POST /api/v1/contabilidad/banco/conciliacion/exportacion` | administrador, fiscalista o auditor | Registra en bitácora (`exportacion_csv`, hoja `banco_conciliacion`) cada descarga del CSV de Banco antes de que la app genere el archivo; el capturista recibe 403. No guarda RFC, nombres, UUID, cuenta ni búsqueda libre. |
 
 Los errores de negocio responden `400` con el motivo en español; un recurso
 inexistente o de otra empresa responde `404`; un duplicado o una pregunta ya
@@ -224,10 +228,23 @@ preguntas abiertas y si la cola quedó en cero:
   `contexto` con clave `contexto:vehiculo:<anio>:<mes>`, motivo `vehiculo`,
   importe total de esos renglones y el texto que pide unidad, placas y uso. Si
   ya no hay gastos de ese tipo y la pregunta sigue abierta, se cierra con
-  `no_aplica`. Preparar el periodo no duplica preguntas: es idempotente.
+  `no_aplica`. Preparar el periodo no duplica preguntas: es idempotente. Esta
+  pregunta mensual queda como resumen; el contexto operativo se captura por
+  factura con `GET/PUT /api/v1/contabilidad/contextos-gastos` y la alerta de
+  combustible exige el contexto completo de cada factura.
+- **Pregunta de posible duplicado:** cuando hay dos o más facturas recibidas del
+  mismo RFC, fecha, moneda, total e IVA con UUID distinto, se crea (o refresca)
+  una pregunta de tipo `duplicado` con clave `duplicado:<hash>`, motivo
+  `posible_duplicado`, opciones `gasto_distinto` y `duplicado` y la lista de
+  UUID en el texto. Se responde con `{"decision": "gasto_distinto"|"duplicado",
+  "motivo": "…"}`; `gasto_distinto` exige motivo. Es **no bloqueante**: no
+  cuenta como pendiente de clasificación ni como pregunta de contexto, no
+  impide cerrar el mes y **nunca excluye una factura automáticamente**. Si se
+  responde `gasto_distinto` con motivo, la alerta se apaga; si se confirma
+  `duplicado`, la alerta sube a `ALERTA` con evidencia para revisión manual.
 
 Cada pregunta en `GET /api/v1/contabilidad/preguntas` trae `id`, `clave`, `tipo`
-(`clasificacion` o `contexto`), `estado` (`abierta`, `respondida`, `cerrada`),
+(`clasificacion`, `contexto` o `duplicado`), `estado` (`abierta`, `respondida`, `cerrada`),
 `cierre_motivo`, `periodo_anio`, `periodo_mes`, `factura_uuid`, `item_clave`,
 `ambito`, `rfc_contraparte`, `nombre_contraparte`, `clave_prod_serv`,
 `descripcion`, `importe`, `signo`, `motivo`, `opciones`, `pregunta`, `respuesta`,
@@ -277,8 +294,44 @@ Cada pregunta en `GET /api/v1/contabilidad/preguntas` trae `id`, `clave`, `tipo`
 
 `unidad`, `placas` y `uso` son obligatorios; las placas se guardan en mayúsculas
 y `responsable` y `nota` son opcionales. La respuesta queda en la pregunta y en
-`contexto_vehiculo` del estado del mes. La pregunta se crea y se responde por
-mes.
+`contexto_vehiculo` del estado del mes como resumen.
+
+### Contexto de vehículo por factura
+
+`GET /api/v1/contabilidad/contextos-gastos?anio=…&mes=…` devuelve `periodo` y
+`contextos`: una fila por factura con gasto en cuentas `contexto: "vehiculo"`,
+con `factura_uuid`, fecha, contraparte, cuenta(s), `importe`, `conceptos`,
+`descripcion`, `contexto` (o `null`) y `completo` (unidad, placas y uso no
+vacíos). `PUT /api/v1/contabilidad/contextos-gastos/{factura_uuid}` recibe
+`unidad`, `placas`, `uso`, `kilometraje` opcional, `responsable` y `nota`
+opcionales; valida el periodo abierto, que la factura tenga gasto de vehículo
+en el mes y el rol administrador/fiscalista. Guarda por factura en
+`contextos_gastos` (con RLS por empresa), actualiza en sitio si ya existía y
+deja `contabilidad_contexto_factura_guardado` en la bitácora. Cada `PUT`
+reemplaza el contexto completo de la factura: si se omite `kilometraje`, el
+campo queda `null` y se borra un kilometraje previo.
+
+La pregunta mensual de contexto se conserva como resumen, pero la alerta
+`combustible_sin_contexto` solo se apaga cuando **todas** las facturas de
+vehículo del mes tienen su contexto completo. Así tres facturas de gasolina
+pueden quedar en dos unidades distintas (por ejemplo 2,100.00 en Unidad 04 y
+900.00 en Unidad 07) sin atribuir todo el mes a un solo vehículo.
+
+### Responder un posible duplicado
+
+```json
+{
+  "decision": "gasto_distinto",
+  "motivo": "Compras de dos sucursales distintas"
+}
+```
+
+`decision` debe ser `gasto_distinto` o `duplicado`; `gasto_distinto` exige
+`motivo`. La respuesta queda como evidencia en la pregunta y en la bitácora.
+El sistema no elimina ni excluye facturas automáticamente: la alerta
+`posible_duplicado` sigue mostrando ambos UUID y, al confirmar duplicado, queda
+como `ALERTA` para revisión manual. Esta pregunta no cuenta en
+`preguntas_abiertas` ni en `cola_en_cero` del estado de resultados.
 
 ### Clasificación manual directa y borrado
 
@@ -342,7 +395,8 @@ que recuerda que son señales para revisar, no dictámenes. Cada alerta trae `id
 | `presupuesto_excedido` | `ALERTA` | El gasto neto del mes en una cuenta de costo o gasto supera su `presupuesto_mensual` (mayor que cero). Una alerta por cuenta; `importe` es el exceso | `importe_real`, `presupuesto_mensual`, `exceso`, conceptos |
 | `proveedor_en_vigilancia` | `ALERTA` | Factura recibida (tipo I o E, vigente) de un RFC en la lista interna de vigilancia de la empresa. Una alerta por factura | RFC, nombre, motivo, fuente, fecha, tipo, total |
 | `proveedor_rfc_generico` | `ALERTA` | Factura recibida cuyo emisor es `XAXX010101000` o `XEXX010101000` | RFC genérico, nombre, fecha, total |
-| `combustible_sin_contexto` | `REVISAR` | Hay gastos en cuentas con contexto `vehiculo` y el mes no tiene respuesta completa de contexto (unidad, placas y uso). Una alerta agrupada; se apaga al responder | Conceptos, cuentas y filas |
+| `combustible_sin_contexto` | `REVISAR` | Hay gastos en cuentas con contexto `vehiculo` y alguna factura no tiene contexto completo por factura (unidad, placas y uso). Una alerta agrupada; se apaga al completar todas las facturas | Conceptos pendientes, facturas, cuentas, filas y faltantes por factura |
+| `posible_duplicado` | `REVISAR` / `ALERTA` | Dos o más facturas recibidas del mismo RFC, fecha, moneda, total e IVA con UUID distinto. `REVISAR` mientras no se responde; `ALERTA` si el fiscalista confirma duplicado. Es no bloqueante y no excluye ninguna factura | `facturas` con UUID, RFC, fecha, moneda, total e IVA; `clave`, `pregunta_id`, `decision` y `motivo` si existe |
 | `fuera_de_horario` | `REVISAR` | Factura recibida (tipo I o E) cuya hora de emisión local del CFDI cae en un día no laboral o fuera de `[hora_inicio, hora_fin]`. Una alerta por factura | `fecha_hora`, día de la semana, hora, horario y días configurados, RFC y nombre del emisor |
 | `consumo_atipico` | `REVISAR` | Factura recibida tipo I, vigente, cuyo total supera estrictamente `factor_atipico` por el promedio de las facturas previas del mismo emisor y misma moneda en los `meses_historial` anteriores al mes (desde el primer día del mes menos N meses hasta el día anterior al mes). Exige al menos `minimo_facturas_historial` facturas previas con suma positiva. La comparación es exacta: `total × n > factor × suma_histórica` | `promedio_historico`, `facturas_historial`, `suma_historica`, `factor_atipico`, `meses_historial`, RFC y nombre del emisor |
 
@@ -368,9 +422,16 @@ que recuerda que son señales para revisar, no dictámenes. Cada alerta trae `id
 
 ### Pólizas de resultados (`tipo=polizas`)
 
-Una fila por renglón clasificado (y también por renglón pendiente, con cuenta
-`SIN-CLASIFICAR` y `origen_clasificacion: "sin_clasificar"` si la cola aún no
-está en cero). Columnas:
+Una fila por renglón clasificado. Mientras haya dudas pendientes las pólizas
+están **incompletas, no contabilizar**: el estado lo expone en
+`polizas.etiqueta` y la exportación (pólizas y balanza) responde 409 con el
+importe y número de pendientes; primero hay que responder la cola. Si ya no hay
+pendientes, la exportación incluye una fila por renglón clasificado (sin
+`SIN-CLASIFICAR`) y el estado expone `polizas.etiqueta` como
+«clasificación completa (póliza de resultados, un solo lado)», con
+`polizas.contabilizable: false` y `polizas.alcance:
+"resultados_un_solo_lado"`: la clasificación está completa, pero la póliza de
+resultados de un solo lado no es una póliza contable de doble entrada. Columnas:
 
 `cuenta_codigo, cuenta_nombre, tipo_cuenta, fecha, tipo_cfdi, ambito,
 factura_uuid, contraparte_rfc, contraparte_nombre, item_clave, clave_prod_serv,
@@ -381,6 +442,15 @@ descripcion, debe, haber, origen_clasificacion, regla, justificacion`
   debe y los ingresos al haber; las notas de crédito y los ajustes negativos
   invierten la naturaleza. Los pendientes usan el ámbito (emitida = ingreso,
   recibida = costo o gasto) para decidir su lado.
+- En el borrador con pendientes, `generar_polizas` y la balanza listan los
+  renglones sin clasificar con `SIN-CLASIFICAR` para mostrar qué falta; esa
+  salida es intermedia y no se exporta ni se contabiliza (la API responde 409).
+- Las pólizas terminadas son de resultados, de un solo lado por renglón: no
+  incluyen asientos de IVA acreditable o pendiente de pago, retenciones ni
+  proveedor, ni cuentas de balance. Por eso su debe y haber no tienen por qué
+  ser iguales; la diferencia neta es el resultado del mes. Una póliza de doble
+  entrada con esas cuentas requiere definir el catálogo y el criterio contable
+  en otra entrega.
 - `origen_clasificacion` es `regla`, `manual` o `sin_clasificar`. La columna
   `regla` resume la regla como `tipo:patron (prioridad N)`; la columna
   `justificacion` lleva la nota escrita del fiscalista. Así cada renglón de la
@@ -404,8 +474,15 @@ renglón; su diferencia neta es el resultado del mes.
 
 - `formato=csv` (por omisión): descarga `text/csv; charset=utf-8` con BOM para
   Excel, comillas mínimas, saltos `\n` y nombre
-  `polizas_AAAA_MM.csv` o `balanza_AAAA_MM.csv`.
-- `formato=json`: `{"tipo", "periodo", "completo", "cola_en_cero", "cuadre",
+  `polizas_AAAA_MM.csv` o `balanza_AAAA_MM.csv`. Con pendientes o sin cuadre
+  contra facturas responde 409 y no descarga. Solo administrador, fiscalista y
+  auditor pueden descargarlo; cada descarga queda en bitácora y los textos que
+  empiezan con `=`, `+`, `-`, `@`, tabulador o retorno se neutralizan con
+  apóstrofo, sin tocar los importes negativos.
+- `formato=xlsx`: libro real con hojas «Pólizas» y «Balanza», importes
+  numéricos, totales al centavo y textos de terceros como cadenas; el capturista
+  recibe 403 y cada descarga se registra.
+- `formato=json`: `{"tipo", "periodo", "completo", "polizas", "cola_en_cero", "cuadre",
   "columnas", "filas", "totales", "pendientes": {"importe", "filas"}}`. En
   pólizas, `totales` trae `filas`, `debe` y `haber`; en balanza, `cuentas`,
   `debe`, `haber`, `saldo_deudor` y `saldo_acreedor`.
@@ -418,8 +495,8 @@ Las acciones de escritura quedan en la bitácora firmada:
 `contabilidad_regla_editada`, `contabilidad_regla_eliminada`,
 `contabilidad_parametros_guardados`, `contabilidad_vigilancia_agregada`,
 `contabilidad_vigilancia_eliminada`, `contabilidad_periodo_preparado`,
-`contabilidad_pregunta_respondida`, `contabilidad_clasificacion_manual` y
-`contabilidad_clasificacion_eliminada`.
+`contabilidad_pregunta_respondida`, `contabilidad_contexto_factura_guardado`,
+`contabilidad_clasificacion_manual` y `contabilidad_clasificacion_eliminada`.
 
 ## Ejemplo de uso
 
@@ -482,9 +559,16 @@ curl "http://127.0.0.1:8080/api/v1/contabilidad/alertas?anio=2026&mes=11" -H "Au
 - La lista de vigilancia es interna de la empresa; no se consultan listas
   externas ni el estatus del SAT en tiempo real. Las alertas son señales para
   revisar con evidencia, no determinaciones legales.
-- El contexto de vehículo es por mes y no se comparte entre meses ni se valida
-  contra una factura específica; aplica a todos los renglones del mes en cuentas
-  con contexto `vehiculo`.
+- El contexto de vehículo se captura por factura en `contextos_gastos` y no se
+  comparte entre meses. La pregunta mensual queda como resumen; el contexto
+  por factura exige unidad, placas y uso, y opcionalmente kilometraje,
+  responsable y nota. No se valida contra el odómetro ni contra otro mes. Un
+  `PUT` sin `kilometraje` borra el valor previo porque reemplaza el contexto
+  completo de la factura.
+- El detector de posibles duplicados es determinista y local (RFC, fecha,
+  moneda, total e IVA exactos con UUID distinto); no consulta al SAT ni
+  detecta por sí solo pagos duplicados o facturas semejantes con otro importe.
+  No excluye facturas automáticamente: la exclusión o corrección es manual.
 - La lista de vigilancia no tiene edición en sitio: se quita el RFC y se agrega
   de nuevo si cambia el motivo o la fuente.
 - `preparar` y las escrituras no usan bloqueo optimista entre usuarios: la
@@ -495,8 +579,9 @@ curl "http://127.0.0.1:8080/api/v1/contabilidad/alertas?anio=2026&mes=11" -H "Au
 
 La app Electron incluye la pantalla `Contabilidad` con estado de resultados,
 cuentas con movimiento, pólizas del mes visibles en la app, preparación del
-periodo, cola de preguntas para responder (clasificación y contexto de
-vehículo) y alertas con evidencia. El estado de resultados, el detalle por
+periodo, contexto de vehículo por factura (con resumen por unidad), revisión de
+posible duplicado no bloqueante, cola de preguntas para responder
+(clasificación y contexto de vehículo) y alertas con evidencia. El estado de resultados, el detalle por
 factura y concepto y las pólizas se muestran como hojas de cálculo
 (`escritorio/src/HojaCalculo.tsx`): encabezado y numeración de fila fijos,
 búsqueda, selección de celda con flechas, copia de la celda y **Copiar hoja** en
@@ -507,13 +592,19 @@ TSV para Excel. Ver [escritorio-modulos.md](escritorio-modulos.md).
 - Migración: `db/migraciones/016_contabilidad.sql` (tablas `cuentas_contables`,
   `reglas_contables`, `preguntas_contables`, `clasificaciones_manuales`,
   `parametros_contables` y `proveedores_vigilancia`, todas con RLS forzado por
-  empresa; agrega `fecha_hora` a `facturas`).
+  empresa; agrega `fecha_hora` a `facturas`). La `045_contexto_gastos_duplicados.sql`
+  agrega `contextos_gastos` con RLS y FK compuesta `(tenant_id, factura_id)`
+  contra `facturas (tenant_id, id)` —reutiliza el índice único de la 043 para no
+  aceptar facturas de otra empresa— y amplía `preguntas_contables.tipo` para
+  aceptar `duplicado`; sigue siendo la única migración nueva de esta entrega.
 - Código: `engine/contabilidad.py` (catálogo, reglas, parámetros y vigilancia),
-  `engine/cola_contable.py` (periodo, cola de dudas, respuestas, clasificación
-  manual y estado), `engine/resultados.py` (clasificación y estado puros,
-  pólizas, balanza y CSV), `engine/alertas.py` (reglas de alertas),
-  `engine/api_contabilidad.py` (endpoints). La captura de la hora de emisión se
-  agrega en `engine/dominio.py`, `engine/parser_cfdi.py` y `engine/ingesta.py`.
+  `engine/cola_contable.py` (periodo, cola de dudas, respuestas, contexto por
+  factura, clasificación manual y estado), `engine/contexto_gastos.py` (lógica
+  pura de contexto por factura y posibles duplicados), `engine/resultados.py`
+  (clasificación y estado puros, pólizas, balanza y CSV), `engine/alertas.py`
+  (reglas de alertas), `engine/api_contabilidad.py` (endpoints). La captura de
+  la hora de emisión se agrega en `engine/dominio.py`, `engine/parser_cfdi.py` y
+  `engine/ingesta.py`.
 - Pruebas: `python engine/pruebas_contabilidad.py` (299 comprobaciones
   unitarias y de integración con PostgreSQL, API, worker y los XML/REP de
   ejemplo, más facturas generadas para gasolina y consumo atípico).

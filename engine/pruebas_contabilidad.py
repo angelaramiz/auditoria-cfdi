@@ -72,6 +72,11 @@ UUID_PAPEL_1 = "b2000000-0000-4000-8000-000000000001"
 UUID_PAPEL_2 = "b2000000-0000-4000-8000-000000000002"
 UUID_PAPEL_3 = "b2000000-0000-4000-8000-000000000003"
 UUID_PAPEL_GRANDE = "b2000000-0000-4000-8000-000000000004"
+UUID_GAS_DIC_1 = "a1000000-0000-4000-8000-000000000011"
+UUID_GAS_DIC_2 = "a1000000-0000-4000-8000-000000000012"
+UUID_GAS_DIC_3 = "a1000000-0000-4000-8000-000000000013"
+UUID_DUP_DIC_1 = "d1000000-0000-4000-8000-000000000011"
+UUID_DUP_DIC_2 = "d1000000-0000-4000-8000-000000000012"
 
 FIXTURES_GHA = (
     "01_pue_correcta.xml", "02_iva_tasa_invalida.xml", "03_exento.xml",
@@ -281,6 +286,10 @@ def probar_unidad() -> None:
     ]
     estado = resultados.armar_estado(items_estado, cuentas, reglas_estado, {}, meta_estado, [], {})
     revisar(estado["estado"] == "borrador" and estado["completo"] is False, "con un pendiente el estado es borrador")
+    revisar(
+        estado["polizas"] == {"completa": False, "etiqueta": "incompleta, no contabilizar", "exportable": False, "contabilizable": False, "alcance": "resultados_un_solo_lado"},
+        "con un pendiente las pólizas se marcan incompletas, no contabilizar y no exportables",
+    )
     revisar(estado["ingresos"]["total"] == "1500.00" and estado["gastos"]["total"] == "1400.00", "ingresos 1,500.00 y gastos 1,400.00 (notas de crédito restan)")
     revisar(estado["utilidad_bruta"] == "1500.00" and estado["utilidad_operativa"] == "100.00" and estado["resultado"] == "100.00", "utilidad bruta 1,500.00 y operativa 100.00")
     revisar(estado["pendientes"]["importe"] == "300.00" and estado["pendientes"]["recibidas_importe"] == "300.00" and estado["pendientes"]["emitidas_importe"] == "0.00", "lo pendiente se separa sin repartirse a ciegas")
@@ -318,6 +327,10 @@ def probar_unidad() -> None:
     override = {("f5", "5"): {"cuenta_id": "c-gas", "justificacion": "Revisado con el área", "pregunta_id": "q-1"}}
     completo = resultados.armar_estado(items_estado, cuentas, reglas_estado, override, meta_estado, [], {})
     revisar(completo["estado"] == "completo" and completo["completo"] is True and completo["pendientes"]["filas"] == [] and completo["cuadre"]["cuadra"] is True, "con la respuesta manual el estado queda completo y cuadrado")
+    revisar(
+        completo["polizas"] == {"completa": True, "etiqueta": "clasificación completa (póliza de resultados, un solo lado)", "exportable": True, "contabilizable": False, "alcance": "resultados_un_solo_lado"},
+        "sin pendientes y con cuadre las pólizas quedan completas y exportables",
+    )
     revisar(completo["gastos"]["total"] == "1700.00" and completo["utilidad_operativa"] == "-200.00" and completo["resultado"] == "-200.00", "gastos 1,700.00 y resultado -200.00 tras clasificar el pendiente")
     revisar(completo["conteos"]["manuales"] == 1 and completo["conteos"]["por_regla"] == 4 and completo["conteos"]["pendientes"] == 0, "conteos: 4 por regla, 1 manual, 0 pendientes")
     fila_manual = completo["gastos"]["cuentas"][0]["filas"][-1]
@@ -445,6 +458,86 @@ def probar_con_base() -> None:
         with psycopg.connect(dsn, autocommit=True) as con:
             con.execute("DELETE FROM tenants WHERE rfc IN (%s, %s, %s)", (GHA_RFC, NDI_RFC, RFC_B))
 
+    def marcar_segunda_revision_prueba(tenant_id: str, anio: int, mes: int) -> int:
+        """Simula segundas revisiones completas (sistema + persona) del mes."""
+        from datetime import date as _date
+        import json as _json
+
+        import paneles as _paneles
+        import segunda_revision as _seg
+
+        inicio = _date(anio, mes, 1)
+        fin = _date(anio + 1, 1, 1) if mes == 12 else _date(anio, mes + 1, 1)
+        marcadas = 0
+        with _psycopg.connect(dsn, row_factory=_dict_row) as con_seg:
+            con_seg.execute("SET ROLE rol_app")
+            con_seg.execute("SELECT set_config('app.tenant_id', %s, true)", (str(tenant_id),))
+            usuario = con_seg.execute(
+                "SELECT id, email, nombre FROM usuarios WHERE tenant_id = %s ORDER BY creado_en LIMIT 1",
+                (str(tenant_id),),
+            ).fetchone()
+            if not usuario:
+                return 0
+            facturas = con_seg.execute(
+                "SELECT f.* FROM facturas f "
+                "WHERE f.tenant_id = %s AND f.fecha >= %s AND f.fecha < %s "
+                " AND NOT EXISTS (SELECT 1 FROM flujo_segunda_revision sr "
+                "                  WHERE sr.tenant_id = f.tenant_id AND sr.factura_id = f.id "
+                "                    AND sr.estado = 'vigente') "
+                "ORDER BY f.fecha, f.uuid_cfdi",
+                (str(tenant_id), inicio, fin),
+            ).fetchall()
+            for factura in facturas:
+                factura = dict(factura)
+                auto = _paneles.auditoria_automatica(con_seg, tenant_id, factura["id"])
+                if not auto or auto.get("estado") != "LISTO":
+                    aud = con_seg.execute(
+                        "INSERT INTO auditorias (tenant_id, factura_id, estado, cuenta, total, ejecutada_en) "
+                        "VALUES (%s, %s, 'LISTO', '610.01', %s, now()) RETURNING id",
+                        (str(tenant_id), str(factura["id"]), factura["total"]),
+                    ).fetchone()
+                    auto = _paneles.auditoria_automatica(con_seg, tenant_id, factura["id"])
+                ajustes = _paneles.ajustes_vigentes(con_seg, tenant_id, factura["id"])
+                regreso = _paneles.regreso_vigente(con_seg, tenant_id, factura["id"])
+                # Si la factura tiene un ajuste manual LISTO, la confirmación la
+                # da otra persona (fiscalista) para respetar la persona distinta.
+                confirmador = usuario
+                if any(a.get("creado_por") == usuario["id"] for a in ajustes):
+                    otro = con_seg.execute(
+                        "SELECT id, email, nombre FROM usuarios WHERE tenant_id = %s AND id <> %s "
+                        "ORDER BY creado_en LIMIT 1",
+                        (str(tenant_id), str(usuario["id"])),
+                    ).fetchone()
+                    if not otro:
+                        continue
+                    confirmador = otro
+                huella = _seg.huella_efectiva(
+                    con_seg, tenant_id, factura, automatico=auto, ajustes=ajustes, regreso=regreso
+                )
+                huella_fact = _seg.huella_factura(factura)
+                sistema_id = con_seg.execute(
+                    "INSERT INTO flujo_segunda_revision_auditoria "
+                    "(tenant_id, factura_id, factura_uuid, auditoria_id, version_reglas, resultado, "
+                    " resultado_efectivo, hallazgos, bloqueos, huella_resultado, huella_factura, estado) "
+                    "VALUES (%s, %s, %s, %s, %s, 'LISTO', 'LISTO', '[]'::jsonb, '[]'::jsonb, %s, %s, 'vigente') "
+                    "RETURNING id",
+                    (str(tenant_id), str(factura["id"]), factura["uuid_cfdi"], str(auto["auditoria_id"]),
+                     _seg.VERSION_REGLAS, huella, huella_fact),
+                ).fetchone()["id"]
+                con_seg.execute(
+                    "INSERT INTO flujo_segunda_revision "
+                    "(tenant_id, factura_id, factura_uuid, origen, otorgado_por, otorgado_por_email, "
+                    " otorgado_por_nombre, motivo, huella_resultado, huella_factura, auditoria_sistema_id, "
+                    " sistema_version_reglas, sistema_ejecutada_en, sistema_resultado, estado) "
+                    "VALUES (%s, %s, %s, 'usuario', %s, %s, %s, 'segunda revisión de prueba', %s, %s, %s, %s, now(), 'LISTO', 'vigente')",
+                    (str(tenant_id), str(factura["id"]), factura["uuid_cfdi"], str(confirmador["id"]),
+                     confirmador["email"], confirmador["nombre"], huella, huella_fact, str(sistema_id),
+                     _seg.VERSION_REGLAS),
+                )
+                marcadas += 1
+            con_seg.commit()
+        return marcadas
+
     def login(empresa: str, email: str) -> str:
         return cliente.post("/api/v1/sesiones", json={"empresa": empresa, "email": email, "password": PWD}).json()["token"]
 
@@ -551,6 +644,21 @@ def probar_con_base() -> None:
         revisar(inicial["cuadre"]["base_total"] == "39960.00" and inicial["cuadre"]["base_facturas"] == "39960.00" and inicial["cuadre"]["cuadra"] is True and inicial["cuadre"]["facturas_incluidas"] == 10 and inicial["cuadre"]["facturas_excluidas"] == 1, "el cuadre inicial: base 39,960.00, 10 facturas incluidas y 1 excluida")
         revisar(inicial["excluidas"] == [{"factura_uuid": UUID_05, "fecha": "2026-11-23", "tipo": "I", "moneda": "USD", "motivo": "moneda extranjera (USD); el estado solo procesa MXN"}], "la factura en dólares queda excluida con su motivo")
         revisar(inicial["estado_clasificacion"]["pendientes"] == 10 and inicial["estado_clasificacion"]["cola_en_cero"] is False and inicial["resultado"] == "0.00", "sin clasificar: cola abierta, resultado en cero y estado borrador")
+        revisar(
+            inicial["polizas"] == {"completa": False, "etiqueta": "incompleta, no contabilizar", "exportable": False, "contabilizable": False, "alcance": "resultados_un_solo_lado"},
+            "el estado expone las pólizas como incompletas, no contabilizar",
+        )
+        for tipo_export in ("polizas", "balanza"):
+            for formato in ("json", "csv"):
+                r_borrador = cliente.get(
+                    "/api/v1/contabilidad/exportacion",
+                    params={"anio": 2026, "mes": 11, "tipo": tipo_export, "formato": formato},
+                    headers=cab(tok_admin),
+                )
+                revisar(
+                    r_borrador.status_code == 409 and "incompleta" in r_borrador.text and "no se contabilizan" in r_borrador.text,
+                    f"con dudas pendientes la exportación de {tipo_export} en {formato} responde 409 y explica que las pólizas están incompletas",
+                )
         revisar(cliente.get("/api/v1/contabilidad/estado-resultados", params={"anio": 2026, "mes": 11}).status_code == 401, "sin sesión el estado de resultados responde 401")
         revisar(cliente.get("/api/v1/contabilidad/alertas", params={"anio": 2026, "mes": 11}).status_code == 401, "sin sesión las alertas responden 401")
         revisar(get_json("/api/v1/contabilidad/estado-resultados", tok_admin, {"anio": 2026, "mes": 13}).status_code in (400, 422), "un mes inválido se rechaza")
@@ -733,9 +841,16 @@ def probar_con_base() -> None:
         revisar(post_json(f"/api/v1/contabilidad/preguntas/{q_contexto['id']}/responder", tok_fiscal, {"unidad": "Otra", "placas": "XYZ", "uso": "Otro"}).status_code == 409, "responder otra vez la pregunta de contexto da 409")
         est = estado(tok_auditor)
         revisar(est["contexto_vehiculo"] is not None and est["contexto_vehiculo"]["respuesta"]["unidad"] == "Unidad 04" and est["contexto_vehiculo"]["respuesta"]["responsable"] == "Juan Pérez" and est["contexto_vehiculo"]["pregunta_id"] == q_contexto["id"], "el estado del mes muestra el contexto del vehículo respondido")
-        revisar(est["estado_clasificacion"]["completo"] is True and est["estado_clasificacion"]["cola_en_cero"] is True and est["estado_clasificacion"]["preguntas_abiertas"] == 0 and abiertas(tok_auditor) == [], "con clasificación y contexto resueltos la cola de dudas queda en cero")
+        revisar(est["estado_clasificacion"]["completo"] is True and est["estado_clasificacion"]["cola_en_cero"] is True and est["estado_clasificacion"]["preguntas_abiertas"] == 0 and abiertas(tok_auditor) == [], "con clasificación y contexto mensual resueltos la cola de dudas queda en cero")
         avisos = alertas_de(tok_fiscal)
-        revisar(alertas_tipo(avisos, "combustible_sin_contexto") == [] and avisos["contexto_vehiculo"]["respuesta"]["placas"] == "ABC-123-D" and avisos["resumen"]["total"] == 5, "al responder el contexto se apaga la alerta de combustible y quedan 5 alertas (presupuesto y horario)")
+        revisar(len(alertas_tipo(avisos, "combustible_sin_contexto")) == 1 and avisos["contexto_vehiculo"]["respuesta"]["placas"] == "ABC-123-D" and avisos["resumen"]["total"] == 6, "la respuesta mensual queda como resumen y no apaga la alerta de combustible sin contexto por factura")
+        ctx_factura_gas = json_ok(put_json(
+            f"/api/v1/contabilidad/contextos-gastos/{UUID_GASOLINA}", tok_fiscal,
+            {"unidad": "Unidad 04", "placas": "abc-123-d", "uso": "Reparto de mercancías", "responsable": "Juan Pérez"},
+        ))
+        revisar(ctx_factura_gas["contexto"]["unidad"] == "Unidad 04" and ctx_factura_gas["contexto"]["placas"] == "ABC-123-D" and ctx_factura_gas["contexto"]["completo"] is True, "el contexto de vehículo por factura se guarda con placas en mayúsculas")
+        avisos = alertas_de(tok_fiscal)
+        revisar(alertas_tipo(avisos, "combustible_sin_contexto") == [] and avisos["contexto_vehiculo"]["respuesta"]["placas"] == "ABC-123-D" and avisos["resumen"]["total"] == 5, "al registrar el contexto de la factura se apaga la alerta de combustible y quedan 5 alertas (presupuesto y horario)")
         revisar(est["ingresos"]["cuentas"] == [] and est["ingresos"]["total"] == "0.00" and est["costos"]["total"] == "1000.00", "GHA no tiene ingresos emitidos y sus costos son 1,000.00")
         gastos = est["gastos"]["cuentas"]
         revisar([c["codigo"] for c in gastos] == ["601-001", "604-001", "608-001", "610-001"] and [c["importe"] for c in gastos] == ["1000.00", "36160.00", "800.00", "1000.00"] and est["gastos"]["total"] == "38960.00", "gastos por cuenta: software 1,000.00, servicios 36,160.00, gasolina 800.00 y refacciones 1,000.00; total 38,960.00")
@@ -839,7 +954,7 @@ def probar_con_base() -> None:
         texto_pol = resp_pol.content.decode("utf-8-sig")
         lector = csv.DictReader(io.StringIO(texto_pol))
         filas_pol = list(lector)
-        revisar(lector.fieldnames == ["cuenta_codigo", "cuenta_nombre", "tipo_cuenta", "fecha", "tipo_cfdi", "ambito", "factura_uuid", "contraparte_rfc", "contraparte_nombre", "item_clave", "clave_prod_serv", "descripcion", "debe", "haber", "origen_clasificacion", "regla", "justificacion"], "el CSV de pólizas trae las columnas documentadas")
+        revisar(lector.fieldnames == ["cuenta_codigo", "cuenta_nombre", "tipo_cuenta", "fecha", "tipo_cfdi", "ambito", "factura_uuid", "contraparte_rfc", "contraparte_nombre", "item_clave", "clave_prod_serv", "descripcion", "debe", "haber", "origen_clasificacion", "regla", "justificacion", "registrado_por", "registrado_en"], "el CSV de pólizas trae las columnas documentadas y las de quién y cuándo al final")
         revisar(len(filas_pol) == 10 and all(f["cuenta_codigo"] != "SIN-CLASIFICAR" for f in filas_pol), "las pólizas tienen un renglón por renglón clasificado (10) y ninguno sin clasificar")
         suma_debe = sum(Decimal(f["debe"]) for f in filas_pol)
         suma_haber = sum(Decimal(f["haber"]) for f in filas_pol)
@@ -848,6 +963,7 @@ def probar_con_base() -> None:
         revisar(p06["cuenta_codigo"] == "601-001" and p06["tipo_cfdi"] == "E" and p06["debe"] == "0.00" and p06["haber"] == "1000.00" and p06["origen_clasificacion"] == "regla" and p06["regla"] == "clave_prod_serv:81111500 (prioridad 100)", "la nota de crédito 06 sale al haber de software con su regla trazable")
         p13 = next(f for f in filas_pol if f["factura_uuid"] == UUID_13)
         revisar(p13["cuenta_codigo"] == "604-001" and p13["item_clave"] == "cabecera" and p13["debe"] == "1160.00" and p13["origen_clasificacion"] == "manual" and p13["regla"] == "" and "sin desglose" in p13["justificacion"], "la cabecera 13 sale al debe de servicios profesionales como manual con su justificación")
+        revisar(bool(p13.get("registrado_por")) and bool(p13.get("registrado_en")), "el renglón manual de la 13 muestra quién lo clasificó y cuándo en el CSV")
         p16 = next(f for f in filas_pol if f["factura_uuid"] == UUID_16)
         revisar(p16["cuenta_codigo"] == "610-001" and p16["debe"] == "1000.00" and p16["origen_clasificacion"] == "regla" and p16["regla"] == "clave_prod_serv:99999999 (prioridad 100)", "la refacción 16 sale con la regla recordada 99999999")
         pgas = next(f for f in filas_pol if f["factura_uuid"] == UUID_GASOLINA)
@@ -863,6 +979,253 @@ def probar_con_base() -> None:
         resp_bal_csv = cliente.get("/api/v1/contabilidad/exportacion", params={"anio": 2026, "mes": 11, "tipo": "balanza", "formato": "csv"}, headers=cab(tok_fiscal))
         filas_bal_csv = list(csv.DictReader(io.StringIO(resp_bal_csv.content.decode("utf-8-sig"))))
         revisar(resp_bal_csv.status_code == 200 and len(filas_bal_csv) == 5 and filas_bal_csv[1]["saldo_deudor"] == "1000.00" and "balanza_2026_11.csv" in resp_bal_csv.headers.get("content-disposition", ""), "la balanza en CSV se descarga con 5 cuentas y saldos")
+
+        print("H4-F4 Contabilidad: Excel real, permisos de CSV/copia y bitácora sin datos sensibles")
+        import json as _json_h4f4
+        from xlsx_lector_prueba import leer_xlsx_crudo
+        for tipo_export in ("polizas", "balanza"):
+            r_capt_csv = cliente.get(
+                "/api/v1/contabilidad/exportacion",
+                params={"anio": 2026, "mes": 11, "tipo": tipo_export, "formato": "csv"},
+                headers=cab(tok_captura),
+            )
+            revisar(r_capt_csv.status_code == 403, f"el capturista no puede descargar CSV de {tipo_export} (403)")
+            r_capt_xlsx = cliente.get(
+                "/api/v1/contabilidad/exportacion",
+                params={"anio": 2026, "mes": 11, "tipo": tipo_export, "formato": "xlsx"},
+                headers=cab(tok_captura),
+            )
+            revisar(r_capt_xlsx.status_code == 403, f"el capturista no puede descargar Excel de {tipo_export} (403)")
+        revisar(
+            cliente.get("/api/v1/contabilidad/exportacion", params={"anio": 2026, "mes": 11, "tipo": "polizas", "formato": "json"}, headers=cab(tok_captura)).status_code == 200,
+            "el capturista conserva la lectura del JSON de pólizas para la pantalla de solo lectura",
+        )
+        r_csv_admin = cliente.get(
+            "/api/v1/contabilidad/exportacion",
+            params={"anio": 2026, "mes": 11, "tipo": "polizas", "formato": "csv"},
+            headers=cab(tok_admin),
+        )
+        revisar(r_csv_admin.status_code == 200 and "polizas_2026_11.csv" in r_csv_admin.headers.get("content-disposition", ""), "el administrador sí descarga el CSV de pólizas")
+        bit = json_ok(get_json("/api/v1/bitacora", tok_admin, {"limite": 500}))["eventos"]
+        ev_csv_pol = next((e for e in bit if e["evento"] == "exportacion_csv" and e["detalle"].get("hoja") == "polizas" and e.get("usuario") == "admin@gha.mx"), None)
+        ev_csv_bal = next((e for e in bit if e["evento"] == "exportacion_csv" and e["detalle"].get("hoja") == "balanza" and e.get("usuario") == "fiscal@gha.mx"), None)
+        revisar(
+            ev_csv_pol is not None and ev_csv_pol["detalle"].get("periodo") == "2026-11"
+            and ev_csv_pol["detalle"].get("filas") == 10 and ev_csv_pol["detalle"].get("filtros") == {}
+            and ev_csv_bal is not None and ev_csv_bal["detalle"].get("filas") == 5,
+            "cada descarga CSV de pólizas y balanza queda en bitácora con usuario, hoja, periodo y filas",
+        )
+        revisar(
+            not any(e["evento"] in ("exportacion_csv", "exportacion_excel") and e.get("usuario") == "captura@gha.mx" for e in bit),
+            "el capturista no tiene eventos de exportación contable en bitácora",
+        )
+        r_xlsx_pol = cliente.get(
+            "/api/v1/contabilidad/exportacion",
+            params={"anio": 2026, "mes": 11, "tipo": "polizas", "formato": "xlsx"},
+            headers=cab(tok_auditor),
+        )
+        libro_pol = leer_xlsx_crudo(r_xlsx_pol.content)
+        revisar(
+            r_xlsx_pol.status_code == 200
+            and "polizas_2026-11.xlsx" in r_xlsx_pol.headers.get("content-disposition", "")
+            and libro_pol["hoja"] == "Pólizas"
+            and int(r_xlsx_pol.headers.get("x-exportacion-filas", "0")) == 10
+            and libro_pol["congelada"],
+            "pólizas en .xlsx real con 10 renglones, primera fila fija y nombre hoja+periodo",
+        )
+        filas_pol_xlsx = libro_pol["filas"]
+        revisar(
+            [c["valor"] for c in filas_pol_xlsx[1].values()][:4] == ["Fecha", "Cuenta", "Tipo de cuenta", "Tipo CFDI"]
+            and filas_pol_xlsx[2][12]["tipo"] == "n" and filas_pol_xlsx[2][13]["tipo"] == "n"
+            and all(not c["formula"] for fila in filas_pol_xlsx.values() for c in fila.values()),
+            "las columnas Debe y Haber de pólizas son numéricas y no hay fórmulas",
+        )
+        totales_pol_xlsx = {
+            filas_pol_xlsx[n][1]["valor"]: filas_pol_xlsx[n][2]["valor"]
+            for n in filas_pol_xlsx
+            if n > 2 + 10 and 1 in filas_pol_xlsx[n] and 2 in filas_pol_xlsx[n]
+        }
+        revisar(
+            totales_pol_xlsx.get("Renglones") == Decimal("10")
+            and totales_pol_xlsx.get("Total Debe") == Decimal("40960.00")
+            and totales_pol_xlsx.get("Total Haber") == Decimal("1000.00"),
+            "los totales de pólizas en Excel coinciden al centavo (40,960.00 / 1,000.00)",
+        )
+        r_xlsx_bal = cliente.get(
+            "/api/v1/contabilidad/exportacion",
+            params={"anio": 2026, "mes": 11, "tipo": "balanza", "formato": "xlsx"},
+            headers=cab(tok_fiscal),
+        )
+        libro_bal = leer_xlsx_crudo(r_xlsx_bal.content)
+        revisar(
+            r_xlsx_bal.status_code == 200 and "balanza_2026-11.xlsx" in r_xlsx_bal.headers.get("content-disposition", "")
+            and int(r_xlsx_bal.headers.get("x-exportacion-filas", "0")) == 5 and libro_bal["hoja"] == "Balanza",
+            "balanza en .xlsx real con 5 cuentas",
+        )
+        estado_h4 = estado(tok_admin)
+        r_res_cuentas = cliente.get(
+            "/api/v1/contabilidad/resultados/exportacion",
+            params={"anio": 2026, "mes": 11, "hoja": "cuentas"},
+            headers=cab(tok_auditor),
+        )
+        libro_cuentas = leer_xlsx_crudo(r_res_cuentas.content)
+        filas_cuentas = libro_cuentas["filas"]
+        revisar(
+            r_res_cuentas.status_code == 200
+            and "resultados_cuentas_2026-11.xlsx" in r_res_cuentas.headers.get("content-disposition", "")
+            and libro_cuentas["hoja"] == "Estado de resultados"
+            and [c["valor"] for c in filas_cuentas[1].values()] == ["Sección", "Código", "Cuenta o concepto", "Importe", "Conceptos", "Facturas", "Atributos"],
+            "Estado de resultados descarga .xlsx real con encabezados legibles y periodo",
+        )
+        totales_cuentas = {
+            filas_cuentas[n][1]["valor"]: filas_cuentas[n][2]["valor"]
+            for n in filas_cuentas
+            if isinstance(filas_cuentas[n].get(1, {}).get("valor"), str)
+            and 2 in filas_cuentas[n] and isinstance(filas_cuentas[n][2].get("valor"), Decimal)
+        }
+        revisar(
+            totales_cuentas.get("Del mes completo · Gastos") == Decimal(estado_h4["gastos"]["total"])
+            and totales_cuentas.get("Del mes completo · Resultado") == Decimal(estado_h4["resultado"])
+            and totales_cuentas.get("Subtotales de lo filtrado · Gastos") == Decimal(estado_h4["gastos"]["total"])
+            and totales_cuentas.get("Resultado de lo filtrado (ingresos − costos − gastos)") == Decimal(estado_h4["resultado"]),
+            "los totales de Estado de resultados coinciden al centavo con la pantalla",
+        )
+        r_res_detalle = cliente.get(
+            "/api/v1/contabilidad/resultados/exportacion",
+            params={"anio": 2026, "mes": 11, "hoja": "detalle", "q": "GASOLINERA", "col_seccion": "Gastos"},
+            headers=cab(tok_admin),
+        )
+        libro_detalle = leer_xlsx_crudo(r_res_detalle.content)
+        filas_detalle = libro_detalle["filas"]
+        datos_det_xlsx = [
+            filas_detalle[n] for n in sorted(filas_detalle)
+            if 2 <= n <= 1 + int(r_res_detalle.headers.get("x-exportacion-filas", "0"))
+        ]
+        revisar(
+            r_res_detalle.status_code == 200
+            and libro_detalle["hoja"] == "Detalle de resultados"
+            and [c["valor"] for c in filas_detalle[1].values()] == ["Sección", "Cuenta", "Fecha", "Tipo", "Ámbito", "Factura (UUID)", "Contraparte", "Descripción", "Clave SAT", "Renglón", "Importe", "Origen", "Regla o justificación"],
+            "Detalle de resultados descarga .xlsx real con encabezados legibles",
+        )
+        revisar(
+            len(datos_det_xlsx) >= 1
+            and all(fila[4]["tipo"] == "s" for fila in datos_det_xlsx)
+            and all(fila[11]["tipo"] == "n" for fila in datos_det_xlsx)
+            and all("GASOLINERA DEL NORTE" in str(fila[7]["valor"]) and "GAS990101AB1" in str(fila[7]["valor"]) for fila in datos_det_xlsx)
+            and all(fila[3]["tipo"] == "n" for fila in datos_det_xlsx),
+            "el detalle filtrado conserva nombre y RFC en celdas, fecha e importe numéricos",
+        )
+        revisar(
+            cliente.get("/api/v1/contabilidad/resultados/exportacion", params={"anio": 2026, "mes": 11, "hoja": "cuentas"}, headers=cab(tok_captura)).status_code == 403
+            and cliente.get("/api/v1/contabilidad/resultados/exportacion", params={"anio": 2026, "mes": 11, "hoja": "cuentas"}).status_code == 401
+            and cliente.get("/api/v1/contabilidad/resultados/exportacion", params={"anio": 2026, "mes": 11, "hoja": "otra"}, headers=cab(tok_admin)).status_code == 422,
+            "Resultados aplica permisos (capturista 403), exige sesión y valida la hoja",
+        )
+        r_res_vacio = cliente.get(
+            "/api/v1/contabilidad/resultados/exportacion",
+            params={"anio": 2026, "mes": 11, "hoja": "detalle", "q": "no-existe-xyz"},
+            headers=cab(tok_auditor),
+        )
+        libro_vacio = leer_xlsx_crudo(r_res_vacio.content)
+        revisar(
+            r_res_vacio.status_code == 200 and r_res_vacio.headers.get("x-exportacion-filas") == "0"
+            and not libro_vacio["filas"].get(2),
+            "el filtro sin coincidencias exporta cero filas sin arrastrar datos anteriores",
+        )
+        bit2 = json_ok(get_json("/api/v1/bitacora", tok_admin, {"limite": 500}))["eventos"]
+        ev_res = next(
+            (
+                e for e in bit2
+                if e["evento"] == "exportacion_excel"
+                and e["detalle"].get("hoja") == "resultados_detalle"
+                and e["detalle"].get("filtros", {}).get("col_seccion") == "Gastos"
+            ),
+            None,
+        )
+        ev_res_txt = _json_h4f4.dumps(ev_res, ensure_ascii=False)
+        revisar(
+            ev_res is not None and ev_res["detalle"].get("periodo") == "2026-11"
+            and ev_res["detalle"].get("filtros", {}).get("q") == "<omitido>"
+            and "GASOLINERA" not in ev_res_txt and "GAS990101AB1" not in ev_res_txt,
+            "la bitácora de Resultados guarda filtros aplicados sin nombres ni RFC",
+        )
+        r_copia_capt = cliente.post(
+            "/api/v1/exportaciones/copia-hoja",
+            headers=cab(tok_captura),
+            json={"hoja": "resultados_cuentas", "periodo": "2026-11", "filas": 5, "columnas": 7},
+        )
+        r_copia_admin = cliente.post(
+            "/api/v1/exportaciones/copia-hoja",
+            headers=cab(tok_admin),
+            json={"hoja": "resultados_cuentas", "periodo": "2026-11", "filas": 5, "columnas": 7},
+        )
+        revisar(r_copia_capt.status_code == 403 and r_copia_admin.status_code == 201, "Copiar hoja queda bloqueado para capturista y permitido para administrador")
+        bit3 = json_ok(get_json("/api/v1/bitacora", tok_admin, {"limite": 100}))["eventos"]
+        ev_copia = next((e for e in bit3 if e["evento"] == "hoja_copiada" and e["detalle"].get("hoja") == "resultados_cuentas"), None)
+        revisar(
+            ev_copia is not None and ev_copia.get("usuario") == "admin@gha.mx"
+            and ev_copia["detalle"].get("periodo") == "2026-11" and ev_copia["detalle"].get("filas") == 5,
+            "la copia de hoja contable queda registrada con usuario, hoja, periodo y filas",
+        )
+
+        print("F4-3: CSV de Banco en Contabilidad con permisos, registro y bitácora sin datos sensibles")
+        import json as _json_f43
+        ruta_banco_csv = "/api/v1/contabilidad/banco/conciliacion/exportacion"
+        cuerpo_banco = {
+            "anio": 2026,
+            "mes": 11,
+            "filas": 8,
+            "columnas": 18,
+            "estado": "sin_conciliar",
+            "moneda": "USD",
+            "con_busqueda": True,
+            "buscar": "NDI150203K21 NUBE DIGITAL 11111111-1111-1111-1111-111111111111 cuenta 0123456789",
+            "nombre": "NUBE DIGITAL",
+        }
+        revisar(post_json(ruta_banco_csv, None, cuerpo_banco).status_code == 401, "sin sesión, el registro CSV de Banco responde 401")
+        r_banco_capt = post_json(ruta_banco_csv, tok_captura, cuerpo_banco)
+        revisar(r_banco_capt.status_code == 403, "el capturista no puede descargar CSV de Banco (403)")
+        for tok, email in ((tok_admin, "admin@gha.mx"), (tok_fiscal, "fiscal@gha.mx"), (tok_auditor, "auditor@gha.mx")):
+            respuesta = post_json(ruta_banco_csv, tok, cuerpo_banco)
+            revisar(respuesta.status_code == 201 and respuesta.json().get("ok") is True, f"{email} registra y descarga CSV de Banco")
+        bit_banco = json_ok(get_json("/api/v1/bitacora", tok_admin, {"limite": 200}))["eventos"]
+        eventos_banco = [
+            e for e in bit_banco
+            if e["evento"] == "exportacion_csv" and e["detalle"].get("hoja") == "banco_conciliacion"
+        ]
+        revisar(
+            len(eventos_banco) == 3
+            and {e["usuario"] for e in eventos_banco} == {"admin@gha.mx", "fiscal@gha.mx", "auditor@gha.mx"}
+            and all(
+                e["detalle"].get("periodo") == "2026-11"
+                and e["detalle"].get("filas") == 8
+                and e["detalle"].get("columnas") == 18
+                and e["detalle"].get("formato") == "csv"
+                and e["detalle"].get("filtros") == {"estado": "sin_conciliar", "moneda": "USD", "buscar": "<omitido>"}
+                for e in eventos_banco
+            ),
+            "cada descarga de CSV de Banco deja un registro con usuario, periodo, filtros de catálogo y filas",
+        )
+        revisar(
+            "NDI150203K21" not in _json_f43.dumps(eventos_banco, ensure_ascii=False)
+            and "NUBE DIGITAL" not in _json_f43.dumps(eventos_banco, ensure_ascii=False)
+            and "11111111-1111-1111-1111-111111111111" not in _json_f43.dumps(eventos_banco, ensure_ascii=False)
+            and "0123456789" not in _json_f43.dumps(eventos_banco, ensure_ascii=False)
+            and not any(e["evento"] == "exportacion_csv" and e["detalle"].get("hoja") == "banco_conciliacion" and e["usuario"] == "captura@gha.mx" for e in bit_banco),
+            "la bitácora del CSV de Banco no guarda RFC, nombres, UUID, cuenta ni búsqueda libre",
+        )
+        revisar(
+            post_json(ruta_banco_csv, tok_admin, {**cuerpo_banco, "estado": "inventado"}).status_code == 422
+            and post_json(ruta_banco_csv, tok_admin, {**cuerpo_banco, "moneda": "NUBE"}).status_code == 422
+            and post_json(ruta_banco_csv, tok_admin, {**cuerpo_banco, "mes": 13}).status_code == 422,
+            "el registro CSV de Banco rechaza filtros fuera de catálogo y periodos inválidos",
+        )
+        bit_ajena = json_ok(get_json("/api/v1/bitacora", tok_b, {"limite": 200}))["eventos"]
+        revisar(
+            not any(e["evento"] == "exportacion_csv" and e["detalle"].get("hoja") == "banco_conciliacion" for e in bit_ajena),
+            "la bitácora del CSV de Banco de GHA no se mezcla con la de otra empresa",
+        )
+
         avisos = alertas_de(tok_auditor)
         revisar(avisos["resumen"]["total"] == 5 and avisos["resumen"]["por_tipo"] == {"presupuesto_excedido": 1, "fuera_de_horario": 4} and avisos["resumen"]["por_gravedad"] == {"ALERTA": 1, "REVISAR": 4} and avisos["estado_clasificacion"]["cola_en_cero"] is True, "alertas finales de noviembre: 1 de presupuesto y 4 de horario; el auditor las lee y la cola está en cero")
 
@@ -944,6 +1307,962 @@ def probar_con_base() -> None:
         revisar(esperados.issubset(set(eventos)), "la bitácora de GHA registra los 12 tipos de evento contables")
         eventos_ndi = [e["evento"] for e in json_ok(get_json("/api/v1/bitacora", tok_ndi, {"limite": 500}))["eventos"]]
         revisar("contabilidad_regla_eliminada" in eventos_ndi and "contabilidad_cuenta_creada" not in eventos_ndi, "la bitácora de NDI registra el borrado de su regla y no mezcla eventos de GHA")
+
+        print("Cierre de mes: foto inmutable, versiones, 409, permisos y protección en base")
+        import psycopg as _psycopg
+        from psycopg.rows import dict_row as _dict_row
+
+        def _paquete_cont(tenant):
+            with _psycopg.connect(dsn, row_factory=_dict_row) as con_p:
+                con_p.execute("SET ROLE rol_app")
+                con_p.execute("SELECT set_config('app.tenant_id', %s, true)", (str(tenant),))
+                paquete = __import__("puente").paquete_contabilidad(con_p, tenant, 2026, 11)
+                con_p.commit()
+                return paquete
+
+        est_abierto = estado(tok_admin)
+        revisar(
+            est_abierto["cerrado"] is False and est_abierto["version"] is None
+            and est_abierto["estado_cierre"] == "borrador" and est_abierto["borrador"] is True
+            and est_abierto["numero_diferencias"] == 0,
+            "un mes abierto recalcula como antes y se identifica como borrador",
+        )
+        resp_pol_abierto = cliente.get(
+            "/api/v1/contabilidad/exportacion",
+            params={"anio": 2026, "mes": 11, "tipo": "polizas", "formato": "csv"},
+            headers=cab(tok_admin),
+        )
+        filas_pol_antes = resp_pol_abierto.content
+        polizas_abierto_json = json_ok(get_json(
+            "/api/v1/contabilidad/exportacion", tok_admin,
+            {"anio": 2026, "mes": 11, "tipo": "polizas", "formato": "json"},
+        ))
+        revisar(
+            resp_pol_abierto.status_code == 200 and polizas_abierto_json["completo"] is True
+            and polizas_abierto_json["polizas"]["completa"] is True
+            and polizas_abierto_json["polizas"]["exportable"] is True
+            and len(polizas_abierto_json["filas"]) == 10,
+            "un borrador completo exporta 200 en CSV y JSON y marca las pólizas como completas y exportables",
+        )
+        paquete_antes = _paquete_cont(rec_id)
+        revisar(
+            put_json("/api/v1/contabilidad/clasificaciones", tok_auditor, {"factura_uuid": UUID_16, "item_clave": item_16, "cuenta_id": cuentas["609-001"]["id"]}).status_code == 403,
+            "sin cambio: un auditor no clasifica manualmente",
+        )
+        # La consulta del Libro exige conexión viva: en esta suite de un solo
+        # servicio no hay Auditoría remota, así que cerrar sin IVA exige confirmación.
+        mal_sin_iva = post_json("/api/v1/contabilidad/periodos/2026/11/cerrar", tok_fiscal, {})
+        revisar(mal_sin_iva.status_code == 409 and "IVA" in mal_sin_iva.text, "cerrar sin Libro de IVA sin confirmación responde 409 con el motivo")
+        revisar(
+            post_json("/api/v1/contabilidad/periodos/2026/11/cerrar", tok_auditor, {}).status_code == 403
+            and post_json("/api/v1/contabilidad/periodos/2026/11/cerrar", tok_captura, {}).status_code == 403,
+            "auditor y capturista reciben 403 al cerrar",
+        )
+        sin_segunda = post_json(
+            "/api/v1/contabilidad/periodos/2026/11/cerrar", tok_fiscal,
+            {"sin_iva": True, "motivo_sin_iva": "Prueba sin segunda revisión"},
+        )
+        detalles_sin_seg = {}
+        try:
+            detalles_sin_seg = sin_segunda.json()
+        except ValueError:
+            detalles_sin_seg = {}
+        revisar(
+            sin_segunda.status_code == 409
+            and detalles_sin_seg.get("codigo") == "segunda_revision_faltante"
+            and bool(detalles_sin_seg.get("faltantes"))
+            and all("uuid_cfdi" in f and "motivo" in f for f in detalles_sin_seg.get("faltantes", []))
+            and "_" not in str(detalles_sin_seg.get("detail", ""))
+            and "_" not in str(detalles_sin_seg.get("motivo", "")),
+            "el servidor rechaza cerrar el mes si falta la segunda revisión e indica cuáles y por qué, sin claves internas en el texto",
+        )
+        revisar(
+            marcar_segunda_revision_prueba(rec_id, 2026, 11) >= 11,
+            "se preparan las segundas revisiones simuladas de Auditoría para el mes completo",
+        )
+
+        import cierre_mes as _cierre_mes
+        _evento_original = _cierre_mes._evento
+
+        def _evento_falla(*_args, **_kwargs):
+            raise RuntimeError("falla simulada a mitad del cierre")
+
+        _cierre_mes._evento = _evento_falla
+        try:
+            fallo_mitad = post_json(
+                "/api/v1/contabilidad/periodos/2026/11/cerrar", tok_fiscal,
+                {"sin_iva": True, "motivo_sin_iva": "Prueba A8 de error interno"},
+            )
+        finally:
+            _cierre_mes._evento = _evento_original
+        contenido_fallo = {}
+        try:
+            contenido_fallo = fallo_mitad.json()
+        except ValueError:
+            contenido_fallo = {}
+        with _psycopg.connect(dsn) as con_sin_resto:
+            restos_cierre = con_sin_resto.execute(
+                "SELECT count(*) FROM cierres_contables WHERE tenant_id = %s AND periodo_anio = 2026 AND periodo_mes = 11",
+                (rec_id,),
+            ).fetchone()[0]
+        revisar(
+            fallo_mitad.status_code == 500 and isinstance(contenido_fallo, dict)
+            and bool(contenido_fallo.get("detail")) and contenido_fallo.get("codigo") == "error_cierre_interno"
+            and restos_cierre == 0 and estado(tok_admin)["cerrado"] is False,
+            "A8: un error interno a mitad del cierre devuelve un mensaje controlado y no deja foto ni estado cerrado",
+        )
+        cierre_v1 = json_ok(post_json(
+            "/api/v1/contabilidad/periodos/2026/11/cerrar", tok_fiscal,
+            {"sin_iva": True, "motivo_sin_iva": "Prueba de cierre sin Auditoría remota"},
+        ))
+        revisar(
+            cierre_v1["cerrado"] is True and cierre_v1["version"] == 1 and len(cierre_v1["hash"]) == 64
+            and cierre_v1["usuario"] == "fiscal@gha.mx" and bool(cierre_v1["fecha"])
+            and cierre_v1["iva_incluido"] is False
+            and cierre_v1["foto"]["iva"]["etiqueta"] == "IVA no incluido"
+            and cierre_v1["foto"]["libro_iva"] is None,
+            "cerrar sin IVA confirmado guarda versión 1, hash, usuario, fecha y la foto dice IVA no incluido sin ceros ni copia vieja",
+        )
+        est_cerrado = estado(tok_admin)
+        revisar(
+            est_cerrado["cerrado"] is True and est_cerrado["version"] == 1
+            and est_cerrado["usuario"] == "fiscal@gha.mx" and bool(est_cerrado["fecha"])
+            and est_cerrado["resultado"] == est_abierto["resultado"]
+            and est_cerrado["numero_diferencias"] == 0
+            and est_cerrado["libro_iva_incluido"] is False
+            and est_cerrado["estado_cierre"] == "cerrado",
+            "el mes cerrado muestra la misma forma de respuesta más los campos de cierre sin diferencias iniciales",
+        )
+        revisar(
+            cliente.get("/api/v1/contabilidad/iva/libro", params={"anio": 2026, "mes": 11}, headers=cab(tok_admin)).status_code == 409,
+            "un cierre sin IVA no devuelve ceros ni una copia vieja como Libro actual",
+        )
+        detalle_v1 = json_ok(get_json("/api/v1/contabilidad/cierres/2026/11", tok_admin))
+        revisar(
+            detalle_v1["version"] == 1 and detalle_v1["hash"] == cierre_v1["hash"]
+            and detalle_v1["hash_verificado"] is True and "foto" in detalle_v1,
+            "la foto guardada se puede consultar y su hash canónico se verifica",
+        )
+        revisar(
+            post_json("/api/v1/contabilidad/periodos/2026/11/cerrar", tok_fiscal, {"sin_iva": True, "motivo_sin_iva": "otra vez"}).status_code == 409,
+            "un segundo cierre del mismo mes sin reabrir responde 409 y no crea otra versión",
+        )
+        revisar(
+            post_json("/api/v1/contabilidad/periodos/2026/11/preparar", tok_fiscal).status_code == 409
+            and put_json("/api/v1/contabilidad/clasificaciones", tok_fiscal, {"factura_uuid": UUID_16, "item_clave": item_16, "cuenta_id": cuentas["609-001"]["id"]}).status_code == 409
+            and del_json("/api/v1/contabilidad/clasificaciones", tok_fiscal, {"factura_uuid": UUID_16, "item_clave": item_16}).status_code == 409,
+            "preparar, clasificar y quitar clasificación en un mes cerrado responden 409 pidiendo reabrir",
+        )
+        preguntas_cerradas = json_ok(get_json("/api/v1/contabilidad/preguntas", tok_admin, {"estado": "respondida", "anio": 2026, "mes": 11}))["preguntas"]
+        if preguntas_cerradas:
+            q_cerrada = preguntas_cerradas[0]
+            revisar(
+                post_json(f"/api/v1/contabilidad/preguntas/{q_cerrada['id']}/responder", tok_fiscal, {"cuenta_id": cuentas["609-001"]["id"]}).status_code == 409,
+                "responder una pregunta de un mes cerrado responde 409 pidiendo reabrir",
+            )
+        # Cambiar una regla en un mes cerrado se acepta, pero no mueve la foto.
+        regla_editada = json_ok(put_json(f"/api/v1/contabilidad/reglas/{r1['id']}", tok_admin, {"cuenta_id": cuentas["609-001"]["id"], "prioridad": 1000}))["regla"]
+        revisar(regla_editada["cuenta_codigo"] == "609-001" and regla_editada["prioridad"] == 1000, "editar la regla de software después del cierre se acepta")
+        est_tras_regla = estado(tok_admin)
+        revisar(
+            est_tras_regla["resultado"] == est_cerrado["resultado"]
+            and est_tras_regla["ingresos"]["total"] == est_cerrado["ingresos"]["total"]
+            and est_tras_regla["gastos"]["total"] == est_cerrado["gastos"]["total"],
+            "editar una regla después del cierre se acepta y no mueve las cifras de la foto",
+        )
+        resp_pol_cerrado = cliente.get(
+            "/api/v1/contabilidad/exportacion",
+            params={"anio": 2026, "mes": 11, "tipo": "polizas", "formato": "csv"},
+            headers=cab(tok_admin),
+        )
+        filas_pol_cerrado = resp_pol_cerrado.content
+        polizas_cerrado_json = json_ok(get_json(
+            "/api/v1/contabilidad/exportacion", tok_admin,
+            {"anio": 2026, "mes": 11, "tipo": "polizas", "formato": "json"},
+        ))
+        revisar(
+            resp_pol_cerrado.status_code == 200 and filas_pol_cerrado == filas_pol_antes
+            and polizas_cerrado_json["cerrado"] is True and polizas_cerrado_json["version"] == 1
+            and polizas_cerrado_json["hash"] == cierre_v1["hash"]
+            and polizas_cerrado_json["hash_verificado"] is True
+            and polizas_cerrado_json["filas"] == polizas_abierto_json["filas"],
+            "la exportación CSV y JSON de un mes cerrado sale de la foto con el mismo hash verificado y no recalcula aunque cambie la regla",
+        )
+        paquete_cerrado = _paquete_cont(rec_id)
+        revisar(
+            paquete_cerrado["cerrado"] is True and paquete_cerrado["version"] == 1
+            and paquete_cerrado["facturas"] == paquete_antes["facturas"]
+            and paquete_cerrado["resumen"] == paquete_antes["resumen"],
+            "el paquete del puente de un mes cerrado sale de la foto con los campos de cierre",
+        )
+        difs = json_ok(get_json("/api/v1/contabilidad/cierres/2026/11/diferencias", tok_admin))
+        revisar(
+            difs["numero_diferencias"] >= 1 and any(
+                d.get("antes") and d.get("ahora") and d.get("importe") for d in difs["diferencias"]
+            ) and any(d.get("factura_uuid") == UUID_06 for d in difs["diferencias"]),
+            "cambiar la clasificación de una factura después del cierre se lista como diferencia por factura y renglón con antes, ahora e importe",
+        )
+        est_tras_regla2 = estado(tok_admin)
+        revisar(
+            est_tras_regla2["resultado"] == est_cerrado["resultado"]
+            and est_tras_regla2["numero_diferencias"] == difs["numero_diferencias"],
+            "el estado del mes cerrado sigue con las cifras de la foto y reporta el número de diferencias",
+        )
+        # B1: refrescar el catálogo antes de A7; 501-100 se creó después de leer
+        # cuentas y sorted(codigos_foto) lo toma primero, así que sin refrescar
+        # el diccionario falla con KeyError.
+        cuentas = {
+            c["codigo"]: c
+            for c in json_ok(get_json("/api/v1/contabilidad/cuentas", tok_auditor))["cuentas"]
+        }
+        # A7: renombrar una cuenta usada en la foto no lista un cambio de cuenta con antes y ahora iguales.
+        est_foto = detalle_v1["foto"]["estado_resultados"]
+        codigos_foto = {
+            c["codigo"]: c
+            for seccion in ("ingresos", "costos", "gastos")
+            for c in est_foto[seccion]["cuentas"]
+        }
+        codigos_vivo = {
+            c["codigo"]: c
+            for seccion in ("ingresos", "costos", "gastos")
+            for c in est_tras_regla2[seccion]["cuentas"]
+        }
+        codigo_comun = next(
+            codigo for codigo in sorted(codigos_foto)
+            if codigo in codigos_vivo and codigos_foto[codigo]["nombre"] == codigos_vivo[codigo]["nombre"]
+        )
+        nombre_original = codigos_vivo[codigo_comun]["nombre"]
+        nombre_nuevo = f"{nombre_original} renombrada"
+        renombrada = json_ok(put_json(
+            f"/api/v1/contabilidad/cuentas/{cuentas[codigo_comun]['id']}", tok_admin, {"nombre": nombre_nuevo}
+        ))
+        difs_renombre = json_ok(get_json("/api/v1/contabilidad/cierres/2026/11/diferencias", tok_admin))
+        revisar(
+            renombrada["cuenta"]["nombre"] == nombre_nuevo
+            and any(
+                d.get("tipo") == "cambio_nombre_cuenta"
+                and d.get("antes") == codigo_comun and d.get("ahora") == codigo_comun
+                and d.get("cuenta_nombre_antes") == nombre_original
+                and d.get("cuenta_nombre_ahora") == nombre_nuevo
+                for d in difs_renombre["diferencias"]
+            ),
+            "A7: renombrar una cuenta después del cierre dice que cambió el nombre, con el antes y el ahora distintos",
+        )
+        put_json(
+            f"/api/v1/contabilidad/cuentas/{cuentas[codigo_comun]['id']}", tok_admin, {"nombre": nombre_original}
+        )
+        # Otra empresa no ve ni consulta el cierre ajeno.
+        revisar(
+            get_json("/api/v1/contabilidad/cierres/2026/11", tok_b).status_code == 404
+            and post_json("/api/v1/contabilidad/periodos/2026/11/reabrir", tok_b, {"motivo": "ajeno"}).status_code == 409,
+            "otra empresa no ve ni reabre el cierre de la empresa original",
+        )
+        # RLS y protección de la foto directamente en la base como rol_app.
+        with _psycopg.connect(dsn) as con_protec:
+            tenant_b = con_protec.execute("SELECT id FROM tenants WHERE rfc = %s", (RFC_B,)).fetchone()[0]
+            con_protec.execute("SET ROLE rol_app")
+            con_protec.execute("SELECT set_config('app.tenant_id', %s, true)", (str(tenant_b),))
+            visibles_b = con_protec.execute("SELECT count(*) FROM cierres_contables").fetchone()[0]
+            con_protec.rollback()
+        revisar(visibles_b == 0, "otra empresa no ve las fotos de cierre ajenas por RLS")
+        with _psycopg.connect(dsn) as con_protec:
+            def _rol_app_protec() -> None:
+                con_protec.execute("SET ROLE rol_app")
+                con_protec.execute("SELECT set_config('app.tenant_id', %s, true)", (str(rec_id),))
+
+            falla_update = falla_delete = False
+            _rol_app_protec()
+            try:
+                con_protec.execute("UPDATE cierres_contables SET hash = %s WHERE periodo_anio = 2026 AND periodo_mes = 11", ("0" * 64,))
+                con_protec.commit()
+            except Exception:
+                con_protec.rollback()
+                falla_update = True
+            _rol_app_protec()
+            try:
+                con_protec.execute("DELETE FROM cierres_contables WHERE periodo_anio = 2026 AND periodo_mes = 11")
+                con_protec.commit()
+            except Exception:
+                con_protec.rollback()
+                falla_delete = True
+        revisar(falla_update and falla_delete, "rol_app no puede editar ni borrar la foto de cierre en la base")
+        # A5: la base solo acepta versiones consecutivas y cambios de estado con su evento en la misma transacción.
+        with _psycopg.connect(dsn) as con_a5:
+            con_a5.execute("SET ROLE rol_app")
+            con_a5.execute("SELECT set_config('app.tenant_id', %s, true)", (str(rec_id),))
+            version_salta_rechazada = False
+            try:
+                con_a5.execute(
+                    """
+                    INSERT INTO cierres_contables
+                        (tenant_id, periodo_anio, periodo_mes, version, foto, hash, iva_incluido, usuario_email)
+                    VALUES (%s, 2026, 11, 99, '{}'::jsonb, %s, true, 'intruso@gha.mx')
+                    """,
+                    (str(rec_id), "a" * 64),
+                )
+                con_a5.commit()
+            except Exception:
+                con_a5.rollback()
+                version_salta_rechazada = True
+        revisar(version_salta_rechazada, "A5: la base rechaza una versión de cierre no consecutiva aunque la inserte rol_app")
+        with _psycopg.connect(dsn) as con_a5:
+            con_a5.execute("SET ROLE rol_app")
+            con_a5.execute("SELECT set_config('app.tenant_id', %s, true)", (str(rec_id),))
+            reabrir_sin_evento_rechazado = False
+            try:
+                con_a5.execute(
+                    """
+                    UPDATE cierres_contables_estado
+                       SET estado = 'abierto', version_actual = NULL
+                     WHERE tenant_id = %s AND periodo_anio = 2026 AND periodo_mes = 11
+                    """,
+                    (str(rec_id),),
+                )
+                con_a5.commit()
+            except Exception:
+                con_a5.rollback()
+                reabrir_sin_evento_rechazado = True
+        cierre_aun_vigente = json_ok(get_json("/api/v1/contabilidad/cierres/2026/11", tok_admin))
+        revisar(
+            reabrir_sin_evento_rechazado and cierre_aun_vigente["version"] == 1 and cierre_aun_vigente["vigente"] is True,
+            "A5: la base rechaza reabrir un cierre sin su evento en la misma transacción y la foto sigue vigente",
+        )
+        # A5 API: una foto con hash alterado no se sirve ni se exporta y da error controlado.
+        with _psycopg.connect(dsn) as con_tamper:
+            con_tamper.execute(
+                "UPDATE cierres_contables SET hash = %s WHERE tenant_id = %s AND periodo_anio = 2026 AND periodo_mes = 11 AND version = 1",
+                ("0" * 64, rec_id),
+            )
+            con_tamper.commit()
+        try:
+            r_det = get_json("/api/v1/contabilidad/cierres/2026/11", tok_admin)
+            r_est = get_json("/api/v1/contabilidad/estado-resultados", tok_admin, {"anio": 2026, "mes": 11})
+            r_exp = cliente.get(
+                "/api/v1/contabilidad/exportacion",
+                params={"anio": 2026, "mes": 11, "tipo": "polizas", "formato": "json"},
+                headers=cab(tok_admin),
+            )
+            r_iva = get_json("/api/v1/contabilidad/iva/libro", tok_admin, {"anio": 2026, "mes": 11})
+            r_ale = get_json("/api/v1/contabilidad/alertas", tok_admin, {"anio": 2026, "mes": 11})
+            try:
+                contenido_det = r_det.json()
+            except ValueError:
+                contenido_det = {}
+        finally:
+            with _psycopg.connect(dsn) as con_tamper:
+                con_tamper.execute(
+                    "UPDATE cierres_contables SET hash = %s WHERE tenant_id = %s AND periodo_anio = 2026 AND periodo_mes = 11 AND version = 1",
+                    (cierre_v1["hash"], rec_id),
+                )
+                con_tamper.commit()
+        revisar(
+            all(r.status_code == 409 for r in (r_det, r_est, r_exp, r_iva, r_ale))
+            and isinstance(contenido_det, dict) and "foto" not in contenido_det
+            and bool(contenido_det.get("detail")) and "Traceback" not in str(contenido_det.get("detail")),
+            "A5: la API no sirve ni exporta una foto con hash inválido: responde 409 con mensaje controlado",
+        )
+        # Reabrir exige motivo y permiso; volver a cerrar crea versión 2 conservando la 1.
+        revisar(
+            post_json("/api/v1/contabilidad/periodos/2026/11/reabrir", tok_auditor, {"motivo": "sin permiso"}).status_code == 403
+            and post_json("/api/v1/contabilidad/periodos/2026/11/reabrir", tok_captura, {"motivo": "sin permiso"}).status_code == 403
+            and post_json("/api/v1/contabilidad/periodos/2026/11/reabrir", tok_fiscal, {}).status_code in (400, 422),
+            "reabrir exige rol autorizado y motivo; capturista y auditor reciben 403",
+        )
+        reabierto = json_ok(post_json("/api/v1/contabilidad/periodos/2026/11/reabrir", tok_fiscal, {"motivo": "Reclasificar servicios profesionales"}))
+        revisar(
+            reabierto["reabierto"] is True and reabierto["version_reabierta"] == 1
+            and estado(tok_admin)["borrador"] is True and estado(tok_admin)["cerrado"] is False,
+            "reabrir con motivo deja el mes como borrador sin borrar la versión 1",
+        )
+        reabierto_export = cliente.get(
+            "/api/v1/contabilidad/exportacion",
+            params={"anio": 2026, "mes": 11, "tipo": "polizas", "formato": "json"},
+            headers=cab(tok_admin),
+        )
+        revisar(
+            reabierto_export.status_code == 200 and reabierto_export.json()["cerrado"] is False
+            and reabierto_export.json()["completo"] is True
+            and reabierto_export.json()["polizas"]["completa"] is True
+            and reabierto_export.json()["polizas"]["exportable"] is True,
+            "un mes reabierto sin pendientes vuelve a exportar 200 como borrador completo",
+        )
+        # Reabierto con un pendiente nuevo: la guarda 409 de Filtros vuelve a aplicar.
+        uuid_pendiente_temporal = "00000000-0000-4000-8000-00000000dead"
+        with _psycopg.connect(dsn) as con_pend:
+            factura_tmp_id = con_pend.execute(
+                """
+                INSERT INTO facturas
+                    (tenant_id, uuid_cfdi, tipo, rfc_emisor, nombre_emisor, rfc_receptor, fecha,
+                     moneda, metodo_pago, forma_pago, subtotal, total, iva_trasladado)
+                VALUES (%s, %s, 'I', 'ZZZ990101AB1', 'Proveedor temporal', 'GHA180912Q34', '2026-11-25',
+                        'MXN', 'PUE', '03', 1000.00, 1160.00, 160.00)
+                RETURNING id
+                """,
+                (str(rec_id), uuid_pendiente_temporal),
+            ).fetchone()[0]
+            con_pend.execute(
+                """
+                INSERT INTO conceptos
+                    (tenant_id, factura_id, clave_prod_serv, descripcion, cantidad, valor_unitario, importe)
+                VALUES (%s, %s, '00000000', 'Concepto temporal sin regla alguna', 1, 1000.00, 1000.00)
+                """,
+                (str(rec_id), factura_tmp_id),
+            )
+            con_pend.commit()
+        try:
+            reabierto_409 = [
+                cliente.get(
+                    "/api/v1/contabilidad/exportacion",
+                    params={"anio": 2026, "mes": 11, "tipo": tipo_export, "formato": formato},
+                    headers=cab(tok_admin),
+                )
+                for tipo_export in ("polizas", "balanza")
+                for formato in ("json", "csv")
+            ]
+        finally:
+            with _psycopg.connect(dsn) as con_pend:
+                con_pend.execute(
+                    "DELETE FROM facturas WHERE tenant_id = %s AND uuid_cfdi = %s",
+                    (str(rec_id), uuid_pendiente_temporal),
+                )
+                con_pend.commit()
+        revisar(
+            all(r.status_code == 409 for r in reabierto_409)
+            and cliente.get(
+                "/api/v1/contabilidad/exportacion",
+                params={"anio": 2026, "mes": 11, "tipo": "polizas", "formato": "csv"},
+                headers=cab(tok_admin),
+            ).status_code == 200,
+            "un mes reabierto con pendientes responde 409 en pólizas y balanza (csv/json) y vuelve a 200 al resolverlos",
+        )
+        revisar(
+            post_json("/api/v1/contabilidad/periodos/2026/11/cerrar", tok_fiscal, {}).status_code == 409,
+            "reabierto sin Auditoría, cerrar sin confirmar IVA vuelve a responder 409",
+        )
+        cierre_v2 = json_ok(post_json(
+            "/api/v1/contabilidad/periodos/2026/11/cerrar", tok_admin,
+            {"sin_iva": True, "motivo_sin_iva": "Prueba de versión 2 sin Auditoría remota"},
+        ))
+        revisar(
+            cierre_v2["version"] == 2 and cierre_v2["hash"] != cierre_v1["hash"]
+            and cierre_v2["usuario"] == "admin@gha.mx",
+            "volver a cerrar crea la versión 2 con su propio hash y usuario",
+        )
+        v1_guardada = json_ok(get_json("/api/v1/contabilidad/cierres/2026/11/versiones/1", tok_admin))
+        v2_actual = json_ok(get_json("/api/v1/contabilidad/cierres/2026/11/versiones/2", tok_admin))
+        historial = json_ok(get_json("/api/v1/contabilidad/cierres/2026/11/versiones", tok_admin))
+        revisar(
+            v1_guardada["version"] == 1 and v1_guardada["hash"] == cierre_v1["hash"]
+            and v1_guardada["hash_verificado"] is True and v1_guardada["vigente"] is False
+            and v2_actual["version"] == 2 and v2_actual["vigente"] is True,
+            "la versión 1 se conserva consultable con su hash y la 2 queda vigente",
+        )
+        revisar(
+            len(historial["versiones"]) == 2
+            and [e["evento"] for e in historial["eventos"]] == ["cerrado", "reabierto", "cerrado"],
+            "el historial y los eventos del cierre conservan las dos versiones y la reapertura",
+        )
+        eventos_final = [e["evento"] for e in json_ok(get_json("/api/v1/bitacora", tok_admin, {"limite": 500}))["eventos"]]
+        revisar(
+            "contabilidad_periodo_cerrado" in eventos_final and "contabilidad_periodo_reabierto" in eventos_final,
+            "cerrar y reabrir quedan registrados en la bitácora",
+        )
+        put_json(f"/api/v1/contabilidad/reglas/{r1['id']}", tok_admin, {"cuenta_id": cuentas["601-001"]["id"], "prioridad": 100})
+
+        print("B2: comparación de importes y canceladas contra el Libro")
+        import copy as _copy
+        import cierre_mes as _cierre_b2
+        import iva as _iva_b2
+
+        with _psycopg.connect(dsn, row_factory=_dict_row) as con_b2:
+            con_b2.execute("SET ROLE rol_app")
+            con_b2.execute("SELECT set_config('app.tenant_id', %s, true)", (str(rec_id),))
+            libro_b2 = _iva_b2.libro_iva(con_b2, rec_id, 2026, 11)
+            sin_discrepancia_b2 = True
+            try:
+                _cierre_b2._comparar_facturas_libro(con_b2, rec_id, 2026, 11, libro_b2)
+            except _cierre_b2.ConflictoCierre:
+                sin_discrepancia_b2 = False
+            con_b2.execute(
+                "UPDATE facturas SET subtotal = subtotal + 1.00, iva_trasladado = iva_trasladado + 0.16 "
+                "WHERE tenant_id = %s AND uuid_cfdi = %s",
+                (str(rec_id), UUID_01),
+            )
+            error_importe_b2 = None
+            try:
+                _cierre_b2._comparar_facturas_libro(con_b2, rec_id, 2026, 11, libro_b2)
+            except _cierre_b2.ConflictoCierre as error_b2:
+                error_importe_b2 = error_b2
+            con_b2.rollback()
+        revisar(
+            sin_discrepancia_b2 and error_importe_b2 is not None
+            and error_importe_b2.codigo == "libro_desactualizado"
+            and UUID_01 in error_importe_b2.detalles.get("importes_distintos", []),
+            "B2a: en PostgreSQL, las facturas actuales cuadran con su Libro y cambiar subtotal/IVA de una factura da 409 libro_desactualizado con su UUID",
+        )
+        with _psycopg.connect(dsn, row_factory=_dict_row) as con_b2:
+            con_b2.execute("SET ROLE rol_app")
+            con_b2.execute("SELECT set_config('app.tenant_id', %s, true)", (str(rec_id),))
+            libro_cancelado_b2 = _copy.deepcopy(_iva_b2.libro_iva(con_b2, rec_id, 2026, 11))
+            for bloque_b2 in ("causado", "acreditable", "no_acreditable"):
+                libro_cancelado_b2[bloque_b2]["filas"] = [
+                    fila for fila in libro_cancelado_b2[bloque_b2]["filas"]
+                    if fila.get("factura_uuid") != UUID_01
+                ]
+            for lista_b2 in ("pendiente_causar", "pendiente_pue", "pendiente_ppd"):
+                if isinstance(libro_cancelado_b2.get(lista_b2), list):
+                    libro_cancelado_b2[lista_b2] = [
+                        item for item in libro_cancelado_b2[lista_b2]
+                        if not (isinstance(item, dict) and item.get("factura_uuid") == UUID_01)
+                    ]
+            if isinstance(libro_cancelado_b2.get("notas_ppd_aplicadas"), list):
+                libro_cancelado_b2["notas_ppd_aplicadas"] = [
+                    item for item in libro_cancelado_b2["notas_ppd_aplicadas"]
+                    if not (isinstance(item, dict) and (
+                        item.get("factura_uuid") == UUID_01 or item.get("uuid_relacionado") == UUID_01))
+                ]
+            libro_cancelado_b2.setdefault("excluidas", []).append({
+                "factura_uuid": UUID_01,
+                "fecha": "2026-11-20",
+                "tipo": "I",
+                "moneda": "MXN",
+                "motivo": "factura cancelada ante el SAT",
+            })
+            error_cancelada_b2 = None
+            try:
+                _cierre_b2._comparar_facturas_libro(con_b2, rec_id, 2026, 11, libro_cancelado_b2)
+            except _cierre_b2.ConflictoCierre as error_b2:
+                error_cancelada_b2 = error_b2
+            con_b2.rollback()
+        revisar(
+            error_cancelada_b2 is not None and error_cancelada_b2.codigo == "libro_desactualizado"
+            and UUID_01 in error_cancelada_b2.detalles.get("faltan_en_libro", []),
+            "B2b: en PostgreSQL, una factura cancelada en el Libro (excluidas) y vigente en Contabilidad da 409 libro_desactualizado con su UUID",
+        )
+
+        print("B3: carrera de cierre y reapertura sin respuestas 500")
+        import threading
+        import time as _tiempo
+        import cierre_mes as _cierre_b3
+
+        def _forzar_carrera(ruta_b3: str, cuerpo_b3: dict, etiqueta_b3: str) -> dict:
+            salida_b3: dict = {}
+            listo_b3 = threading.Event()
+
+            def _correr() -> None:
+                try:
+                    respuesta = TestClient(aplicacion).post(
+                        ruta_b3, json=cuerpo_b3,
+                        headers={"Authorization": f"Bearer {tok_fiscal}"},
+                    )
+                    try:
+                        datos = respuesta.json()
+                    except ValueError:
+                        datos = {}
+                    salida_b3.update(status=respuesta.status_code, datos=datos, texto=respuesta.text)
+                except Exception as error:  # noqa: BLE001
+                    salida_b3.update(status=0, datos={}, texto=repr(error))
+                finally:
+                    listo_b3.set()
+
+            with _psycopg.connect(dsn, row_factory=_dict_row) as con_bloqueo:
+                con_bloqueo.execute("SET ROLE rol_app")
+                con_bloqueo.execute("SELECT set_config('app.tenant_id', %s, true)", (str(rec_id),))
+                fila_estado = con_bloqueo.execute(
+                    """
+                    SELECT estado, version_actual, version_ultima
+                      FROM cierres_contables_estado
+                     WHERE tenant_id = %s AND periodo_anio = 2026 AND periodo_mes = 11
+                     FOR UPDATE
+                    """,
+                    (str(rec_id),),
+                ).fetchone()
+                version_b3 = int(fila_estado["version_actual"])
+                hilo = threading.Thread(target=_correr, daemon=True)
+                hilo.start()
+                esperando = False
+                limite = _tiempo.time() + 6.0
+                while _tiempo.time() < limite and not esperando:
+                    with _psycopg.connect(dsn, autocommit=True) as con_mon:
+                        fila_mon = con_mon.execute(
+                            "SELECT count(*) FROM pg_stat_activity "
+                            "WHERE datname = current_database() AND wait_event_type = 'Lock' "
+                            "AND query ILIKE %s",
+                            ("%cierres_contables_estado%",),
+                        ).fetchone()
+                    esperando = bool(fila_mon and fila_mon[0])
+                    if not esperando:
+                        _tiempo.sleep(0.05)
+                # El trigger diferido exige un evento de la misma transacción al tocar el estado.
+                evento_id = con_bloqueo.execute(
+                    """
+                    INSERT INTO cierres_contables_eventos
+                        (tenant_id, periodo_anio, periodo_mes, version, evento, usuario_email, motivo)
+                    VALUES (%s, 2026, 11, %s, 'cerrado', 'prueba.b3@gha.mx', %s)
+                    RETURNING id
+                    """,
+                    (str(rec_id), version_b3, etiqueta_b3),
+                ).fetchone()["id"]
+                con_bloqueo.execute(
+                    """
+                    UPDATE cierres_contables_estado
+                       SET actualizado_en = now()
+                     WHERE tenant_id = %s AND periodo_anio = 2026 AND periodo_mes = 11
+                    """,
+                    (str(rec_id),),
+                )
+                con_bloqueo.commit()
+            listo_b3.wait(timeout=15)
+            hilo.join(timeout=15)
+            with _psycopg.connect(dsn) as con_lim:
+                con_lim.execute("SELECT set_config('app.tenant_id', %s, true)", (str(rec_id),))
+                con_lim.execute("DELETE FROM cierres_contables_eventos WHERE id = %s", (int(evento_id),))
+                con_lim.commit()
+            salida_b3["esperando"] = esperando
+            return salida_b3
+
+        carrera_reabrir = _forzar_carrera(
+            "/api/v1/contabilidad/periodos/2026/11/reabrir",
+            {"motivo": "Carrera B3 de reapertura"},
+            "Carrera B3 reabrir",
+        )
+        revisar(
+            carrera_reabrir.get("esperando") is True
+            and carrera_reabrir.get("status") == 409
+            and carrera_reabrir.get("datos", {}).get("codigo") == "cierre_concurrente",
+            "B3: reabrir en carrera con una transacción concurrente responde 409 cierre_concurrente y nunca 500",
+        )
+        carrera_cerrar = _forzar_carrera(
+            "/api/v1/contabilidad/periodos/2026/11/cerrar",
+            {"sin_iva": True, "motivo_sin_iva": "Carrera B3 de cierre"},
+            "Carrera B3 cerrar",
+        )
+        revisar(
+            carrera_cerrar.get("esperando") is True
+            and carrera_cerrar.get("status") == 409
+            and carrera_cerrar.get("datos", {}).get("codigo") == "cierre_concurrente",
+            "B3: cerrar en carrera con una transacción concurrente responde 409 cierre_concurrente y nunca 500",
+        )
+        cierre_b3_tras = json_ok(get_json("/api/v1/contabilidad/cierres/2026/11", tok_admin))
+        versiones_b3_tras = json_ok(get_json("/api/v1/contabilidad/cierres/2026/11/versiones", tok_admin))
+        revisar(
+            cierre_b3_tras["version"] == 2 and cierre_b3_tras["vigente"] is True
+            and len(versiones_b3_tras["versiones"]) == 2,
+            "B3: las carreras forzadas no crean versiones extra ni mueven la versión 2",
+        )
+
+        clave_b3 = _cierre_b3.clave_bloqueo_cierre(rec_id, 2026, 11)
+        salida_candado: dict = {}
+        listo_candado = threading.Event()
+
+        def _reabrir_tras_candado() -> None:
+            try:
+                respuesta = TestClient(aplicacion).post(
+                    "/api/v1/contabilidad/periodos/2026/11/reabrir",
+                    json={"motivo": "Reapertura tras esperar el candado B3"},
+                    headers={"Authorization": f"Bearer {tok_fiscal}"},
+                )
+                try:
+                    datos = respuesta.json()
+                except ValueError:
+                    datos = {}
+                salida_candado.update(status=respuesta.status_code, datos=datos)
+            except Exception as error:  # noqa: BLE001
+                salida_candado.update(status=0, texto=repr(error))
+            finally:
+                listo_candado.set()
+
+        with _psycopg.connect(dsn, autocommit=True) as con_candado:
+            con_candado.execute("SELECT pg_advisory_lock(%s)", (clave_b3,))
+            hilo_candado = threading.Thread(target=_reabrir_tras_candado, daemon=True)
+            hilo_candado.start()
+            esperando_candado = False
+            limite_candado = _tiempo.time() + 6.0
+            while _tiempo.time() < limite_candado and not esperando_candado:
+                with _psycopg.connect(dsn, autocommit=True) as con_mon:
+                    fila_mon = con_mon.execute(
+                        "SELECT count(*) FROM pg_stat_activity "
+                        "WHERE datname = current_database() AND wait_event_type = 'Lock' "
+                        "AND query ILIKE %s",
+                        ("%pg_advisory_lock%",),
+                    ).fetchone()
+                esperando_candado = bool(fila_mon and fila_mon[0])
+                if not esperando_candado:
+                    _tiempo.sleep(0.05)
+            con_candado.execute("SELECT pg_advisory_unlock(%s)", (clave_b3,))
+        listo_candado.wait(timeout=15)
+        hilo_candado.join(timeout=15)
+        revisar(
+            esperando_candado and salida_candado.get("status") == 200
+            and salida_candado.get("datos", {}).get("reabierto") is True,
+            "B3: reabrir espera el mismo candado por empresa y periodo que cerrar y luego completa 200",
+        )
+
+        print("Contexto de vehículo por factura y posibles duplicados (diciembre)")
+        for indice, (uuid_dic, fecha_dic, importe_dic, folio_dic) in enumerate([
+            (UUID_GAS_DIC_1, "2026-12-04T10:00:00", "1500.00", "101"),
+            (UUID_GAS_DIC_2, "2026-12-05T10:00:00", "900.00", "102"),
+            (UUID_GAS_DIC_3, "2026-12-06T10:00:00", "600.00", "103"),
+        ], 1):
+            subir(tok_admin, f"gasolina_dic_{indice}.xml", xml_factura(
+                uuid=uuid_dic, fecha=fecha_dic, rfc_emisor="GAS990101AB1",
+                nombre_emisor="GASOLINERA DEL NORTE SA DE CV",
+                descripcion=f"Gasolina Magna {indice} unidad", importe=importe_dic,
+                clave="15101500", folio=folio_dic,
+            ))
+        for indice, (uuid_dic, folio_dic) in enumerate([(UUID_DUP_DIC_1, "201"), (UUID_DUP_DIC_2, "202")], 1):
+            subir(tok_admin, f"duplicado_dic_{indice}.xml", xml_factura(
+                uuid=uuid_dic, fecha="2026-12-10T11:00:00", rfc_emisor="DUP990101AB1",
+                nombre_emisor="PAPELERIA DUPLICADA SA DE CV",
+                descripcion="Licencia duplicada de software", importe="1000.00",
+                clave="81111500", folio=folio_dic,
+            ))
+        procesados_dic = worker.procesar_todos(tenant_id=rec_id, limite=100)
+        revisar(
+            len(procesados_dic) == 5 and all(p["estado"] == "terminado" for p in procesados_dic),
+            "el worker procesa las 3 facturas de gasolina y las 2 posibles duplicadas de diciembre",
+        )
+        json_ok(post_json("/api/v1/contabilidad/periodos/2026/12/preparar", tok_fiscal))
+        preg_dic = json_ok(get_json("/api/v1/contabilidad/preguntas", tok_admin, {
+            "estado": "abierta", "anio": 2026, "mes": 12,
+        }))["preguntas"]
+        q_dup_dic = [p for p in preg_dic if p["tipo"] == "duplicado"]
+        q_ctx_dic = [p for p in preg_dic if p["tipo"] == "contexto"]
+        revisar(
+            len(q_dup_dic) == 1 and q_dup_dic[0]["clave"].startswith("duplicado:")
+            and q_dup_dic[0]["motivo"] == "posible_duplicado"
+            and UUID_DUP_DIC_1 in q_dup_dic[0]["pregunta"] and UUID_DUP_DIC_2 in q_dup_dic[0]["pregunta"]
+            and [o["valor"] for o in q_dup_dic[0]["opciones"]] == ["gasto_distinto", "duplicado"],
+            "preparar diciembre crea una pregunta de posible duplicado con ambos UUID y opciones",
+        )
+        revisar(
+            len(q_ctx_dic) == 1 and q_ctx_dic[0]["clave"] == "contexto:vehiculo:2026:12"
+            and q_ctx_dic[0]["importe"] == "3000.00",
+            "preparar diciembre conserva la pregunta mensual de contexto como resumen por 3,000.00",
+        )
+        reprep_dic = json_ok(post_json("/api/v1/contabilidad/periodos/2026/12/preparar", tok_fiscal))
+        q_dup_repetida = [
+            p for p in json_ok(get_json("/api/v1/contabilidad/preguntas", tok_admin, {
+                "estado": "abierta", "anio": 2026, "mes": 12,
+            }))["preguntas"] if p["tipo"] == "duplicado"
+        ]
+        revisar(
+            len(q_dup_repetida) == 1 and q_dup_repetida[0]["id"] == q_dup_dic[0]["id"]
+            and reprep_dic["preguntas_abiertas_duplicados"] == 1 and reprep_dic["pendientes"] == 0,
+            "preparar de nuevo no duplica la pregunta de duplicado y esta no bloquea la clasificación",
+        )
+        ctx_dic = json_ok(get_json("/api/v1/contabilidad/contextos-gastos", tok_admin, {"anio": 2026, "mes": 12}))
+        filas_ctx_dic = ctx_dic["contextos"]
+        revisar(
+            len(filas_ctx_dic) == 3 and all(r["contexto"] is None and r["completo"] is False for r in filas_ctx_dic)
+            and sum(Decimal(r["importe"]) for r in filas_ctx_dic) == Decimal("3000.00"),
+            "diciembre lista las 3 facturas de vehículo por 3,000.00 sin contexto todavía",
+        )
+        avisos_dic = alertas_de(tok_admin, 2026, 12)
+        comb_dic = alertas_tipo(avisos_dic, "combustible_sin_contexto")
+        dup_alertas_dic = alertas_tipo(avisos_dic, "posible_duplicado")
+        revisar(
+            len(comb_dic) == 1 and comb_dic[0]["importe"] == "3000.00"
+            and comb_dic[0]["evidencia"]["facturas"] == 3,
+            "la alerta de combustible de diciembre agrupa 3 facturas por 3,000.00",
+        )
+        revisar(
+            len(dup_alertas_dic) == 1 and dup_alertas_dic[0]["gravedad"] == "REVISAR"
+            and dup_alertas_dic[0]["importe"] == "1160.00"
+            and sorted(f["factura_uuid"] for f in dup_alertas_dic[0]["evidencia"]["facturas"]) == [UUID_DUP_DIC_1, UUID_DUP_DIC_2],
+            "la alerta de posible duplicado muestra 1,160.00 y los dos UUID sin excluir ninguna factura",
+        )
+        revisar(
+            put_json(f"/api/v1/contabilidad/contextos-gastos/{UUID_GAS_DIC_1}", tok_captura, {
+                "unidad": "Unidad 04", "placas": "ABC-123-D", "uso": "Reparto",
+            }).status_code == 403,
+            "un capturista no registra contexto de vehículo por factura",
+        )
+        revisar(
+            put_json(f"/api/v1/contabilidad/contextos-gastos/{UUID_GAS_DIC_1}", tok_b, {
+                "unidad": "Unidad 04", "placas": "ABC-123-D", "uso": "Reparto",
+            }).status_code == 404,
+            "otra empresa no registra contexto sobre una factura ajena",
+        )
+        revisar(
+            put_json(f"/api/v1/contabilidad/contextos-gastos/{UUID_GAS_DIC_1}", tok_admin, {
+                "unidad": "Unidad 04", "placas": "ABC-123-D",
+            }).status_code == 400
+            and put_json(f"/api/v1/contabilidad/contextos-gastos/{UUID_GAS_DIC_1}", tok_admin, {
+                "unidad": "Unidad 04", "placas": "ABC-123-D", "uso": "Reparto", "kilometraje": "-1",
+            }).status_code == 400,
+            "el contexto por factura exige unidad, placas y uso y rechaza kilometraje negativo",
+        )
+        ctx_dic_1 = json_ok(put_json(f"/api/v1/contabilidad/contextos-gastos/{UUID_GAS_DIC_1}", tok_fiscal, {
+            "unidad": "Unidad 04", "placas": "abc-123-d", "uso": "Reparto de mercancías",
+            "kilometraje": "1200.5", "responsable": "Juan Pérez",
+        }))
+        revisar(
+            ctx_dic_1["contexto"]["unidad"] == "Unidad 04" and ctx_dic_1["contexto"]["placas"] == "ABC-123-D"
+            and ctx_dic_1["contexto"]["kilometraje"] == "1200.5" and ctx_dic_1["contexto"]["completo"] is True,
+            "el contexto de la factura 1 se guarda con placas en mayúsculas, kilometraje y responsable",
+        )
+        avisos_parcial = alertas_de(tok_admin, 2026, 12)
+        comb_parcial = alertas_tipo(avisos_parcial, "combustible_sin_contexto")
+        revisar(
+            len(comb_parcial) == 1 and comb_parcial[0]["importe"] == "1500.00"
+            and comb_parcial[0]["evidencia"]["facturas"] == 2,
+            "con una factura contextualizada quedan pendientes las otras dos por 1,500.00",
+        )
+        json_ok(put_json(f"/api/v1/contabilidad/contextos-gastos/{UUID_GAS_DIC_2}", tok_fiscal, {
+            "unidad": "Unidad 07", "placas": "XYZ-789-A", "uso": "Ventas",
+        }))
+        json_ok(put_json(f"/api/v1/contabilidad/contextos-gastos/{UUID_GAS_DIC_3}", tok_fiscal, {
+            "unidad": "Unidad 04", "placas": "ABC-123-D", "uso": "Reparto de mercancías",
+        }))
+        ctx_dic_final = json_ok(get_json("/api/v1/contabilidad/contextos-gastos", tok_admin, {"anio": 2026, "mes": 12}))["contextos"]
+        importe_u04 = sum(Decimal(r["importe"]) for r in ctx_dic_final if r["contexto"]["unidad"] == "Unidad 04")
+        importe_u07 = sum(Decimal(r["importe"]) for r in ctx_dic_final if r["contexto"]["unidad"] == "Unidad 07")
+        revisar(
+            importe_u04 == Decimal("2100.00") and importe_u07 == Decimal("900.00")
+            and all(r["completo"] for r in ctx_dic_final),
+            "las 3 facturas completas cuadran por unidad: 2,100.00 a Unidad 04 y 900.00 a Unidad 07",
+        )
+        revisar(
+            json_ok(get_json("/api/v1/contabilidad/contextos-gastos", tok_b, {"anio": 2026, "mes": 12}))["contextos"] == []
+            and all(
+                r["factura_uuid"] not in {UUID_GAS_DIC_1, UUID_GAS_DIC_2, UUID_GAS_DIC_3}
+                for r in json_ok(get_json("/api/v1/contabilidad/contextos-gastos", tok_admin, {"anio": 2026, "mes": 11}))["contextos"]
+            ),
+            "el contexto por factura está aislado por empresa y por mes: otra empresa no ve el de GHA y noviembre no lista el de diciembre",
+        )
+        with psycopg.connect(dsn) as con_dup_mes:
+            dup_nov = con_dup_mes.execute(
+                "SELECT count(*) FROM preguntas_contables WHERE tenant_id = %s AND periodo_anio = 2026 AND periodo_mes = 11 AND tipo = 'duplicado'",
+                (str(rec_id),),
+            ).fetchone()[0]
+            dup_dic = con_dup_mes.execute(
+                "SELECT count(*) FROM preguntas_contables WHERE tenant_id = %s AND periodo_anio = 2026 AND periodo_mes = 12 AND tipo = 'duplicado'",
+                (str(rec_id),),
+            ).fetchone()[0]
+        revisar(
+            dup_nov == 0 and dup_dic == 1,
+            "la pregunta de posible duplicado solo existe en diciembre, no se mezcla con noviembre",
+        )
+        avisos_dic_completo = alertas_de(tok_admin, 2026, 12)
+        revisar(
+            alertas_tipo(avisos_dic_completo, "combustible_sin_contexto") == [],
+            "al registrar unidad, placas y uso por las 3 facturas se apaga la alerta de combustible",
+        )
+        revisar(
+            post_json(f"/api/v1/contabilidad/preguntas/{q_dup_dic[0]['id']}/responder", tok_captura, {
+                "decision": "gasto_distinto", "motivo": "Intento sin permiso",
+            }).status_code == 403,
+            "un capturista no responde la pregunta de posible duplicado",
+        )
+        revisar(
+            post_json(f"/api/v1/contabilidad/preguntas/{q_dup_dic[0]['id']}/responder", tok_b, {
+                "decision": "gasto_distinto", "motivo": "Empresa ajena",
+            }).status_code == 404,
+            "otra empresa no responde la pregunta de duplicado ajena",
+        )
+        revisar(
+            post_json(f"/api/v1/contabilidad/preguntas/{q_dup_dic[0]['id']}/responder", tok_fiscal, {
+                "decision": "gasto_distinto", "motivo": "",
+            }).status_code == 400
+            and post_json(f"/api/v1/contabilidad/preguntas/{q_dup_dic[0]['id']}/responder", tok_fiscal, {
+                "decision": "otra",
+            }).status_code == 400,
+            "responder gasto distinto exige motivo y la decisión debe ser gasto_distinto o duplicado",
+        )
+        estado_dic_antes = estado(tok_admin, 2026, 12)
+        resp_dup_dic = json_ok(post_json(f"/api/v1/contabilidad/preguntas/{q_dup_dic[0]['id']}/responder", tok_fiscal, {
+            "decision": "gasto_distinto",
+            "motivo": "Facturas de dos sucursales distintas, mismo importe por promoción",
+        }))
+        revisar(
+            resp_dup_dic["pregunta"]["estado"] == "respondida"
+            and resp_dup_dic["pregunta"]["respuesta"]["decision"] == "gasto_distinto"
+            and resp_dup_dic["pregunta"]["respuesta"]["motivo"].startswith("Facturas de dos sucursales")
+            and resp_dup_dic["regla"] is None,
+            "el fiscalista responde gasto distinto con motivo y la pregunta queda respondida",
+        )
+        estado_dic_despues = estado(tok_admin, 2026, 12)
+        revisar(
+            estado_dic_antes["cuadre"] == estado_dic_despues["cuadre"]
+            and estado_dic_antes["resultado"] == estado_dic_despues["resultado"]
+            and estado_dic_antes["conteos"] == estado_dic_despues["conteos"],
+            "responder el posible duplicado no excluye facturas ni mueve el estado de resultados",
+        )
+        revisar(
+            alertas_tipo(alertas_de(tok_admin, 2026, 12), "posible_duplicado") == [],
+            "responder gasto distinto con motivo apaga la alerta de posible duplicado",
+        )
+        revisar(
+            post_json(f"/api/v1/contabilidad/preguntas/{q_dup_dic[0]['id']}/responder", tok_fiscal, {
+                "decision": "duplicado",
+            }).status_code == 409,
+            "responder otra vez la pregunta de duplicado da 409",
+        )
+        print("Llave foránea compuesta de contextos_gastos")
+        with psycopg.connect(dsn) as con_fk:
+            factura_propia = con_fk.execute(
+                "SELECT id FROM facturas WHERE tenant_id = %s ORDER BY id LIMIT 1", (rec_id,)
+            ).fetchone()[0]
+            factura_ajena = con_fk.execute(
+                "SELECT id FROM facturas WHERE tenant_id = %s ORDER BY id LIMIT 1", (emi_id,)
+            ).fetchone()[0]
+        with psycopg.connect(dsn) as con_fk:
+            con_fk.execute("SET ROLE rol_app")
+            con_fk.execute("SELECT set_config('app.tenant_id', %s, true)", (rec_id,))
+            propia_ok = True
+            try:
+                con_fk.execute(
+                    """
+                    INSERT INTO contextos_gastos
+                        (tenant_id, factura_id, factura_uuid, item_clave, unidad, placas, uso)
+                    VALUES (%s, %s, %s, 'prueba-fk', 'Unidad 04', 'ABC-123-D', 'Reparto')
+                    """,
+                    (rec_id, factura_propia, UUID_GAS_DIC_1),
+                )
+            except Exception:
+                propia_ok = False
+            con_fk.rollback()
+        with psycopg.connect(dsn) as con_fk:
+            con_fk.execute("SET ROLE rol_app")
+            con_fk.execute("SELECT set_config('app.tenant_id', %s, true)", (rec_id,))
+            ajena_rechazada = False
+            try:
+                con_fk.execute(
+                    """
+                    INSERT INTO contextos_gastos
+                        (tenant_id, factura_id, factura_uuid, item_clave, unidad, placas, uso)
+                    VALUES (%s, %s, %s, 'prueba-fk', 'Unidad 04', 'ABC-123-D', 'Reparto')
+                    """,
+                    (rec_id, factura_ajena, UUID_GAS_DIC_1),
+                )
+                con_fk.commit()
+            except psycopg.errors.ForeignKeyViolation:
+                con_fk.rollback()
+                ajena_rechazada = True
+            except Exception:
+                con_fk.rollback()
+                raise
+        revisar(
+            propia_ok and ajena_rechazada,
+            "la FK compuesta (tenant_id, factura_id) de la 045 acepta la factura propia y rechaza apuntar a una factura de otra empresa",
+        )
+        # Aislamiento de sesiones entre empresas: cerrar una sesión de B no toca a GHA.
+        tok_b_sesion = json_ok(post_json("/api/v1/sesiones", None, {"empresa": RFC_B, "email": "admin@bcont.mx", "password": PWD}), 201)["token"]
+        revisar(
+            json_ok(get_json("/api/v1/yo", tok_b_sesion)).get("empresa", {}).get("rfc") == RFC_B
+            and cliente.delete("/api/v1/sesiones/actual", headers=cab(tok_b_sesion)).status_code == 200
+            and cliente.get("/api/v1/yo", headers=cab(tok_b_sesion)).status_code == 401
+            and cliente.get("/api/v1/yo", headers=cab(tok_admin)).status_code == 200,
+            "cerrar la sesión de otra empresa solo invalida su token; la sesión de GHA sigue viva",
+        )
+        otra_empresa_cerrada = estado(tok_b)
+        revisar(
+            otra_empresa_cerrada["cuadre"]["base_facturas"] == "0.00"
+            and cliente.get("/api/v1/contabilidad/cierres/2026/11", headers=cab(tok_b_sesion)).status_code == 401
+            and cliente.get("/api/v1/contabilidad/cierres/2026/11", headers=cab(tok_b)).status_code == 404,
+            "otra empresa no lee cifras, cierre ni exportación de GHA; su token revocado da 401 y su sesión activa no ve el cierre ajeno",
+        )
     finally:
         limpiar()
         shutil.rmtree(tmp, ignore_errors=True)

@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 from datetime import date
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
 
 import almacen
 import banco
+import banco_puente
+import puente
 import verdad
 
 
@@ -325,5 +327,56 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
         except banco.ErrorBanco as error:
             raise _cortar(error) from error
         return {"ok": True, "conciliacion_eliminada": resultado}
+
+    return router
+
+
+def crear_router_puente(conexion) -> APIRouter:
+    """Ruta de servicio para que Contabilidad consulte la conciliación bancaria.
+
+    No depende de sesión de usuario: autentica con el token de enlace emitido
+    por Auditoría (hash en puente_claves) y resuelve el tenant desde ese token.
+    Solo se monta en Auditoría. Devuelve el reporte de banco.reporte_conciliacion
+    ya saneado (cuenta últimos 4, sin CLABE) y nunca escribe datos bancarios.
+    """
+    router = APIRouter(prefix="/api/v1/puente/banco")
+
+    @router.get("/conciliacion")
+    def obtener_conciliacion_puente(
+        anio: int = Query(..., ge=2000, le=2100),
+        mes: int = Query(..., ge=1, le=12),
+        authorization: str | None = Header(default=None),
+    ) -> dict:
+        if not authorization or not authorization.lower().startswith("bearer "):
+            raise HTTPException(status_code=401, detail="Token de enlace requerido.")
+        token = authorization.split(" ", 1)[1].strip()
+        try:
+            tenant_id, clave_id = puente.resolver_clave(conexion, token)
+        except puente.ErrorPuente as error:
+            raise HTTPException(status_code=401, detail=str(error)) from error
+        try:
+            with conexion(tenant_id) as con:
+                con.execute("UPDATE puente_claves SET usado_en = now() WHERE id = %s", (clave_id,))
+                empresa = con.execute(
+                    "SELECT rfc, nombre FROM tenants WHERE id = %s", (str(tenant_id),)
+                ).fetchone()
+                if not empresa:
+                    raise HTTPException(status_code=404, detail="La empresa no existe.")
+                sensibles: list[str] = []
+                for fila in con.execute("SELECT cuenta, clabe FROM cuentas_bancarias").fetchall():
+                    for campo in ("cuenta", "clabe"):
+                        valor = fila.get(campo) if isinstance(fila, dict) else None
+                        if valor:
+                            sensibles.append(str(valor))
+                reporte = banco.reporte_conciliacion(con, tenant_id, anio, mes)
+        except HTTPException:
+            raise
+        except banco.NoEncontrado as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+        except banco.ErrorBanco as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        return banco_puente.armar_sobre_auditoria(
+            {"rfc": empresa["rfc"], "nombre": empresa["nombre"]}, reporte, sensibles
+        )
 
     return router

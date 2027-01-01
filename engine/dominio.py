@@ -23,6 +23,17 @@ class Impuesto:
 
 
 @dataclass
+class ImpuestoConcepto:
+    """Traslado o retención declarado por concepto, tal como viene en el XML."""
+    tipo: str                   # traslado o retencion
+    impuesto: str               # clave del XML: 001 ISR, 002 IVA, 003 IEPS, ...
+    base: Decimal
+    tipo_factor: str            # Tasa, Cuota o Exento
+    tasa_o_cuota: Decimal | None = None
+    importe: Decimal | None = None
+
+
+@dataclass
 class Concepto:
     clave_prod_serv: str
     descripcion: str
@@ -37,6 +48,9 @@ class Concepto:
     # su base, tasa e importe tal como vienen en el XML. Los XML que solo traen
     # retenciones en la cabecera dejan esta lista vacía.
     retenciones: list[Impuesto] = field(default_factory=list)
+    # Desglose declarado completo del concepto (traslados y retenciones, con
+    # tipo de factor y tasa o cuota). Exento conserva importe y tasa en None.
+    impuestos: list[ImpuestoConcepto] = field(default_factory=list)
     # Claves del SAT del concepto; se muestran en la conciliación manual.
     clave_unidad: str = ""
     objeto_imp: str = ""
@@ -106,6 +120,9 @@ class Factura:
     nombre_receptor: str = ""
     uso_cfdi: str = ""
     exportacion: str = ""
+    # Lugar de expedición del emisor (código postal). Se usa para el control de
+    # la tasa 8% de región fronteriza; los documentos sin XML lo dejan vacío.
+    lugar_expedicion: str = ""
 
 
 @dataclass
@@ -175,3 +192,5 @@ class Contexto:
     pagos: list[Pago] = field(default_factory=list)
     pagos_previos: dict[str, int] = field(default_factory=dict)
     catalogo_cuentas: dict[str, str] = field(default_factory=dict)
+    # RFC de la empresa que audita; permite distinguir emitidas de recibidas.
+    rfc_empresa: str = ""

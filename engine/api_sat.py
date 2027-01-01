@@ -20,6 +20,7 @@ import pac
 import sat
 import verdad
 import webhooks
+from paneles import bloqueo_vigencia_sintetico, registrar_regreso_tras_auditoria
 
 
 class SolicitudDescargaEntrada(BaseModel):
@@ -276,7 +277,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             factura = con.execute(
                 """
                 SELECT id, uuid_cfdi, rfc_emisor, rfc_receptor, fecha, total, estatus_sat
-                  FROM facturas WHERE uuid_cfdi = %s
+                  FROM facturas WHERE lower(uuid_cfdi) = lower(%s)
                 """,
                 (uuid_norm,),
             ).fetchone()
@@ -329,6 +330,21 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                     str(sesion["usuario_id"]),
                 ),
             ).fetchone()
+            previa = con.execute(
+                "SELECT id, estado FROM auditorias WHERE tenant_id = %s AND factura_id = %s "
+                "ORDER BY ejecutada_en DESC, id DESC LIMIT 1",
+                (str(sesion["tenant_id"]), str(actual["id"])),
+            ).fetchone()
+            sintetico = bloqueo_vigencia_sintetico(estatus_nuevo)
+            if sintetico:
+                registrar_regreso_tras_auditoria(
+                    con,
+                    sesion["tenant_id"],
+                    {"id": actual["id"], "uuid_cfdi": factura["uuid_cfdi"]},
+                    previa["id"] if previa else None,
+                    [sintetico],
+                    previa["estado"] if previa else None,
+                )
             bitacora(
                 con, sesion["tenant_id"], sesion["usuario_id"], "sat_estatus_consultado",
                 {
@@ -384,7 +400,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             factura = con.execute(
                 """
                 SELECT uuid_cfdi, estatus_sat, rfc_emisor, rfc_receptor, total
-                  FROM facturas WHERE uuid_cfdi = %s
+                  FROM facturas WHERE lower(uuid_cfdi) = lower(%s)
                 """,
                 (uuid_norm,),
             ).fetchone()
@@ -394,7 +410,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                 """
                 SELECT id, estado, estado_anterior, codigo, mensaje, consultado_por, consultado_en
                   FROM sat_estatus_cfdi
-                 WHERE uuid_cfdi = %s
+                 WHERE lower(uuid_cfdi) = lower(%s)
                  ORDER BY consultado_en DESC, id DESC
                  LIMIT 20
                 """,

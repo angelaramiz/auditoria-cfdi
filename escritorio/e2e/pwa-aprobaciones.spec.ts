@@ -121,7 +121,8 @@ test("PWA de aprobaciones: la solicitud de login llega en tiempo real y se aprue
     await expect(page.getByRole("heading", { name: "Hola, Ana PWA" })).toBeVisible({ timeout: 15000 });
     await expect(page.getByLabel("Correo de tu cuenta base")).toHaveCount(0);
 
-    // 3c. Sin sesión guardada, se entra solo con la passkey descubrible, sin escribir correo ni contraseña.
+    // 3c. Sin cookie de sesión, se entra solo con la passkey descubrible, sin escribir correo ni contraseña.
+    await page.context().clearCookies();
     await page.evaluate(() => localStorage.clear());
     await page.reload();
     await expect(page.getByRole("button", { name: "Entrar con passkey" })).toBeVisible({ timeout: 10000 });
@@ -130,7 +131,9 @@ test("PWA de aprobaciones: la solicitud de login llega en tiempo real y se aprue
     await expect(page.getByRole("heading", { name: "Hola, Ana PWA" })).toBeVisible({ timeout: 15000 });
     await expect(page.getByLabel("Contraseña")).toHaveCount(0);
     const tokenGuardado = await page.evaluate(() => localStorage.getItem("aprobaciones_cuenta_token"));
-    expect(tokenGuardado).toBeTruthy();
+    expect(tokenGuardado).toBeNull();
+    const tokenEmpresa = await page.evaluate(() => localStorage.getItem("aprobaciones_token"));
+    expect(tokenEmpresa).toBeNull();
 
     // 4. El escritorio pide la passkey del móvil escribiendo solo el correo (flujo sin QR).
     const solicitud = await api("/api/v1/cuenta/escritorio/solicitud-movil", {

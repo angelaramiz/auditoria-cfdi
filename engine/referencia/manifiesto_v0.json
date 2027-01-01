@@ -1,0 +1,1116 @@
+{
+  "version": "0.4-borrador-interno",
+  "fecha": "2026-12-23",
+  "base": "158c492 (backend 0.38.0)",
+  "estado": "borrador-interno-no-validado",
+  "advertencia": "Borrador interno armado a partir de los 47 casos sinteticos del simulador base (43 originales y 4 de IVA del plan v0.4). No usa CFDI reales ni de clientes y no ha sido validado por un fiscalista. No certifica la exactitud del resultado fiscal. 47/47 con 0 FP y 0 FN es solo base de regresion interna; los casos nuevos de IVA llevan nota de criterio pendiente del fiscalista y cualquier cambio de esperados requiere revision explicita.",
+  "criterio_propuesto": {
+    "falsos_negativos_bloqueos_fiscales_y_vigencia": 0,
+    "tasa_fp_inicial_max": "0.10",
+    "tasa_fp_despues_max": "0.03",
+    "controles_limpios_con_bloqueo_inventado": 0
+  },
+  "casos": [
+    {
+      "id": "S-001",
+      "origen": "sintetico",
+      "categoria": "control",
+      "descripcion": "Servicio con OC y pago (control limpio)",
+      "resultado_id": "C01",
+      "esperado": {
+        "estado": "LISTO",
+        "hallazgos": [],
+        "evidencia": {
+          "oc.diferencia": "0.00",
+          "pagos.pagado_interno": "1160.00"
+        }
+      },
+      "fundamento": "CFF arts. 29 y 29-A fr. I (RFC del emisor), IV (RFC del receptor) y V (conceptos); Anexo 20 CFDI 4.0 (estructura, timbre y desglose). La OC y el pago son controles internos de conciliación, no requisitos del SAT.",
+      "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-002",
+      "origen": "sintetico",
+      "categoria": "control",
+      "descripcion": "Honorarios profesionales con retenciones correctas (control)",
+      "resultado_id": "C02",
+      "esperado": {
+        "estado": "LISTO",
+        "hallazgos": [],
+        "evidencia": {
+          "oc.monto_factura": "953.33"
+        }
+      },
+      "fundamento": "LISR art. 106 (retención de ISR por servicios profesionales de persona física); LIVA art. 1-A fr. II a) y RLIVA art. 3 fr. I a) (retención de 2/3 de IVA). Ver nota de revisión: el emisor del caso tiene RFC de 12 y el motor solo retiene con emisor de 13.",
+      "nota_fiscalista": "Emisor con RFC de 12 (NDI150203K21, persona moral): la retención de ISR 10% y IVA 2/3 corresponde a servicios profesionales de persona física pagados por persona moral (LISR art. 106; LIVA art. 1-A fr. II a; RLIVA art. 3 fr. I a). El motor solo revisa retenciones con emisor de 13 caracteres (motor_fiscal.py:179). No cambiar el esperado sin validación del fiscalista.",
+      "requiere_validacion_fiscalista": true
+    },
+    {
+      "id": "S-003",
+      "origen": "sintetico",
+      "categoria": "control",
+      "descripcion": "Servicio exento de IVA (control)",
+      "resultado_id": "C03",
+      "esperado": {
+        "estado": "LISTO",
+        "hallazgos": [],
+        "evidencia": {}
+      },
+      "fundamento": "LIVA art. 15 (actos exentos) y Anexo 20 CFDI 4.0 (c_ObjetoImp y traslados). Confirmar con fiscalista que la exención corresponde al servicio.",
+      "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-004",
+      "origen": "sintetico",
+      "categoria": "control",
+      "descripcion": "Nota de crédito con UUID relacionado (control)",
+      "resultado_id": "C04",
+      "esperado": {
+        "estado": "LISTO",
+        "hallazgos": [],
+        "evidencia": {}
+      },
+      "fundamento": "CFF art. 29-A y Anexo 20 CFDI 4.0, TipoDeComprobante E y CfdiRelacionados (TipoRelacion 01). Límite del caso: el motor solo exige que exista un UUID relacionado, no verifica que el origen exista en el contexto.",
+      "limites": "El UUID relacionado ...0099 no existe en el contexto; el motor solo exige que exista un UUID relacionado (motor_fiscal.py:584-586).",
+      "requiere_validacion_fiscalista": true
+    },
+    {
+      "id": "S-005",
+      "origen": "sintetico",
+      "categoria": "integridad",
+      "descripcion": "UUID con forma inválida",
+      "resultado_id": "D01",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "INT_UUID",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          }
+        ],
+        "evidencia": {}
+      },
+      "fundamento": "CFF art. 29-A y Anexo 20 CFDI 4.0: Timbre Fiscal Digital con UUID de 32 caracteres hexadecimales (TimbreFiscalDigital@UUID). Límite del caso: G1 solo revisa longitud menor a 8 (gates.py:49).",
+      "limites": "G1 solo revisa que el UUID tenga longitud menor a 8 (gates.py:49); no valida formato completo.",
+      "requiere_validacion_fiscalista": true
+    },
+    {
+      "id": "S-006",
+      "origen": "sintetico",
+      "categoria": "integridad",
+      "descripcion": "Factura con total en cero",
+      "resultado_id": "D04",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "INT_TOTAL_CERO",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          }
+        ],
+        "evidencia": {}
+      },
+      "fundamento": "CFF art. 29-A y Anexo 20 CFDI 4.0 (Total, SubTotal e impuestos del comprobante). Validar con fiscalista el tratamiento de operaciones sin contraprestación.",
+      "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-007",
+      "origen": "sintetico",
+      "categoria": "vigencia",
+      "descripcion": "Factura cancelada en el SAT",
+      "resultado_id": "D06",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "VIG_ESTATUS",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          }
+        ],
+        "evidencia": {}
+      },
+      "fundamento": "CFF art. 29-A y reglas de cancelación del SAT en la RMF vigente (estatus del comprobante); el número de regla no se verificó en esta revisión y queda para el fiscalista. Límite: el motor confía en el estatus local mientras no haya consulta real al SAT.",
+      "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-008",
+      "origen": "sintetico",
+      "categoria": "fiscal",
+      "descripcion": "IVA de 150 donde van 160 (arrastra total)",
+      "resultado_id": "D07",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "FISCAL_IVA",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          },
+          {
+            "codigo": "FISCAL_TOTAL",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          }
+        ],
+        "evidencia": {}
+      },
+      "fundamento": "LIVA art. 1 (tasa 16%) y Anexo 20 CFDI 4.0 (Traslados, Base e Importe). El art. 5-D de la LIVA regula el cálculo y pago mensual del IVA y solo se cita como contexto del acreditamiento; el descuadre es del CFDI.",
+      "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-009",
+      "origen": "sintetico",
+      "categoria": "fiscal",
+      "descripcion": "Tasa de IVA de 15%",
+      "resultado_id": "D08",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "FISCAL_TASA_INVALIDA",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          }
+        ],
+        "evidencia": {}
+      },
+      "fundamento": "LIVA art. 1 (tasa general 16%) y art. 2-A (tasa 0%); Anexo 20 CFDI 4.0 (TasaOCuota). El art. 2 de la LIVA está derogado (DOF 11-12-2013) y no se cita; la tasa de 8% en región fronteriza no se localizó en los artículos consultados y queda para validación del fiscalista.",
+      "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-010",
+      "origen": "sintetico",
+      "categoria": "fiscal",
+      "descripcion": "Descuento que no está en el concepto",
+      "resultado_id": "D12",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "FISCAL_DESCUENTO",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          }
+        ],
+        "evidencia": {}
+      },
+      "fundamento": "Anexo 20 CFDI 4.0 (Descuento por concepto y total del comprobante). El CFF art. 29-A solo menciona el descuento en un supuesto de la fr. VI; no lo fija como requisito general.",
+      "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-011",
+      "origen": "sintetico",
+      "categoria": "conciliacion",
+      "descripcion": "Factura 60 pesos arriba de la OC",
+      "resultado_id": "D15",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "CONC_DIFERENCIA_OC",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          }
+        ],
+        "evidencia": {
+          "oc.diferencia": "60.00",
+          "oc.excede": "True"
+        }
+      },
+      "fundamento": "Control interno de compras: monto de factura contra OC. No es una regla del Anexo 20; validar con fiscalista el soporte documental de la diferencia.",
+      "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-012",
+      "origen": "sintetico",
+      "categoria": "conciliacion",
+      "descripcion": "PUE sin pago registrado (alerta, no bloqueo)",
+      "resultado_id": "D17",
+      "esperado": {
+        "estado": "LISTO",
+        "hallazgos": [
+          {
+            "codigo": "CONC_PUE_SIN_PAGO",
+            "gravedad": "ALERTA",
+            "causante": "interno"
+          }
+        ],
+        "evidencia": {
+          "pagos.pagado_interno": "0.00"
+        }
+      },
+      "fundamento": "Anexo 20 CFDI 4.0, c_FormaPago y c_MetodoPago: PUE (pago en una sola exhibición) y PPD (pago en parcialidades o diferido). El aviso CONC_PUE_SIN_PAGO es control interno; validar con fiscalista que un PUE sin pago quede LISTO con alerta.",
+      "nota_fiscalista": "PUE sin pago queda LISTO con alerta CONC_PUE_SIN_PAGO; confirmar con fiscalista si el tratamiento es correcto.",
+      "requiere_validacion_fiscalista": true
+    },
+    {
+      "id": "S-013",
+      "origen": "sintetico",
+      "categoria": "complementos",
+      "descripcion": "REP con saldo insoluto mal calculado",
+      "resultado_id": "D18",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "REP_SALDO_INSOLUTO",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          }
+        ],
+        "evidencia": {}
+      },
+      "fundamento": "Guía de llenado del Complemento para Recepción de Pagos (Anexo 20): ImpSaldoInsoluto = ImpSaldoAnt - ImpPagado.",
+      "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-014",
+      "origen": "sintetico",
+      "categoria": "pagos",
+      "descripcion": "PPD con dos parcialidades: la cadena de saldos no empata",
+      "resultado_id": "P03",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "REP_CADENA_SALDOS",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          }
+        ],
+        "evidencia": {
+          "pagos.coincide_rep": "True",
+          "pagos.pagado_interno": "23000.00",
+          "pagos.pagado_rep": "23000.00"
+        }
+      },
+      "fundamento": "Guía de llenado del Complemento para Recepción de Pagos (Anexo 20): ImpSaldoAnt de cada parcialidad debe empatar con el ImpSaldoInsoluto anterior; validar con fiscalista.",
+      "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-015",
+      "origen": "sintetico",
+      "categoria": "contable",
+      "descripcion": "Gasto sin regla contable ni cuenta asignada",
+      "resultado_id": "D21",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "CAT_SIN_REGLA",
+            "gravedad": "ALERTA",
+            "causante": "fiscalista"
+          },
+          {
+            "codigo": "PRE_CUENTA",
+            "gravedad": "BLOQUEO",
+            "causante": "fiscalista"
+          }
+        ],
+        "evidencia": {}
+      },
+      "fundamento": "Reglas contables internas: catálogo de cuentas y pre-flight contable. El Anexo 20 no exige cuenta contable; fundamentar la regla con fiscalista o contador.",
+      "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-016",
+      "origen": "sintetico",
+      "categoria": "moneda",
+      "descripcion": "Fuente Setup: la factura declara TC 17.00 y Setup fija 18.50",
+      "resultado_id": "M05",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "CONC_TIPO_CAMBIO_DISTINTO",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          }
+        ],
+        "evidencia": {
+          "oc.diferencia": "0.00",
+          "oc.tolerancia": "0.00",
+          "pagos.pagado_interno": "116.00"
+        }
+      },
+      "fundamento": "Regla interna de Setup (CONC_TIPO_CAMBIO_DISTINTO): no es un incumplimiento fiscal. La Guía de llenado del CFDI 4.0 (Anexo 20) admite TipoCambio FIX dentro de un porcentaje de c_Moneda; presentar solo como control interno.",
+      "naturaleza": "regla_interna_setup",
+      "nota_fiscalista": "CONC_TIPO_CAMBIO_DISTINTO es regla interna de Setup; la Guía de llenado CFDI 4.0 (Anexo 20) admite el FIX dentro de un porcentaje de c_Moneda. No presentar como incumplimiento fiscal.",
+      "requiere_validacion_fiscalista": true
+    },
+    {
+      "id": "S-017",
+      "origen": "sintetico",
+      "categoria": "complementos",
+      "descripcion": "REP en USD un centavo abajo del total en pesos",
+      "resultado_id": "P06",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "REP_MONTO_TOTAL",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          }
+        ],
+        "evidencia": {
+          "pagos.coincide_rep": "True",
+          "pagos.pagado_interno": "116.00",
+          "pagos.pagado_rep": "116.00"
+        }
+      },
+      "fundamento": "Guía de llenado del Complemento para Recepción de Pagos (Anexo 20): MontoTotalPagos en USD convertido a pesos con TipoCambioP; un centavo abajo bloquea según política interna.",
+      "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-018",
+      "origen": "sintetico",
+      "categoria": "integridad",
+      "descripcion": "RFC del emisor incompleto",
+      "resultado_id": "D02",
+      "fundamento": "CFF art. 29-A fr. I y Anexo 20 CFDI 4.0: RFC del emisor con estructura de 12 (moral) o 13 (física) caracteres. El caso solo prueba un RFC truncado.",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "INT_RFC_EMISOR",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          }
+        ],
+        "evidencia": {}
+      },
+      "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-019",
+      "origen": "sintetico",
+      "categoria": "integridad",
+      "descripcion": "Factura con fecha futura",
+      "resultado_id": "D03",
+      "fundamento": "CFF art. 29-A y Anexo 20 CFDI 4.0 (Fecha de expedición con hora y zona; no debe ser posterior al momento de emisión). Validar la tolerancia de reloj con fiscalista.",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "INT_FECHA_FUTURA",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          }
+        ],
+        "evidencia": {}
+      },
+      "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-020",
+      "origen": "sintetico",
+      "categoria": "integridad",
+      "descripcion": "RFC del receptor incompleto",
+      "resultado_id": "D05",
+      "fundamento": "CFF art. 29-A fr. IV (RFC del receptor) y Anexo 20 CFDI 4.0: RFC del receptor con estructura de 12 o 13 caracteres. El caso solo prueba un RFC truncado.",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "INT_RFC_RECEPTOR",
+            "gravedad": "BLOQUEO",
+            "causante": "interno"
+          }
+        ],
+        "evidencia": {}
+      },
+      "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-021",
+      "origen": "sintetico",
+      "categoria": "fiscal",
+      "descripcion": "Total sumado de más",
+      "resultado_id": "D09",
+      "fundamento": "CFF art. 29-A y Anexo 20 CFDI 4.0: Total = SubTotal - Descuento + impuestos trasladados - impuestos retenidos.",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "FISCAL_TOTAL",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          }
+        ],
+        "evidencia": {}
+      },
+      "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-022",
+      "origen": "sintetico",
+      "categoria": "fiscal",
+      "descripcion": "Factura sin conceptos",
+      "resultado_id": "D10",
+      "fundamento": "CFF art. 29-A fr. V (conceptos: cantidad, unidad de medida, descripción, valor unitario e importe) y Anexo 20 CFDI 4.0 (Conceptos obligatorios del comprobante).",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "FISCAL_SIN_CONCEPTOS",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          },
+          {
+            "codigo": "FISCAL_SUBTOTAL",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          },
+          {
+            "codigo": "FISCAL_IVA",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          },
+          {
+            "codigo": "FISCAL_TOTAL",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          }
+        ],
+        "evidencia": {}
+      },
+      "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-023",
+      "origen": "sintetico",
+      "categoria": "fiscal",
+      "descripcion": "Dólares con tipo de cambio 1",
+      "resultado_id": "D11",
+      "fundamento": "CFF art. 29-A y Anexo 20 CFDI 4.0 (TipoCambio obligatorio en moneda extranjera); guía de llenado del CFDI 4.0: se puede registrar el FIX conforme a la moneda, dentro del porcentaje de c_Moneda; el FIX del día de emisión publicado por el Banco de México se contempla como opción para integrantes del sistema financiero. Validar criterio con fiscalista.",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "FISCAL_TIPO_CAMBIO",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          }
+        ],
+        "evidencia": {}
+      },
+      "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-024",
+      "origen": "sintetico",
+      "categoria": "conciliacion",
+      "descripcion": "Factura sin orden de compra",
+      "resultado_id": "D13",
+      "fundamento": "Control interno de compras: OC aprobada. No es un requisito del CFDI ni del Anexo 20; su valuación fiscal depende del soporte de la operación.",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "CONC_SIN_OC",
+            "gravedad": "BLOQUEO",
+            "causante": "interno"
+          }
+        ],
+        "evidencia": {}
+      },
+      "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-025",
+      "origen": "sintetico",
+      "categoria": "conciliacion",
+      "descripcion": "Orden de compra sin aprobar",
+      "resultado_id": "D14",
+      "fundamento": "Control interno de compras: OC aprobada. No es un requisito del CFDI ni del Anexo 20.",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "CONC_OC_NO_APROBADA",
+            "gravedad": "BLOQUEO",
+            "causante": "interno"
+          }
+        ],
+        "evidencia": {}
+      },
+      "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-026",
+      "origen": "sintetico",
+      "categoria": "conciliacion",
+      "descripcion": "Pago que excede la factura",
+      "resultado_id": "D16",
+      "fundamento": "Control interno de tesorería: pago que excede la factura. No es regla del SAT; validar con fiscalista el tratamiento de sobrepagos o anticipos.",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "CONC_SOBREPAGO",
+            "gravedad": "BLOQUEO",
+            "causante": "interno"
+          }
+        ],
+        "evidencia": {
+          "pagos.pagado_interno": "2000.00",
+          "pagos.sobrepago": "True"
+        }
+      },
+      "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-027",
+      "origen": "sintetico",
+      "categoria": "complementos",
+      "descripcion": "Complemento de pago sobre una PUE",
+      "resultado_id": "D19",
+      "fundamento": "Guía de llenado del Complemento para Recepción de Pagos (Anexo 20): aplica a CFDI en PPD; el caso marca un complemento sobre una factura PUE. Validar con fiscalista si procede el bloqueo.",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "REP_PADRE_PUE",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          }
+        ],
+        "evidencia": {}
+      },
+      "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-028",
+      "origen": "sintetico",
+      "categoria": "complementos",
+      "descripcion": "REP que declara otro monto total",
+      "resultado_id": "D20",
+      "fundamento": "Guía de llenado del Complemento para Recepción de Pagos (Anexo 20): MontoTotalPagos = suma de Monto por TipoCambioP de cada nodo Pago (no por documento relacionado), con congruencia contra ImpPagado.",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "REP_MONTO_TOTAL",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          }
+        ],
+        "evidencia": {}
+      },
+      "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-029",
+      "origen": "sintetico",
+      "categoria": "tolerancia",
+      "descripcion": "Material: diferencia de $20.00 contra límite de $20.00",
+      "resultado_id": "T01",
+      "fundamento": "Política interna de tolerancias del Setup (materiales 2% = 200 puntos base); el SAT no fija tolerancias entre factura y OC. La diferencia exacta de $20.00 contra límite de $20.00 genera ALERTA, no bloqueo.",
+      "esperado": {
+        "estado": "LISTO",
+        "hallazgos": [
+          {
+            "codigo": "CONC_TOLERANCIA",
+            "gravedad": "ALERTA",
+            "causante": "fiscalista"
+          }
+        ],
+        "evidencia": {
+          "oc.diferencia": "20.00",
+          "oc.excede": "False",
+          "oc.monto_factura": "1020.00",
+          "oc.monto_oc": "1000.00",
+          "oc.tolerancia": "20.00"
+        }
+      },
+      "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-030",
+      "origen": "sintetico",
+      "categoria": "tolerancia",
+      "descripcion": "Material: un centavo arriba del límite bloquea",
+      "resultado_id": "T02",
+      "fundamento": "Política interna de tolerancias del Setup (materiales 2% = 200 puntos base); un centavo arriba del límite ($20.01 contra $20.00) bloquea.",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "CONC_DIFERENCIA_OC",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          }
+        ],
+        "evidencia": {
+          "oc.diferencia": "20.01",
+          "oc.excede": "True",
+          "oc.monto_factura": "1020.00",
+          "oc.monto_oc": "999.99",
+          "oc.tolerancia": "20.00"
+        }
+      },
+      "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-031",
+      "origen": "sintetico",
+      "categoria": "tolerancia",
+      "descripcion": "Servicios: un centavo de diferencia ya bloquea",
+      "resultado_id": "T03",
+      "fundamento": "Política interna de tolerancias del Setup: servicios con 0 puntos base y $0.00 fijos; $0.01 de diferencia bloquea. No es regla del SAT.",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "CONC_DIFERENCIA_OC",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          }
+        ],
+        "evidencia": {
+          "oc.diferencia": "0.01",
+          "oc.excede": "True",
+          "oc.tolerancia": "0.00"
+        }
+      },
+      "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-032",
+      "origen": "sintetico",
+      "categoria": "tolerancia",
+      "descripcion": "Tolerancia fija: 50 centavos de diferencia son alerta",
+      "resultado_id": "T04",
+      "fundamento": "Política interna de tolerancias del Setup: tolerancia fija de $0.50; diferencia de $0.50 genera ALERTA.",
+      "esperado": {
+        "estado": "LISTO",
+        "hallazgos": [
+          {
+            "codigo": "CONC_TOLERANCIA",
+            "gravedad": "ALERTA",
+            "causante": "fiscalista"
+          }
+        ],
+        "evidencia": {
+          "oc.diferencia": "0.50",
+          "oc.excede": "False",
+          "oc.tolerancia": "0.50"
+        }
+      },
+      "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-033",
+      "origen": "sintetico",
+      "categoria": "tolerancia",
+      "descripcion": "Tolerancia fija: 51 centavos de diferencia bloquean",
+      "resultado_id": "T05",
+      "fundamento": "Política interna de tolerancias del Setup: tolerancia fija de $0.50; diferencia de $0.51 bloquea.",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "CONC_DIFERENCIA_OC",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          }
+        ],
+        "evidencia": {
+          "oc.diferencia": "0.51",
+          "oc.excede": "True",
+          "oc.tolerancia": "0.50"
+        }
+      },
+      "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-034",
+      "origen": "sintetico",
+      "categoria": "setup",
+      "descripcion": "Tipo de gasto ausente en Setup",
+      "resultado_id": "T06",
+      "fundamento": "Configuración interna del Setup: tipo de gasto sin tolerancia configurada. No es una regla del SAT; validar con fiscalista el responsable (sistema).",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "CONC_TIPO_GASTO_NO_CONFIGURADO",
+            "gravedad": "BLOQUEO",
+            "causante": "sistema"
+          }
+        ],
+        "evidencia": {}
+      },
+      "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-035",
+      "origen": "sintetico",
+      "categoria": "control",
+      "descripcion": "Control: factura USD pagada en pesos al cambio exacto",
+      "resultado_id": "M01",
+      "fundamento": "Anexo 20 CFDI 4.0 (TipoCambio) y política interna de conciliación: factura USD 116.00 a 18.50 pagada con $2,146.00 MXN concilia limpio.",
+      "esperado": {
+        "estado": "LISTO",
+        "hallazgos": [],
+        "evidencia": {
+          "oc.diferencia": "0.00",
+          "oc.moneda": "USD",
+          "oc.monto_oc": "116.00",
+          "oc.tolerancia": "0.00",
+          "pagos.moneda_factura": "USD",
+          "pagos.pagado_interno": "116.00",
+          "pagos.sobrepago": "False",
+          "pagos.total_factura": "116.00"
+        }
+      },
+      "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-036",
+      "origen": "sintetico",
+      "categoria": "control",
+      "descripcion": "Control: factura USD contra OC en pesos equivalente",
+      "resultado_id": "M02",
+      "fundamento": "Anexo 20 CFDI 4.0 (TipoCambio) y política interna: factura USD contra OC en pesos por el equivalente a 18.50 concilia limpia.",
+      "esperado": {
+        "estado": "LISTO",
+        "hallazgos": [],
+        "evidencia": {
+          "oc.diferencia": "0.00",
+          "oc.moneda": "MXN",
+          "oc.monto_factura": "2146.00",
+          "oc.monto_oc": "2146.00",
+          "oc.tolerancia": "0.00",
+          "pagos.pagado_interno": "116.00"
+        }
+      },
+      "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-037",
+      "origen": "sintetico",
+      "categoria": "moneda",
+      "descripcion": "Factura USD contra OC en pesos con $54.00 de más",
+      "resultado_id": "M03",
+      "fundamento": "Anexo 20 CFDI 4.0 (TipoCambio) y política interna de conciliación: OC en pesos por $2,200.00 contra factura USD equivalente a $2,146.00; diferencia de -$54.00 bloquea.",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "CONC_DIFERENCIA_OC",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          }
+        ],
+        "evidencia": {
+          "oc.diferencia": "-54.00",
+          "oc.excede": "True",
+          "oc.moneda": "MXN",
+          "oc.monto_factura": "2146.00",
+          "oc.monto_oc": "2200.00",
+          "oc.tolerancia": "0.00"
+        }
+      },
+      "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-038",
+      "origen": "sintetico",
+      "categoria": "moneda",
+      "descripcion": "Un centavo de más en pago en pesos sobre factura USD",
+      "resultado_id": "M04",
+      "fundamento": "Política interna de tesorería y conversión de moneda: un centavo de más en pago en pesos sobre factura USD bloquea. Validar con fiscalista.",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "CONC_SOBREPAGO",
+            "gravedad": "BLOQUEO",
+            "causante": "interno"
+          }
+        ],
+        "evidencia": {
+          "pagos.moneda_factura": "USD",
+          "pagos.pagado_interno": "116.00",
+          "pagos.sobrepago": "True",
+          "pagos.total_factura": "116.00"
+        }
+      },
+      "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-039",
+      "origen": "sintetico",
+      "categoria": "setup",
+      "descripcion": "Fuente Setup sin tipo de cambio para USD",
+      "resultado_id": "M06",
+      "fundamento": "Regla interna de Setup: falta tipo de cambio para USD cuando la fuente es Setup. La Guía de llenado del CFDI 4.0 (Anexo 20) exige TipoCambio para moneda extranjera; validar alcance con fiscalista.",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "CONC_MONEDA_INVALIDA",
+            "gravedad": "BLOQUEO",
+            "causante": "interno"
+          }
+        ],
+        "evidencia": {
+          "pagos.moneda_factura": "USD",
+          "pagos.pagado_interno": "116.00",
+          "pagos.total_factura": "116.00"
+        }
+      },
+      "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-040",
+      "origen": "sintetico",
+      "categoria": "pagos",
+      "descripcion": "PUE con pago parcial: faltan $160.00",
+      "resultado_id": "P01",
+      "fundamento": "Control interno de tesorería: PUE con pago parcial (faltan $160.00) genera ALERTA, no bloqueo. El Anexo 20 (c_FormaPago y c_MetodoPago) exige PUE pagado en una sola exhibición; validar con fiscalista.",
+      "esperado": {
+        "estado": "LISTO",
+        "hallazgos": [
+          {
+            "codigo": "CONC_PUE_PAGO_PARCIAL",
+            "gravedad": "ALERTA",
+            "causante": "interno"
+          }
+        ],
+        "evidencia": {
+          "pagos.pagado_interno": "1000.00",
+          "pagos.sobrepago": "False",
+          "pagos.total_factura": "1160.00"
+        }
+      },
+      "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-041",
+      "origen": "sintetico",
+      "categoria": "pagos",
+      "descripcion": "PPD: tesorería registra $10,000.00 y el REP declara $9,000.00",
+      "resultado_id": "P02",
+      "fundamento": "Control interno de tesorería y Guía de llenado del Complemento de Pagos (Anexo 20): el monto pagado registrado ($10,000.00) debe coincidir con el REP ($9,000.00).",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "CONC_PAGO_NO_COINCIDE",
+            "gravedad": "BLOQUEO",
+            "causante": "interno"
+          }
+        ],
+        "evidencia": {
+          "pagos.coincide_rep": "False",
+          "pagos.pagado_interno": "10000.00",
+          "pagos.pagado_rep": "9000.00"
+        }
+      },
+      "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-042",
+      "origen": "sintetico",
+      "categoria": "pagos",
+      "descripcion": "PPD: complemento con parcialidad 2 sin la 1",
+      "resultado_id": "P04",
+      "fundamento": "Guía de llenado del Complemento para Recepción de Pagos (Anexo 20): número de parcialidad secuencial y continuidad de saldos; validar con fiscalista.",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "REP_PARCIALIDAD",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          }
+        ],
+        "evidencia": {
+          "pagos.coincide_rep": "True",
+          "pagos.pagado_interno": "10000.00",
+          "pagos.pagado_rep": "10000.00"
+        }
+      },
+      "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-043",
+      "origen": "sintetico",
+      "categoria": "control",
+      "descripcion": "Control: factura PPD en USD pagada en pesos con REP",
+      "resultado_id": "P05",
+      "fundamento": "Guía de llenado del Complemento para Recepción de Pagos (Anexo 20): conversión con TipoCambioP; factura PPD en USD pagada en pesos con REP por USD 116.00 exactos concilia limpia.",
+      "esperado": {
+        "estado": "LISTO",
+        "hallazgos": [],
+        "evidencia": {
+          "oc.diferencia": "0.00",
+          "pagos.coincide_rep": "True",
+          "pagos.moneda_factura": "USD",
+          "pagos.pagado_interno": "116.00",
+          "pagos.pagado_rep": "116.00"
+        }
+      },
+      "requiere_validacion_fiscalista": false
+    },
+    {
+      "id": "S-044",
+      "origen": "sintetico",
+      "categoria": "control",
+      "descripcion": "IVA 1A: tasa 0% con IVA 0.00 y total 1000.00 (control)",
+      "resultado_id": "C05",
+      "esperado": {
+        "estado": "LISTO",
+        "hallazgos": [],
+        "evidencia": {}
+      },
+      "fundamento": "LIVA art. 2-A (tasa 0% en enajenación de bienes, prestación de servicios independientes, uso o goce temporal de bienes e importación) y Anexo 20 CFDI 4.0 (c_ObjetoImp 02 y traslado a tasa 0%). Criterio pendiente del fiscalista: distinguir 0% de exento y no objeto en el reporte; el caso solo comprueba la aritmética actual.",
+      "requiere_validacion_fiscalista": true
+    },
+    {
+      "id": "S-045",
+      "origen": "sintetico",
+      "categoria": "control",
+      "descripcion": "IVA 1B: base exenta de 1000.00 con IVA 0.00 y total 1000.00 (control)",
+      "resultado_id": "C06",
+      "esperado": {
+        "estado": "LISTO",
+        "hallazgos": [],
+        "evidencia": {}
+      },
+      "fundamento": "LIVA art. 15 (actos exentos) y Anexo 20 CFDI 4.0 (c_ObjetoImp 02 sin traslado). Criterio pendiente del fiscalista: confirmar que la exención corresponde al servicio y cómo distinguirla de 0% y no objeto; el caso solo comprueba la aritmética actual.",
+      "requiere_validacion_fiscalista": true
+    },
+    {
+      "id": "S-046",
+      "origen": "sintetico",
+      "categoria": "fiscal",
+      "descripcion": "IVA 1C: base exenta de 1000.00 con IVA declarado indebido de 160.00 y total fijo de 1160.00",
+      "resultado_id": "D22",
+      "esperado": {
+        "estado": "EXCEPCION",
+        "hallazgos": [
+          {
+            "codigo": "FISCAL_IVA",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          },
+          {
+            "codigo": "FISCAL_TOTAL",
+            "gravedad": "BLOQUEO",
+            "causante": "proveedor"
+          }
+        ],
+        "evidencia": {}
+      },
+      "fundamento": "LIVA art. 15 (operación exenta) y Anexo 20 CFDI 4.0 (en operación exenta no se traslada IVA); CFF art. 29-A. El IVA trasladado de 160.00 y el total de 1160.00 no cuadran contra la base exenta de 1000.00. Criterio pendiente del fiscalista: código y gravedad definitivos; con total fijo de 1000.00 solo se marcaría FISCAL_IVA.",
+      "requiere_validacion_fiscalista": true
+    },
+    {
+      "id": "S-047",
+      "origen": "sintetico",
+      "categoria": "control",
+      "descripcion": "IVA 4: tasa 8% de región fronteriza, base 1000.00, IVA 80.00, total 1080.00, fecha 2026-11-15 (control aritmético)",
+      "resultado_id": "C07",
+      "esperado": {
+        "estado": "LISTO",
+        "hallazgos": [],
+        "evidencia": {}
+      },
+      "fundamento": "LIVA art. 1 (tasa general y estímulo de región fronteriza) y Decreto de estímulo fiscal de la región fronteriza norte. El caso solo comprueba la aritmética 1000.00 x 8% = 80.00 y total 1080.00; el motor no valida región ni fecha. Criterio pendiente del fiscalista: requisitos y vigencia del decreto a la fecha del CFDI (2026-11-15).",
+      "requiere_validacion_fiscalista": true
+    }
+  ],
+  "no_cubiertos": [
+    {
+      "tema": "nomina",
+      "motivo": "Solo aviso INFO XML_NOMINA; no se arma factura (parser_cfdi.py:723-736)."
+    },
+    {
+      "tema": "traslado",
+      "motivo": "Se trata como factura; un traslado con total 0 da INT_TOTAL_CERO y FISCAL_FORMA_PAGO, falso positivo probable (parser_cfdi.py:735-737; gates.py:62-63)."
+    },
+    {
+      "tema": "efos_69b",
+      "motivo": "Sin regla ni consulta a listas del SAT."
+    },
+    {
+      "tema": "cancelado_sin_consulta_sat",
+      "motivo": "estatus_sat vale vigente por omision; sin consulta real una cancelada puede pasar G2."
+    },
+    {
+      "tema": "duplicados_globales",
+      "motivo": "Solo deduplicacion dentro del lote (cargador.py:272-311)."
+    },
+    {
+      "tema": "retenciones_no_profesionales",
+      "motivo": "No recalcula arrendamiento, autotransporte, comisionistas ni RESICO distinto."
+    },
+    {
+      "tema": "moneda_extranjera_iva_resultados",
+      "motivo": "Libro de IVA y resultados excluyen moneda extranjera."
+    },
+    {
+      "tema": "no_deducibles_isr",
+      "motivo": "La deducibilidad ISR es marca manual."
+    },
+    {
+      "tema": "complementos_distintos_pago",
+      "motivo": "Solo aviso XML_COMPLEMENTO_NO_AUDITADO (p. ej. Carta Porte)."
+    },
+    {
+      "tema": "estatus_sat_real_y_efirma",
+      "motivo": "Sin validar contra SAT real."
+    },
+    {
+      "tema": "notas_credito_otro_mes",
+      "motivo": "No se maneja el efecto contable de notas de otro mes."
+    }
+  ],
+  "semilla_base": 0,
+  "alcance": "Solo el tablero base ampliado a 47 casos (sin semilla o semilla 0). Las semillas 7, 19 y 42 no se evalúan con este manifiesto: sus importes absolutos y cantidad de casos cambian.",
+  "nota_evidencia": "esperado.evidencia incluye todas las claves de la definicion escrita a mano del simulador; en algunos casos agrega claves adicionales que el simulador tambien declara y que no contradicen esa definicion.",
+  "revision_fiscalista": [
+    {
+      "caso": "S-002",
+      "resultado_id": "C02",
+      "motivo": "Honorarios con retenciones y emisor RFC de 12 (persona moral): la retención 10% ISR y 2/3 IVA corresponde a persona física (LISR art. 106; LIVA art. 1-A fr. II a; RLIVA art. 3 fr. I a). El motor solo retiene con emisor de 13 (motor_fiscal.py:179). No cambiar el esperado sin validación."
+    },
+    {
+      "caso": "S-004",
+      "resultado_id": "C04",
+      "motivo": "Nota de crédito con UUID relacionado que no existe en el contexto; el motor solo exige que haya un UUID (motor_fiscal.py:584-586)."
+    },
+    {
+      "caso": "S-005",
+      "resultado_id": "D01",
+      "motivo": "G1 solo revisa longitud menor a 8 del UUID (gates.py:49); límite del caso."
+    },
+    {
+      "caso": "S-012",
+      "resultado_id": "D17",
+      "motivo": "PUE sin pago queda LISTO con alerta CONC_PUE_SIN_PAGO; confirmar tratamiento fiscal."
+    },
+    {
+      "caso": "S-016",
+      "resultado_id": "M05",
+      "motivo": "CONC_TIPO_CAMBIO_DISTINTO es regla interna de Setup; la Guía de llenado CFDI 4.0 (Anexo 20) admite el FIX dentro de un porcentaje de c_Moneda. No presentar como incumplimiento fiscal."
+    },
+    {
+      "caso": "todos",
+      "resultado_id": "todos",
+      "motivo": "Todos los esperados requieren nombre/rol del fiscalista, fecha y criterio de validación antes de quitar la etiqueta de borrador interno."
+    },
+    {
+      "caso": "huecos",
+      "resultado_id": "no_cubiertos",
+      "motivo": "Comportamiento de traslados (se tratan como factura) y nómina (solo INFO XML_NOMINA) requieren validación del fiscalista."
+    }
+  ]
+}

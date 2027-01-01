@@ -47,9 +47,11 @@ Documentación interactiva en `http://127.0.0.1:8000/docs`.
 | `POST /api/v1/autorizaciones/{id}/aprobar` | Otro administrador | Segundo factor (TOTP o passkey) para acciones de cuatro ojos |
 | `POST /api/v1/autorizaciones/{id}/token` | Solicitante | Emite el token temporal de un solo uso |
 | `GET /api/v1/cuenta/escritorio/*` | Público según ruta | Solicitudes de la PWA y de la ventana de passkey: info, desafío, confirmación y resultado |
-| `POST /api/v1/cuenta/sesiones` | Público | Login de cuenta base; acepta `recordar: true` para una sesión persistente que se renueva con el uso (`AUDITORIA_SESION_PERSISTENTE_DIAS`, 30 días de inactividad por omisión); la respuesta trae `persistente`, `expira_en` y `requiere_configurar_segundo_factor` cuando la sesión solo sirve para activar MFA o registrar/confirmar una passkey |
+| `POST /api/v1/cuenta/sesiones` | Público | Login de cuenta base; acepta `recordar: true` para una sesión persistente que se renueva con el uso (`AUDITORIA_SESION_PERSISTENTE_DIAS`, 30 días de inactividad por omisión); la respuesta trae `persistente`, `expira_en` y `requiere_configurar_segundo_factor` cuando la sesión solo sirve para activar MFA o registrar/confirmar una passkey (solo ocurre si la cuenta aún no tiene ningún factor; con TOTP activo o alguna passkey vigente, la contraseña sola da 401) |
 | `POST /api/v1/cuenta/sesiones/passkey/desafio` | Público | Desafío WebAuthn de acceso. Con `email` limita a las passkeys de esa cuenta (`allowCredentials`); con cuerpo vacío o sin `email` emite un desafío descubrible (`descubrible: true`, sin `allowCredentials`) para que el dispositivo elija la passkey |
 | `POST /api/v1/cuenta/sesiones/passkey` | Público | Entra con la aserción de la passkey. Sin `email` identifica la cuenta por la credencial descubrible y valida `userHandle` si viene; con `email` usa el flujo ligado a esa cuenta. Acepta `recordar: true` para sesión persistente |
+| `GET /api/v1/cuenta/sesiones` | Sesión de cuenta completa | Lista las sesiones activas de la cuenta (fecha de creación, vencimiento, última actividad, si es persistente, dispositivo y cuál es la actual), sin tokens |
+| `DELETE /api/v1/cuenta/sesiones` | Sesión de cuenta completa | Cierra todas las sesiones activas de la cuenta, incluida la actual |
 | `POST /api/v1/cuenta/escritorio/solicitud-movil` | Público | Pide la passkey de un móvil de confianza desde el login con solo el correo (sin contraseña); responde igual si la cuenta no existe o no tiene móvil de confianza, no revela el nombre y limita a 10 solicitudes por cuenta y servicio cada 10 minutos |
 | `POST /api/v1/cuenta/escritorio/autorizar-movil` | Sesión de cuenta (también la de alta) | Crea la sesión recordada del equipo y una solicitud de acceso con la passkey de un móvil/dispositivo de confianza; devuelve enlace `/aprobaciones/?escritorio=...`, QR y token recordado |
 | `POST /api/v1/cuenta/eventos/pase` | Sesión de cuenta completa | Pase temporal (10 min, en memoria) para abrir el canal SSE de la cuenta en este servicio |
@@ -83,10 +85,19 @@ Documentación interactiva en `http://127.0.0.1:8000/docs`.
   fallido y no emite sesión. Los usuarios sin MFA aún pueden entrar para darse
   de alta el segundo factor; las operaciones sensibles ya lo exigían.
 - En la cuenta base, una sesión creada solo con contraseña (registro o login
-  sin TOTP/passkey) es una **sesión de alta**: solo puede consultar `/cuenta/yo`
+  sin TOTP/passkey) es una **sesión de alta**: solo existe para cuentas que
+  todavía no tienen ningún segundo factor y solo puede consultar `/cuenta/yo`
   y configurar MFA o passkeys. Activar MFA o confirmar una passkey promueve esa
   misma sesión a completa; hasta entonces `/cuenta/accesos`, `/cuenta/acceso`,
-  dispositivos y equipos recordados responden 403.
+  dispositivos y equipos recordados responden 403. Si la cuenta ya tiene
+  cualquier segundo factor (TOTP activo o al menos una passkey vigente), la
+  contraseña sola responde 401 y no emite sesión; una sesión de alta anterior
+  deja de servir para registrar factores u operar (403). La recuperación
+  cuando se pierde el teléfono o el único factor la hace Soporte con
+  `POST /api/v1/soporte/cuentas/{id}/segundo-factor/restablecer`, que revoca
+  passkeys, dispositivos, TOTP y sesiones y deja la cuenta lista para un alta
+  (un `id` que no es UUID responde 404, no 500)
+  inicial nueva; queda en la bitácora de identidad.
 - Contraseñas con scrypt, sal aleatoria por usuario y comparación en tiempo
   constante. Tras 5 intentos fallidos la cuenta se bloquea 15 minutos (429).
 - Tokens de sesión y de autorización opacos (256 bits aleatorios); en la base
@@ -100,15 +111,51 @@ Documentación interactiva en `http://127.0.0.1:8000/docs`.
   híbrida post-cuántica (X25519 + ML-KEM-768 + AES-256-GCM, ver `cripto.py`).
 - Passkeys WebAuthn ES256 como step-up alterno al TOTP: registro con
   atestación `none`, desafío de un solo uso de 5 minutos, validación de origen,
-  `rpIdHash`, firma y contador. El desafío queda atado a la autorización exacta.
+  `rpIdHash`, firma y contador. El servidor exige que el autenticador confirme
+  presencia (`UP`) **y verificación del usuario (`UV`: PIN, huella o rostro)**
+  tanto al registrar como al autenticar; una passkey con `UP=1` y `UV=0` se
+  rechaza. El desafío queda atado a la autorización exacta.
   Las passkeys descubribles piden `residentKey: "required"` y
   `userVerification: "required"`; el acceso sin correo identifica la cuenta por
   la credencial registrada, comprueba el `userHandle` si el autenticador lo
   envía y consume el desafío una sola vez.
 - Las sesiones de cuenta con `persistente: true` (las que guarda la PWA) se
   renuevan con cada uso hasta `AUDITORIA_SESION_PERSISTENTE_DIAS` días de
-  inactividad; sin esa marca conservan `AUDITORIA_SESION_HORAS`. Cerrar sesión
-  las revoca de inmediato y cambiar la contraseña revoca las demás.
+  inactividad; sin esa marca conservan `AUDITORIA_SESION_HORAS`. Además tienen
+  una vigencia máxima absoluta de `AUDITORIA_SESION_PERSISTENTE_MAX_DIAS` días
+  desde su creación (90 por omisión): al llegar a ella la sesión responde 401
+  aunque se haya usado hace poco y hay que volver a entrar con la passkey.
+  Cerrar sesión las revoca de inmediato y cambiar la contraseña revoca las demás.
+- Las sesiones creadas al entrar con una passkey, al vincular el teléfono y
+  las del escritorio aprobadas por el móvil quedan ligadas a su dispositivo y
+  credencial (`cuentas_sesiones.dispositivo_id` y `credencial_id`; en las
+  solicitudes de escritorio la migración `006` guarda quién las aprobó).
+  Revocar el dispositivo o borrar la passkey cierra de inmediato las sesiones
+  abiertas con ellos, incluida la persistente. La cuenta puede revisar sus
+  sesiones activas y cerrar todas. Las sesiones anteriores a la migración
+  `005` no tienen ese vínculo; no se cierran al migrar, pero se revocan en
+  cuanto la cuenta revoca cualquier passkey o dispositivo. La revocación cierra
+  **todas** las sesiones sin vínculo de la cuenta: también las de contraseña y
+  TOTP vigentes (incluidas las persistentes) y la propia sesión que hace la
+  revocación si entró así. Es deliberado, para que un móvil perdido no deje una
+  sesión abierta; el dueño vuelve a entrar con TOTP o con otra passkey. Las
+  sesiones abiertas con **otra passkey** de la misma cuenta no se cierran: la
+  revocación solo alcanza a las ligadas a lo revocado y a las de contraseña y
+  TOTP. La interfaz de `/cuenta/`, `/aprobaciones/` y `/soporte/` avisa antes de
+  confirmar con ese alcance exacto.
+- La migración de identidad `006` fija `lock_timeout = '5s'` antes del `ALTER`
+  para no esperar indefinidamente si hay un lector abierto sobre la tabla; si
+  vence, esa petición falla y la siguiente petición que use identidad reintenta
+  la migración (no hace falta reiniciar).
+- Ni `/aprobaciones/` ni `/cuenta/` guardan tokens en `localStorage`: la
+  sesión de la cuenta viaja en una cookie `HttpOnly`, `SameSite=Strict` y
+  `Secure` en HTTPS limitada a `/api/v1/cuenta`; el token de empresa vive solo
+  en memoria y se renueva con la cookie al recargar. Ambas rutas responden con
+  `Content-Security-Policy` estricta (`script-src 'self'`, `frame-ancestors
+  'none'`, `base-uri 'none'`, `object-src 'none'`; los estilos en línea del
+  propio HTML requieren `style-src 'self' 'unsafe-inline'`), además de
+  `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` y
+  `Referrer-Policy: no-referrer`.
 - RLS activado y forzado en usuarios, sesiones, autorizaciones, bitácora,
   passkeys, desafíos y recuperaciones; sin empresa en la sesión no se devuelve
   ninguna fila.
@@ -126,6 +173,7 @@ Documentación interactiva en `http://127.0.0.1:8000/docs`.
 | `AUDITORIA_BLOQUEO_MIN` | Minutos de bloqueo | 15 |
 | `AUDITORIA_SESION_HORAS` | Vigencia de sesiones normales de la cuenta base (1 a 168) | 12 |
 | `AUDITORIA_SESION_PERSISTENTE_DIAS` | Días de inactividad que dura una sesión persistente de la PWA (1 a 365) | 30 |
+| `AUDITORIA_SESION_PERSISTENTE_MAX_DIAS` | Vida máxima absoluta de una sesión persistente desde su creación (1 a 365) | 90 |
 
 La criptografía híbrida está probada en `cripto.py` y `pruebas_cripto.py`:
 sobres versionados con `alg` y `kid`, y firmas Ed25519 + ML-DSA-65 para la

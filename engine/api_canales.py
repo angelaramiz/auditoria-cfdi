@@ -14,10 +14,11 @@ import hmac
 import json
 import os
 import secrets
+import sys
 import threading
 import time
 from collections import deque
-from uuid import uuid4  # noqa: F401  (compatibilidad con pruebas que parchean)
+from uuid import UUID, uuid4  # noqa: F401  (compatibilidad con pruebas que parchean)
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel, Field
@@ -57,10 +58,12 @@ class ClaveEntrada(BaseModel):
 
 
 class ConfigEntrada(BaseModel):
+    id: UUID | None = None
     tipo: str = Field(pattern="^(imap|excel_mapeo|webhook)$")
     nombre: str = Field(min_length=1, max_length=80)
     config: dict
     conservar_password: bool = False
+    activo: bool | None = None
 
 
 class VistaPreviaEntrada(BaseModel):
@@ -257,10 +260,16 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                 # puerto, usuario y seguridad) no cambia; así no se reenvía a
                 # otro servidor.
                 with conexion(sesion["tenant_id"]) as con:
-                    previa = con.execute(
-                        "SELECT config_cifrada FROM canales_config WHERE tenant_id = %s AND tipo = 'imap' AND nombre = %s",
-                        (str(sesion["tenant_id"]), entrada.nombre.strip()),
-                    ).fetchone()
+                    if entrada.id is not None:
+                        previa = con.execute(
+                            "SELECT config_cifrada FROM canales_config WHERE id = %s AND tipo = 'imap'",
+                            (str(entrada.id),),
+                        ).fetchone()
+                    else:
+                        previa = con.execute(
+                            "SELECT config_cifrada FROM canales_config WHERE tenant_id = %s AND tipo = 'imap' AND nombre = %s",
+                            (str(sesion["tenant_id"]), entrada.nombre.strip()),
+                        ).fetchone()
                 if not previa:
                     raise HTTPException(status_code=400, detail="No hay una contraseña guardada para este buzón; escríbela.")
                 try:
@@ -293,21 +302,58 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             cifrada = boveda().cifrar_texto(json.dumps(config_a_guardar, ensure_ascii=False, sort_keys=True))
         except (TypeError, ValueError) as error:
             raise HTTPException(status_code=400, detail="La configuración no se pudo cifrar ni serializar.") from error
+        nombre = entrada.nombre.strip()
         with conexion(sesion["tenant_id"]) as con:
-            fila = con.execute(
-                """
-                INSERT INTO canales_config (tenant_id, tipo, nombre, config_cifrada)
-                VALUES (%s, %s, %s, %s)
-                ON CONFLICT (tenant_id, tipo, nombre) DO UPDATE
-                   SET config_cifrada = EXCLUDED.config_cifrada, activo = true, actualizado_en = now()
-                RETURNING id, tipo, nombre, activo, creado_en, actualizado_en,
-                          ultimo_sondeo_en, ultimo_error, ultimos_mensajes
-                """,
-                (str(sesion["tenant_id"]), entrada.tipo, entrada.nombre.strip(), cifrada),
-            ).fetchone()
+            if entrada.id is not None:
+                actual = con.execute(
+                    "SELECT id, tipo, nombre, activo FROM canales_config WHERE id = %s FOR UPDATE",
+                    (str(entrada.id),),
+                ).fetchone()
+                if not actual:
+                    raise HTTPException(status_code=404, detail="Configuración de canal no encontrada.")
+                if actual["tipo"] != entrada.tipo:
+                    raise HTTPException(status_code=400, detail="El tipo de configuración no coincide con el que se edita.")
+                choque = con.execute(
+                    "SELECT id FROM canales_config WHERE tenant_id = %s AND tipo = %s AND nombre = %s AND id <> %s",
+                    (str(sesion["tenant_id"]), entrada.tipo, nombre, str(entrada.id)),
+                ).fetchone()
+                if choque:
+                    raise HTTPException(status_code=409, detail="Ya existe una configuración con ese nombre.")
+                nuevo_activo = actual["activo"] if entrada.activo is None else entrada.activo
+                fila = con.execute(
+                    """
+                    UPDATE canales_config
+                       SET nombre = %s, config_cifrada = %s, activo = %s, actualizado_en = now()
+                     WHERE id = %s
+                    RETURNING id, tipo, nombre, activo, creado_en, actualizado_en,
+                              ultimo_sondeo_en, ultimo_error, ultimos_mensajes
+                    """,
+                    (nombre, cifrada, nuevo_activo, str(entrada.id)),
+                ).fetchone()
+                detalle_bitacora = {
+                    "config_id": str(fila["id"]), "tipo": entrada.tipo, "nombre": fila["nombre"],
+                    "nombre_anterior": actual["nombre"], "edicion": True,
+                }
+            else:
+                fila = con.execute(
+                    """
+                    INSERT INTO canales_config (tenant_id, tipo, nombre, config_cifrada, activo)
+                    VALUES (%s, %s, %s, %s, COALESCE(%s, true))
+                    ON CONFLICT (tenant_id, tipo, nombre) DO UPDATE
+                       SET config_cifrada = EXCLUDED.config_cifrada,
+                           activo = COALESCE(%s, canales_config.activo),
+                           actualizado_en = now()
+                    RETURNING id, tipo, nombre, activo, creado_en, actualizado_en,
+                              ultimo_sondeo_en, ultimo_error, ultimos_mensajes
+                    """,
+                    (str(sesion["tenant_id"]), entrada.tipo, nombre, cifrada, entrada.activo, entrada.activo),
+                ).fetchone()
+                detalle_bitacora = {
+                    "config_id": str(fila["id"]), "tipo": entrada.tipo, "nombre": fila["nombre"],
+                }
             bitacora(
                 con, sesion["tenant_id"], sesion["usuario_id"], "canal_config_guardada",
-                {"config_id": str(fila["id"]), "tipo": entrada.tipo, "nombre": fila["nombre"]},
+                detalle_bitacora,
             )
         fila_publica = dict(fila)
         fila_publica["config_cifrada"] = cifrada
@@ -532,6 +578,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             return []
 
         with conexion(sesion["tenant_id"]) as con:
+            inicio_log = time.perf_counter()
             buzon = con.execute(
                 "SELECT id, nombre FROM canales_config WHERE id = %s AND tipo = 'imap'",
                 (config_id,),
@@ -553,6 +600,11 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                 "SELECT count(*) AS n FROM correo_mensajes WHERE config_id = %s",
                 (str(buzon["id"]),),
             ).fetchone()["n"]
+        print(
+            f"GET /api/v1/canales/correo/{config_id}/mensajes filas={len(filas)} total={total} "
+            f"limite={limite} duracion_ms={(time.perf_counter() - inicio_log) * 1000:.1f}",
+            file=sys.stderr, flush=True,
+        )
         return {
             "buzon": {"id": str(buzon["id"]), "nombre": buzon["nombre"]},
             "total": int(total or 0),

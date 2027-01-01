@@ -1,8 +1,8 @@
-import { FormEvent, useEffect, useState } from "react";
-import { descargarArchivo, pedir } from "./api";
-import { claseEstado, dosDigitos, mensajeDe, periodoAnterior } from "./comun";
+import { FormEvent, useEffect, useRef, useState } from "react";
+import { descargarArchivo, ErrorApi, pedir, registrarCopiaHoja } from "./api";
+import { claseEstado, dosDigitos, EtiquetaEstado, mensajeDe, periodoAnterior } from "./comun";
 import ContabilidadConfig from "./ContabilidadConfig";
-import HojaCalculo, { type ColumnaHoja, type FilaHoja } from "./HojaCalculo";
+import HojaCalculo, { type ColumnaHoja, type EstadoExportacionHoja, type FilaHoja } from "./HojaCalculo";
 
 type ReglaEstado = { id?: string; tipo?: string; patron?: string; prioridad?: number | null } | null;
 
@@ -56,10 +56,47 @@ type FilaCuentaHoja = {
 
 type BloqueEstado = { cuentas: CuentaEstado[]; total: string };
 
+type DiferenciaCierre = {
+  tipo?: string;
+  factura_uuid?: string;
+  item_clave?: string;
+  descripcion?: string | null;
+  antes?: string | null;
+  ahora?: string | null;
+  cuenta_antes?: string | null;
+  cuenta_ahora?: string | null;
+  importe?: string | null;
+  importe_antes?: string | null;
+  importe_ahora?: string | null;
+  periodo_foto?: string;
+  periodo_actual?: string;
+  bloque?: string;
+  grupo?: string;
+  campo?: string;
+};
+
 type EstadoResultados = {
   periodo: { anio: number; mes: number; desde: string; hasta: string; empresa_rfc: string; empresa_nombre: string };
   estado?: string;
   completo: boolean;
+  polizas?: { completa: boolean; etiqueta: string; exportable: boolean; contabilizable?: boolean };
+  cerrado?: boolean;
+  version?: number | null;
+  usuario?: string | null;
+  usuario_nombre?: string | null;
+  fecha?: string | null;
+  hash?: string | null;
+  numero_diferencias?: number;
+  diferencias?: DiferenciaCierre[];
+  diferencias_iva?: DiferenciaCierre[];
+  avisos_iva?: string[];
+  estado_cierre?: string;
+  borrador?: boolean;
+  aviso_iva?: string | null;
+  libro_iva_incluido?: boolean;
+  iva_incluido?: boolean;
+  iva_etiqueta?: string | null;
+  iva_motivo?: string | null;
   catalogo?: { cuentas: number; activas: number };
   ingresos: BloqueEstado;
   costos: BloqueEstado;
@@ -109,12 +146,15 @@ type PolizaFila = {
   origen_clasificacion: string;
   regla: string;
   justificacion: string;
+  registrado_por?: string;
+  registrado_en?: string;
 };
 
 type PolizasRespuesta = {
   tipo: string;
   periodo: { anio: number; mes: number; desde: string; hasta: string; empresa_rfc?: string; empresa_nombre?: string };
   completo: boolean;
+  polizas?: { completa: boolean; etiqueta: string; exportable: boolean; contabilizable?: boolean };
   cola_en_cero: boolean;
   cuadre: EstadoResultados["cuadre"];
   columnas: string[];
@@ -195,8 +235,40 @@ type RespuestaAlertas = {
   nota?: string;
 };
 
+type ContextoFacturaGuardado = {
+  id?: string | null;
+  unidad: string;
+  placas: string;
+  uso: string;
+  kilometraje?: string | null;
+  responsable?: string;
+  nota?: string;
+  completo?: boolean;
+};
+
+type FilaContextoFactura = {
+  factura_uuid: string;
+  fecha: string;
+  rfc_contraparte: string;
+  nombre_contraparte: string;
+  cuenta_codigo: string;
+  cuentas?: Array<{ codigo: string; nombre: string }>;
+  importe: string;
+  conceptos: number;
+  descripcion: string;
+  contexto: ContextoFacturaGuardado | null;
+  completo: boolean;
+};
+
+type RespuestaContextosFactura = {
+  periodo?: { anio: number; mes: number };
+  contextos: FilaContextoFactura[];
+};
+
 type RespuestaClasif = { cuentaId: string; justificacion: string; recordar: boolean };
 type RespuestaContexto = { unidad: string; placas: string; uso: string; responsable: string; nota: string };
+type RespuestaContextoFactura = { unidad: string; placas: string; uso: string; kilometraje: string; responsable: string; nota: string };
+type RespuestaDuplicado = { decision: "" | "gasto_distinto" | "duplicado"; motivo: string };
 
 const MESES = [
   "enero", "febrero", "marzo", "abril", "mayo", "junio",
@@ -205,6 +277,150 @@ const MESES = [
 
 const CLASIF_VACIA: RespuestaClasif = { cuentaId: "", justificacion: "", recordar: false };
 const CONTEXTO_VACIO: RespuestaContexto = { unidad: "", placas: "", uso: "", responsable: "", nota: "" };
+const CONTEXTO_FACTURA_VACIO: RespuestaContextoFactura = { unidad: "", placas: "", uso: "", kilometraje: "", responsable: "", nota: "" };
+const DUPLICADO_VACIO: RespuestaDuplicado = { decision: "", motivo: "" };
+
+function contextoFacturaValor(fila: FilaContextoFactura | undefined): RespuestaContextoFactura {
+  const ctx = fila?.contexto;
+  if (!ctx) return CONTEXTO_FACTURA_VACIO;
+  return {
+    unidad: ctx.unidad || "",
+    placas: ctx.placas || "",
+    uso: ctx.uso || "",
+    kilometraje: ctx.kilometraje || "",
+    responsable: ctx.responsable || "",
+    nota: ctx.nota || "",
+  };
+}
+
+function importeConMiles(centavos: number): string {
+  const negativo = centavos < 0;
+  const absoluto = Math.abs(centavos);
+  const entero = Math.floor(absoluto / 100).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  const decimales = String(absoluto % 100).padStart(2, "0");
+  return `${negativo ? "-" : ""}${entero}.${decimales}`;
+}
+
+function centavosDeImporte(valor: unknown): number {
+  const limpio = String(valor ?? "").replace(/,/g, "").replace(/−/g, "-").trim();
+  if (!limpio) return 0;
+  const numero = Number(limpio);
+  return Number.isFinite(numero) ? Math.round(numero * 100) : 0;
+}
+
+function textoImportePlano(centavos: number): string {
+  const signo = centavos < 0 ? "-" : "";
+  const absoluto = Math.abs(centavos);
+  return `${signo}${Math.floor(absoluto / 100)}.${String(absoluto % 100).padStart(2, "0")}`;
+}
+
+function renderImporteResultado(valor: unknown, esUtilidad = false) {
+  const texto = String(valor ?? "");
+  if (esUtilidad && (texto.startsWith("-") || texto.startsWith("−"))) {
+    return (
+      <span className="importe-resultado">
+        <span className="importe-negativo">{texto}</span>
+        <span className="subtexto"> pérdida</span>
+      </span>
+    );
+  }
+  return <span className="importe-resultado">{texto}</span>;
+}
+
+function subtotalesPorSeccion(filas: FilaHoja[], campo: "grupo" | "seccion") {
+  const importes: Record<string, number> = { Ingresos: 0, Costos: 0, Gastos: 0 };
+  const facturas = new Set<string>();
+  let pendientes = 0;
+  let pendientesImporte = 0;
+  for (const fila of filas) {
+    const seccion = String(fila[campo] || "");
+    if (seccion === "Pendiente") {
+      pendientes += 1;
+      pendientesImporte += centavosDeImporte(fila.importe);
+      continue;
+    }
+    if (seccion in importes) importes[seccion] += centavosDeImporte(fila.importe);
+    if (fila.factura_uuid) facturas.add(String(fila.factura_uuid));
+  }
+  return {
+    ingresos: importes.Ingresos,
+    costos: importes.Costos,
+    gastos: importes.Gastos,
+    resultado: importes.Ingresos - importes.Costos - importes.Gastos,
+    pendientes,
+    pendientesImporte,
+    facturasUnicas: facturas.size,
+  };
+}
+
+function ResumenTotalesResultados({
+  estado,
+  subtotales,
+  facturasUnicas,
+  esParcial = false,
+  renglones,
+  manuales,
+  reglas,
+}: {
+  estado: EstadoResultados;
+  subtotales: ReturnType<typeof subtotalesPorSeccion>;
+  facturasUnicas?: number | null;
+  esParcial?: boolean;
+  renglones?: number;
+  manuales?: number;
+  reglas?: number;
+}) {
+  const resultadoFiltrado = subtotales.resultado;
+  const etiquetaResultado = esParcial
+    ? "Resultado parcial de lo filtrado (ingresos − costos − gastos)"
+    : "Resultado de lo filtrado (ingresos − costos − gastos)";
+  const pendientesMes = `${estado.pendientes.importe} (${estado.pendientes.filas?.length ?? 0} renglón(es))`;
+  const cuadreMes = estado.cuadre.cuadra
+    ? "cuadra al centavo"
+    : `no cuadra (diferencia ${estado.cuadre.diferencia_vs_facturas})`;
+  return (
+    <div className="resultados-totales">
+      <div>
+        <strong>Del mes completo (no cambia con filtros):</strong> Ingresos {estado.ingresos.total} · Costos {estado.costos.total} · Gastos{" "}
+        {estado.gastos.total} · Utilidad bruta {estado.utilidad_bruta} · Resultado {estado.resultado} · Pendientes {pendientesMes} ·
+        Cuadre: {cuadreMes}
+      </div>
+      <div>
+        <strong>Subtotales de lo filtrado:</strong> Ingresos {textoImportePlano(subtotales.ingresos)} · Costos{" "}
+        {textoImportePlano(subtotales.costos)} · Gastos {textoImportePlano(subtotales.gastos)} · {etiquetaResultado}:{" "}
+        {textoImportePlano(resultadoFiltrado)}
+        {!esParcial && resultadoFiltrado < 0 ? " (pérdida)" : ""}
+        {esParcial ? " (parcial: el filtro oculta renglones; no es el resultado del mes)" : ""}
+        {subtotales.pendientes > 0
+          ? ` · Pendientes fuera de la suma: ${subtotales.pendientes} (${textoImportePlano(subtotales.pendientesImporte)})`
+          : ""}
+        {facturasUnicas !== null && facturasUnicas !== undefined
+          ? ` · Facturas únicas visibles: ${facturasUnicas}`
+          : ` · Facturas únicas del mes: ${estado.cuadre.facturas_incluidas}`}
+      </div>
+      {renglones !== undefined && (
+        <div>
+          <strong>Renglones clasificados visibles:</strong> {renglones} · Manual {manuales ?? 0} · Regla {reglas ?? 0}
+        </div>
+      )}
+    </div>
+  );
+}
+
+const ETIQUETAS_TIPO_ALERTA: Record<string, string> = {
+  no_deducible_sin_justificar: "No deducible sin justificar",
+  presupuesto_excedido: "Presupuesto excedido",
+  fuera_de_horario: "Fuera de horario",
+  consumo_atipico: "Consumo atípico",
+  proveedor_en_vigilancia: "Proveedor en vigilancia",
+  proveedor_rfc_generico: "Proveedor con RFC genérico",
+  combustible_sin_contexto: "Combustible sin contexto",
+  posible_duplicado: "Posible duplicado",
+};
+
+function etiquetaTipoAlerta(tipo: string): string {
+  return ETIQUETAS_TIPO_ALERTA[tipo] || "Alerta fiscal";
+}
 
 export default function ContabilidadVista({
   servidor,
@@ -219,17 +435,33 @@ export default function ContabilidadVista({
 }) {
   const inicial = periodoAnterior();
   const puedeEditar = rol === "administrador" || rol === "fiscalista";
+  const puedeExportar = ["administrador", "fiscalista", "auditor"].includes(rol);
   const [anio, setAnio] = useState(inicial.anio);
   const [mes, setMes] = useState(inicial.mes);
   const [estado, setEstado] = useState<EstadoResultados | null>(null);
   const [preguntas, setPreguntas] = useState<PreguntaContable[]>([]);
   const [alertas, setAlertas] = useState<RespuestaAlertas | null>(null);
+  const [contextosFacturas, setContextosFacturas] = useState<FilaContextoFactura[]>([]);
+  const [contextoFactura, setContextoFactura] = useState<Record<string, RespuestaContextoFactura>>({});
+  const [guardandoContexto, setGuardandoContexto] = useState("");
+  const [duplicadosResp, setDuplicadosResp] = useState<Record<string, RespuestaDuplicado>>({});
   const [cuentas, setCuentas] = useState<CuentaContable[]>([]);
   const [cargando, setCargando] = useState(false);
   const [preparando, setPreparando] = useState(false);
+  const [cerrando, setCerrando] = useState(false);
+  const [reabriendo, setReabriendo] = useState(false);
+  const [confirmarSinIva, setConfirmarSinIva] = useState(false);
+  const [puedeCerrarSinIva, setPuedeCerrarSinIva] = useState(false);
+  const [motivoSinIva, setMotivoSinIva] = useState("");
+  const [motivoReapertura, setMotivoReapertura] = useState("");
   const [mensaje, setMensaje] = useState("");
   const [mensajeTipo, setMensajeTipo] = useState<"info" | "error">("info");
+  const [faltantesSegunda, setFaltantesSegunda] = useState<Array<{ uuid_cfdi: string; motivo: string }>>([]);
   const [version, setVersion] = useState(0);
+  const preparandoRef = useRef(false);
+  const cerrandoRef = useRef(false);
+  const reabriendoRef = useRef(false);
+  const periodoRef = useRef({ anio, mes });
   const [clasif, setClasif] = useState<Record<string, RespuestaClasif>>({});
   const [contexto, setContexto] = useState<Record<string, RespuestaContexto>>({});
   const [guardandoId, setGuardandoId] = useState("");
@@ -241,6 +473,10 @@ export default function ContabilidadVista({
   const [origenPoliza, setOrigenPoliza] = useState("todos");
 
   async function exportarCsv(tipo: "polizas" | "balanza") {
+    if (!puedeExportar) {
+      informar("Solo administrador, fiscalista o auditor pueden descargar exportaciones.", "error");
+      return;
+    }
     setExportando(tipo);
     setMensaje("");
     try {
@@ -255,9 +491,66 @@ export default function ContabilidadVista({
     }
   }
 
+  async function exportarResultados(hoja: "cuentas" | "detalle", estadoHoja?: EstadoExportacionHoja) {
+    if (!puedeExportar) {
+      informar("Solo administrador, fiscalista o auditor pueden descargar exportaciones.", "error");
+      return;
+    }
+    setExportando(hoja);
+    setMensaje("");
+    const params = new URLSearchParams({ anio: String(anio), mes: String(mes), hoja });
+    if (estadoHoja?.busqueda.trim()) params.set("q", estadoHoja.busqueda.trim());
+    if (estadoHoja?.orden) {
+      params.set("orden_clave", estadoHoja.orden.clave);
+      params.set("orden_direccion", estadoHoja.orden.direccion);
+    }
+    for (const [clave, valor] of Object.entries(estadoHoja?.filtros || {})) {
+      if (valor.trim()) params.set(`col_${clave}`, valor.trim());
+    }
+    try {
+      const datos = await descargarArchivo(
+        servidor, token, `/api/v1/contabilidad/resultados/exportacion?${params.toString()}`,
+      );
+      informar(`Descarga lista: ${datos.nombre} (${datos.tamano} bytes).`);
+    } catch (e) {
+      informar(mensajeDe(e), "error");
+    } finally {
+      setExportando("");
+    }
+  }
+
   function informar(texto: string, tipoMensaje: "info" | "error" = "info") {
     setMensaje(texto);
     setMensajeTipo(tipoMensaje);
+  }
+
+  function coincidePeriodo(actual: EstadoResultados | null, ano: number, mesNumero: number): boolean {
+    return !!actual && actual.periodo?.anio === ano && actual.periodo?.mes === mesNumero;
+  }
+
+  function cambiarPeriodo(nuevoAnio: number, nuevoMes: number) {
+    if (!Number.isFinite(nuevoAnio) || !Number.isFinite(nuevoMes)) return;
+    if (nuevoAnio === anio && nuevoMes === mes) return;
+    periodoRef.current = { anio: nuevoAnio, mes: nuevoMes };
+    setAnio(nuevoAnio);
+    setMes(nuevoMes);
+    // Limpia los datos y acciones del mes anterior de inmediato: nada de lo que
+    // estaba visible puede accionarse contra el mes nuevo mientras carga.
+    setEstado(null);
+    setPolizas(null);
+    setPreguntas([]);
+    setAlertas(null);
+    setContextosFacturas([]);
+    setContextoFactura({});
+    setDuplicadosResp({});
+    setConfirmarSinIva(false);
+    setPuedeCerrarSinIva(false);
+    setMotivoSinIva("");
+    setMotivoReapertura("");
+    setFaltantesSegunda([]);
+    setMensaje("");
+    setMensajeTipo("info");
+    setCargando(true);
   }
 
   useEffect(() => {
@@ -268,13 +561,15 @@ export default function ContabilidadVista({
       pedir<{ preguntas: PreguntaContable[] }>(servidor, token, `/api/v1/contabilidad/preguntas?estado=abierta&anio=${anio}&mes=${mes}`),
       pedir<RespuestaAlertas>(servidor, token, `/api/v1/contabilidad/alertas?anio=${anio}&mes=${mes}`),
       pedir<{ cuentas: CuentaContable[] }>(servidor, token, "/api/v1/contabilidad/cuentas"),
+      pedir<RespuestaContextosFactura>(servidor, token, `/api/v1/contabilidad/contextos-gastos?anio=${anio}&mes=${mes}`),
     ])
-      .then(([e, p, a, c]) => {
-        if (!activo) return;
+      .then(([e, p, a, c, ctx]) => {
+        if (!activo || !coincidePeriodo(e, anio, mes)) return;
         setEstado(e);
         setPreguntas(p.preguntas);
         setAlertas(a);
         setCuentas(c.cuentas);
+        setContextosFacturas(ctx.contextos || []);
       })
       .catch((e) => activo && informar(mensajeDe(e), "error"))
       .finally(() => activo && setCargando(false));
@@ -288,14 +583,21 @@ export default function ContabilidadVista({
   useEffect(() => {
     if (pestana !== "polizas") return;
     let activo = true;
+    setPolizas(null);
+    setMensaje("");
+    setMensajeTipo("info");
     setCargandoPolizas(true);
     pedir<PolizasRespuesta>(
       servidor, token, `/api/v1/contabilidad/exportacion?anio=${anio}&mes=${mes}&tipo=polizas&formato=json`,
     )
       .then((r) => {
-        if (activo) setPolizas(r);
+        if (activo && r.periodo?.anio === anio && r.periodo?.mes === mes) setPolizas(r);
       })
-      .catch((e) => activo && informar(mensajeDe(e), "error"))
+      .catch((e) => {
+        if (!activo) return;
+        setPolizas(null);
+        informar(mensajeDe(e), "error");
+      })
       .finally(() => activo && setCargandoPolizas(false));
     return () => {
       activo = false;
@@ -303,20 +605,123 @@ export default function ContabilidadVista({
   }, [servidor, token, anio, mes, recarga, version, pestana]);
 
   async function prepararPeriodo() {
+    if (preparandoRef.current || cargando || !coincidePeriodo(estado, anio, mes)) return;
+    const anioPeticion = anio;
+    const mesPeticion = mes;
+    const periodoVigente = () => periodoRef.current.anio === anioPeticion && periodoRef.current.mes === mesPeticion;
+    preparandoRef.current = true;
     setPreparando(true);
     setMensaje("");
     try {
       const datos = await pedir<{ resumen: { creadas: number; actualizadas: number; reabiertas: number; cerradas: number }; pendientes: number; cola_en_cero: boolean }>(
-        servidor, token, `/api/v1/contabilidad/periodos/${anio}/${mes}/preparar`, { method: "POST" },
+        servidor, token, `/api/v1/contabilidad/periodos/${anioPeticion}/${mesPeticion}/preparar`, { method: "POST" },
       );
+      if (!periodoVigente()) return;
       informar(
         `Periodo preparado: ${datos.resumen.creadas} pregunta(s) nueva(s), ${datos.resumen.actualizadas} actualizada(s), ${datos.resumen.reabiertas} reabierta(s), ${datos.resumen.cerradas} cerrada(s). ${datos.pendientes} pendiente(s).`,
       );
       setVersion((v) => v + 1);
     } catch (e) {
+      if (!periodoVigente()) return;
       informar(mensajeDe(e), "error");
     } finally {
+      preparandoRef.current = false;
       setPreparando(false);
+    }
+  }
+
+  async function cerrarMes() {
+    if (cerrandoRef.current || cargando || !coincidePeriodo(estado, anio, mes)) return;
+    const anioPeticion = anio;
+    const mesPeticion = mes;
+    const periodoVigente = () => periodoRef.current.anio === anioPeticion && periodoRef.current.mes === mesPeticion;
+    cerrandoRef.current = true;
+    setCerrando(true);
+    setMensaje("");
+    setPuedeCerrarSinIva(false);
+    setFaltantesSegunda([]);
+    const confirmaSinIva = confirmarSinIva;
+    const motivo = motivoSinIva;
+    try {
+      const cuerpo = confirmaSinIva
+        ? { sin_iva: true, motivo_sin_iva: motivo.trim() || "Cierre sin IVA confirmado desde la pantalla." }
+        : {};
+      const datos = await pedir<{ version: number }>(
+        servidor, token, `/api/v1/contabilidad/periodos/${anioPeticion}/${mesPeticion}/cerrar`, {
+          method: "POST",
+          body: JSON.stringify(cuerpo),
+        },
+      );
+      if (!periodoVigente()) return;
+      informar(`Mes cerrado: versión ${datos.version} guardada con su foto inmutable.`);
+      setEstado(null);
+      setCargando(true);
+      setVersion((v) => v + 1);
+    } catch (e) {
+      if (!periodoVigente()) return;
+      if (
+        e instanceof ErrorApi && e.status === 409
+        && (e.codigo === "iva_no_disponible" || e.codigo === "iva_no_vigente"
+          || (e.codigo === undefined && /Libro de IVA/i.test(e.message)))
+      ) {
+        setPuedeCerrarSinIva(true);
+      }
+      let faltantesDelCierre = 0;
+      if (e instanceof ErrorApi && e.detalles && Array.isArray(e.detalles.faltantes)) {
+        const faltantes = (e.detalles.faltantes as Array<{ uuid_cfdi?: unknown; motivo?: unknown }>).map((f) => ({
+          uuid_cfdi: String(f.uuid_cfdi || ""),
+          motivo: String(f.motivo || ""),
+        }));
+        faltantesDelCierre = faltantes.length;
+        setFaltantesSegunda(faltantes);
+      }
+      informar(
+        faltantesDelCierre > 0
+          ? "No se puede cerrar el mes: faltan revisiones por completar. Revisa la lista de abajo."
+          : mensajeDe(e),
+        "error",
+      );
+    } finally {
+      setConfirmarSinIva(false);
+      setMotivoSinIva("");
+      cerrandoRef.current = false;
+      setCerrando(false);
+    }
+  }
+
+  async function reabrirMes() {
+    if (reabriendoRef.current || cargando || !coincidePeriodo(estado, anio, mes)) return;
+    const motivo = motivoReapertura.trim();
+    if (!motivo) {
+      informar("Escribe el motivo de la reapertura.", "error");
+      return;
+    }
+    const anioPeticion = anio;
+    const mesPeticion = mes;
+    const periodoVigente = () => periodoRef.current.anio === anioPeticion && periodoRef.current.mes === mesPeticion;
+    reabriendoRef.current = true;
+    setReabriendo(true);
+    setMensaje("");
+    try {
+      const datos = await pedir<{ version_reabierta?: number }>(
+        servidor, token, `/api/v1/contabilidad/periodos/${anioPeticion}/${mesPeticion}/reabrir`, {
+          method: "POST",
+          body: JSON.stringify({ motivo }),
+        },
+      );
+      if (!periodoVigente()) return;
+      const versionTexto = datos.version_reabierta ? ` la versión ${datos.version_reabierta} se conserva y` : "";
+      informar(`Mes reabierto:${versionTexto} el periodo queda como borrador.`);
+      setMotivoReapertura("");
+      setEstado(null);
+      setCargando(true);
+      setVersion((v) => v + 1);
+    } catch (e) {
+      if (!periodoVigente()) return;
+      informar(mensajeDe(e), "error");
+    } finally {
+      reabriendoRef.current = false;
+      setReabriendo(false);
     }
   }
 
@@ -329,7 +734,18 @@ export default function ContabilidadVista({
   async function responder(evento: FormEvent, p: PreguntaContable) {
     evento.preventDefault();
     let cuerpo: Record<string, unknown>;
-    if (p.tipo === "contexto") {
+    if (p.tipo === "duplicado") {
+      const r = duplicadosResp[p.id] || DUPLICADO_VACIO;
+      if (!r.decision) {
+        informar("Elige si es un gasto distinto o un duplicado.", "error");
+        return;
+      }
+      if (r.decision === "gasto_distinto" && !r.motivo.trim()) {
+        informar("Explica por qué es un gasto distinto.", "error");
+        return;
+      }
+      cuerpo = { decision: r.decision, motivo: r.motivo.trim() };
+    } else if (p.tipo === "contexto") {
       const r = contexto[p.id] || CONTEXTO_VACIO;
       if (!r.unidad.trim() || !r.placas.trim() || !r.uso.trim()) {
         informar("Completa unidad, placas y uso para responder el contexto del vehículo.", "error");
@@ -361,12 +777,48 @@ export default function ContabilidadVista({
         method: "POST",
         body: JSON.stringify(cuerpo),
       });
-      informar("Pregunta respondida y clasificación guardada.");
+      informar(
+        p.tipo === "duplicado"
+          ? "Respuesta de posible duplicado guardada."
+          : "Pregunta respondida y clasificación guardada.",
+      );
       setVersion((v) => v + 1);
     } catch (e) {
       informar(mensajeDe(e), "error");
     } finally {
       setGuardandoId("");
+    }
+  }
+
+  async function guardarContextoFactura(evento: FormEvent, fila: FilaContextoFactura) {
+    evento.preventDefault();
+    if (!puedeEditar || estado?.cerrado) return;
+    const r = contextoFactura[fila.factura_uuid] || contextoFacturaValor(fila);
+    if (!r.unidad.trim() || !r.placas.trim() || !r.uso.trim()) {
+      informar("Completa unidad, placas y uso para el contexto de la factura.", "error");
+      return;
+    }
+    setGuardandoContexto(fila.factura_uuid);
+    setMensaje("");
+    try {
+      const cuerpo: Record<string, unknown> = {
+        unidad: r.unidad.trim(),
+        placas: r.placas.trim().toUpperCase(),
+        uso: r.uso.trim(),
+        responsable: r.responsable.trim(),
+        nota: r.nota.trim(),
+      };
+      if (r.kilometraje.trim()) cuerpo.kilometraje = r.kilometraje.trim();
+      await pedir(servidor, token, `/api/v1/contabilidad/contextos-gastos/${fila.factura_uuid}`, {
+        method: "PUT",
+        body: JSON.stringify(cuerpo),
+      });
+      informar("Contexto por factura guardado.");
+      setVersion((v) => v + 1);
+    } catch (e) {
+      informar(mensajeDe(e), "error");
+    } finally {
+      setGuardandoContexto("");
     }
   }
 
@@ -390,6 +842,9 @@ export default function ContabilidadVista({
   const gruposEstado: Array<[string, BloqueEstado]> = estado
     ? [["Ingresos", estado.ingresos], ["Costos", estado.costos], ["Gastos", estado.gastos]]
     : [];
+  const cuentasConMovimiento = estado
+    ? estado.ingresos.cuentas.length + estado.costos.cuentas.length + estado.gastos.cuentas.length
+    : 0;
   const filasEstadoCuentas: FilaCuentaHoja[] = [];
   const filasDetalleEstado: FilaHoja[] = [];
   if (estado) {
@@ -497,9 +952,9 @@ export default function ContabilidadVista({
     { clave: "grupo", etiqueta: "Sección", ancho: 92 },
     { clave: "codigo", etiqueta: "Código", ancho: 88 },
     { clave: "nombre", etiqueta: "Cuenta o concepto", ancho: 260, envolver: true },
-    { clave: "importe", etiqueta: "Importe", ancho: 112, alinear: "der" },
-    { clave: "conceptos", etiqueta: "Conceptos", ancho: 86, alinear: "der" },
-    { clave: "facturas", etiqueta: "Facturas", ancho: 80, alinear: "der" },
+    { clave: "importe", etiqueta: "Importe", ancho: 126, alinear: "der", tipo: "numero", render: (f) => renderImporteResultado(f.importe, Boolean(f.resumen)) },
+    { clave: "conceptos", etiqueta: "Conceptos", ancho: 86, alinear: "der", tipo: "numero" },
+    { clave: "facturas", etiqueta: "Facturas", ancho: 80, alinear: "der", tipo: "numero" },
     { clave: "atributos", etiqueta: "Atributos", ancho: 190, envolver: true },
   ];
 
@@ -510,7 +965,7 @@ export default function ContabilidadVista({
       valor: (f) => `${f.cuenta_codigo} ${f.cuenta_nombre}`,
       render: (f) => (<><strong className="mono">{f.cuenta_codigo}</strong><span className="subtexto">{f.cuenta_nombre}</span></>),
     },
-    { clave: "fecha", etiqueta: "Fecha", ancho: 92 },
+    { clave: "fecha", etiqueta: "Fecha", ancho: 92, tipo: "fecha" },
     { clave: "tipo_cfdi", etiqueta: "Tipo", ancho: 52, alinear: "centro" },
     { clave: "ambito", etiqueta: "Ámbito", ancho: 80 },
     {
@@ -525,10 +980,16 @@ export default function ContabilidadVista({
     { clave: "descripcion", etiqueta: "Descripción", ancho: 280, envolver: true },
     { clave: "clave_prod_serv", etiqueta: "Clave SAT", ancho: 86 },
     { clave: "item_clave", etiqueta: "Renglón", ancho: 120, envolver: true },
-    { clave: "importe", etiqueta: "Importe", ancho: 112, alinear: "der" },
+    { clave: "importe", etiqueta: "Importe", ancho: 126, alinear: "der", tipo: "numero", render: (f) => renderImporteResultado(f.importe, false) },
     {
-      clave: "origen", etiqueta: "Origen", ancho: 92,
-      render: (f) => <span className={f.origen === "Regla" ? "chip chip-ok" : f.origen === "Manual" ? "chip chip-muted" : "chip chip-warn"}>{f.origen}</span>,
+      clave: "origen", etiqueta: "Origen", ancho: 108,
+      render: (f) => (
+        <EtiquetaEstado
+          valor={f.origen}
+          tono={f.origen === "Manual" ? "info" : f.origen === "Regla" ? "neutro" : "alerta"}
+          etiqueta={f.origen}
+        />
+      ),
     },
     {
       clave: "evidencia", etiqueta: "Regla o justificación", ancho: 300, envolver: true,
@@ -556,8 +1017,8 @@ export default function ContabilidadVista({
       valor: (f) => `${f.factura_uuid} ${f.descripcion}`.trim(),
       render: (f) => (<><span className="mono" title={f.factura_uuid}>{f.factura_uuid ? `${f.factura_uuid.slice(0, 8)}.` : "-"}</span><span className="subtexto">{f.descripcion || "-"}</span></>),
     },
-    { clave: "debe", etiqueta: "Debe", ancho: 104, alinear: "der" },
-    { clave: "haber", etiqueta: "Haber", ancho: 104, alinear: "der" },
+    { clave: "debe", etiqueta: "Debe", ancho: 104, alinear: "der", tipo: "numero" },
+    { clave: "haber", etiqueta: "Haber", ancho: 104, alinear: "der", tipo: "numero" },
     {
       clave: "origen_clasificacion", etiqueta: "Origen", ancho: 104,
       valor: (f) => etiquetaOrigenPoliza(f.origen_clasificacion),
@@ -568,7 +1029,35 @@ export default function ContabilidadVista({
       valor: (f) => `${f.regla || ""} ${f.justificacion || ""}`.trim(),
       render: (f) => (<>{f.regla ? <span className="subtexto">{f.regla}</span> : null}{f.justificacion ? <span>{f.justificacion}</span> : null}{!f.regla && !f.justificacion ? <span className="subtexto">-</span> : null}</>),
     },
+    {
+      clave: "registrado_por", etiqueta: "Clasificó", ancho: 150, envolver: true,
+      valor: (f) => f.registrado_por || "",
+      render: (f) => f.registrado_por ? <span>{f.registrado_por}</span> : <span className="subtexto">-</span>,
+    },
+    {
+      clave: "registrado_en", etiqueta: "Cuándo", ancho: 160, envolver: true,
+      valor: (f) => f.registrado_en || "",
+      render: (f) => f.registrado_en ? <span className="mono">{f.registrado_en}</span> : <span className="subtexto">-</span>,
+    },
   ];
+
+  const diferenciasCierre = estado?.diferencias || [];
+  const diferenciasIva = estado?.diferencias_iva || [];
+  const avisosIva = estado?.avisos_iva || [];
+  const preguntasClasificacion = preguntas.filter((p) => p.tipo !== "duplicado");
+  const preguntasDuplicado = preguntas.filter((p) => p.tipo === "duplicado");
+  const contextosSinContexto = contextosFacturas.filter((f) => !f.completo).length;
+  const contextosCompletos = contextosFacturas.length - contextosSinContexto;
+  const resumenUnidades: Record<string, number> = {};
+  for (const fila of contextosFacturas) {
+    if (fila.contexto?.unidad) {
+      const actual = resumenUnidades[fila.contexto.unidad] || 0;
+      resumenUnidades[fila.contexto.unidad] = actual + Math.round(Number(fila.importe || 0) * 100);
+    }
+  }
+  const resumenUnidadesTexto = Object.entries(resumenUnidades)
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([unidad, centavos]) => `${importeConMiles(centavos)} en ${unidad}`);
 
   return (
     <>
@@ -591,7 +1080,7 @@ export default function ContabilidadVista({
             <div className="fila-tres filtro-periodo">
               <label>
                 Mes
-                <select value={mes} onChange={(e) => setMes(Number(e.target.value))}>
+                <select value={mes} onChange={(e) => cambiarPeriodo(anio, Number(e.target.value))}>
                   {MESES.map((nombre, i) => (
                     <option key={nombre} value={i + 1}>{nombre}</option>
                   ))}
@@ -599,7 +1088,7 @@ export default function ContabilidadVista({
               </label>
               <label>
                 Año
-                <input type="number" min={2000} max={2100} value={anio} onChange={(e) => setAnio(Number(e.target.value))} />
+                <input type="number" min={2000} max={2100} value={anio} onChange={(e) => cambiarPeriodo(Number(e.target.value), mes)} />
               </label>
               <label>
                 Origen
@@ -624,9 +1113,23 @@ export default function ContabilidadVista({
                   <span className={polizas.pendientes.filas === 0 ? "chip chip-ok" : "chip chip-warn"}>
                     {polizas.pendientes.filas === 0 ? "Sin pendientes" : `Pendientes ${polizas.pendientes.importe} (${polizas.pendientes.filas})`}
                   </span>
+                  {!polizas.completo && (
+                    <span className="chip chip-bad">Incompleta, no contabilizar</span>
+                  )}
                 </>
               )}
-              <button className="boton boton-secundario" onClick={() => void exportarCsv("polizas")} disabled={exportando !== ""}>
+              <button
+                className="boton boton-secundario"
+                onClick={() => void exportarCsv("polizas")}
+                disabled={!puedeExportar || exportando !== "" || !polizas?.completo}
+                title={
+                  !puedeExportar
+                    ? "Solo administrador, fiscalista o auditor pueden descargar exportaciones."
+                    : polizas && !polizas.completo
+                      ? "Pólizas incompletas, no contabilizar: responde las dudas pendientes."
+                      : undefined
+                }
+              >
                 {exportando === "polizas" ? "Descargando." : "Descargar pólizas CSV"}
               </button>
             </div>
@@ -655,6 +1158,15 @@ export default function ContabilidadVista({
                     ]}
                     buscador={false}
                     alturaMaxima={520}
+                    puedeCopiar={puedeExportar}
+                    alCopiarHoja={async (filas, columnas) => {
+                      await registrarCopiaHoja(servidor, token, {
+                        hoja: "polizas",
+                        periodo: `${anio}-${dosDigitos(mes)}`,
+                        filas,
+                        columnas,
+                      });
+                    }}
                   />
                 )}
                 {polizas.filas.length === 0 && (
@@ -671,7 +1183,10 @@ export default function ContabilidadVista({
                 )}
               </div>
               <p className="nota espacio-arriba">
-                Periodo {dosDigitos(polizas.periodo.mes)}/{polizas.periodo.anio} ({polizas.periodo.desde} a {polizas.periodo.hasta}) · {polizas.completo ? "estado completo" : "borrador con pendientes"} · {polizas.cuadre.cuadra ? "cuadre al centavo" : "cuadre con diferencia"}.
+                Periodo {dosDigitos(polizas.periodo.mes)}/{polizas.periodo.anio} ({polizas.periodo.desde} a {polizas.periodo.hasta}) · {polizas.completo ? (polizas.polizas?.etiqueta || "clasificación completa (póliza de resultados, un solo lado)") : "incompleta, no contabilizar"} · {polizas.cuadre.cuadra ? "cuadre al centavo" : "cuadre con diferencia"}.
+                {polizas.completo
+                  ? " Es una póliza de resultados de una sola parte (sin cuentas de balance, IVA, retenciones ni proveedores); el cruce bancario se consulta en Auditoría CFDI."
+                  : " Responde las dudas pendientes para completar la clasificación; mientras tanto no se exporta ni se contabiliza."}
               </p>
             </>
           )}
@@ -684,7 +1199,7 @@ export default function ContabilidadVista({
           <div className="fila-tres filtro-periodo">
             <label>
               Mes
-              <select value={mes} onChange={(e) => setMes(Number(e.target.value))}>
+              <select value={mes} onChange={(e) => cambiarPeriodo(anio, Number(e.target.value))}>
                 {MESES.map((nombre, i) => (
                   <option key={nombre} value={i + 1}>{nombre}</option>
                 ))}
@@ -692,30 +1207,126 @@ export default function ContabilidadVista({
             </label>
             <label>
               Año
-              <input type="number" min={2000} max={2100} value={anio} onChange={(e) => setAnio(Number(e.target.value))} />
+              <input type="number" min={2000} max={2100} value={anio} onChange={(e) => cambiarPeriodo(Number(e.target.value), mes)} />
             </label>
           </div>
           <div className="acciones-fila">
             {estado && (
               <>
                 <span className={estado.completo ? "chip chip-ok" : "chip chip-warn"}>{estado.completo ? "Estado completo" : "Borrador con pendientes"}</span>
+                {!estado.completo && <span className="chip chip-bad">Incompleta, no contabilizar</span>}
+                {estado.cerrado ? (
+                  <span className="chip chip-ok chip-cierre">Cerrado v{estado.version}{estado.usuario ? ` · ${estado.usuario}` : ""}{estado.fecha ? ` · ${estado.fecha}` : ""}</span>
+                ) : (
+                  <span className="chip chip-warn">Borrador</span>
+                )}
+                {estado.cerrado && estado.iva_incluido === false && (
+                  <span className="chip chip-warn">IVA no incluido</span>
+                )}
+                {!!estado.numero_diferencias && (
+                  <span className="chip chip-warn">{estado.numero_diferencias} diferencia(s) contra la foto</span>
+                )}
                 <span className={estado.cuadre.cuadra ? "chip chip-ok" : "chip chip-bad"}>{estado.cuadre.cuadra ? "Cuadre al centavo" : "No cuadra"}</span>
               </>
             )}
-            <button className="boton boton-secundario" onClick={() => void exportarCsv("polizas")} disabled={exportando !== ""}>
+            <button
+              className="boton boton-secundario"
+              onClick={() => void exportarCsv("polizas")}
+              disabled={!puedeExportar || exportando !== "" || !estado?.completo}
+              title={
+                !puedeExportar
+                  ? "Solo administrador, fiscalista o auditor pueden descargar exportaciones."
+                  : estado && !estado.completo
+                    ? "Pólizas incompletas, no contabilizar: responde las dudas pendientes."
+                    : undefined
+              }
+            >
               {exportando === "polizas" ? "Descargando." : "Pólizas CSV"}
             </button>
-            <button className="boton boton-secundario" onClick={() => void exportarCsv("balanza")} disabled={exportando !== ""}>
+            <button
+              className="boton boton-secundario"
+              onClick={() => void exportarCsv("balanza")}
+              disabled={!puedeExportar || exportando !== "" || !estado?.completo}
+              title={
+                !puedeExportar
+                  ? "Solo administrador, fiscalista o auditor pueden descargar exportaciones."
+                  : estado && !estado.completo
+                    ? "Pólizas incompletas, no contabilizar: responde las dudas pendientes."
+                    : undefined
+              }
+            >
               {exportando === "balanza" ? "Descargando." : "Balanza CSV"}
             </button>
-            {puedeEditar && (
-              <button className="boton boton-primario" onClick={() => void prepararPeriodo()} disabled={preparando}>
+            {estado && puedeEditar && !estado.cerrado && (
+              <>
+                {puedeCerrarSinIva && (
+                  <>
+                    <label className="campo-check">
+                      <input
+                        type="checkbox"
+                        checked={confirmarSinIva}
+                        onChange={(e) => setConfirmarSinIva(e.target.checked)}
+                        disabled={cerrando || cargando}
+                      />
+                      Confirmar cierre sin IVA si falta el Libro
+                    </label>
+                    {confirmarSinIva && (
+                      <label>
+                        Motivo sin IVA
+                        <input
+                          value={motivoSinIva}
+                          onChange={(e) => setMotivoSinIva(e.target.value)}
+                          placeholder="Ej. Libro de IVA no disponible"
+                          disabled={cerrando || cargando}
+                        />
+                      </label>
+                    )}
+                  </>
+                )}
+                <button className="boton boton-primario" onClick={() => void cerrarMes()} disabled={cerrando || cargando}>
+                  {cerrando ? "Cerrando." : "Cerrar mes"}
+                </button>
+              </>
+            )}
+            {estado && puedeEditar && estado.cerrado && (
+              <>
+                <label>
+                  Motivo de reapertura
+                  <input
+                    value={motivoReapertura}
+                    onChange={(e) => setMotivoReapertura(e.target.value)}
+                    placeholder="Ej. Reclasificar un gasto"
+                    disabled={reabriendo || cargando}
+                  />
+                </label>
+                <button className="boton boton-secundario" onClick={() => void reabrirMes()} disabled={reabriendo || cargando}>
+                  {reabriendo ? "Reabriendo." : "Reabrir mes"}
+                </button>
+              </>
+            )}
+            {estado && puedeEditar && !estado.cerrado && (
+              <button className="boton boton-primario" onClick={() => void prepararPeriodo()} disabled={preparando || cargando}>
                 {preparando ? "Preparando." : "Preparar periodo"}
               </button>
             )}
           </div>
         </div>
+        {estado?.cerrado && (
+          <p className="nota">
+            Mes cerrado en la versión {estado.version}{estado.fecha ? ` (${estado.fecha})` : ""}. Las cifras, pólizas, exportaciones, Libro de IVA, alertas y paquete del puente salen de la foto; para clasificar o preparar de nuevo hay que reabrirlo con motivo.
+          </p>
+        )}
         {mensaje && <div className={mensajeTipo === "error" ? "aviso aviso-error" : "aviso aviso-info"}>{mensaje}</div>}
+        {faltantesSegunda.length > 0 && (
+          <div className="aviso aviso-error" role="alert">
+            <strong>Estas facturas impiden cerrar el mes por su segunda revisión:</strong>
+            <ul>
+              {faltantesSegunda.map((f) => (
+                <li key={f.uuid_cfdi}><span className="mono">{f.uuid_cfdi}</span> · {f.motivo === "sin_segunda_revision" ? "falta su segunda revisión completa" : f.motivo === "sin_auditoria_sistema" ? "falta la nueva auditoría del sistema" : f.motivo === "sin_confirmacion" ? "falta la confirmación de otra persona" : f.motivo === "excepcion" ? "está en excepción" : f.motivo === "en_revision" ? "está en revisión por un bloqueo posterior" : f.motivo === "sin_auditoria" ? "sin auditoría o sin terminar" : "requiere revisión"}</li>
+              ))}
+            </ul>
+          </div>
+        )}
         {cargando && !estado && <div className="vacio"><strong>Cargando estado de resultados.</strong></div>}
         {estado && (
           <>
@@ -740,13 +1351,61 @@ export default function ContabilidadVista({
         )}
       </section>
 
+      {estado?.cerrado && ((estado.numero_diferencias || 0) > 0 || avisosIva.length > 0) && (
+        <section className="panel separado">
+          <div className="filtros">
+            <h3 className="subtitulo">Diferencias y avisos del cierre</h3>
+            <span className={(estado.numero_diferencias || 0) > 0 ? "chip chip-warn" : "chip chip-muted"}>
+              {estado.numero_diferencias || 0} diferencia(s) contra la foto
+            </span>
+          </div>
+          {avisosIva.map((aviso, i) => (
+            <div key={`aviso-iva-${i}`} className="aviso aviso-info">{aviso}</div>
+          ))}
+          {diferenciasCierre.length > 0 && (
+            <div className="tabla-envoltura">
+              <table className="tabla tabla-compacta">
+                <thead>
+                  <tr>
+                    <th>Tipo</th><th>Factura</th><th>Renglón</th><th>Descripción</th>
+                    <th>Antes</th><th>Ahora</th><th className="der">Importe</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {diferenciasCierre.map((d, i) => (
+                    <tr key={`dif-${i}`}>
+                      <td>{d.tipo || "-"}</td>
+                      <td className="mono" title={d.factura_uuid || ""}>{d.factura_uuid || "-"}</td>
+                      <td>{d.item_clave || "-"}</td>
+                      <td>{d.descripcion || "-"}</td>
+                      <td>{d.antes || d.cuenta_antes || "-"}{d.importe_antes ? ` · ${d.importe_antes}` : ""}</td>
+                      <td>{d.ahora || d.cuenta_ahora || "-"}{d.importe_ahora ? ` · ${d.importe_ahora}` : ""}</td>
+                      <td className="der">{d.importe || "-"}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          {diferenciasIva.length > 0 && (
+            <ul>
+              {diferenciasIva.map((d, i) => (
+                <li key={`dif-iva-${i}`}>
+                  IVA {d.bloque || ""}{d.grupo ? ` tasa ${d.grupo}` : ""} · {d.campo || "cambio"}: {d.antes ?? "-"} → {d.ahora ?? "-"}
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
+
       {estado && (
         <section className="panel separado">
           <div className="filtros">
             <h3 className="subtitulo">Cuentas con movimiento</h3>
-            <span className="chip chip-muted">{filasEstadoCuentas.length} renglón(es)</span>
+            <span className="chip chip-muted">{cuentasConMovimiento} renglón(es)</span>
           </div>
-          {estado.ingresos.cuentas.length + estado.costos.cuentas.length + estado.gastos.cuentas.length === 0 ? (
+          {cuentasConMovimiento === 0 ? (
             <div className="vacio">
               <strong>Sin cuentas con movimiento en el mes.</strong>
               <span>Descarga o carga facturas del periodo y prepara el periodo.</span>
@@ -763,7 +1422,38 @@ export default function ContabilidadVista({
                 filas={filasEstadoCuentas as unknown as FilaHoja[]}
                 filaClave={(f) => f.clave}
                 claseFila={(f) => (f.resumen ? "hoja-fila-total" : "")}
+                congelarPrimeraColumna
+                clavesMovil={["grupo", "nombre", "importe"]}
+                pie={(visibles) => {
+                  const cuentas = visibles.filter((fila) => !fila.resumen);
+                  const subtotales = subtotalesPorSeccion(cuentas, "grupo");
+                  return [
+                    {
+                      contenido: (
+                        <ResumenTotalesResultados
+                          estado={estado}
+                          subtotales={subtotales}
+                          facturasUnicas={null}
+                          esParcial={visibles.length !== filasEstadoCuentas.length}
+                        />
+                      ),
+                      colSpan: columnasEstadoCuentas.length,
+                    },
+                  ];
+                }}
                 alturaMaxima={380}
+                puedeCopiar={puedeExportar}
+                alCopiarHoja={async (filas, columnas) => {
+                  await registrarCopiaHoja(servidor, token, {
+                    hoja: "resultados_cuentas",
+                    periodo: `${anio}-${dosDigitos(mes)}`,
+                    filas,
+                    columnas,
+                  });
+                }}
+                puedeExportar={puedeExportar}
+                exportando={exportando === "cuentas"}
+                alExportar={(estadoHoja) => void exportarResultados("cuentas", estadoHoja)}
                 textoVacio="Sin cuentas con movimiento en el mes."
               />
             </>
@@ -771,7 +1461,7 @@ export default function ContabilidadVista({
         </section>
       )}
 
-      {estado && estado.ingresos.cuentas.length + estado.costos.cuentas.length + estado.gastos.cuentas.length > 0 && (
+      {estado && cuentasConMovimiento > 0 && (
         <section className="panel separado">
           <div className="filtros">
             <h3 className="subtitulo">Detalle por factura y concepto</h3>
@@ -787,33 +1477,235 @@ export default function ContabilidadVista({
           </p>
           <HojaCalculo
             titulo="Detalle del estado de resultados"
-            descripcion="Escribe en Buscar para filtrar por cuenta, contraparte, UUID, concepto o regla. Copia la hoja en TSV para pegarla en Excel."
+            descripcion="Escribe en Buscar o usa la fila de filtros para acotar por cuenta, contraparte, UUID, concepto o regla; haz clic en un encabezado para ordenar. Copia la hoja en TSV para pegarla en Excel."
             columnas={columnasDetalleEstado}
             filas={filasDetalleEstado}
             filaClave={(_f, i) => `detalle-${i}`}
+            congelarPrimeraColumna
+            clavesMovil={["seccion", "cuenta_codigo", "importe", "origen"]}
+            pie={(visibles) => {
+              const subtotales = subtotalesPorSeccion(visibles, "seccion");
+              const clasificados = visibles.filter((fila) => fila.seccion !== "Pendiente");
+              const manuales = clasificados.filter((fila) => fila.origen === "Manual").length;
+              const reglas = clasificados.filter((fila) => fila.origen === "Regla").length;
+              return [
+                {
+                  contenido: (
+                    <ResumenTotalesResultados
+                      estado={estado}
+                      subtotales={subtotales}
+                      facturasUnicas={subtotales.facturasUnicas}
+                      esParcial={visibles.length !== filasDetalleEstado.length}
+                      renglones={clasificados.length}
+                      manuales={manuales}
+                      reglas={reglas}
+                    />
+                  ),
+                  colSpan: columnasDetalleEstado.length,
+                },
+              ];
+            }}
             alturaMaxima={480}
+            puedeCopiar={puedeExportar}
+            alCopiarHoja={async (filas, columnas) => {
+              await registrarCopiaHoja(servidor, token, {
+                hoja: "resultados_detalle",
+                periodo: `${anio}-${dosDigitos(mes)}`,
+                filas,
+                columnas,
+              });
+            }}
+            puedeExportar={puedeExportar}
+            exportando={exportando === "detalle"}
+            alExportar={(estadoHoja) => void exportarResultados("detalle", estadoHoja)}
             textoVacio="Sin renglones clasificados en el periodo."
           />
         </section>
       )}
 
+      {contextosFacturas.length > 0 && (
+        <section className="panel separado">
+          <div className="filtros">
+            <h3 className="subtitulo">Contexto de vehículo por factura ({contextosFacturas.length})</h3>
+            {contextosSinContexto > 0 ? (
+              <span className="chip chip-warn">{contextosSinContexto} sin contexto</span>
+            ) : (
+              <span className="chip chip-ok">{contextosCompletos} de {contextosFacturas.length} con contexto</span>
+            )}
+            {contextosSinContexto > 0 && contextosCompletos > 0 && (
+              <span className="chip chip-muted">{contextosCompletos} de {contextosFacturas.length} con contexto</span>
+            )}
+          </div>
+          <p className="nota">
+            Unidad, placas y uso por factura de combustible o vehículo. La pregunta mensual de contexto queda como resumen;
+            la alerta se apaga cuando todas las facturas tienen su contexto completo.
+          </p>
+          {resumenUnidadesTexto.length > 0 && (
+            <p className="nota"><strong>Por unidad:</strong> {resumenUnidadesTexto.join(" · ")}</p>
+          )}
+          <div className="lista-tarjetas">
+            {contextosFacturas.map((fila) => {
+              const rt = contextoFactura[fila.factura_uuid] || contextoFacturaValor(fila);
+              const bloqueado = !puedeEditar || !!estado?.cerrado || guardandoContexto === fila.factura_uuid;
+              const actualizar = (campo: keyof RespuestaContextoFactura, valor: string) => {
+                setContextoFactura((prev) => ({
+                  ...prev,
+                  [fila.factura_uuid]: {
+                    ...(prev[fila.factura_uuid] || contextoFacturaValor(fila)),
+                    [campo]: campo === "placas" ? valor.toUpperCase() : valor,
+                  },
+                }));
+              };
+              return (
+                <form
+                  key={fila.factura_uuid}
+                  className="trabajo-card contexto-factura"
+                  data-factura-uuid={fila.factura_uuid}
+                  onSubmit={(e) => void guardarContextoFactura(e, fila)}
+                >
+                  <div className="trabajo-fila">
+                    <div>
+                      <span className={fila.completo ? "chip chip-ok" : "chip chip-warn"}>
+                        {fila.completo ? "contexto completo" : "sin contexto"}
+                      </span>{" "}
+                      <strong>{fila.descripcion || "Gasto de vehículo"}</strong>
+                      <div className="subtexto">
+                        {fila.fecha} · {fila.nombre_contraparte || fila.rfc_contraparte || "sin contraparte"} · {fila.factura_uuid}
+                      </div>
+                      {fila.contexto && (
+                        <div className="subtexto">
+                          {fila.contexto.unidad} · {fila.contexto.placas} · {fila.contexto.uso}
+                          {fila.contexto.responsable ? ` · ${fila.contexto.responsable}` : ""}
+                        </div>
+                      )}
+                    </div>
+                    <strong className="importe">{fila.importe}</strong>
+                  </div>
+                  <div className="fila-tres">
+                    <label>Unidad<input value={rt.unidad} onChange={(e) => actualizar("unidad", e.target.value)} disabled={bloqueado} /></label>
+                    <label>Placas<input value={rt.placas} onChange={(e) => actualizar("placas", e.target.value)} disabled={bloqueado} /></label>
+                    <label>Uso<input value={rt.uso} onChange={(e) => actualizar("uso", e.target.value)} disabled={bloqueado} /></label>
+                    <label>Kilometraje (opcional)<input type="number" min="0" step="0.1" value={rt.kilometraje} onChange={(e) => actualizar("kilometraje", e.target.value)} disabled={bloqueado} /></label>
+                    <label>Responsable<input value={rt.responsable} onChange={(e) => actualizar("responsable", e.target.value)} disabled={bloqueado} /></label>
+                  </div>
+                  {puedeEditar && !estado?.cerrado ? (
+                    <div className="acciones-fila">
+                      <button className="boton boton-primario" type="submit" disabled={guardandoContexto === fila.factura_uuid}>
+                        {guardandoContexto === fila.factura_uuid ? "Guardando." : "Guardar contexto"}
+                      </button>
+                    </div>
+                  ) : (
+                    <p className="nota">
+                      {estado?.cerrado
+                        ? "Mes cerrado: el contexto por factura es de solo lectura."
+                        : "Tu rol es de solo lectura: no puedes registrar contexto."}
+                    </p>
+                  )}
+                </form>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {preguntasDuplicado.length > 0 && (
+        <section className="panel separado">
+          <div className="filtros">
+            <h3 className="subtitulo">Posible duplicado de facturas ({preguntasDuplicado.length})</h3>
+            <span className="chip chip-warn">alerta no bloqueante</span>
+          </div>
+          <p className="nota">
+            Facturas del mismo RFC, fecha, moneda, total e IVA con UUID distinto. Responde si es un gasto distinto
+            (con motivo) o un duplicado; el sistema no excluye ninguna factura automáticamente.
+          </p>
+          <div className="lista-tarjetas">
+            {preguntasDuplicado.map((p) => {
+              const rd = duplicadosResp[p.id] || DUPLICADO_VACIO;
+              const bloqueado = !puedeEditar || !!estado?.cerrado || guardandoId === p.id;
+              return (
+                <form key={p.id} className="trabajo-card pregunta-duplicado" onSubmit={(e) => void responder(e, p)}>
+                  <div className="trabajo-fila">
+                    <div>
+                      <span className="chip chip-warn">duplicado</span>{" "}
+                      <strong>{p.descripcion || p.clave}</strong>
+                      <div className="subtexto">
+                        {p.rfc_contraparte || "sin RFC"}
+                        {p.factura_uuid ? ` · ${p.factura_uuid.slice(0, 8)}.` : ""}
+                      </div>
+                    </div>
+                    {p.importe && <strong className="importe">{p.importe}</strong>}
+                  </div>
+                  <p className="nota">{p.pregunta}</p>
+                  <div className="fila-tres">
+                    <label>
+                      Decisión
+                      <select
+                        value={rd.decision}
+                        onChange={(e) => setDuplicadosResp((prev) => ({
+                          ...prev,
+                          [p.id]: { ...(prev[p.id] || DUPLICADO_VACIO), decision: e.target.value as RespuestaDuplicado["decision"] },
+                        }))}
+                        disabled={bloqueado}
+                      >
+                        <option value="">Elige una opción</option>
+                        <option value="gasto_distinto">Es un gasto distinto</option>
+                        <option value="duplicado">Es duplicado, excluir (revisión manual)</option>
+                      </select>
+                    </label>
+                    <label>
+                      Motivo
+                      <input
+                        value={rd.motivo}
+                        onChange={(e) => setDuplicadosResp((prev) => ({
+                          ...prev,
+                          [p.id]: { ...(prev[p.id] || DUPLICADO_VACIO), motivo: e.target.value },
+                        }))}
+                        placeholder={rd.decision === "gasto_distinto" ? "Explica por qué es un gasto distinto" : "Documenta la revisión"}
+                        disabled={bloqueado}
+                      />
+                    </label>
+                  </div>
+                  <p className="nota">
+                    La respuesta queda como evidencia; si indicas que es un gasto distinto con motivo, la alerta se apaga.
+                    Si confirmas duplicado, la alerta sigue visible y ninguna factura se elimina sola.
+                  </p>
+                  {puedeEditar && !estado?.cerrado ? (
+                    <div className="acciones-fila">
+                      <button className="boton boton-primario" type="submit" disabled={guardandoId === p.id}>
+                        {guardandoId === p.id ? "Respondiendo." : "Responder"}
+                      </button>
+                    </div>
+                  ) : (
+                    <p className="nota">
+                      {estado?.cerrado
+                        ? "Mes cerrado: la revisión de posibles duplicados es de solo lectura."
+                        : "Tu rol es de solo lectura: no puedes responder preguntas."}
+                    </p>
+                  )}
+                </form>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       <section className="panel separado">
         <div className="filtros">
-          <h3 className="subtitulo">Cola de dudas para el fiscalista ({preguntas.length})</h3>
+          <h3 className="subtitulo">Cola de dudas para el fiscalista ({preguntasClasificacion.length})</h3>
           {estado && (
             <span className={estado.estado_clasificacion.cola_en_cero ? "chip chip-ok" : "chip chip-warn"}>
               {estado.estado_clasificacion.cola_en_cero ? "cola en cero" : `${estado.estado_clasificacion.preguntas_abiertas} pregunta(s) abierta(s)`}
             </span>
           )}
         </div>
-        {preguntas.length === 0 && (
+        {preguntasClasificacion.length === 0 && (
           <div className="vacio">
             <strong>No hay preguntas abiertas en este periodo.</strong>
             <span>Si hay facturas nuevas o reglas borradas, usa «Preparar periodo» para sincronizar la cola.</span>
           </div>
         )}
         <div className="lista-tarjetas">
-          {preguntas.map((p) => {
+          {preguntasClasificacion.map((p) => {
             const rc = clasif[p.id] || CLASIF_VACIA;
             const rt = contexto[p.id] || CONTEXTO_VACIO;
             const opciones = textoOpciones(p.opciones);
@@ -913,8 +1805,8 @@ export default function ContabilidadVista({
               <div className="trabajo-fila">
                 <div className="acciones-fila">
                   <span className={claseEstado(a.gravedad)}>{a.gravedad}</span>
-                  <strong>{a.titulo || a.tipo}</strong>
-                  <span className="chip chip-muted">{a.tipo}</span>
+                  <strong>{a.titulo || etiquetaTipoAlerta(a.tipo)}</strong>
+                  <span className="chip chip-muted">{etiquetaTipoAlerta(a.tipo)}</span>
                 </div>
                 {a.importe && <strong className="importe">{a.importe}</strong>}
               </div>

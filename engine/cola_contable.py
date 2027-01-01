@@ -32,6 +32,7 @@ from contabilidad import (
     crear_regla,
     obtener_cuenta,
 )
+import contexto_gastos
 from resultados import (
     a_centavos,
     armar_estado,
@@ -79,7 +80,13 @@ def _cargar_periodo(con, tenant_id, anio: int, mes: int) -> dict:
         ).fetchall():
             conceptos_por_factura.setdefault(concepto["factura_id"], []).append(concepto)
         for fila in con.execute(
-            "SELECT * FROM clasificaciones_manuales WHERE factura_id = ANY(%s) ORDER BY factura_id, item_clave",
+            """
+            SELECT cm.*, u.email AS registrado_por_email, u.nombre AS registrado_por_nombre
+              FROM clasificaciones_manuales cm
+              LEFT JOIN usuarios u ON u.id = cm.registrado_por
+             WHERE cm.factura_id = ANY(%s)
+             ORDER BY cm.factura_id, cm.item_clave
+            """,
             (ids,),
         ).fetchall():
             overrides[(str(fila["factura_id"]), fila["item_clave"])] = fila
@@ -109,8 +116,20 @@ def _contexto_vehiculo(preguntas: list[dict], anio: int, mes: int) -> dict | Non
     return None
 
 
-def estado_resultados(con, tenant_id, anio: int, mes: int) -> dict:
-    """Estado de resultados del mes con detalle, cuadre y estado de la cola."""
+def _exigir_periodo_abierto(con, tenant_id, anio: int, mes: int) -> None:
+    """Un mes cerrado no admite cambios de cola ni clasificaciones: pide reabrir."""
+    import cierre_mes
+
+    cierre = cierre_mes.cierre_activo(con, tenant_id, anio, mes)
+    if cierre:
+        raise ConflictoContable(
+            f"El periodo {mes:02d}/{anio} está cerrado (versión {cierre['version']}). "
+            "Reabre el mes con motivo para modificar la clasificación o la cola."
+        )
+
+
+def calcular_estado_resultados(con, tenant_id, anio: int, mes: int) -> dict:
+    """Estado de resultados recalculado con los datos vivos del periodo."""
     datos = _cargar_periodo(con, tenant_id, anio, mes)
     preguntas_abiertas = {
         pregunta["clave"]: str(pregunta["id"])
@@ -150,6 +169,54 @@ def estado_resultados(con, tenant_id, anio: int, mes: int) -> dict:
     return estado
 
 
+def estado_resultados(con, tenant_id, anio: int, mes: int, conexion=None) -> dict:
+    """Estado del mes: foto si está cerrado; borrador recalculado si está abierto.
+
+    La forma de respuesta es la de siempre más los campos de cierre. Un mes
+    abierto se recalcula como antes y se identifica como borrador.
+    """
+    import cierre_mes
+
+    activo = cierre_mes.foto_activa(con, tenant_id, anio, mes)
+    if activo:
+        cierre = activo["cierre"]
+        foto = activo["foto"]
+        estado = dict(foto.get("estado_resultados") or {})
+        diferencias = cierre_mes.diferencias(
+            con, tenant_id, anio, mes, conexion=conexion, verificar_iva=True
+        )
+        estado.update(
+            cierre_mes.campos_cierre_publicos(
+                cierre,
+                diferencias=diferencias,
+                iva=foto.get("iva") or {},
+                hash_verificado=cierre_mes.verificar_hash_foto(cierre, foto),
+            )
+        )
+        estado["libro_iva_incluido"] = bool(foto.get("iva", {}).get("incluido"))
+        return estado
+    estado = calcular_estado_resultados(con, tenant_id, anio, mes)
+    estado.update(
+        {
+            "cerrado": False,
+            "version": None,
+            "usuario": None,
+            "usuario_id": None,
+            "usuario_nombre": None,
+            "fecha": None,
+            "hash": None,
+            "numero_diferencias": 0,
+            "diferencias": [],
+            "avisos_iva": [],
+            "estado_cierre": "borrador",
+            "borrador": True,
+            "etiqueta": "Borrador",
+            "libro_iva_incluido": False,
+        }
+    )
+    return estado
+
+
 def _pregunta_publica(fila: dict) -> dict:
     importe = fila.get("importe")
     return {
@@ -186,8 +253,8 @@ def obtener_pregunta(con, pregunta_id) -> dict:
 def listar_preguntas(con, *, estado: str | None = "abierta", tipo: str | None = None, anio: int | None = None, mes: int | None = None) -> list[dict]:
     if estado not in (None, "todas", "abierta", "respondida", "cerrada"):
         raise ErrorContabilidad("El estado de la pregunta debe ser abierta, respondida, cerrada o todas.")
-    if tipo not in (None, "", "clasificacion", "contexto"):
-        raise ErrorContabilidad("El tipo de pregunta debe ser clasificacion o contexto.")
+    if tipo not in (None, "", "clasificacion", "contexto", "duplicado"):
+        raise ErrorContabilidad("El tipo de pregunta debe ser clasificacion, contexto o duplicado.")
     condiciones: list[str] = []
     parametros: list = []
     if estado and estado != "todas":
@@ -296,8 +363,95 @@ def _actualizar_pregunta_clasificacion(con, pregunta_id, snap: dict, *, reabrir:
     )
 
 
+def _sincronizar_preguntas_duplicado(con, tenant_id, datos: dict, existentes: dict[str, dict], resumen: dict) -> None:
+    """Crea o refresca preguntas no bloqueantes de posible duplicado del mes."""
+    facturas = con.execute(
+        """
+        SELECT id, uuid_cfdi, tipo, fecha, rfc_emisor, nombre_emisor, moneda, total, iva_trasladado
+          FROM facturas
+         WHERE rfc_receptor = %s AND tipo = 'I' AND estatus_sat <> 'cancelada'
+           AND fecha BETWEEN %s AND %s
+         ORDER BY fecha, uuid_cfdi, id
+        """,
+        (datos["empresa"]["rfc"], datos["inicio"], datos["fin"]),
+    ).fetchall()
+    grupos = contexto_gastos.grupos_duplicados(facturas)
+    ids_por_uuid = {str(fila["uuid_cfdi"]): str(fila["id"]) for fila in facturas}
+    claves_actuales: set[str] = set()
+    for grupo in grupos:
+        snap = contexto_gastos.snapshot_pregunta_duplicado(grupo)
+        clave = snap["clave"]
+        claves_actuales.add(clave)
+        factura_uuid = snap.get("factura_uuid")
+        factura_id = ids_por_uuid.get(str(factura_uuid)) if factura_uuid else None
+        opciones_json = json.dumps(snap["opciones"], ensure_ascii=False)
+        actual = existentes.get(clave)
+        if actual is None:
+            con.execute(
+                """
+                INSERT INTO preguntas_contables
+                    (tenant_id, clave, tipo, periodo_anio, periodo_mes, estado, factura_id, factura_uuid,
+                     ambito, rfc_contraparte, nombre_contraparte, descripcion, importe, signo, motivo,
+                     opciones, pregunta)
+                VALUES (%s, %s, 'duplicado', %s, %s, 'abierta', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)
+                """,
+                (
+                    str(tenant_id), clave, datos["inicio"].year, datos["inicio"].month,
+                    factura_id, factura_uuid, snap["ambito"], snap["rfc_contraparte"],
+                    snap["nombre_contraparte"], snap["descripcion"], snap["importe"], snap["signo"],
+                    snap["motivo"], opciones_json, snap["pregunta"],
+                ),
+            )
+            resumen["creadas"] += 1
+        elif actual["estado"] == "abierta":
+            con.execute(
+                """
+                UPDATE preguntas_contables
+                   SET factura_id = %s, factura_uuid = %s, ambito = %s, rfc_contraparte = %s,
+                       nombre_contraparte = %s, descripcion = %s, importe = %s, signo = %s,
+                       motivo = %s, opciones = %s::jsonb, pregunta = %s, actualizado_en = now()
+                 WHERE id = %s
+                """,
+                (
+                    factura_id, factura_uuid, snap["ambito"], snap["rfc_contraparte"],
+                    snap["nombre_contraparte"], snap["descripcion"], snap["importe"], snap["signo"],
+                    snap["motivo"], opciones_json, snap["pregunta"], str(actual["id"]),
+                ),
+            )
+            resumen["actualizadas"] += 1
+        elif actual["estado"] == "cerrada":
+            con.execute(
+                """
+                UPDATE preguntas_contables
+                   SET estado = 'abierta', cierre_motivo = NULL, respuesta = NULL, respondida_por = NULL,
+                       respondida_en = NULL, factura_id = %s, factura_uuid = %s, ambito = %s,
+                       rfc_contraparte = %s, nombre_contraparte = %s, descripcion = %s, importe = %s,
+                       signo = %s, motivo = %s, opciones = %s::jsonb, pregunta = %s, actualizado_en = now()
+                 WHERE id = %s
+                """,
+                (
+                    factura_id, factura_uuid, snap["ambito"], snap["rfc_contraparte"],
+                    snap["nombre_contraparte"], snap["descripcion"], snap["importe"], snap["signo"],
+                    snap["motivo"], opciones_json, snap["pregunta"], str(actual["id"]),
+                ),
+            )
+            resumen["reabiertas"] += 1
+        # Si ya está respondida se conserva como historial aunque el grupo siga igual.
+    for pregunta in datos["preguntas"]:
+        if pregunta["tipo"] != "duplicado" or pregunta["estado"] != "abierta":
+            continue
+        if pregunta["clave"] in claves_actuales:
+            continue
+        con.execute(
+            "UPDATE preguntas_contables SET estado = 'cerrada', cierre_motivo = 'no_aplica', actualizado_en = now() WHERE id = %s",
+            (str(pregunta["id"]),),
+        )
+        resumen["cerradas"] += 1
+
+
 def preparar_periodo(con, tenant_id, anio: int, mes: int) -> dict:
     """Sincroniza la cola de dudas del mes con las reglas, respuestas y facturas actuales."""
+    _exigir_periodo_abierto(con, tenant_id, anio, mes)
     datos = _cargar_periodo(con, tenant_id, anio, mes)
     cuentas_por_id = {str(cuenta["id"]): cuenta for cuenta in datos["cuentas"]}
     existentes = {pregunta["clave"]: pregunta for pregunta in datos["preguntas"]}
@@ -400,6 +554,8 @@ def preparar_periodo(con, tenant_id, anio: int, mes: int) -> dict:
         )
         resumen["cerradas"] += 1
 
+    _sincronizar_preguntas_duplicado(con, tenant_id, datos, existentes, resumen)
+
     abiertas = [
         _pregunta_publica(fila) for fila in con.execute(
             """
@@ -418,7 +574,11 @@ def preparar_periodo(con, tenant_id, anio: int, mes: int) -> dict:
         "resumen": resumen,
         "pendientes": len(pendientes_claves),
         "preguntas_abiertas": abiertas,
-        "cola_en_cero": len(abiertas) == 0 and len(pendientes_claves) == 0,
+        "preguntas_abiertas_duplicados": sum(1 for p in abiertas if p["tipo"] == "duplicado"),
+        "cola_en_cero": (
+            len([p for p in abiertas if p["tipo"] != "duplicado"]) == 0
+            and len(pendientes_claves) == 0
+        ),
     }
 
 
@@ -487,6 +647,13 @@ def _override_publico(con, fila: dict) -> dict:
     cuenta = con.execute(
         "SELECT id, codigo, nombre, tipo FROM cuentas_contables WHERE id = %s", (str(fila["cuenta_id"]),)
     ).fetchone()
+    quien = None
+    if fila.get("registrado_por"):
+        usuario_fila = con.execute(
+            "SELECT email, nombre FROM usuarios WHERE id = %s", (str(fila["registrado_por"]),)
+        ).fetchone()
+        if usuario_fila:
+            quien = usuario_fila.get("nombre") or usuario_fila.get("email")
     return {
         "factura_id": str(fila["factura_id"]),
         "item_clave": fila["item_clave"],
@@ -496,14 +663,106 @@ def _override_publico(con, fila: dict) -> dict:
         "cuenta_tipo": cuenta["tipo"] if cuenta else None,
         "justificacion": fila.get("justificacion") or "",
         "pregunta_id": str(fila["pregunta_id"]) if fila.get("pregunta_id") else None,
+        "registrado_por": quien,
+        "registrado_por_id": str(fila["registrado_por"]) if fila.get("registrado_por") else None,
+        "registrado_en": (fila.get("actualizado_en") or fila.get("creado_en")).isoformat()
+        if (fila.get("actualizado_en") or fila.get("creado_en")) else None,
         "creado_en": fila["creado_en"].isoformat(),
         "actualizado_en": fila["actualizado_en"].isoformat(),
+    }
+
+
+def _contextos_factura_por_uuid(con, factura_uuids: list[str]) -> dict[str, dict]:
+    """Contexto vigente por factura (prefiere el renglón de factura, item_clave '')."""
+    if not factura_uuids:
+        return {}
+    filas = con.execute(
+        """
+        SELECT *
+          FROM contextos_gastos
+         WHERE factura_uuid = ANY(%s)
+         ORDER BY (item_clave = '') DESC, actualizado_en DESC, id
+        """,
+        (list(factura_uuids),),
+    ).fetchall()
+    mapa: dict[str, dict] = {}
+    for fila in filas:
+        uuid = str(fila["factura_uuid"])
+        if uuid not in mapa:
+            mapa[uuid] = contexto_gastos.contexto_publico(fila)
+    return mapa
+
+
+def listar_contextos_facturas(con, tenant_id, anio: int, mes: int) -> dict:
+    """Lista las facturas con gasto de vehículo y su contexto por factura."""
+    estado = calcular_estado_resultados(con, tenant_id, anio, mes)
+    filas = contexto_gastos.facturas_vehiculo(estado)
+    mapa = _contextos_factura_por_uuid(con, [fila["factura_uuid"] for fila in filas])
+    for fila in filas:
+        contexto = mapa.get(fila["factura_uuid"])
+        fila["contexto"] = contexto
+        fila["completo"] = bool(contexto and contexto.get("completo"))
+    return {"periodo": estado["periodo"], "contextos": filas}
+
+
+def guardar_contexto_factura(con, tenant_id, usuario_id, factura_uuid: str, datos: dict) -> dict:
+    """Guarda o actualiza el contexto de vehículo de una factura concreta."""
+    uuid_factura = str(factura_uuid or "").strip()
+    if not uuid_factura:
+        raise ErrorContabilidad("Indica el UUID de la factura.")
+    factura = con.execute(
+        "SELECT id, uuid_cfdi, fecha FROM facturas WHERE uuid_cfdi = %s", (uuid_factura,)
+    ).fetchone()
+    if not factura:
+        raise NoEncontrado("Factura no encontrada.")
+    anio, mes = factura["fecha"].year, factura["fecha"].month
+    _exigir_periodo_abierto(con, tenant_id, anio, mes)
+    try:
+        limpio = contexto_gastos.normalizar_contexto_factura(datos)
+    except ValueError as error:
+        raise ErrorContabilidad(str(error)) from error
+    estado = calcular_estado_resultados(con, tenant_id, anio, mes)
+    filas_vehiculo = {fila["factura_uuid"] for fila in contexto_gastos.facturas_vehiculo(estado)}
+    if uuid_factura not in filas_vehiculo:
+        raise ErrorContabilidad("La factura no tiene gastos con contexto de vehículo en el periodo.")
+    fila = con.execute(
+        """
+        INSERT INTO contextos_gastos
+            (tenant_id, factura_id, factura_uuid, item_clave, tipo_contexto, unidad, placas, uso,
+             kilometraje, responsable, nota, respondido_por, respondido_en)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
+        ON CONFLICT (tenant_id, factura_id, item_clave) DO UPDATE SET
+            factura_uuid = EXCLUDED.factura_uuid,
+            tipo_contexto = EXCLUDED.tipo_contexto,
+            unidad = EXCLUDED.unidad,
+            placas = EXCLUDED.placas,
+            uso = EXCLUDED.uso,
+            kilometraje = EXCLUDED.kilometraje,
+            responsable = EXCLUDED.responsable,
+            nota = EXCLUDED.nota,
+            respondido_por = EXCLUDED.respondido_por,
+            respondido_en = now(),
+            actualizado_en = now()
+        RETURNING *
+        """,
+        (
+            str(tenant_id), str(factura["id"]), uuid_factura, limpio["item_clave"],
+            limpio["tipo_contexto"], limpio["unidad"], limpio["placas"], limpio["uso"],
+            limpio["kilometraje"], limpio["responsable"], limpio["nota"],
+            str(usuario_id) if usuario_id else None,
+        ),
+    ).fetchone()
+    return {
+        "factura_uuid": uuid_factura,
+        "contexto": contexto_gastos.contexto_publico(fila),
+        "periodo": {"anio": anio, "mes": mes},
     }
 
 
 def responder_pregunta(con, tenant_id, usuario_id, pregunta_id, datos: dict) -> dict:
     """Responde una pregunta abierta: cuenta + justificación (y regla opcional) o contexto."""
     pregunta = obtener_pregunta(con, pregunta_id)
+    _exigir_periodo_abierto(con, tenant_id, int(pregunta["periodo_anio"]), int(pregunta["periodo_mes"]))
     if pregunta["estado"] != "abierta":
         raise ConflictoContable("La pregunta ya fue respondida o está cerrada.")
 
@@ -573,6 +832,30 @@ def responder_pregunta(con, tenant_id, usuario_id, pregunta_id, datos: dict) -> 
             return {"pregunta": _pregunta_publica(fila), "regla": None}
         raise ErrorContabilidad("Este tipo de pregunta de contexto todavía no se puede responder.")
 
+    if pregunta["tipo"] == "duplicado":
+        decision = _limpiar(datos.get("decision"), 30).lower()
+        if decision not in ("gasto_distinto", "duplicado"):
+            raise ErrorContabilidad("Elige si es un gasto distinto o un duplicado.")
+        motivo = _limpiar(datos.get("motivo"), 500)
+        if decision == "gasto_distinto" and not motivo:
+            raise ErrorContabilidad("Explica por qué es un gasto distinto.")
+        respuesta = {
+            "decision": decision,
+            "motivo": motivo,
+            "etiqueta": "Es un gasto distinto" if decision == "gasto_distinto" else "Es duplicado, excluir",
+        }
+        fila = con.execute(
+            """
+            UPDATE preguntas_contables
+               SET estado = 'respondida', cierre_motivo = NULL, respuesta = %s::jsonb,
+                   respondida_por = %s, respondida_en = now(), actualizado_en = now()
+             WHERE id = %s
+            RETURNING *
+            """,
+            (json.dumps(respuesta, ensure_ascii=False), str(usuario_id) if usuario_id else None, str(pregunta["id"])),
+        ).fetchone()
+        return {"pregunta": _pregunta_publica(fila), "regla": None}
+
     raise ErrorContabilidad("Tipo de pregunta desconocido.")
 
 
@@ -590,6 +873,7 @@ def clasificar_manual(con, tenant_id, usuario_id, datos: dict) -> dict:
     if not factura:
         raise NoEncontrado("Factura no encontrada.")
     anio, mes = factura["fecha"].year, factura["fecha"].month
+    _exigir_periodo_abierto(con, tenant_id, anio, mes)
     datos_periodo = _cargar_periodo(con, tenant_id, anio, mes)
     item = next(
         (fila for fila in datos_periodo["items"] if fila["factura_uuid"] == factura["uuid_cfdi"] and fila["item_clave"] == item_clave),
@@ -640,9 +924,12 @@ def clasificar_manual(con, tenant_id, usuario_id, datos: dict) -> dict:
 
 
 def eliminar_clasificacion_manual(con, tenant_id, factura_uuid: str, item_clave: str) -> dict:
-    factura = con.execute("SELECT id, uuid_cfdi FROM facturas WHERE uuid_cfdi = %s", (str(factura_uuid or "").strip(),)).fetchone()
+    factura = con.execute(
+        "SELECT id, uuid_cfdi, fecha FROM facturas WHERE uuid_cfdi = %s", (str(factura_uuid or "").strip(),)
+    ).fetchone()
     if not factura:
         raise NoEncontrado("Factura no encontrada.")
+    _exigir_periodo_abierto(con, tenant_id, factura["fecha"].year, factura["fecha"].month)
     fila = con.execute(
         "DELETE FROM clasificaciones_manuales WHERE factura_id = %s AND item_clave = %s RETURNING *",
         (str(factura["id"]), str(item_clave)),

@@ -141,15 +141,33 @@ async function irASeccion(page: Page, etiquetaNav: string, titulo: string): Prom
 }
 
 async function irAFuenteDeVerdad(page: Page, anio: number, mes: number): Promise<void> {
-  await irASeccion(page, "Fuente de verdad", "Fuente de verdad");
-  await page.locator(".filtro-periodo input[type='number']").fill(String(anio));
-  await page.locator(".filtro-periodo select").selectOption(String(mes));
+  await irASeccion(page, "Facturas", "Bandeja de facturas");
+  const panel = page.locator("details.fuente-verdad-periodo");
+  if (!(await panel.evaluate((elemento) => (elemento as HTMLDetailsElement).open))) {
+    await panel.locator(":scope > summary").click();
+  }
+  const filtros = page.locator("section.facturas-panel .facturas-filtros");
+  await filtros.getByLabel("Mes").selectOption(String(mes));
+  await filtros.getByLabel("Año").fill(String(anio));
   const periodo = `${String(mes).padStart(2, "0")}/${anio}`;
-  await expect(page.locator(".nota").filter({ hasText: `Periodo ${periodo}` })).toBeVisible({ timeout: 20_000 });
+  await expect(panel.locator(".integrada-cuerpo").filter({ hasText: `Periodo ${periodo}` })).toBeVisible({ timeout: 20_000 });
+}
+
+async function abrirFacturaEnBandeja(page: Page): Promise<void> {
+  const fila = page.locator("section.facturas-panel table.hoja-calculo tbody tr.fila-click").first();
+  await expect(fila).toBeVisible({ timeout: 20_000 });
+  await fila.click();
+  await expect(page.locator(".drawer")).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator(".comprobaciones-verdad")).toBeVisible({ timeout: 20_000 });
+}
+
+async function cerrarDetalleFactura(page: Page): Promise<void> {
+  await page.getByRole("button", { name: "Cerrar detalle" }).click();
+  await expect(page.locator(".drawer")).toHaveCount(0);
 }
 
 function tarjetaResumen(page: Page, etiqueta: string) {
-  const panel = page.locator("section.panel").filter({ has: page.locator(".filtro-periodo") }).first();
+  const panel = page.locator("details.fuente-verdad-periodo");
   return panel.locator(".resumen-factura > div").filter({ hasText: etiqueta }).locator("strong");
 }
 
@@ -160,8 +178,12 @@ function tarjetaHecho(page: Page, clave: string) {
 }
 
 async function verificarPeriodo(page: Page): Promise<void> {
-  await page.getByRole("button", { name: "Verificar periodo" }).click();
-  await expect(page.locator(".aviso-info").filter({ hasText: "verificado contra las fuentes disponibles" })).toBeVisible({ timeout: 30_000 });
+  const panel = page.locator("details.fuente-verdad-periodo");
+  if (!(await panel.evaluate((elemento) => (elemento as HTMLDetailsElement).open))) {
+    await panel.locator(":scope > summary").click();
+  }
+  await panel.getByRole("button", { name: "Verificar periodo" }).click();
+  await expect(panel.locator(".aviso-info").filter({ hasText: "verificado contra las fuentes disponibles" })).toBeVisible({ timeout: 30_000 });
 }
 
 test.describe.configure({ mode: "serial" });
@@ -246,7 +268,7 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
   });
 
   await test.step("el menu se organiza por grupos y se contrae o expande sin perder la seccion", async () => {
-    await expect(page.locator("nav.nav .nav-grupo")).toHaveText(["Día a día", "Cierre mensual", "SAT", "Conexiones"]);
+    await expect(page.locator("nav.nav .nav-grupo")).toHaveText(["Paneles", "Día a día", "Cierre mensual", "SAT", "Conexiones"]);
     await expect(page.getByRole("button", { name: "Facturas", exact: true })).toHaveAttribute("title", /Bandeja de facturas/);
     await expect(page.getByRole("button", { name: "Contabilidad", exact: true })).toHaveCount(0);
 
@@ -255,8 +277,11 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
     await expect(page.getByRole("button", { name: "Expandir menú" })).toHaveAttribute("aria-expanded", "false");
     await expect(page.locator(".nav-item-texto").first()).toBeHidden();
 
-    await page.getByRole("button", { name: "Excepciones", exact: true }).click();
-    await expect(page.locator(".principal header h1")).toHaveText("Excepciones");
+    await expect(page.getByRole("button", { name: "Excepciones", exact: true })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Fuente de verdad", exact: true })).toHaveCount(0);
+    await irASeccion(page, "Facturas", "Bandeja de facturas");
+    await expect(page.getByRole("button", { name: /^Excepciones por atender/ })).toBeVisible();
+    await expect(page.locator("details.fuente-verdad-periodo > summary")).toContainText("Fuente de verdad del periodo");
 
     await page.getByRole("button", { name: "Expandir menú" }).click();
     await expect(page.locator(".app")).not.toHaveClass(/menu-colapsado/);
@@ -325,13 +350,15 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
     }
   });
 
-  await test.step("las ocho secciones de Auditoría abren con su título", async () => {
-    await irASeccion(page, "Excepciones", "Excepciones");
+  await test.step("las secciones de Auditoría abren con su título", async () => {
+    await irASeccion(page, "Facturas", "Bandeja de facturas");
+    await irASeccion(page, "Flujo en vivo", "Flujo en vivo");
+    await irASeccion(page, "Monitoreo por etapa", "Monitoreo por etapa");
+    await irASeccion(page, "Control manual", "Control manual");
+    await irASeccion(page, "Análisis", "Análisis por empresa y periodo");
     await irASeccion(page, "SAT / PAC", "Módulo SAT / PAC");
     await irASeccion(page, "Libro de IVA", "Libro de IVA");
     await irASeccion(page, "Banco", "Conciliación bancaria");
-    await irASeccion(page, "Fuente de verdad", "Fuente de verdad");
-    await irASeccion(page, "Facturas", "Bandeja de facturas");
     await irASeccion(page, "Cargar archivo", "Cargar archivos");
     await irASeccion(page, "Puente", "Puente entre servicios");
   });
@@ -364,6 +391,10 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
     await fila.click();
     await expect(page.locator(".drawer")).toBeVisible();
     await expect(page.locator(".drawer")).toContainText(datos.fixture.uuid);
+    const puertaG2 = page.locator(".drawer .puerta").filter({ hasText: "G2" });
+    await expect(puertaG2).toContainText("Sin verificar");
+    await expect(puertaG2).not.toHaveClass(/puerta-pasa/);
+    await expect(puertaG2.locator(".chip")).not.toHaveClass(/chip-ok/);
     await page.getByRole("button", { name: "Cerrar detalle" }).click();
     await expect(page.locator(".drawer")).toHaveCount(0);
   });
@@ -408,16 +439,99 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
     await expect(page.locator(".drawer")).toHaveCount(0);
   });
 
-  await test.step("fuente de verdad muestra el expediente, sus hechos y la evidencia", async () => {
+  await test.step("Excepciones está integrada en Facturas y permite abrir la factura o marcarla en revisión", async () => {
+    await irASeccion(page, "Facturas", "Bandeja de facturas");
+    await expect(page.locator("nav.nav").getByRole("button", { name: "Excepciones", exact: true })).toHaveCount(0);
+    const panel = page.locator("section.excepciones-embebidas");
+    const botonContador = panel.locator(".integrada-cabecera > button");
+    await expect(botonContador).toHaveText(/Excepciones por atender \(\d+\)/);
+    await expect(panel.locator(".solo-lectores")).toHaveText(/\d+ excepciones? abiertas?\./);
+    await botonContador.click();
+    await expect(panel.locator("article.excepcion-card").first()).toBeVisible({ timeout: 20_000 });
+    const tarjeta = panel.locator("article.excepcion-card").filter({ hasText: "NUBE DIGITAL SA DE CV" }).first();
+    await expect(tarjeta).toBeVisible();
+    await tarjeta.getByLabel(/Nota para la excepción/).fill("Revisión de prueba E2E");
+    const guardado = page.waitForResponse((respuesta) => respuesta.url().includes("/api/v1/excepciones/") && respuesta.request().method() === "PATCH");
+    await tarjeta.getByRole("button", { name: "En revisión", exact: true }).click();
+    expect((await guardado).status()).toBe(200);
+    await expect(panel.locator(".aviso-info").filter({ hasText: "Excepción actualizada." })).toBeVisible();
+    const respuestaRevision = page.waitForResponse((respuesta) => respuesta.url().includes("/api/v1/excepciones?") && respuesta.url().includes("estado=en_revision"));
+    await panel.locator(".excepciones-filtros").getByRole("button", { name: "En revisión", exact: true }).click();
+    await respuestaRevision;
+    const tarjetaEnRevision = panel.locator("article.excepcion-card").filter({ hasText: "Revisión de prueba E2E" }).first();
+    await expect(tarjetaEnRevision).toContainText(/en revision/i, { timeout: 20_000 });
+    await expect(tarjetaEnRevision).toContainText("NUBE DIGITAL SA DE CV");
+    await tarjetaEnRevision.getByRole("button", { name: /Abrir factura/ }).click();
+    await expect(page.locator(".drawer")).toBeVisible({ timeout: 15_000 });
+    await expect(page.locator(".drawer")).toContainText(datos.fixture.uuid);
+    await cerrarDetalleFactura(page);
+    await botonContador.click();
+    await expect(panel.locator("article.excepcion-card")).toHaveCount(0);
+    await expect(botonContador).toContainText(/Excepciones por atender \(\d+\)/);
+    const falloContador = (ruta: { request: () => { url: () => string }; fulfill: (args: any) => Promise<void>; continue: () => Promise<void> }) => {
+      const url = ruta.request().url();
+      if (url.includes("estado=abierto") && url.includes("limite=1")) {
+        return ruta.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ detail: "Fallo sintético del contador" }) });
+      }
+      return ruta.continue();
+    };
+    await page.route("**/api/v1/excepciones?**", falloContador);
+    await page.locator(".principal header").getByRole("button", { name: "Actualizar" }).click();
+    await expect(botonContador).toContainText("Excepciones: no se pudo consultar");
+    await expect(botonContador).toHaveAccessibleName(/no se pudo consultar/);
+    await expect(panel.locator(".solo-lectores")).toHaveText("No se pudo consultar el número de excepciones abiertas.");
+    await page.unroute("**/api/v1/excepciones?**", falloContador);
+    await page.locator(".principal header").getByRole("button", { name: "Actualizar" }).click();
+    await expect(botonContador).toContainText(/Excepciones por atender \(\d+\)/);
+  });
+
+  await test.step("fuente de verdad integrada muestra el resumen del periodo y las comprobaciones del expediente", async () => {
     await irAFuenteDeVerdad(page, datos.fixture.anio, datos.fixture.mes);
     await expect(tarjetaResumen(page, "Facturas del mes")).toHaveText("1", { timeout: 20_000 });
-    await expect(page.locator(".chip").filter({ hasText: "Parciales 1" })).toBeVisible();
-    const item = page.locator(".expediente-item");
-    await expect(item).toHaveCount(1);
-    await expect(item).toContainText("Parcial");
-    await item.click();
+    const chipParcial = page.locator(".fuente-verdad-periodo .fuente-verdad-chip").filter({ hasText: "Parcial 1" });
+    await expect(chipParcial).toBeVisible({ timeout: 20_000 });
+    const filasFacturas = page.locator("section.facturas-panel tbody tr.fila-click");
+    await expect(filasFacturas).toHaveCount(1, { timeout: 20_000 });
+
+    const urlFacturas = (url: string, texto: string) => {
+      try {
+        return url.includes("/api/v1/facturas?") && decodeURIComponent(url.replace(/\+/g, " ")).includes(texto);
+      } catch {
+        return false;
+      }
+    };
+    // M-2: los conteos filtran la hoja por el mismo veredicto; con 0 lo dice la hoja.
+    const respuestaParcial = page.waitForResponse((respuesta) => urlFacturas(respuesta.url(), "col_verdad=Parcial"));
+    await chipParcial.click();
+    await respuestaParcial;
+    await expect(filasFacturas).toHaveCount(1, { timeout: 20_000 });
+    await expect(page.locator("section.facturas-panel .hoja-resumen-totales")).toContainText("de 1");
+    const chipContradicciones = page.locator(".fuente-verdad-periodo .fuente-verdad-chip").filter({ hasText: "Con contradicciones 0" });
+    await expect(chipContradicciones).toBeVisible();
+    const respuestaContrad = page.waitForResponse((respuesta) => urlFacturas(respuesta.url(), "col_verdad=Con contradicciones"));
+    await chipContradicciones.click();
+    await respuestaContrad;
+    await expect(filasFacturas).toHaveCount(0, { timeout: 20_000 });
+    await expect(page.locator("section.facturas-panel tbody tr.hoja-vacia")).toContainText("No hay facturas con Fuente de verdad «Con contradicciones»");
+    const respuestaParcialOtraVez = page.waitForResponse((respuesta) => urlFacturas(respuesta.url(), "col_verdad=Parcial"));
+    await chipParcial.click();
+    await respuestaParcialOtraVez;
+    await expect(filasFacturas).toHaveCount(1, { timeout: 20_000 });
+    const respuestaSinVerdad = page.waitForResponse((respuesta) => {
+      try {
+        return respuesta.url().includes("/api/v1/facturas?") && !decodeURIComponent(respuesta.url().replace(/\+/g, " ")).includes("col_verdad=");
+      } catch {
+        return false;
+      }
+    });
+    await chipParcial.click();
+    await respuestaSinVerdad;
+    await expect(page.getByLabel("Filtrar por Fuente de verdad")).toHaveValue("");
+    await expect(filasFacturas).toHaveCount(1, { timeout: 20_000 });
+
+    await abrirFacturaEnBandeja(page);
     await expect(page.getByRole("heading", { name: new RegExp(`Expediente\\s*${datos.fixture.uuid}`) })).toBeVisible({ timeout: 20_000 });
-    const hechos = page.locator("article.hecho-verdad");
+    const hechos = page.locator(".comprobaciones-verdad article.hecho-verdad");
     expect(await hechos.count()).toBeGreaterThanOrEqual(20);
 
     const total = tarjetaHecho(page, "total");
@@ -434,24 +548,27 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
     await evidencia.locator("summary").click();
     await expect(evidencia.locator("pre")).toContainText('"fuente"');
 
-    await page.getByRole("button", { name: "Verificar factura" }).click();
-    await expect(page.locator(".aviso-info").filter({ hasText: "Expediente recalculado: Parcial" })).toBeVisible({ timeout: 30_000 });
+    await page.locator(".comprobaciones-verdad").getByRole("button", { name: "Verificar factura" }).click();
+    await expect(page.locator(".comprobaciones-verdad .aviso-info").filter({ hasText: "Expediente recalculado: Parcial" })).toBeVisible({ timeout: 30_000 });
 
-    await page.locator("details").filter({ hasText: "Jerarquía de fuentes de verdad y certificados cargados" }).locator("summary").click();
-    const panelFuentes = page.locator("section.panel").filter({ hasText: "Jerarquía de fuentes de verdad y certificados cargados" });
+    await cerrarDetalleFactura(page);
+    await page.locator("details.fuentes-jerarquia summary").click();
+    const panelFuentes = page.locator("details.fuente-verdad-periodo");
     await expect(panelFuentes).toContainText(/CFDI 4\.0 sí, timbre 1\.1 sí/);
     await expect(panelFuentes).toContainText("30001000000400002495");
     await expect(panelFuentes).toContainText("autoridades raíz del SAT: 18");
 
     await verificarPeriodo(page);
     await expect(tarjetaResumen(page, "Facturas del mes")).toHaveText("1");
+    await expect(page.locator("details.fuente-verdad-periodo")).toContainText("mes completo");
   });
 
   await test.step("una copia local alterada se vuelve contradiccion del sistema y se descarta o reabre", async () => {
     python("alterar", ["--rfc", datos.rfc, "--uuid", datos.fixture.uuid]);
     await verificarPeriodo(page);
-    const item = page.locator(".expediente-item");
-    await expect(item).toContainText("Con contradicciones", { timeout: 20_000 });
+    await abrirFacturaEnBandeja(page);
+    const veredicto = page.locator(".comprobaciones-veredicto");
+    await expect(veredicto).toContainText("Con contradicciones", { timeout: 20_000 });
 
     const tarjetaIva = tarjetaHecho(page, "iva_libro");
     await expect(tarjetaIva).toHaveClass(/hecho-contradicho/, { timeout: 20_000 });
@@ -462,15 +579,15 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
     const botonDescartar = tarjetaIva.getByRole("button", { name: "Descartar como falso positivo" });
     await motivo.fill("corto");
     await botonDescartar.click();
-    await expect(page.locator(".aviso-error").filter({ hasText: "al menos 10 caracteres" })).toBeVisible();
+    await expect(page.locator(".comprobaciones-verdad .aviso-error").filter({ hasText: "al menos 10 caracteres" })).toBeVisible();
 
     await motivo.fill("Diferencia provocada por la prueba E2E en la copia local");
     await botonDescartar.click();
-    await expect(page.locator(".aviso-info").filter({ hasText: "Contradicción descartada con motivo" })).toBeVisible({ timeout: 20_000 });
+    await expect(page.locator(".comprobaciones-verdad .aviso-info").filter({ hasText: "Contradicción descartada con motivo" })).toBeVisible({ timeout: 20_000 });
     await expect(tarjetaIva).toHaveClass(/hecho-descartado/);
     await expect(tarjetaIva.locator(".hecho-descarte")).toContainText("Diferencia provocada por la prueba E2E en la copia local");
     await expect(tarjetaResumen(page, "Descartados (falsos positivos)")).toHaveText("1", { timeout: 20_000 });
-    await expect(page.locator(".expediente-item")).toContainText("Con contradicciones");
+    await expect(veredicto).toContainText("Con contradicciones");
 
     // El IVA trasladado de la copia local tambien quedo contradicho: se descarta para que la factura vuelva a parcial.
     const tarjetaIvaTrasladado = tarjetaHecho(page, "iva_trasladado");
@@ -480,21 +597,26 @@ test("administrador: login, carga de CFDI, secciones, verdad, descarte y reapert
     await expect(tarjetaIvaTrasladado).toHaveClass(/hecho-descartado/);
     await expect(tarjetaResumen(page, "Descartados (falsos positivos)")).toHaveText("2", { timeout: 20_000 });
     await expect(tarjetaResumen(page, "Contradicciones abiertas")).toHaveText("0", { timeout: 20_000 });
-    await expect(page.locator(".expediente-item")).toContainText("Parcial");
-    await expect(page.locator(".expediente-item")).not.toContainText("Con contradicciones");
+    await expect(veredicto).toContainText("Parcial", { timeout: 20_000 });
+    await expect(veredicto).not.toContainText("Con contradicciones");
 
     await tarjetaIva.getByRole("button", { name: "Reabrir contradicción" }).click();
-    await expect(page.locator(".aviso-info").filter({ hasText: "Contradicción reabierta" })).toBeVisible({ timeout: 20_000 });
+    await expect(page.locator(".comprobaciones-verdad .aviso-info").filter({ hasText: "Contradicción reabierta" })).toBeVisible({ timeout: 20_000 });
     await expect(tarjetaIva).toHaveClass(/hecho-contradicho/);
     await expect(tarjetaResumen(page, "Descartados (falsos positivos)")).toHaveText("1", { timeout: 20_000 });
-    await expect(page.locator(".expediente-item")).toContainText("Con contradicciones");
+    await expect(veredicto).toContainText("Con contradicciones");
 
+    await cerrarDetalleFactura(page);
     python("restaurar", ["--rfc", datos.rfc, "--uuid", datos.fixture.uuid]);
     await verificarPeriodo(page);
     await expect(tarjetaResumen(page, "Contradicciones abiertas")).toHaveText("0", { timeout: 20_000 });
     await expect(tarjetaResumen(page, "Descartados (falsos positivos)")).toHaveText("0", { timeout: 20_000 });
-    await expect(page.locator(".expediente-item")).toContainText("Parcial");
-    await expect(tarjetaIva).toHaveClass(/hecho-confirmado/);
+    await abrirFacturaEnBandeja(page);
+    await expect(page.locator(".comprobaciones-veredicto")).toContainText("Parcial", { timeout: 20_000 });
+    // H1-F2: sin estado de cuenta del mes la PUE recibida queda pendiente de comprobar pago (consistente, no confirmada).
+    await expect(tarjetaIva).toHaveClass(/hecho-consistente/);
+    await expect(tarjetaIva).toContainText("pendiente de comprobar pago");
+    await cerrarDetalleFactura(page);
   });
 
   await test.step("banco: crea cuenta, importa un estado y muestra la comparación del movimiento conciliado", async () => {
@@ -743,16 +865,67 @@ test("administrador: correo entrante IMAP se crea, se edita conservando la contr
     await expect(edicion.getByLabel("Servidor IMAP")).toHaveValue("imap.ejemplo.mx");
     await expect(edicion.getByLabel("Usuario (dirección del buzón)")).toHaveValue("");
     await expect(edicion.getByLabel("Contraseña", { exact: true })).toHaveAttribute("placeholder", /conservar/);
+    await edicion.getByLabel("Nombre del buzón").fill("Compras E2E renombrada");
     await edicion.getByLabel("Usuario (dirección del buzón)").fill("compras@ejemplo.mx");
     await edicion.getByLabel("Remitentes o dominios permitidos (separados por coma)").fill("proveedor.mx");
     await edicion.getByRole("button", { name: "Guardar cambios" }).click();
     await expect(edicion).toHaveCount(0);
+    await expect(page.locator('section[aria-label="Buzón Compras E2E renombrada"]')).toHaveCount(1);
+    await expect(page.locator('section[aria-label="Buzón Compras E2E"]')).toHaveCount(0);
     await expect(tarjeta).not.toContainText("facturas@otro.mx");
     await expect(tarjeta).toContainText("proveedor.mx");
 
+    python("revision-correo", [
+      "--rfc", datos.rfc, "--buzon", "Compras E2E renombrada",
+      "--mensajes", "3", "--encolados", "1", "--cuarentena", "1",
+    ]);
+    await irASeccion(page, "Cargar archivo", "Cargar archivos");
+    const tarjetaRevision = page.locator(".trabajo-card").filter({ hasText: "Revisión de correo · Compras E2E renombrada" });
+    await expect(tarjetaRevision).toBeVisible({ timeout: 15_000 });
+    await expect(tarjetaRevision).toContainText("3 mensaje(s) revisado(s)");
+    await expect(tarjetaRevision).toContainText("1 factura(s) encolada(s)");
+    await expect(tarjetaRevision).not.toContainText("Archivo");
+    await expect(tarjetaRevision).not.toContainText("0 factura(s)");
+    await expect(tarjetaRevision).not.toContainText("auditoría(s)");
+    await expect(tarjetaRevision).not.toContainText("hallazgo(s)");
+    await irASeccion(page, "Correo entrante", "Correo entrante");
+
+    await test.step("cambiar de buzón rápido no muestra los correos del anterior", async () => {
+      await page.getByRole("button", { name: "Nuevo buzón" }).click();
+      const dialogoB = page.getByRole("dialog");
+      await dialogoB.getByLabel("Nombre del buzón").fill("Compras E2E B");
+      await dialogoB.getByLabel("Servidor IMAP").fill("imap.ejemplo.mx");
+      await dialogoB.getByLabel("Usuario (dirección del buzón)").fill("comprasb@ejemplo.mx");
+      await dialogoB.getByLabel("Contraseña", { exact: true }).fill("Clave-Imap-B");
+      await dialogoB.getByLabel("Remitentes o dominios permitidos (separados por coma)").fill("proveedor.mx");
+      await dialogoB.getByRole("button", { name: "Guardar buzón" }).click();
+      await expect(dialogoB).toHaveCount(0);
+      const selectorBuzon = page.getByLabel("Buzón de la bandeja");
+      await expect(selectorBuzon.locator("option")).toHaveCount(2, { timeout: 15_000 });
+      const idA = await selectorBuzon.locator("option", { hasText: "Compras E2E renombrada" }).getAttribute("value");
+      const idB = await selectorBuzon.locator("option", { hasText: "Compras E2E B" }).getAttribute("value");
+      expect(idA).toBeTruthy();
+      expect(idB).toBeTruthy();
+      await selectorBuzon.selectOption(idA as string);
+      await expect(bandeja.locator("details.correo-mensaje")).toHaveCount(2, { timeout: 15_000 });
+      await expect(bandeja).toContainText("Facturas de noviembre");
+      await selectorBuzon.selectOption(idB as string);
+      // Los correos del buzón A desaparecen de inmediato y no aparecen en B.
+      await expect(bandeja.locator("details.correo-mensaje")).toHaveCount(0, { timeout: 5_000 });
+      await expect(bandeja).toContainText("Todavía no hay correos revisados en este buzón", { timeout: 15_000 });
+      await expect(bandeja).not.toContainText("Facturas de noviembre");
+      await selectorBuzon.selectOption(idA as string);
+      await expect(bandeja.locator("details.correo-mensaje")).toHaveCount(2, { timeout: 15_000 });
+      const tarjetaB = page.locator("section.panel").filter({ hasText: "Compras E2E B" });
+      await tarjetaB.getByRole("button", { name: "Eliminar" }).click();
+      await tarjetaB.getByRole("button", { name: "Confirmar eliminación" }).click();
+      await expect(page.locator(".aviso-info")).toContainText("Buzón “Compras E2E B” eliminado");
+      await expect(tarjetaB).toHaveCount(0);
+    });
+
     await tarjeta.getByRole("button", { name: "Eliminar" }).click();
     await tarjeta.getByRole("button", { name: "Confirmar eliminación" }).click();
-    await expect(page.locator(".aviso-info")).toContainText("Buzón “Compras E2E” eliminado");
+    await expect(page.locator(".aviso-info")).toContainText("Buzón “Compras E2E renombrada” eliminado");
     await expect(page.locator(".principal")).toContainText("Sin buzones IMAP configurados");
     expect(erroresPagina, "sin errores no capturados en la interfaz").toEqual([]);
   } finally {
@@ -785,7 +958,10 @@ test("administrador: webhooks de salida se crean, muestran el secreto una vez y 
     await checkEstatus.uncheck();
     await checkConciliacion.uncheck();
     await checkRep.uncheck();
-    await dialogo.getByLabel("URL del webhook").fill("https://example.com/webhook");
+    // IP pública literal: evita que la prueba dependa de que el DNS del runner
+    // resuelva un dominio externo; la validación de URL pública no consulta red.
+    const urlWebhook = "https://93.184.216.34/webhook";
+    await dialogo.getByLabel("URL del webhook").fill(urlWebhook);
     await dialogo.getByLabel("Descripción").fill("ERP de pruebas E2E");
     await dialogo.getByRole("button", { name: "Guardar webhook" }).click();
     await expect(dialogo).toHaveCount(0);
@@ -797,7 +973,7 @@ test("administrador: webhooks de salida se crean, muestran el secreto una vez y 
     expect(secreto.startsWith("whsec_")).toBe(true);
 
     const tarjeta = page.locator("section.panel").filter({ hasText: "ERP de pruebas E2E" });
-    await expect(tarjeta).toContainText("example.com/webhook");
+    await expect(tarjeta).toContainText("93.184.216.34/webhook");
     await expect(tarjeta).not.toContainText("whsec_");
     await expect(tarjeta).toContainText("Activo");
     await expect(tarjeta).toContainText("Factura auditada");
@@ -810,7 +986,7 @@ test("administrador: webhooks de salida se crean, muestran el secreto una vez y 
     await tarjeta.getByRole("button", { name: "Editar" }).click();
     const edicion = page.getByRole("dialog");
     await expect(edicion.getByRole("heading", { name: "Editar webhook" })).toBeVisible();
-    await expect(edicion.getByLabel("URL del webhook")).toHaveValue("https://example.com/webhook");
+    await expect(edicion.getByLabel("URL del webhook")).toHaveValue(urlWebhook);
     const editarAuditada = edicion.getByLabel(/Factura auditada \(factura\.auditada\)/);
     const editarEstatus = edicion.getByLabel(/Cambio de estatus en el SAT \(factura\.estatus_cambio\)/);
     const editarConciliacion = edicion.getByLabel(/Factura conciliada \(factura\.conciliada\)/);
@@ -829,7 +1005,7 @@ test("administrador: webhooks de salida se crean, muestran el secreto una vez y 
     await expect(edicion).toHaveCount(0);
     const tarjeta2 = page.locator("section.panel").filter({ hasText: "ERP producción" });
     await expect(tarjeta2).toBeVisible();
-    await expect(tarjeta2).toContainText("example.com/webhook");
+    await expect(tarjeta2).toContainText("93.184.216.34/webhook");
     await expect(tarjeta2).toContainText("Factura auditada");
     await expect(tarjeta2).toContainText("Cambio de estatus SAT");
 
@@ -977,17 +1153,23 @@ test("capturista: consulta la fuente de verdad en solo lectura", async () => {
     await expect(page.getByRole("button", { name: /Configurar correo|Editar correo|Editar|Reintentar/ })).toHaveCount(0);
 
     await irAFuenteDeVerdad(page, datos.fixture.anio, datos.fixture.mes);
-    await expect(tarjetaResumen(page, "Facturas del mes")).toHaveText("1", { timeout: 20_000 });
-    const item = page.locator(".expediente-item");
-    await expect(item).toHaveCount(1);
-    await item.click();
+    // No depende del orden: otras pruebas pueden haber cargado más facturas en
+    // el mismo mes; basta que exista al menos una y abrir la del fixture.
+    await expect(tarjetaResumen(page, "Facturas del mes")).toHaveText(/^[1-9]\d*$/, { timeout: 20_000 });
+    const fila = page.locator("section.facturas-panel table.hoja-calculo tbody tr.fila-click")
+      .filter({ hasText: "NUBE DIGITAL SA DE CV" });
+    await expect(fila).toHaveCount(1);
+    await fila.click();
+    await expect(page.locator(".drawer")).toBeVisible({ timeout: 15_000 });
     await expect(page.getByRole("heading", { name: new RegExp(`Expediente\\s*${datos.fixture.uuid}`) })).toBeVisible({ timeout: 20_000 });
     await expect(tarjetaHecho(page, "total")).toBeVisible();
 
-    await expect(page.getByRole("button", { name: "Verificar periodo" })).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "Verificar factura" })).toBeDisabled();
-    await expect(page.locator(".nota").filter({ hasText: "Tu rol es de solo lectura: no puedes verificar ni descartar contradicciones." })).toBeVisible();
-    await expect(page.getByRole("button", { name: "Descartar como falso positivo" })).toHaveCount(0);
+    await expect(page.locator("details.fuente-verdad-periodo").getByRole("button", { name: "Verificar periodo" })).toHaveCount(0);
+    const comprobaciones = page.locator(".comprobaciones-verdad");
+    await expect(comprobaciones.getByRole("button", { name: "Verificar factura" })).toBeDisabled();
+    await expect(comprobaciones.locator(".nota").filter({ hasText: "Tu rol es de solo lectura: no puedes verificar ni descartar contradicciones." })).toBeVisible();
+    await expect(comprobaciones.getByRole("button", { name: "Descartar como falso positivo" })).toHaveCount(0);
+    await cerrarDetalleFactura(page);
     expect(erroresPagina, "sin errores no capturados en la interfaz").toEqual([]);
   } finally {
     await app.close().catch(() => undefined);
@@ -1045,6 +1227,48 @@ test("retenciones de honorarios: un CFDI con ISR retenido al 5% se bloquea en G3
     const hallazgoImporte = puertaG3.locator(".hallazgo").filter({ hasText: "FISCAL_RET_ISR_IMPORTE" });
     await expect(hallazgoImporte).toContainText("$1,000.00");
     await expect(hallazgoImporte).toContainText("$500.00");
+    expect(erroresPagina, "sin errores no capturados en la interfaz").toEqual([]);
+  } finally {
+    await app.close().catch(() => undefined);
+    paginaActual = null;
+    fs.rmSync(carpeta, { recursive: true, force: true });
+  }
+});
+
+test("Libro de IVA: la factura en USD excluida se lista con importe y motivo, y avisa que el total está incompleto", async () => {
+  const erroresPagina: string[] = [];
+  const { app, page } = await abrirApp("admin-iva-usd");
+  paginaActual = page;
+  page.on("pageerror", (error) => erroresPagina.push(String(error)));
+  const carpeta = fs.mkdtempSync(path.join(os.tmpdir(), "e2e-iva-usd-"));
+  try {
+    await entrar(page, datos.usuarios.administrador, datos.password);
+    const original = fs.readFileSync(
+      path.join(REPO, "engine", "fixtures_cfdi", "05_usd_sin_tipo_cambio.xml"),
+      "utf8",
+    );
+    const xml = original.replaceAll("GHA180912Q34", datos.rfc);
+    const ruta = path.join(carpeta, "factura_usd_sin_tipo_cambio.xml");
+    fs.writeFileSync(ruta, xml, "utf8");
+
+    await irASeccion(page, "Cargar archivo", "Cargar archivos");
+    await page.locator('input[type="file"]').setInputFiles(ruta);
+    await expect(page.locator(".aviso-info").filter({ hasText: "1 archivo(s) en cola" })).toBeVisible({ timeout: 15_000 });
+    const tarjeta = page.locator(".trabajo-card").filter({ hasText: "factura_usd_sin_tipo_cambio.xml" });
+    await expect(tarjeta.getByText("terminado", { exact: true })).toBeVisible({ timeout: 90_000 });
+
+    await irASeccion(page, "Libro de IVA", "Libro de IVA");
+    const filtroIva = page.locator(".filtro-periodo").first();
+    await filtroIva.getByLabel("Mes").selectOption(String(datos.fixture.mes));
+    await filtroIva.getByLabel("Año").fill(String(datos.fixture.anio));
+    await expect(page.getByText("55555555-5555-5555-5555-555555555555")).toBeVisible({ timeout: 20_000 });
+    const panel = page.locator("section.panel").first();
+    await expect(panel.locator(".aviso-warn")).toContainText("El total de este libro está incompleto");
+    const fila = panel.locator("tr").filter({ hasText: "55555555-5555-5555-5555-555555555555" });
+    await expect(fila).toContainText("2026-11-23");
+    await expect(fila).toContainText("USD");
+    await expect(fila).toContainText("1160.00");
+    await expect(fila).toContainText("moneda extranjera");
     expect(erroresPagina, "sin errores no capturados en la interfaz").toEqual([]);
   } finally {
     await app.close().catch(() => undefined);

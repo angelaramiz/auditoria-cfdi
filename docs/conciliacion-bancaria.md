@@ -430,3 +430,112 @@ Las acciones de escritura quedan en la bitácora firmada:
   exacta, rechazos, desconciliación de todos los enlaces, catálogo de
   documentos con claves del SAT, filtros de disponibles/dirección y buscador
   del estado de cuenta por descripción, referencia e importe).
+
+## Conciliación bancaria en Contabilidad (solo lectura, sin migración)
+
+Contabilidad no copia datos bancarios ni tiene tablas de banco propias: la
+fuente sigue siendo `banco.reporte_conciliacion` en Auditoría. Esta lectura no
+crea pólizas de banco y no influye en IVA, cierre, foto, hash, resultados ni
+pólizas contables. No requiere migración. El reporte de Auditoría se optimizó
+solo en rendimiento (agrupa candidatos por dirección/moneda/importe, acota los
+grupos de reparto por fecha e importe y comprueba por mitades si la suma es
+alcanzable antes de enumerar combinaciones), conservando la misma salida JSON,
+el mismo orden y las mismas reglas de conciliación.
+
+### Rutas del puente
+
+| Método y ruta | Quién | Qué hace |
+|---|---|---|
+| `GET /api/v1/puente/banco/conciliacion?anio=&mes=` | token de enlace de Auditoría (`Authorization: Bearer`) | Devuelve `servicio`, `empresa`, `periodo`, `generado_en` y `reporte` de `banco.reporte_conciliacion`, ya saneado. Solo se monta en Auditoría. |
+| `GET /api/v1/contabilidad/banco/conciliacion?anio=&mes=` | cualquier sesión de la empresa en Contabilidad | Consulta la ruta anterior con la conexión cifrada del puente y devuelve el reporte con `disponible: true`, o `503` con `disponible: false` y `motivo`. |
+| `POST /api/v1/contabilidad/banco/conciliacion/exportacion` | administrador, fiscalista o auditor en Contabilidad | Registra una descarga del CSV de Banco (`exportacion_csv`, hoja `banco_conciliacion`, periodo, filtros de catálogo, filas y columnas) antes de que la pantalla genere el archivo; el capturista recibe 403. La bitácora no guarda RFC, nombres, UUID, número de cuenta ni búsqueda libre. Si el registro falla, la pantalla no descarga. |
+
+- **Saneo en Auditoría:** todas las cuentas salen como `****` + últimos 4
+  dígitos, nunca `clabe` ni su valor; el reemplazo cubre también descripciones,
+  referencias, nombres de archivo, `filas_ignoradas`, sugerencias de
+  `sin_conciliar` y `movimientos_parecidos` de facturas/REP sin respaldo. El
+  texto libre se limpia primero con las cuentas/CLABE conocidas de la empresa
+  por reemplazo exacto y después oculta toda secuencia de 10 o más dígitos,
+  aunque venga agrupada con espacios o guiones o pegada a una etiqueta
+  (`CTA0123456789`, `CLABE...`, `TRAB...`), dejando solo `****` y los últimos
+  4. Un número de 10+ dígitos sin letras en texto libre se oculta siempre,
+  aunque pudiera ser folio o clave numérica; los folios de 9 o menos dígitos
+  siguen visibles. Se conservan sin alterar los UUID con formato
+  8-4-4-4-12, las fechas ISO, los campos de importe o fecha, las claves de
+  rastreo SPEI alfanuméricas y las que vienen en su campo propio
+  (`clave_rastreo`). El token de enlace no se imprime ni viaja en la respuesta.
+- **Solo lectura y sin transacción durante la espera:** Contabilidad abre dos
+  lecturas cortas (empresa/conexión antes, facturas locales/estado de cierre
+  después) y las cierra antes y después de llamar a Auditoría. La llamada usa
+  un tiempo límite corto (`TIMEOUT_SEGUNDOS = 6.0`). En Contabilidad solo se
+  ejecutan `SELECT`: no guarda copia del banco ni modifica la conexión; en
+  Auditoría la única escritura es `usado_en` del token de enlace.
+- **Validación de la respuesta:** se exige sobre `servicio: auditoria`,
+  empresa con el mismo RFC, periodo del mes solicitado (año, mes, desde y
+  hasta), `generado_en` ISO válido y reporte con `periodo`, `cuentas`,
+  `resumen` por moneda, `conciliados`, `sin_conciliar`,
+  `rep_sin_respaldo`, `facturas_pue_sin_respaldo`, `estados` y
+  `estados_con_diferencia_saldo`. Una respuesta de otra empresa u otro periodo,
+  o malformada, se rechaza con motivo.
+- **No disponible:** si no hay conexión activa, el token es ilegible/revocado o
+  rechazado, Auditoría está caída, la versión anterior no tiene la ruta (404),
+  la respuesta es inválida o Auditoría tarda más que el tiempo límite,
+  Contabilidad responde `503` con `disponible: false`, `motivo`, `detail` y el
+  periodo; nunca un reporte con ceros ni listas vacías. Cuando se agota el
+  tiempo, el motivo dice que Auditoría tardó demasiado en responder y no que no
+  se pudo conectar.
+- **Mes sin estados:** si `estados` viene vacío, el reporte sigue disponible
+  (`disponible: true`, movimientos 0) y la pantalla lo distingue como «Sin
+  estados cargados»; no lo presenta como «Todo conciliado».
+- **Comparación «En Contabilidad» por factura enlazada:** para cada enlace
+  directo a factura en `conciliados`, Contabilidad busca su UUID en sus propias
+  `facturas` y agrega `en_contabilidad`:
+  - `coincide` / `Está`: existe vigente con el mismo total y moneda al centavo.
+  - `no_existe` / `No está`: no existe en Contabilidad.
+  - `cancelada` / `Cancelada`: existe con estatus cancelado.
+  - `importe_distinto` / `Importe distinto`: total o moneda distinto (el
+    detalle muestra ambos importes); una diferencia de 0.01 ya avisa.
+  Es solo un aviso de lectura; no modifica facturas ni la conciliación. Los
+  enlaces a REP dejan `en_contabilidad: null` y la pantalla indica «No aplica
+  (REP)». La comparación de UUID ignora mayúsculas/minúsculas.
+- **Descarga CSV desde la pantalla de Contabilidad (D-1, 26-dic-2026):** por
+  decisión de Ángel, «Descargar CSV» sigue la regla de permisos y registro de
+  H4-F4: solo administrador, fiscalista y auditor; el capturista ve el botón
+  deshabilitado y el registro responde 403. La pantalla arma el archivo con las
+  filas y filtros visibles (textos con `=`, `+`, `-`, `@` o tabulador
+  neutralizados y los importes numéricos intactos), pero primero llama a
+  `POST /api/v1/contabilidad/banco/conciliacion/exportacion`; si esa llamada
+  falla no se entrega archivo y se muestra el error. El nombre
+  `conciliacion_banco_AAAA_MM.csv` y la bitácora no llevan RFC, nombres, UUID
+  ni cuenta. «Copiar plantilla» de Conciliación manual queda expresamente sin
+  esa restricción.
+- **Mes cerrado:** la respuesta trae `mes_cerrado: true` y `aviso_cierre`
+  indicando que el banco es información actual de Auditoría y no forma parte de
+  la foto ni del hash del cierre.
+
+### Pruebas
+
+- `engine/pruebas_banco_contabilidad.py` (sin red ni base): sanitización de
+  cuenta/CLABE, enmascarado de 10+ dígitos con espacios, guiones o etiquetas
+  pegadas, conservación de UUID, fechas ISO, importes, 9 dígitos y claves de
+  rastreo, sobre, validación, estados `En Contabilidad`, orquestación sin
+  conexión abierta durante la espera, uso real de
+  `boveda.descifrar_secreto` sin inyectar `descifrar`, mensaje de tiempo agotado,
+  solo `SELECT` y medición local de 5,000 movimientos sintéticos.
+- `engine/pruebas_banco_rendimiento.py` (sin PostgreSQL): compara el JSON del
+  reporte contra la salida de referencia de `da5808e` en un caso con importes
+  repetidos, sugerencias, repartos, parecidos, enlace y multi-moneda, y exige
+  menos de 3 s para 1,000 movimientos ambiguos, 5,000 sin sugerencias y 5,000
+  de un mismo tercero con importes distintos (el caso que antes recorría todas
+  las combinaciones).
+- `engine/pruebas_puente.py`: ruta de servicio y endpoint de Contabilidad,
+  autenticación, token revocado, saneo en ambos GET (números de terceros y
+  conservación de UUID, 9 dígitos, fechas y claves de rastreo), comparación al
+  centavo por moneda, reparto de 3 facturas, estados con diferencia de saldo,
+  mes cerrado, mes sin estados, sin escrituras en Contabilidad y los cinco
+  casos de «no disponible».
+- `escritorio/e2e/contabilidad.spec.ts`: pantalla Banco en Contabilidad a 1280
+  y 430 px, estados, filtros, CSV sin fórmulas ejecutables, textos libres sin
+  números completos (en pantalla y CSV) con últimos 4, UUID, 9 dígitos y claves
+  de rastreo visibles, selector de mes exacto y estados no disponibles / sin
+  estados.

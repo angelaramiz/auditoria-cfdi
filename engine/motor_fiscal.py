@@ -6,15 +6,24 @@ lenguaje, el producto deja de ser auditable.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from fractions import Fraction
+from pathlib import Path
 
 from dinero import CENTAVO, m, q, q_fraccion, sumar
 from dominio import Concepto, Factura, Hallazgo, d
 
+CUOTAS_2A_ARCHIVO = Path(__file__).resolve().parent / "referencia" / "cuotas_ieps_2a.json"
+_CUOTAS_2A: dict | None = None
+
 TASAS_VALIDAS = {Decimal("0"), Decimal("0.08"), Decimal("0.16")}
 TOLERANCIA = Decimal("0.01")
+# Margen técnico de revisión (no criterio fiscal) para aceptar como solo ALERTA
+# una cuota implícita de gasolina/diésel cuando la fecha no tiene cuota 2-A
+# publicada en la tabla de referencia.
+MARGEN_CUOTA_2A_SIN_VIGENCIA = Decimal("1.15")
 FORMAS_PAGO_VALIDAS = {f"{i:02d}" for i in range(1, 100)}
 
 # --- retenciones de honorarios (persona física -> persona moral) ------------
@@ -57,6 +66,300 @@ class Totales:
     total: Decimal
 
 
+def _codigo_impuesto(linea) -> str:
+    valor = str(getattr(linea, "impuesto", "") or "").strip().upper()
+    return {"001": "ISR", "002": "IVA", "003": "IEPS", "004": "IEH"}.get(valor, valor)
+
+
+def _esperado_con_base(base: Decimal, concepto: Concepto, linea) -> Decimal:
+    """Importe que resulta de una base y el factor declarados en la línea."""
+    factor = str(getattr(linea, "tipo_factor", "") or "").strip().lower()
+    if factor == "exento":
+        return Decimal("0.00")
+    tasa = getattr(linea, "tasa_o_cuota", None)
+    if tasa is None:
+        importe = getattr(linea, "importe", None)
+        return q(importe) if importe is not None else Decimal("0.00")
+    if factor == "cuota":
+        return q(concepto.cantidad * tasa)
+    return q(base * tasa)
+
+
+def _esperado_linea(concepto: Concepto, linea) -> Decimal:
+    """Importe que resulta de la base y el factor declarados en la línea."""
+    base = getattr(linea, "base", None)
+    return _esperado_con_base(q(base) if base is not None else Decimal("0.00"), concepto, linea)
+
+
+def _lineas_traslado(concepto: Concepto, codigo: str) -> list:
+    return [
+        linea
+        for linea in (getattr(concepto, "impuestos", None) or [])
+        if str(getattr(linea, "tipo", "") or "").strip().lower() == "traslado"
+        and _codigo_impuesto(linea) == codigo
+    ]
+
+
+def _suma_desglose(concepto: Concepto, tipo: str, codigo: str) -> Decimal:
+    lineas = [
+        linea for linea in (getattr(concepto, "impuestos", None) or [])
+        if str(getattr(linea, "tipo", "") or "").strip().lower() == tipo and _codigo_impuesto(linea) == codigo
+    ]
+    return sumar(*(_esperado_linea(concepto, linea) for linea in lineas))
+
+
+def _datos_hallazgo_linea(tipo: str, codigo: str) -> tuple[str, str, str]:
+    if tipo == "retencion":
+        return (
+            "FISCAL_RET_DESGLOSE",
+            f"retención de {codigo}",
+            "solicitar sustitución: la retención por concepto no coincide con su base y tasa",
+        )
+    if codigo == "IVA":
+        return ("FISCAL_IVA_DESGLOSE", "IVA trasladado", "solicitar sustitución con desglose")
+    if codigo == "IEPS":
+        return ("FISCAL_IEPS_DESGLOSE", "IEPS trasladado", "solicitar sustitución con desglose")
+    return ("FISCAL_IMPUESTO_DESGLOSE", f"impuesto {codigo}", "revisar el desglose de impuestos declarado")
+
+
+def _hallazgos_desglose(concepto: Concepto) -> list[Hallazgo]:
+    """Marca líneas declaradas incompletas o cuya base por tasa o cuota no da su importe."""
+    out: list[Hallazgo] = []
+    for linea in (getattr(concepto, "impuestos", None) or []):
+        factor = str(getattr(linea, "tipo_factor", "") or "").strip().lower()
+        tipo = str(getattr(linea, "tipo", "") or "").strip().lower()
+        codigo = _codigo_impuesto(linea)
+        codigo_hallazgo, etiqueta, accion = _datos_hallazgo_linea(tipo, codigo)
+        tasa = getattr(linea, "tasa_o_cuota", None)
+        importe = getattr(linea, "importe", None)
+        if factor in ("tasa", "cuota") and (tasa is None or importe is None):
+            out.append(
+                Hallazgo(
+                    codigo_hallazgo,
+                    "BLOQUEO",
+                    f"El desglose declarado de {etiqueta} en '{concepto.descripcion[:60]}' no indica tasa o cuota e importe completos.",
+                    "tasa o cuota e importe",
+                    "faltante",
+                    "proveedor",
+                    accion,
+                )
+            )
+            continue
+        if factor == "exento" or importe is None:
+            continue
+        esperado = _esperado_linea(concepto, linea)
+        if abs(esperado - q(importe)) <= TOLERANCIA:
+            continue
+        out.append(
+            Hallazgo(
+                codigo_hallazgo,
+                "BLOQUEO",
+                f"El importe declarado de {etiqueta} en '{concepto.descripcion[:60]}' no coincide con su base y {factor}.",
+                m(esperado),
+                m(importe),
+                "proveedor",
+                accion,
+            )
+        )
+    return out
+
+
+def _tabla_cuotas_2a() -> dict | None:
+    global _CUOTAS_2A
+    if _CUOTAS_2A is not None:
+        return _CUOTAS_2A
+    try:
+        with CUOTAS_2A_ARCHIVO.open("r", encoding="utf-8") as archivo:
+            datos = json.load(archivo)
+    except (OSError, ValueError):
+        return None
+    if (
+        not isinstance(datos, dict)
+        or not isinstance(datos.get("claves"), dict)
+        or not isinstance(datos.get("vigencias"), list)
+    ):
+        return None
+    _CUOTAS_2A = datos
+    return datos
+
+
+def _cuota_2a(concepto: Concepto, fecha) -> tuple[Decimal | None, str | None, bool]:
+    """Cuota art. 2o.-A LIEPS en pesos por litro para la fecha de la factura.
+
+    Devuelve (cuota, categoria, aplica). ``aplica`` solo es True para las
+    claves de gasolina/diésel con unidad LTR. Si la fecha no cae en ninguna
+    vigencia publicada, la cuota es None y quien llama debe emitir ALERTA.
+    """
+    tabla = _tabla_cuotas_2a()
+    if not tabla:
+        return None, None, False
+    clave = str(getattr(concepto, "clave_prod_serv", "") or "").strip()
+    unidad = str(getattr(concepto, "clave_unidad", "") or "").strip().upper()
+    categoria = tabla["claves"].get(clave)
+    if not categoria or unidad != "LTR":
+        return None, None, False
+    fecha_txt = fecha.isoformat() if hasattr(fecha, "isoformat") else str(fecha or "")[:10]
+    for vigencia in tabla["vigencias"]:
+        if not isinstance(vigencia, dict):
+            continue
+        desde = str(vigencia.get("desde") or "")
+        hasta = str(vigencia.get("hasta") or "")
+        if desde <= fecha_txt <= hasta:
+            valor = (vigencia.get("cuotas") or {}).get(categoria)
+            if valor is None:
+                break
+            try:
+                return Decimal(str(valor)) / Decimal("100"), categoria, True
+            except (InvalidOperation, TypeError, ValueError):
+                break
+    return None, categoria, True
+
+
+def _cuota_2a_cercana(concepto: Concepto, fecha) -> Decimal | None:
+    """Cuota 2-A en pesos por litro de la vigencia más cercana a la fecha.
+
+    Se usa solo como referencia cuando la fecha de la factura no tiene cuota
+    publicada en la tabla, para distinguir una base plausible (ALERTA) de un
+    error real de base (BLOQUEO por IVA y total).
+    """
+    tabla = _tabla_cuotas_2a()
+    if not tabla:
+        return None
+    clave = str(getattr(concepto, "clave_prod_serv", "") or "").strip()
+    categoria = tabla["claves"].get(clave)
+    if not categoria:
+        return None
+    fecha_txt = fecha.isoformat() if hasattr(fecha, "isoformat") else str(fecha or "")[:10]
+    try:
+        from datetime import date as _date
+        dia = _date.fromisoformat(fecha_txt[:10])
+    except (TypeError, ValueError):
+        return None
+    mejor: tuple[int, Decimal] | None = None
+    for vigencia in tabla["vigencias"]:
+        if not isinstance(vigencia, dict):
+            continue
+        valor = (vigencia.get("cuotas") or {}).get(categoria)
+        if valor is None:
+            continue
+        try:
+            desde = _date.fromisoformat(str(vigencia.get("desde") or "")[:10])
+            hasta = _date.fromisoformat(str(vigencia.get("hasta") or "")[:10])
+            cuota = Decimal(str(valor)) / Decimal("100")
+        except (InvalidOperation, TypeError, ValueError):
+            continue
+        if dia < desde:
+            distancia = (desde - dia).days
+        elif dia > hasta:
+            distancia = (dia - hasta).days
+        else:
+            distancia = 0
+        if mejor is None or distancia < mejor[0]:
+            mejor = (distancia, cuota)
+    return mejor[1] if mejor is not None else None
+
+
+def _ieps_trasladado_declarado(concepto: Concepto) -> Decimal:
+    total = Decimal("0")
+    for linea in _lineas_traslado(concepto, "IEPS"):
+        importe = getattr(linea, "importe", None)
+        if importe is not None:
+            total += q(importe)
+        else:
+            total += _esperado_linea(concepto, linea)
+    return q(total)
+
+
+def _iva_desde_desglose(concepto: Concepto, fecha) -> tuple[Decimal, list[Hallazgo]]:
+    """IVA esperado contrastando la base declarada con el concepto.
+
+    La base del IVA trasladado debe ser el importe del concepto menos su
+    descuento, más el IEPS trasladado del mismo concepto. Excepción: gasolinas
+    y diésel con claves 15101505, 15101514 o 15101515, unidad LTR y cuota del
+    art. 2o.-A de la LIEPS vigente a la fecha de la factura, donde la cuota va
+    dentro del precio y la base es la general menos litros por cuota. Una línea
+    de IVA Exento no se contrasta contra base. Si la base no corresponde se
+    marca FISCAL_IVA_DESGLOSE; con una sola línea de IVA el esperado se calcula
+    sobre la base correcta para no apagar FISCAL_IVA ni FISCAL_TOTAL.
+    """
+    lineas = [
+        linea for linea in _lineas_traslado(concepto, "IVA")
+        if str(getattr(linea, "tipo_factor", "") or "").strip().lower() != "exento"
+    ]
+    if not lineas:
+        return Decimal("0.00"), []
+    base_concepto = q(concepto.importe)
+    ieps_trasladado = _ieps_trasladado_declarado(concepto)
+    base_general = q(base_concepto + ieps_trasladado)
+    cuota_2a, _, aplica_2a = _cuota_2a(concepto, fecha)
+    base_2a = None
+    if aplica_2a and cuota_2a is not None:
+        base_2a = q(base_concepto + ieps_trasladado - concepto.cantidad * cuota_2a)
+    suma_bases = sumar(
+        *(q(getattr(linea, "base", None) or Decimal("0")) for linea in lineas)
+    )
+    if aplica_2a and cuota_2a is None:
+        fecha_txt = fecha.isoformat() if hasattr(fecha, "isoformat") else str(fecha or "")
+        alerta = Hallazgo(
+            "FISCAL_IVA_DESGLOSE",
+            "ALERTA",
+            f"No hay cuota vigente del artículo 2o.-A de la LIEPS para la fecha de la factura en '{concepto.descripcion[:60]}'; no se pudo validar la base del IVA.",
+            "cuota 2-A publicada en el DOF para la fecha",
+            f"sin cuota para {fecha_txt}",
+            "fiscalista",
+            "revisar la cuota del DOF o agregarla a la tabla de referencia",
+        )
+        diff = base_general - suma_bases
+        if abs(diff) <= TOLERANCIA:
+            total = sumar(*(_esperado_linea(concepto, linea) for linea in lineas))
+            return q(total), [alerta]
+        cuota_ref = _cuota_2a_cercana(concepto, fecha)
+        plausible = False
+        if diff > TOLERANCIA and cuota_ref is not None and concepto.cantidad > 0:
+            tope = cuota_ref * MARGEN_CUOTA_2A_SIN_VIGENCIA * concepto.cantidad
+            plausible = diff <= tope + TOLERANCIA
+        if plausible:
+            total = sumar(*(_esperado_linea(concepto, linea) for linea in lineas))
+            return q(total), [alerta]
+        # Cuota implícita fuera del margen, base declarada mayor que la general
+        # o sin referencia: se calcula el IVA sobre la base general para que
+        # FISCAL_IVA y FISCAL_TOTAL bloqueen como antes de la excepción 2-A.
+        if len(lineas) == 1:
+            total = _esperado_con_base(base_general, concepto, lineas[0])
+        else:
+            total = sumar(*(_esperado_linea(concepto, linea) for linea in lineas))
+        return q(total), [alerta]
+    if abs(suma_bases - base_general) <= TOLERANCIA or (
+        base_2a is not None and abs(suma_bases - base_2a) <= TOLERANCIA
+    ):
+        total = sumar(*(_esperado_linea(concepto, linea) for linea in lineas))
+        return q(total), []
+    base_esperada = base_2a if base_2a is not None else base_general
+    if aplica_2a:
+        detalle_base = (
+            "no corresponde al importe del concepto menos su descuento, más el IEPS trasladado, "
+            "menos los litros por la cuota 2-A de la LIEPS"
+        )
+    else:
+        detalle_base = "no corresponde al importe del concepto menos su descuento más el IEPS trasladado"
+    hallazgos = [
+        Hallazgo(
+            "FISCAL_IVA_DESGLOSE",
+            "BLOQUEO",
+            f"La base declarada del IVA trasladado en '{concepto.descripcion[:60]}' {detalle_base}.",
+            m(base_esperada),
+            m(suma_bases),
+            "proveedor",
+            "solicitar sustitución con desglose",
+        )
+    ]
+    if len(lineas) == 1:
+        total = _esperado_con_base(base_esperada, concepto, lineas[0])
+    else:
+        total = sumar(*(_esperado_linea(concepto, linea) for linea in lineas))
+    return q(total), hallazgos
+
+
 def calcular(factura: Factura) -> tuple[Totales, list[Hallazgo]]:
     """Recalcula todo desde los conceptos. No confía en el total declarado."""
     if not factura.conceptos and factura.procedencia != "xml":
@@ -85,8 +388,19 @@ def calcular(factura: Factura) -> tuple[Totales, list[Hallazgo]]:
     for concepto in factura.conceptos:
         subtotal += concepto.cantidad * concepto.valor_unitario
         descuento += concepto.descuento
-        iva += concepto.iva
-        ieps += concepto.ieps
+        if getattr(concepto, "impuestos", None):
+            # El XML declara base, factor y tasa/cuota por concepto. El motor
+            # contrasta la base del IVA contra el importe del concepto (menos
+            # descuento, más IEPS trasladado) y las líneas contra su base por
+            # tasa o cuota; una base o importe mal declarado se sigue marcando.
+            iva_concepto, hallazgos_iva = _iva_desde_desglose(concepto, factura.fecha)
+            iva += iva_concepto
+            ieps += _suma_desglose(concepto, "traslado", "IEPS")
+            hallazgos.extend(hallazgos_iva)
+            hallazgos.extend(_hallazgos_desglose(concepto))
+        else:
+            iva += concepto.iva
+            ieps += concepto.ieps
 
         if not concepto.iva_exento and concepto.tasa_iva not in TASAS_VALIDAS:
             hallazgos.append(

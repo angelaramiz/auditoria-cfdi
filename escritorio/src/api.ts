@@ -12,24 +12,214 @@ export type Recordado = {
   expira_en?: string;
 };
 
-export type Factura = {
+export type RegresoRevision = {
+  id?: string | null;
+  origen: "automatico" | "manual" | string;
+  desde: string | null;
+  estado_anterior: string;
+  bloqueos_detalle: Array<{
+    gate?: string | null;
+    codigo?: string | null;
+    mensaje?: string | null;
+    esperado?: string | null;
+    encontrado?: string | null;
+  }>;
+  auditoria_id?: string | null;
+  ajuste_id?: string | null;
+  aviso?: string;
+}
+
+export type SegundaRevision = {
+  id: string;
+  factura_uuid?: string | null;
+  origen: "usuario" | "sistema" | string;
+  otorgado_por: { id: string | null; email: string | null; nombre: string | null };
+  otorgado_en: string | null;
+  motivo: string | null;
+  estado: string;
+  huella_resultado?: string | null;
+  huella_factura?: string | null;
+  auditoria_sistema_id?: string | null;
+  sistema_version_reglas?: string | null;
+  sistema_ejecutada_en?: string | null;
+  sistema_resultado?: string | null;
+};
+
+export type AuditoriaSistemaSegunda = {
+  id: string;
+  auditoria_id?: string | null;
+  ejecutada_en: string | null;
+  version_reglas: string;
+  resultado: string;
+  resultado_efectivo?: string | null;
+  hallazgos: Array<{ gate: string; codigo: string; gravedad: string; mensaje: string }>;
+  bloqueos: Array<{ gate: string; codigo: string; gravedad?: string; mensaje: string }>;
+  estado: string;
+};
+
+export type CalendarioCierre = {
+  periodo: { anio: number; mes: number };
+  fecha_prevista: string;
+  origen_fecha: string;
+  dias_habiles: number;
+  inicio_segunda_revision: string;
+  hoy: string;
+  dias_restantes: number;
+  segunda_revision_iniciada: boolean;
+  cierre_vencido: boolean;
+};
+
+export type FacturaProgresoSegunda = {
+  id: string;
+  uuid_cfdi: string;
+  rfc_emisor: string;
+  nombre_emisor: string;
+  fecha: string | null;
+  total: string | null;
+  moneda: string;
+  estado_efectivo: string;
+  fuente_estado: string;
+  segunda_revision: SegundaRevision | null;
+  auditoria_sistema?: AuditoriaSistemaSegunda | null;
+  primer_listo?: {
+    origen: string;
+    usuario?: { id: string | null; email: string | null; nombre: string | null } | null;
+    motivo?: string | null;
+  } | null;
+  requiere_motivo_confirmacion?: boolean;
+  lista_para_confirmar?: boolean;
+  misma_persona_que_primero?: boolean;
+  puede_confirmar?: boolean;
+  bloqueos_pendientes?: number;
+  falta: boolean;
+  motivo: string | null;
+  atrasada?: boolean;
+};
+
+export type ExcluidaSegunda = {
+  id: string;
+  uuid_cfdi: string;
+  rfc_emisor: string;
+  nombre_emisor: string;
+  fecha: string | null;
+  total: string | null;
+  moneda: string;
+  estado_efectivo: string;
+  motivo_exclusion: "cancelada" | "traslado" | string;
+};
+
+export type ProgresoSegundaRevision = {
+  periodo: { anio: number; mes: number };
+  total: number;
+  total_facturas?: number;
+  con_segunda_revision: number;
+  faltan: number;
+  porcentaje: number;
+  pendientes_confirmar?: number;
+  listas_para_confirmar?: number;
+  en_revision?: number;
+  atrasadas?: number;
+  excluidas?: ExcluidaSegunda[];
+  numero_excluidas?: number;
+  calendario?: CalendarioCierre;
+  dias_restantes?: number;
+  fecha_prevista?: string;
+  inicio_segunda_revision?: string;
+  segunda_revision_iniciada?: boolean;
+  solo_faltan: boolean;
+  puede_controlar: boolean;
+  pagina?: number;
+  limite?: number;
+  paginas?: number;
+  total_filtrado?: number;
+  paginacion?: {
+    pagina: number;
+    limite: number;
+    total: number;
+    paginas: number;
+    desde: number;
+    hasta: number;
+  };
+  facturas: FacturaProgresoSegunda[];
+};
+
+export interface Factura {
   id: string;
   uuid_cfdi: string;
   tipo: string;
   rfc_emisor: string;
   nombre_emisor: string;
   rfc_receptor: string;
+  nombre_receptor?: string;
+  lado?: "emitidas" | "recibidas" | "sin_lado";
+  lado_etiqueta?: string;
   fecha: string;
   moneda: string;
   metodo_pago: string;
+  subtotal?: string;
+  iva_trasladado?: string;
   total: string;
   estado_auditoria: "LISTO" | "EXCEPCION" | "SIN_AUDITORIA";
+  estado_automatico?: "LISTO" | "EXCEPCION" | "SIN_AUDITORIA";
+  cuenta_automatica?: string | null;
+  fuente_estado?: "manual" | "automatico" | "revision" | "sin_auditoria";
+  verdad_veredicto?: "verificado" | "parcial" | "con_contradicciones" | "no_verificable" | "sin_verificar";
+  verdad_calculado_en?: string | null;
+  ajuste_manual?: null | {
+    id: string;
+    valor_anterior: string | null;
+    valor_nuevo: string;
+    motivo: string;
+    creado_en: string | null;
+    creado_por: { id: string | null; email: string | null; nombre: string | null };
+  };
+  ajuste_clasificacion?: string | null;
   cuenta: string | null;
   hallazgos: number;
   bloqueos: number;
   alertas: number;
   bloqueos_abiertos: number;
+  bloqueos_abiertos_automaticos?: number;
+  cambio_despues_ajuste?: boolean;
+  bloqueos_nuevos_despues_ajuste?: number;
+  bloqueos_nuevos_detalle?: Array<{
+    gate: string | null;
+    codigo: string | null;
+    mensaje: string | null;
+    esperado: string | null;
+    encontrado: string | null;
+  }>;
+  aviso_cambio_ajuste?: string | null;
+  regreso_revision?: RegresoRevision | null;
+  segunda_revision?: SegundaRevision | null;
+  segunda_revision_estado?: "si" | "no" | "pendiente" | "excluida";
+  segunda_revision_etiqueta?: string;
+  segunda_revision_motivo?: string | null;
+  en_revision_por_bloqueo?: boolean;
+  regresada_en?: string | null;
   estatus_sat: string;
+  estatus_sat_visible?: "sin_consultar" | "vigente" | "cancelada" | "no_encontrada";
+  sat_consultado_en?: string | null;
+  sat_estado?: string | null;
+  desglose_impuestos?: boolean;
+};
+
+export type ImpuestoConcepto = {
+  id: string;
+  tipo: "traslado" | "retencion";
+  impuesto: string;
+  impuesto_nombre: string;
+  base: string;
+  tipo_factor: "Tasa" | "Cuota" | "Exento";
+  tasa_o_cuota: string | null;
+  importe: string | null;
+};
+
+export type RetencionesResumen = {
+  cabecera: { isr_retenido: string; iva_retenido: string };
+  concepto: { isr_retenido: string; iva_retenido: string };
+  diferencia: { isr_retenido: string; iva_retenido: string };
+  coincide: boolean;
 };
 
 export type HallazgoFactura = {
@@ -45,10 +235,30 @@ export type HallazgoFactura = {
   nota: string | null;
 };
 
-export type Gate = { codigo: string; nombre: string; estado: "PASA" | "FALLA"; hallazgos: HallazgoFactura[] };
+export type Gate = { codigo: string; nombre: string; estado: "PASA" | "FALLA" | "SIN_VERIFICAR"; hallazgos: HallazgoFactura[] };
+
+export type ExplicacionEstadoItem = {
+  tipo: string;
+  titulo: string;
+  texto: string;
+  desde?: string | null;
+  gate?: string | null;
+  codigo?: string | null;
+  estado?: string;
+  detalles?: Record<string, string>;
+  bloqueos?: Array<{ gate?: string | null; codigo?: string | null; mensaje?: string | null }>;
+};
+
+export type ExplicacionEstado = {
+  estado: string;
+  estado_etiqueta: string;
+  items: ExplicacionEstadoItem[];
+  texto: string;
+};
 
 export type DetalleFactura = {
   factura: Factura;
+  explicacion_estado?: ExplicacionEstado;
   conceptos: Array<{
     clave_prod_serv: string;
     descripcion: string;
@@ -57,13 +267,33 @@ export type DetalleFactura = {
     descuento: string;
     tasa_iva: string;
     iva_exento: boolean;
+    tasa_ieps?: string;
     importe: string;
+    clave_unidad?: string;
+    objeto_imp?: string;
+    impuestos: ImpuestoConcepto[];
   }>;
+  desglose_impuestos: boolean;
+  retenciones: RetencionesResumen;
+  resultado_efectivo?: {
+    estado: string;
+    cuenta: string | null;
+    fuente_estado: string;
+    fuente_cuenta: string;
+    ajuste_manual: Factura["ajuste_manual"];
+    cambio_despues_ajuste?: boolean;
+    bloqueos_nuevos_despues_ajuste?: number;
+    bloqueos_nuevos_detalle?: Factura["bloqueos_nuevos_detalle"];
+    aviso_cambio_ajuste?: string | null;
+    regreso_revision?: RegresoRevision | null;
+  };
+  segunda_revision?: SegundaRevision | null;
   auditoria: null | {
     id: string;
     estado: string;
     cuenta: string | null;
     ejecutada_en: string | null;
+    verificado_sat_en?: string | null;
     gates: Gate[];
   };
   trazabilidad: Array<{ importacion_id: string; origen: string; creado_en: string | null; nombre: string; estado: string; motivo: string | null }>;
@@ -87,9 +317,11 @@ export type Excepcion = {
 
 export type Trabajo = {
   id: string;
+  tipo?: string;
+  origen?: string;
   estado: "pendiente" | "procesando" | "terminado" | "fallido";
   progreso: number;
-  parametros: { nombre_original?: string; bytes?: number };
+  parametros: { nombre_original?: string; bytes?: number; config_id?: string };
   resultado: null | {
     importacion_id: string;
     archivos: number;
@@ -101,6 +333,13 @@ export type Trabajo = {
     auditorias_guardadas: number;
     hallazgos_guardados: number;
     omitidos: string[];
+    tardias?: Array<{
+      nombre: string;
+      uuid_cfdi: string;
+      fecha: string;
+      codigo: string;
+      motivo: string;
+    }>;
     contabilidad?: Array<{
       anio: number;
       mes: number;
@@ -109,6 +348,14 @@ export type Trabajo = {
       cola_en_cero?: boolean;
       error?: string;
     }>;
+    correo_config_id?: string;
+    nombre?: string;
+    mensajes?: number;
+    adjuntos?: number;
+    cuerpo?: number;
+    encolados?: number;
+    duplicados?: number;
+    cuarentena?: number;
   };
   error: string | null;
   creado_en: string | null;
@@ -175,9 +422,13 @@ declare global {
 
 export class ErrorApi extends Error {
   status: number;
-  constructor(status: number, mensaje: string) {
+  codigo?: string;
+  detalles?: Record<string, unknown>;
+  constructor(status: number, mensaje: string, codigo?: string, detalles?: Record<string, unknown>) {
     super(mensaje);
     this.status = status;
+    this.codigo = codigo;
+    this.detalles = detalles;
   }
 }
 
@@ -216,9 +467,44 @@ export async function pedir<T>(
           ? String((datos as { detail: unknown }).detail)
           : JSON.stringify((datos as { detail: unknown }).detail)
         : `Error ${respuesta.status}`;
-    throw new ErrorApi(respuesta.status, detalle);
+    const codigo =
+      datos && typeof datos === "object" && "codigo" in datos && typeof (datos as { codigo: unknown }).codigo === "string"
+        ? String((datos as { codigo: unknown }).codigo)
+        : undefined;
+    const detalles = datos && typeof datos === "object" ? (datos as Record<string, unknown>) : undefined;
+    throw new ErrorApi(respuesta.status, detalle, codigo, detalles);
   }
   return datos as T;
+}
+
+export async function registrarCopiaHoja(
+  servidor: string,
+  token: string | null,
+  datos: { hoja: string; periodo: string; filas: number; columnas: number },
+): Promise<{ ok: boolean }> {
+  return pedir<{ ok: boolean }>(servidor, token, "/api/v1/exportaciones/copia-hoja", {
+    method: "POST",
+    body: JSON.stringify(datos),
+  });
+}
+
+export async function registrarDescargaCsvBanco(
+  servidor: string,
+  token: string | null,
+  datos: {
+    anio: number;
+    mes: number;
+    filas: number;
+    columnas: number;
+    estado: "todos" | "conciliado" | "sin_conciliar";
+    moneda: string;
+    con_busqueda: boolean;
+  },
+): Promise<{ ok: boolean }> {
+  return pedir<{ ok: boolean }>(servidor, token, "/api/v1/contabilidad/banco/conciliacion/exportacion", {
+    method: "POST",
+    body: JSON.stringify(datos),
+  });
 }
 
 export async function descargarArchivo(
@@ -297,6 +583,12 @@ export async function guardarConfig(config: Config): Promise<void> {
 
 export function fechaCorta(iso: string | null | undefined): string {
   if (!iso) return "—";
+  const soloFecha = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
+  if (soloFecha) {
+    const d = new Date(Number(soloFecha[1]), Number(soloFecha[2]) - 1, Number(soloFecha[3]), 12);
+    if (Number.isNaN(d.getTime())) return iso.slice(0, 10);
+    return d.toLocaleDateString("es-MX", { year: "numeric", month: "short", day: "2-digit" });
+  }
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso.slice(0, 10);
   return d.toLocaleDateString("es-MX", { year: "numeric", month: "short", day: "2-digit" });
@@ -304,6 +596,7 @@ export function fechaCorta(iso: string | null | undefined): string {
 
 export function fechaHora(iso: string | null | undefined): string {
   if (!iso) return "—";
+  if (/^(\d{4})-(\d{2})-(\d{2})$/.test(iso)) return fechaCorta(iso);
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
   return d.toLocaleString("es-MX", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });

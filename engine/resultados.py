@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import csv
 import io
+import re
 from datetime import date, timedelta
 from decimal import Decimal
 
@@ -42,7 +43,7 @@ COLUMNAS_POLIZAS = [
     "cuenta_codigo", "cuenta_nombre", "tipo_cuenta", "fecha", "tipo_cfdi", "ambito",
     "factura_uuid", "contraparte_rfc", "contraparte_nombre", "item_clave",
     "clave_prod_serv", "descripcion", "debe", "haber", "origen_clasificacion",
-    "regla", "justificacion",
+    "regla", "justificacion", "registrado_por", "registrado_en",
 ]
 COLUMNAS_BALANZA = [
     "cuenta_codigo", "cuenta_nombre", "tipo_cuenta", "debe", "haber",
@@ -216,6 +217,14 @@ def clasificar_item(item: dict, reglas: list[dict], cuentas_por_id: dict, overri
     if override is not None:
         cuenta = cuentas_por_id.get(str(override["cuenta_id"]))
         if cuenta is not None:
+            quien = (
+                override.get("registrado_por_nombre")
+                or override.get("registrado_por_email")
+                or override.get("registrado_por")
+            )
+            cuando = override.get("registrado_en") or override.get("actualizado_en") or override.get("creado_en")
+            if hasattr(cuando, "isoformat"):
+                cuando = cuando.isoformat()
             return {
                 "estado": "clasificado",
                 "origen": "manual",
@@ -223,6 +232,11 @@ def clasificar_item(item: dict, reglas: list[dict], cuentas_por_id: dict, overri
                 "regla": None,
                 "justificacion": (override.get("justificacion") or "").strip(),
                 "pregunta_id": str(override["pregunta_id"]) if override.get("pregunta_id") else None,
+                "registrado_por": str(quien) if quien else None,
+                "registrado_por_id": (
+                    str(override.get("registrado_por")) if override.get("registrado_por") else None
+                ),
+                "registrado_en": str(cuando) if cuando else None,
             }
 
     coinciden: list[dict] = []
@@ -299,6 +313,9 @@ def _fila_clasificada(item: dict, resultado: dict) -> dict:
         "regla": resultado["regla"],
         "justificacion": resultado.get("justificacion") or None,
         "pregunta_id": resultado.get("pregunta_id"),
+        "registrado_por": resultado.get("registrado_por"),
+        "registrado_por_id": resultado.get("registrado_por_id"),
+        "registrado_en": resultado.get("registrado_en"),
     }
 
 
@@ -406,6 +423,16 @@ def armar_estado(
     return {
         "estado": "completo" if conteos["pendientes"] == 0 else "borrador",
         "completo": conteos["pendientes"] == 0,
+        "polizas": {
+            "completa": conteos["pendientes"] == 0,
+            "etiqueta": (
+                "clasificación completa (póliza de resultados, un solo lado)"
+                if conteos["pendientes"] == 0 else "incompleta, no contabilizar"
+            ),
+            "exportable": conteos["pendientes"] == 0 and cuadre["cuadra"],
+            "contabilizable": False,
+            "alcance": "resultados_un_solo_lado",
+        },
         "ingresos": {"cuentas": secciones["ingresos"], "total": fmt_centavos(ingresos_c)},
         "costos": {"cuentas": secciones["costos"], "total": fmt_centavos(costos_c)},
         "gastos": {"cuentas": secciones["gastos"], "total": fmt_centavos(gastos_c)},
@@ -456,6 +483,8 @@ def _poliza_fila(codigo: str, nombre: str, tipo_cuenta: str, linea: dict, origen
         "origen_clasificacion": origen,
         "regla": f"{regla['tipo']}:{regla['patron']} (prioridad {regla['prioridad']})" if regla else "",
         "justificacion": linea.get("justificacion") or "",
+        "registrado_por": linea.get("registrado_por") or "",
+        "registrado_en": linea.get("registrado_en") or "",
     }
 
 
@@ -516,11 +545,36 @@ def totales_balanza(filas: list[dict]) -> dict:
     }
 
 
-def filas_a_csv(filas: list[dict], columnas: list[str]) -> str:
-    """CSV con BOM (para Excel en español), comillas mínimas y saltos ``\\n``."""
+_COLUMNAS_IMPORTE_CSV = frozenset({"debe", "haber", "saldo_deudor", "saldo_acreedor"})
+_NUMERO_CSV = re.compile(r"^-?\d+(?:\.\d+)?$")
+_INICIO_FORMULA = re.compile(r"^(?:\s*[=+\-@]|[\t\r\n])")
+
+
+def _valor_csv_seguro(columna: str, valor, numericas: frozenset[str]) -> object:
+    """Neutraliza fórmulas en texto; los importes negativos siguen numéricos."""
+    if not isinstance(valor, str):
+        return valor
+    if columna in numericas and _NUMERO_CSV.fullmatch(valor.strip()):
+        return valor
+    if _INICIO_FORMULA.match(valor):
+        return "'" + valor
+    return valor
+
+
+def filas_a_csv(filas: list[dict], columnas: list[str], columnas_numericas: frozenset[str] | None = None) -> str:
+    """CSV con BOM (para Excel en español), comillas mínimas y saltos ``\\n``.
+
+    Los textos que empiezan con =, +, -, @, tabulador o retorno se escriben
+    como texto anteponiendo un apóstrofo; las columnas de importe conservan
+    los números negativos sin prefijo para que Excel los trate como números.
+    """
+    numericas = _COLUMNAS_IMPORTE_CSV if columnas_numericas is None else frozenset(columnas_numericas)
     buffer = io.StringIO(newline="")
     escritor = csv.DictWriter(buffer, fieldnames=columnas, lineterminator="\n", extrasaction="ignore")
     escritor.writeheader()
     for fila in filas:
-        escritor.writerow(fila)
+        escritor.writerow({
+            columna: _valor_csv_seguro(columna, fila.get(columna), numericas)
+            for columna in columnas
+        })
     return "\ufeff" + buffer.getvalue()

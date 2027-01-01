@@ -1,0 +1,66 @@
+{
+  "descripcion": "Cuotas del artículo 2o.-A de la LIEPS para gasolinas y diésel, por litro. Se usan solo para validar la base del IVA de esas claves con unidad LTR; las cuotas van dentro del precio y no se suman a la base del IVA.",
+  "unidad": "centavos_por_litro",
+  "claves": {
+    "15101505": "diesel",
+    "15101514": "gasolina_menor_91",
+    "15101515": "gasolina_91_o_mas"
+  },
+  "vigencias": [
+    {
+      "desde": "2023-01-01",
+      "hasta": "2023-12-31",
+      "fuente": "DOF 28-12-2022, Acuerdo 176/2022, artículo sexto",
+      "url": "https://dof.gob.mx/nota_detalle.php?codigo=5675897&fecha=28/12/2022",
+      "cuotas": {
+        "gasolina_menor_91": "52.2479",
+        "gasolina_91_o_mas": "63.7522",
+        "diesel": "43.3626"
+      }
+    },
+    {
+      "desde": "2024-01-01",
+      "hasta": "2024-12-31",
+      "fuente": "DOF 22-12-2023, Acuerdo 177/2023, artículo sexto",
+      "url": "https://dof.gob.mx/nota_detalle.php?codigo=5712297&fecha=22/12/2023",
+      "cuotas": {
+        "gasolina_menor_91": "54.5050",
+        "gasolina_91_o_mas": "66.5062",
+        "diesel": "45.2358"
+      }
+    },
+    {
+      "desde": "2025-01-01",
+      "hasta": "2025-12-31",
+      "fuente": "DOF 27-12-2024, artículo sexto",
+      "url": "https://dof.gob.mx/nota_detalle.php?codigo=5746249&fecha=27/12/2024",
+      "cuotas": {
+        "gasolina_menor_91": "56.9795",
+        "gasolina_91_o_mas": "69.5255",
+        "diesel": "47.2895"
+      }
+    },
+    {
+      "desde": "2026-01-01",
+      "hasta": "2026-12-31",
+      "fuente": "DOF 22-12-2025, Acuerdo 179/2025, artículo cuarto",
+      "url": "https://dof.gob.mx/nota_detalle.php?codigo=5776844&fecha=22/12/2025",
+      "cuotas": {
+        "gasolina_menor_91": "59.1390",
+        "gasolina_91_o_mas": "72.1605",
+        "diesel": "49.0817"
+      }
+    },
+    {
+      "desde": "2027-01-01",
+      "hasta": "2027-12-31",
+      "fuente": "DOF 22-12-2026, Acuerdo 189/2026, artículo quinto",
+      "url": "https://dof.gob.mx/nota_detalle.php?codigo=5808625&fecha=22/12/2026",
+      "cuotas": {
+        "gasolina_menor_91": "61.4276",
+        "gasolina_91_o_mas": "74.9531",
+        "diesel": "50.9811"
+      }
+    }
+  ]
+}

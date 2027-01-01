@@ -270,6 +270,8 @@ def pedir_http_publica(
         return int(respuesta.status), cabeceras_respuesta, contenido
     except ErrorRed:
         raise
+    except TimeoutError as error:
+        raise ErrorRed("El servidor remoto no respondió a tiempo.") from error
     except (OSError, ssl.SSLError, http.client.HTTPException) as error:
         raise ErrorRed("No se pudo conectar con el servidor remoto.") from error
     finally:

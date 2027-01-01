@@ -77,6 +77,7 @@ RFC = "IDE260101AA1"
 CUENTA_EMAIL = "ana.base@prueba.mx"
 OTRA_EMAIL = "luis.base@prueba.mx"
 VINCULAR_EMAIL = "vincular.base@prueba.mx"
+PASSKEY_EMAIL = "passkey.solo@prueba.mx"
 PWD = "Clave-Identidad-2026"
 PWD2 = "Clave-Nueva-Base-2026"
 TEC_SOPORTE = "soporte.base@prueba.mx"
@@ -94,7 +95,7 @@ def cabecera(token: str) -> dict:
 def limpiar() -> None:
     identidad.asegurar()
     with identidad.conexion() as con:
-        con.execute("DELETE FROM cuentas WHERE email IN (%s, %s, %s)", (CUENTA_EMAIL, OTRA_EMAIL, VINCULAR_EMAIL))
+        con.execute("DELETE FROM cuentas WHERE email IN (%s, %s, %s, %s)", (CUENTA_EMAIL, OTRA_EMAIL, VINCULAR_EMAIL, PASSKEY_EMAIL))
         con.execute("DELETE FROM tecnicos WHERE email IN (%s, %s, %s)", (TEC_SOPORTE, TEC_DEV, TEC_ADMIN))
     with psycopg.connect(DSN, autocommit=True) as con:
         con.execute("DELETE FROM tenants WHERE rfc = %s", (RFC,))
@@ -109,6 +110,18 @@ def login_tecnico(email: str, rol: str) -> tuple[str, str]:
     r = cliente.post("/api/v1/soporte/sesiones", json={"email": email, "password": PWD, "codigo": S.codigo_totp(datos["secreto"])})
     assert r.status_code == 201, r.text
     return r.json()["token"], datos["secreto"]
+
+
+def reingresar_cuenta(email: str, codigo: str) -> str:
+    """Abre una sesión nueva tras una revocación que cierra las sesiones sin vínculo.
+
+    Contraseña+TOTP es una sesión sin vínculo: la regla M2 la cierra cuando la
+    cuenta revoca una passkey o un dispositivo. Volver a entrar no cambia lo que
+    comprueba la prueba y permite usar la sesión en los pasos siguientes.
+    """
+    r = cliente.post("/api/v1/cuenta/sesiones", json={"email": email, "password": PWD, "codigo": codigo})
+    assert r.status_code == 201 and r.json().get("token"), r.text
+    return r.json()["token"]
 
 
 def activar_mfa_cuenta(token: str) -> str:
@@ -132,7 +145,7 @@ def main() -> int:
     revisar(cliente.post("/api/v1/cuenta/registro", json={"email": "corta@prueba.mx", "nombre": "X", "password": "123"}).status_code in (400, 422), "contraseña corta se rechaza")
     yo = cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_ana)).json()
     revisar(yo["cuenta"]["mfa_activo"] is False and yo["servicios"] == [] and yo["accesos"] == [] and yo["dispositivos"] == [], "la cuenta nueva no tiene servicios, empresas ni dispositivos")
-    revisar(cliente.get("/api/v1/cuenta/yo").status_code == 401, "sin sesión base no se ve la cuenta")
+    revisar(TestClient(aplicacion).get("/api/v1/cuenta/yo").status_code == 401, "sin sesión base no se ve la cuenta")
     r = cliente.post("/api/v1/cuenta/sesiones", json={"email": CUENTA_EMAIL, "password": PWD})
     revisar(r.status_code == 201 and r.json()["token"], "inicio de sesión base con correo y contraseña")
     revisar(
@@ -187,6 +200,76 @@ def main() -> int:
         r.json().get("requiere_configurar_segundo_factor") is False,
         "el login con TOTP entrega una sesión completa",
     )
+
+    print("2a. M1: vida máxima absoluta de la sesión persistente")
+    r = cliente.post(
+        "/api/v1/cuenta/sesiones",
+        json={"email": CUENTA_EMAIL, "password": PWD, "codigo": S.codigo_totp(secreto_ana), "recordar": True},
+    )
+    revisar(r.status_code == 201 and r.json().get("persistente") is True, "M1: el login con TOTP y «recordar» crea sesión persistente")
+    token_m1_vencida = r.json()["token"]
+    dias_max = identidad._dias_sesion_persistente_max()
+    with identidad.conexion() as con:
+        con.execute(
+            "UPDATE cuentas_sesiones SET creada_en = now() - make_interval(days => %s), "
+            "expira_en = now() + interval '1 day' WHERE token_hash = %s",
+            (dias_max + 1, S.huella_token(token_m1_vencida)),
+        )
+    revisar(
+        cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_m1_vencida)).status_code == 401,
+        "M1: una sesión persistente pasada su vida máxima absoluta se rechaza aunque se haya usado hace poco",
+    )
+    r = cliente.post(
+        "/api/v1/cuenta/sesiones",
+        json={"email": CUENTA_EMAIL, "password": PWD, "codigo": S.codigo_totp(secreto_ana), "recordar": True},
+    )
+    token_m1_tope = r.json()["token"]
+    with identidad.conexion() as con:
+        con.execute(
+            "UPDATE cuentas_sesiones SET creada_en = now() - make_interval(days => %s), "
+            "expira_en = now() + interval '1 day' WHERE token_hash = %s",
+            (dias_max - 5, S.huella_token(token_m1_tope)),
+        )
+    revisar(cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_m1_tope)).status_code == 200, "M1: la sesión persistente sigue activa antes de la vida máxima")
+    with identidad.conexion() as con:
+        fila = con.execute(
+            "SELECT creada_en, expira_en FROM cuentas_sesiones WHERE token_hash = %s",
+            (S.huella_token(token_m1_tope),),
+        ).fetchone()
+    revisar(
+        fila["expira_en"] <= fila["creada_en"] + timedelta(days=dias_max),
+        "M1: renovar por uso no rebasa la vida máxima absoluta desde la creación",
+    )
+
+    print("2d. M3: sesión de la PWA en cookie HttpOnly, sin tokens en localStorage")
+    cli_cookie = TestClient(aplicacion)
+    r = cli_cookie.post(
+        "/api/v1/cuenta/sesiones",
+        json={"email": CUENTA_EMAIL, "password": PWD, "codigo": S.codigo_totp(secreto_ana), "recordar": True},
+    )
+    set_cookie = r.headers.get("set-cookie", "")
+    revisar(
+        r.status_code == 201 and "aprobaciones_sesion=" in set_cookie,
+        "M3: el login de la PWA entrega la sesión en una cookie",
+    )
+    revisar(
+        "httponly" in set_cookie.lower() and "samesite=strict" in set_cookie.lower(),
+        "M3: la cookie de sesión es HttpOnly y SameSite=Strict",
+    )
+    revisar(r.json().get("token"), "M3: la API sigue devolviendo el token para el escritorio")
+    revisar(
+        cli_cookie.get("/api/v1/cuenta/yo").status_code == 200,
+        "M3: la cookie HttpOnly autentica la PWA sin que JavaScript lea el token",
+    )
+    revisar(
+        cli_cookie.delete("/api/v1/cuenta/sesiones/actual").status_code == 200,
+        "M3: cerrar sesión desde la PWA funciona con la cookie",
+    )
+    revisar(
+        cli_cookie.get("/api/v1/cuenta/yo").status_code == 401,
+        "M3: al cerrar sesión se borra la cookie y ya no autentica",
+    )
+
     r = cliente.post("/api/v1/cuenta/mfa/desactivar", json={"codigo": S.codigo_totp(secreto_ana)}, headers=cabecera(token_ana))
     revisar(r.status_code == 409, "no se puede desactivar MFA sin tener otra passkey como segundo factor")
 
@@ -251,6 +334,107 @@ def main() -> int:
         "la passkey descubrible entra con su userHandle correcto y sin «recordar» no persiste",
     )
 
+    print("2b. M2: revocar passkey o dispositivo cierra sus sesiones y se pueden cerrar todas")
+    des = cliente.post("/api/v1/cuenta/sesiones/passkey/desafio", json={"email": CUENTA_EMAIL})
+    r = cliente.post(
+        "/api/v1/cuenta/sesiones/passkey",
+        json={"email": CUENTA_EMAIL, "credential": auth_browser.afirmacion(des.json()["desafio"]), "recordar": True},
+    )
+    revisar(r.status_code == 201 and r.json().get("persistente") is True, "M2: se abre una sesión persistente con la passkey de Ana")
+    token_pk_ana = r.json()["token"]
+    passkeys_ana = cliente.get("/api/v1/cuenta/yo/passkeys", headers=cabecera(token_ana)).json()["passkeys"]
+    pk_ana = next(p for p in passkeys_ana if p["nombre"] == "Este navegador")
+    with identidad.conexion() as con:
+        ana_id = str(con.execute("SELECT id FROM cuentas WHERE email = %s", (CUENTA_EMAIL,)).fetchone()["id"])
+        sesion_sin_vinculo = identidad.crear_sesion_cuenta(con, ana_id, segundo_factor=True)
+    token_sin_vinculo = sesion_sin_vinculo["token"]
+    r = cliente.delete(f"/api/v1/cuenta/yo/passkeys/{pk_ana['id']}", headers=cabecera(token_ana))
+    revisar(r.status_code == 200, "M2: Ana borra la passkey de su navegador")
+    revisar(
+        cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_pk_ana)).status_code == 401,
+        "M2: revocar una passkey cierra la sesión creada con ella",
+    )
+    revisar(
+        cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_sin_vinculo)).status_code == 401,
+        "M2: revocar una passkey cierra también las sesiones anteriores a la migración sin vínculo",
+    )
+    token_ana = reingresar_cuenta(CUENTA_EMAIL, S.codigo_totp(secreto_ana))
+
+    print("2c. A1: cuenta con passkey y sin TOTP no entra solo con contraseña ni registra factores")
+    r = cliente.post("/api/v1/cuenta/registro", json={"email": PASSKEY_EMAIL, "nombre": "Passkey Solo", "password": PWD})
+    revisar(
+        r.status_code == 201 and r.json().get("requiere_configurar_segundo_factor") is True,
+        "A1: una cuenta nueva sin factores recibe su sesión de alta",
+    )
+    token_pk = r.json()["token"]
+    revisar(cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_pk)).status_code == 200, "A1: la sesión de alta consulta su cuenta")
+    revisar(cliente.get("/api/v1/cuenta/accesos", headers=cabecera(token_pk)).status_code == 403, "A1: la sesión de alta todavía no opera")
+    auth_solo = AutenticadorFalso(rp_id="localhost", origen="http://localhost:8080")
+    reg = cliente.post("/api/v1/cuenta/yo/passkeys/registro", headers=cabecera(token_pk))
+    r = cliente.post(
+        "/api/v1/cuenta/yo/passkeys/registro/confirmar",
+        json={"nombre": "Única passkey", "credential": auth_solo.registro(reg.json()["desafio"])},
+        headers=cabecera(token_pk),
+    )
+    revisar(r.status_code == 201, "A1: la cuenta nueva sin factores completa el alta de su primera passkey")
+    revisar(cliente.get("/api/v1/cuenta/accesos", headers=cabecera(token_pk)).status_code == 200, "A1: al confirmar su primera passkey la sesión de alta queda completa")
+    r = cliente.post("/api/v1/cuenta/sesiones", json={"email": PASSKEY_EMAIL, "password": PWD})
+    revisar(
+        r.status_code == 401 and "token" not in r.json(),
+        "A1: con passkey y sin TOTP, la contraseña sola no da sesión",
+    )
+    with identidad.conexion() as con:
+        passkey_cuenta_id = str(
+            con.execute("SELECT id FROM cuentas WHERE email = %s", (PASSKEY_EMAIL,)).fetchone()["id"]
+        )
+        ses_rest_migrada = identidad.crear_sesion_cuenta(con, passkey_cuenta_id, segundo_factor=False)
+    token_rest_migrada = ses_rest_migrada["token"]
+    for metodo, ruta, cuerpo in (
+        ("GET", "/api/v1/cuenta/yo", None),
+        ("GET", "/api/v1/cuenta/accesos", None),
+        ("POST", "/api/v1/cuenta/mfa/iniciar", None),
+        ("POST", "/api/v1/cuenta/mfa/activar", {"codigo": "000000"}),
+        ("POST", "/api/v1/cuenta/yo/passkeys/registro", None),
+        (
+            "POST",
+            "/api/v1/cuenta/yo/passkeys/registro/confirmar",
+            {"nombre": "Otra passkey", "credential": auth_solo.registro("desafio-invalido")},
+        ),
+    ):
+        respuesta = cliente.request(metodo, ruta, json=cuerpo, headers=cabecera(token_rest_migrada))
+        revisar(
+            respuesta.status_code == 403,
+            f"A1: una sesión solo-contraseña de una cuenta con passkey recibe 403 en {ruta}",
+        )
+    des = cliente.post("/api/v1/cuenta/sesiones/passkey/desafio", json={"email": PASSKEY_EMAIL})
+    r = cliente.post(
+        "/api/v1/cuenta/sesiones/passkey",
+        json={"email": PASSKEY_EMAIL, "credential": auth_solo.afirmacion(des.json()["desafio"])},
+    )
+    revisar(
+        r.status_code == 201 and r.json().get("requiere_configurar_segundo_factor") is False,
+        "A1: la misma cuenta con su passkey entra normal",
+    )
+    token_pk_login = r.json()["token"]
+    sesiones_pk = cliente.get("/api/v1/cuenta/sesiones", headers=cabecera(token_pk_login)).json().get("sesiones", [])
+    revisar(
+        any(s["actual"] for s in sesiones_pk) and len(sesiones_pk) >= 2,
+        "M2: la cuenta lista sus sesiones activas y marca la actual",
+    )
+    r = cliente.delete("/api/v1/cuenta/sesiones", headers=cabecera(token_pk_login))
+    revisar(r.status_code == 200 and r.json().get("cerradas", 0) >= 2, "M2: cerrar todas las sesiones revoca las activas")
+    revisar(
+        cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_pk_login)).status_code == 401,
+        "M2: la sesión actual también queda cerrada al cerrar todas",
+    )
+    des = cliente.post("/api/v1/cuenta/sesiones/passkey/desafio", json={"email": PASSKEY_EMAIL})
+    r = cliente.post(
+        "/api/v1/cuenta/sesiones/passkey",
+        json={"email": PASSKEY_EMAIL, "credential": auth_solo.afirmacion(des.json()["desafio"])},
+    )
+    revisar(r.status_code == 201 and r.json().get("token"), "A1/M2: la cuenta con passkey puede abrir otra sesión con su passkey")
+    token_pk_para_reset = r.json()["token"]
+
     print("3. Dispositivo de confianza antes de instalar servicios")
     r = cliente.post("/api/v1/cuenta/dispositivos", json={"nombre": "Teléfono de Ana", "plataforma": "Android"}, headers=cabecera(token_ana))
     revisar(r.status_code == 201 and "auditoria" in r.json()["enlaces"], "se genera enlace de vinculación para la PWA del servicio actual")
@@ -268,16 +452,97 @@ def main() -> int:
         json={"credential": auth_telefono.registro(des.json()["desafio"]), "nombre": "Teléfono de Ana"},
     )
     revisar(r.status_code == 201 and r.json()["token"] and r.json()["dispositivo_id"], "al confirmar, el teléfono queda vinculado y con sesión base iniciada")
+    token_vinculo = r.json()["token"]
+    dispositivo_ana = r.json()["dispositivo_id"]
     revisar(cliente.post(f"/api/v1/cuenta/vinculaciones/{codigo}/passkey/desafio").status_code == 400, "el enlace de vinculación no se puede reutilizar")
     yo = cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_ana)).json()
     revisar(len(yo["dispositivos"]) == 1 and yo["dispositivos"][0]["confiable"] is True and yo["dispositivos"][0]["servicios"]["auditoria"]["vinculado"] is True, "el teléfono aparece como dispositivo de confianza vinculado en Auditoría")
     revisar(any(p["dispositivo_id"] for p in yo["passkeys"]), "la passkey del teléfono queda asociada al dispositivo")
+    passkey_telefono = next(p for p in yo["passkeys"] if p["dispositivo_id"] == dispositivo_ana)
+    with identidad.conexion() as con:
+        sesion_vinculo = con.execute(
+            "SELECT dispositivo_id::text AS dispositivo_id, credencial_id::text AS credencial_id "
+            "FROM cuentas_sesiones WHERE token_hash = %s",
+            (S.huella_token(token_vinculo),),
+        ).fetchone()
+    revisar(
+        sesion_vinculo["dispositivo_id"] == dispositivo_ana and sesion_vinculo["credencial_id"] == passkey_telefono["id"],
+        "M2: la sesión entregada al vincular el teléfono queda ligada al dispositivo y a su passkey",
+    )
+    with identidad.conexion() as con:
+        ana_id_disp = str(con.execute("SELECT id FROM cuentas WHERE email = %s", (CUENTA_EMAIL,)).fetchone()["id"])
+        sesion_sin_vinculo_disp = identidad.crear_sesion_cuenta(con, ana_id_disp, segundo_factor=True)
+    token_sin_vinculo_disp = sesion_sin_vinculo_disp["token"]
+    revisar(
+        cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_sin_vinculo_disp)).status_code == 200,
+        "M2: la sesión sin vínculo funciona antes de revocar el dispositivo",
+    )
+    revisar(cliente.delete(f"/api/v1/cuenta/dispositivos/{dispositivo_ana}", headers=cabecera(token_ana)).status_code == 200, "Ana revoca el dispositivo de su teléfono")
+    revisar(
+        cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_vinculo)).status_code == 401,
+        "M2: revocar el dispositivo cierra también la sesión entregada al vincular el teléfono",
+    )
+    revisar(
+        cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_sin_vinculo_disp)).status_code == 401,
+        "M2: revocar el dispositivo cierra también las sesiones sin vínculo",
+    )
+    token_ana = reingresar_cuenta(CUENTA_EMAIL, S.codigo_totp(secreto_ana))
 
     print("4. Rol Dev: solo dev/admin instala servicios")
     tok_soporte, _ = login_tecnico(TEC_SOPORTE, "soporte")
     tok_dev, _ = login_tecnico(TEC_DEV, "dev")
     tok_admin, _ = login_tecnico(TEC_ADMIN, "admin")
     revisar(cliente.get("/api/v1/soporte/yo", headers=cabecera(tok_dev)).json()["tecnico"]["rol"] == "dev", "/soporte/yo informa el rol del técnico")
+    revisar(
+        cliente.post(f"/api/v1/soporte/cuentas/{passkey_cuenta_id}/segundo-factor/restablecer").status_code == 401,
+        "A1/Soporte: restablecer el segundo factor exige sesión de técnico",
+    )
+    r_uuid = cliente.post("/api/v1/soporte/cuentas/no-es-uuid/segundo-factor/restablecer", headers=cabecera(tok_soporte))
+    revisar(r_uuid.status_code == 404, "Soporte: restablecer el segundo factor con id que no es UUID da 404 y no 500")
+    urn_falso = f"urn:uuid:{UUID_FALSO}"
+    revisar(
+        cliente.post(f"/api/v1/soporte/cuentas/{urn_falso}/segundo-factor/restablecer", headers=cabecera(tok_soporte)).status_code == 404
+        and cliente.get(f"/api/v1/soporte/cuentas/{urn_falso}", headers=cabecera(tok_soporte)).status_code == 404
+        and cliente.patch(f"/api/v1/soporte/cuentas/{urn_falso}", json={"nombre": "X"}, headers=cabecera(tok_soporte)).status_code == 404
+        and cliente.delete(f"/api/v1/soporte/cuentas/{urn_falso}", headers=cabecera(tok_admin)).status_code == 404
+        and cliente.post(f"/api/v1/soporte/cuentas/{urn_falso}/password", json={"password": PWD2}, headers=cabecera(tok_soporte)).status_code == 404,
+        "Soporte: un UUID con prefijo urn:uuid: da 404 en todas las rutas y no 500",
+    )
+    espacios = f"%20{passkey_cuenta_id}%20"
+    revisar(
+        cliente.get(f"/api/v1/soporte/cuentas/{espacios}", headers=cabecera(tok_soporte)).status_code == 404
+        and cliente.patch(f"/api/v1/soporte/cuentas/{espacios}", json={"nombre": "X"}, headers=cabecera(tok_soporte)).status_code == 404
+        and cliente.post(f"/api/v1/soporte/cuentas/{espacios}/password", json={"password": PWD2}, headers=cabecera(tok_soporte)).status_code == 404
+        and cliente.post(f"/api/v1/soporte/cuentas/{espacios}/segundo-factor/restablecer", headers=cabecera(tok_soporte)).status_code == 404
+        and cliente.post(f"/api/v1/soporte/cuentas/{espacios}/dispositivos", json={"nombre": "Teléfono"}, headers=cabecera(tok_soporte)).status_code == 404
+        and cliente.delete(f"/api/v1/soporte/cuentas/{espacios}", headers=cabecera(tok_admin)).status_code == 404,
+        "Soporte: un UUID con espacios alrededor da 404 en todas las rutas y no 500",
+    )
+    revisar(
+        cliente.post(f"/api/v1/soporte/cuentas/{UUID_FALSO}/dispositivos", json={"nombre": "Teléfono"}, headers=cabecera(tok_soporte)).status_code == 404,
+        "Soporte: generar enlaces de vinculación para una cuenta inexistente da 404 y no 500",
+    )
+    r = cliente.post(
+        f"/api/v1/soporte/cuentas/{passkey_cuenta_id}/segundo-factor/restablecer",
+        headers=cabecera(tok_soporte),
+    )
+    revisar(
+        r.status_code == 200 and r.json().get("passkeys_revocadas") == 1,
+        "A1/Soporte: restablecer el segundo factor revoca la passkey y las sesiones de la cuenta",
+    )
+    revisar(
+        cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_pk_para_reset)).status_code == 401,
+        "A1/Soporte: las sesiones abiertas de la cuenta quedan revocadas",
+    )
+    r = cliente.post("/api/v1/cuenta/sesiones", json={"email": PASSKEY_EMAIL, "password": PWD})
+    revisar(
+        r.status_code == 201 and r.json().get("requiere_configurar_segundo_factor") is True,
+        "A1/Soporte: tras el restablecimiento, la contraseña vuelve a dar sesión de alta",
+    )
+    revisar(
+        cliente.post("/api/v1/cuenta/sesiones/passkey/desafio", json={"email": PASSKEY_EMAIL}).status_code == 401,
+        "A1/Soporte: la passkey revocada ya no permite entrar",
+    )
     r = cliente.post("/api/v1/soporte/cuentas", json={"email": "Luis.Base@Prueba.mx", "nombre": "Luis Base", "password": PWD}, headers=cabecera(tok_soporte))
     revisar(r.status_code == 201 and r.json()["cuenta"]["email"] == OTRA_EMAIL, "Soporte crea la cuenta base sin empresa")
     luis_id = r.json()["cuenta"]["id"]
@@ -454,8 +719,24 @@ def main() -> int:
     revisar(r.status_code == 400, "una passkey de otro servicio no aprueba en este")
 
     print("8. Revocación del dispositivo, pausa y desvinculación")
+    des = cliente.post("/api/v1/cuenta/sesiones/passkey/desafio", json={"email": OTRA_EMAIL})
+    r = cliente.post(
+        "/api/v1/cuenta/sesiones/passkey",
+        json={"email": OTRA_EMAIL, "credential": telefono_luis.afirmacion(des.json()["desafio"]), "recordar": True},
+    )
+    revisar(r.status_code == 201 and r.json().get("persistente") is True, "M2: Luis abre una sesión persistente con la passkey de su teléfono")
+    token_luis_disp = r.json()["token"]
+    revisar(
+        cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_luis_disp)).status_code == 200,
+        "M2: la sesión ligada al dispositivo funciona antes de revocarlo",
+    )
     disp_id = detalle["dispositivos"][0]["id"]
     revisar(cliente.delete(f"/api/v1/soporte/cuentas/{luis_id}/dispositivos/{disp_id}", headers=cabecera(tok_soporte)).status_code == 200, "Soporte revoca el dispositivo de confianza")
+    revisar(
+        cliente.get("/api/v1/cuenta/yo", headers=cabecera(token_luis_disp)).status_code == 401,
+        "M2: revocar el dispositivo cierra la sesión abierta en él",
+    )
+    token_luis = reingresar_cuenta(OTRA_EMAIL, S.codigo_totp(secreto_luis))
     detalle = cliente.get(f"/api/v1/soporte/cuentas/{luis_id}", headers=cabecera(tok_soporte)).json()
     revisar(detalle["dispositivos"] == [] and detalle["checklist"]["pasos"]["dispositivo_confiable"]["ok"] is False, "sin dispositivo el checklist vuelve a quedar incompleto")
     r = cliente.post(f"/api/v1/soporte/cuentas/{luis_id}/servicios/auditoria/pausar", headers=cabecera(tok_soporte))
@@ -471,6 +752,39 @@ def main() -> int:
     print("9. Archivos estáticos y cierre")
     r = cliente.get("/cuenta/")
     revisar(r.status_code == 200 and "Mi cuenta" in r.text, "/cuenta/ sirve la página de la cuenta base")
+    r = cliente.get("/aprobaciones/")
+    csp = r.headers.get("content-security-policy", "")
+    revisar(
+        r.status_code == 200 and "default-src 'self'" in csp and "script-src 'self'" in csp
+        and "frame-ancestors 'none'" in csp,
+        "M3: /aprobaciones/ envía una CSP estricta",
+    )
+    revisar(
+        r.headers.get("x-content-type-options") == "nosniff" and r.headers.get("x-frame-options") == "DENY",
+        "M3: /aprobaciones/ envía X-Content-Type-Options y X-Frame-Options",
+    )
+    app_js = cliente.get("/aprobaciones/app.js").text
+    revisar(
+        "localStorage.setItem(CLAVE_CUENTA" not in app_js
+        and 'localStorage.setItem("aprobaciones_cuenta_token"' not in app_js
+        and 'localStorage.setItem("aprobaciones_token"' not in app_js,
+        "M3: app.js de la PWA no guarda tokens en localStorage",
+    )
+    r = cliente.get("/cuenta/")
+    csp_cuenta = r.headers.get("content-security-policy", "")
+    revisar(
+        r.status_code == 200 and csp_cuenta == csp
+        and r.headers.get("x-content-type-options") == "nosniff"
+        and r.headers.get("x-frame-options") == "DENY",
+        "M3: /cuenta/ envía la misma CSP y cabeceras estrictas que /aprobaciones/",
+    )
+    app_cuenta = cliente.get("/cuenta/app.js").text
+    revisar(
+        "localStorage.setItem" not in app_cuenta and "Authorization" not in app_cuenta
+        and 'localStorage.getItem("cuenta_token")' not in app_cuenta
+        and "credentials: \"same-origin\"" in app_cuenta,
+        "M3: /cuenta/app.js usa la cookie HttpOnly y no guarda tokens en localStorage",
+    )
     r = cliente.get("/soporte/app.js")
     revisar(r.status_code == 200 and 'cache: opciones.cache || "no-store"' in r.text and 'accion === "actualizar"' in r.text, "/soporte/ consulta sin caché y ofrece Actualizar datos")
     revisar('id="form-vincular-empresa"' in r.text and 'Vincular empresa existente' in r.text, "/soporte/ permite vincular una empresa ya creada a la cuenta")

@@ -177,6 +177,12 @@ if _origenes:
         allow_origins=_origenes,
         allow_methods=["*"],
         allow_headers=["Authorization", "Content-Type", "X-Autorizacion", "X-Solicitud"],
+        expose_headers=[
+            "Content-Disposition",
+            "X-Exportacion-Filas",
+            "X-Exportacion-Hoja",
+            "X-Exportacion-Periodo",
+        ],
     )
 
 
@@ -194,9 +200,31 @@ def _horas_sesion() -> int:
 
 
 @contextmanager
-def conexion(tenant_id: str | UUID | None = None) -> Iterator[dict]:
-    """Transacción como rol_app con la empresa fijada. RLS hace el resto."""
+def conexion(
+    tenant_id: str | UUID | None = None,
+    *,
+    aislamiento: str | None = None,
+    bloqueo_sesion: int | None = None,
+) -> Iterator[dict]:
+    """Transacción como rol_app con la empresa fijada. RLS hace el resto.
+
+    ``aislamiento`` permite abrir la transacción en REPEATABLE READ para una
+    foto consistente sin bloquear escrituras; ``bloqueo_sesion`` toma un
+    candado asesor de sesión (se libera al cerrar la conexión) antes de iniciar
+    la instantánea, para serializar solo el periodo indicado.
+    """
     with psycopg.connect(_dsn(), row_factory=dict_row) as con:
+        # O-6: sin JIT las consultas de bandeja/Análisis con miles de facturas
+        # se mantienen por debajo de 1 s y el rendimiento no depende de que
+        # PostgreSQL decida compilar al vuelo.
+        con.execute("SET jit = off")
+        if bloqueo_sesion is not None:
+            con.execute("SELECT pg_advisory_lock(%s)", (int(bloqueo_sesion),))
+            con.commit()
+        if aislamiento:
+            if aislamiento not in ("REPEATABLE READ", "SERIALIZABLE"):
+                raise ValueError("Nivel de aislamiento no permitido.")
+            con.execute(f"SET TRANSACTION ISOLATION LEVEL {aislamiento}")
         con.execute("SET ROLE rol_app")
         if tenant_id:
             con.execute("SELECT set_config('app.tenant_id', %s, true)", (str(tenant_id),))
@@ -1280,21 +1308,31 @@ aplicacion.include_router(_crear_router_datos_puente(conexion))
 if _es_auditoria:
     from api_canales import crear_router as _crear_router_canales  # noqa: E402
     from api_iva import crear_router as _crear_router_iva  # noqa: E402
+    from api_iva import crear_router_puente as _crear_router_iva_puente  # noqa: E402
     from api_banco import crear_router as _crear_router_banco  # noqa: E402
+    from api_banco import crear_router_puente as _crear_router_banco_puente  # noqa: E402
     from api_verdad import crear_router as _crear_router_verdad  # noqa: E402
     from api_flujo import crear_router as _crear_router_flujo  # noqa: E402
+    from api_paneles import crear_router as _crear_router_paneles  # noqa: E402
     from api_webhooks import crear_router as _crear_router_webhooks  # noqa: E402
+    from api_puente_servicios import crear_router_puente_auditoria as _crear_router_puente_auditoria  # noqa: E402
 
     aplicacion.include_router(_crear_router_canales(conexion, _bitacora, sesion_actual))
     aplicacion.include_router(_crear_router_iva(conexion, _bitacora, sesion_actual))
+    aplicacion.include_router(_crear_router_iva_puente(conexion))
     aplicacion.include_router(_crear_router_banco(conexion, _bitacora, sesion_actual))
+    aplicacion.include_router(_crear_router_banco_puente(conexion))
     aplicacion.include_router(_crear_router_verdad(conexion, _bitacora, sesion_actual))
     aplicacion.include_router(_crear_router_flujo(conexion, _bitacora, sesion_actual))
+    aplicacion.include_router(_crear_router_paneles(conexion, _bitacora, sesion_actual))
     aplicacion.include_router(_crear_router_webhooks(conexion, _bitacora, sesion_actual))
+    aplicacion.include_router(_crear_router_puente_auditoria(conexion))
 else:
     from api_contabilidad import crear_router as _crear_router_contabilidad  # noqa: E402
+    from api_puente_servicios import crear_router_puente_contabilidad as _crear_router_puente_contabilidad  # noqa: E402
 
     aplicacion.include_router(_crear_router_contabilidad(conexion, _bitacora, sesion_actual))
+    aplicacion.include_router(_crear_router_puente_contabilidad(conexion))
 
 # --- Cuenta base, soporte técnico, agentes CLI y PWA de aprobaciones -------
 from api_cuenta import crear_router as _crear_router_cuenta  # noqa: E402
@@ -1320,3 +1358,34 @@ if (_WEB / "aprobaciones").is_dir():
     )
 if (_WEB / "recordar").is_dir():
     aplicacion.mount("/recordar", _StaticFiles(directory=str(_WEB / "recordar"), html=True), name="recordar")
+
+
+_CSP_APROBACIONES = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "connect-src 'self'; "
+    "worker-src 'self'; "
+    "manifest-src 'self'; "
+    "frame-ancestors 'none'; "
+    "base-uri 'none'; "
+    "form-action 'self'; "
+    "object-src 'none'"
+)
+
+
+@aplicacion.middleware("http")
+async def _cabeceras_aprobaciones(request, call_next):
+    respuesta = await call_next(request)
+    ruta = request.url.path
+    if (
+        ruta in ("/aprobaciones", "/cuenta")
+        or ruta.startswith("/aprobaciones/")
+        or ruta.startswith("/cuenta/")
+    ):
+        respuesta.headers.setdefault("Content-Security-Policy", _CSP_APROBACIONES)
+        respuesta.headers.setdefault("X-Content-Type-Options", "nosniff")
+        respuesta.headers.setdefault("X-Frame-Options", "DENY")
+        respuesta.headers.setdefault("Referrer-Policy", "no-referrer")
+    return respuesta

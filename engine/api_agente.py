@@ -26,6 +26,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field
 
 import identidad
+from paneles import ESTADO_EFECTIVO_SQL
 import verdad
 import webauthn as W
 from seguridad import (
@@ -206,12 +207,31 @@ def crear_router_agente(conexion, bitacora, sesion_actual, verificar_totp_usuari
         donde = (" WHERE " + " AND ".join(condiciones)) if condiciones else ""
         with conexion(agente["tenant_id"]) as con:
             filas = con.execute(
-                """
+                f"""
                 SELECT f.uuid_cfdi, f.tipo, f.rfc_emisor, f.nombre_emisor, f.rfc_receptor, f.fecha,
                        f.moneda, f.subtotal, f.total, f.iva_trasladado, f.estatus_sat,
-                       COALESCE((SELECT au.estado FROM auditorias au WHERE au.factura_id = f.id
-                                 ORDER BY au.ejecutada_en DESC, au.id DESC LIMIT 1), 'SIN_AUDITORIA') AS estado_auditoria
+                       {ESTADO_EFECTIVO_SQL} AS estado_auditoria,
+                       COALESCE(a.estado, 'SIN_AUDITORIA') AS estado_automatico,
+                       CASE WHEN r.id IS NOT NULL THEN 'revision'
+                            WHEN aj.id IS NOT NULL THEN 'manual'
+                            WHEN a.id IS NOT NULL THEN 'automatico'
+                            ELSE 'sin_auditoria' END AS fuente_estado
                 FROM facturas f
+                LEFT JOIN LATERAL (
+                    SELECT au.id, au.estado FROM auditorias au WHERE au.factura_id = f.id
+                    ORDER BY au.ejecutada_en DESC, au.id DESC LIMIT 1
+                ) a ON TRUE
+                LEFT JOIN LATERAL (
+                    SELECT am.id, am.valor_nuevo, am.resultado_automatico FROM flujo_ajustes_manuales am
+                    WHERE am.tenant_id = f.tenant_id AND am.factura_id = f.id
+                      AND am.tipo = 'resultado' AND am.estado = 'vigente'
+                    ORDER BY am.creado_en DESC, am.id DESC LIMIT 1
+                ) aj ON TRUE
+                LEFT JOIN LATERAL (
+                    SELECT rr.id FROM flujo_regresos_revision rr
+                    WHERE rr.tenant_id = f.tenant_id AND rr.factura_id = f.id AND rr.estado = 'vigente'
+                    ORDER BY rr.desde DESC, rr.id DESC LIMIT 1
+                ) r ON TRUE
                 """
                 + donde
                 + " ORDER BY f.fecha DESC, f.creado_en DESC LIMIT %s OFFSET %s",
@@ -233,6 +253,8 @@ def crear_router_agente(conexion, bitacora, sesion_actual, verificar_totp_usuari
                     "iva_trasladado": _texto(f["iva_trasladado"]),
                     "estatus_sat": f["estatus_sat"],
                     "estado_auditoria": f["estado_auditoria"],
+                    "estado_automatico": f["estado_automatico"],
+                    "fuente_estado": f["fuente_estado"],
                 }
                 for f in filas
             ],
@@ -247,15 +269,35 @@ def crear_router_agente(conexion, bitacora, sesion_actual, verificar_totp_usuari
         uuid_norm = _uuid_cfdi(uuid_cfdi)
         with conexion(agente["tenant_id"]) as con:
             f = con.execute(
-                """
+                f"""
                 SELECT f.id, f.uuid_cfdi, f.tipo, f.rfc_emisor, f.nombre_emisor, f.rfc_receptor, f.fecha,
                        f.moneda, f.tipo_cambio, f.metodo_pago, f.forma_pago, f.subtotal, f.descuento,
                        f.total, f.iva_trasladado, f.iva_retenido, f.isr_retenido, f.ieps, f.estatus_sat,
-                       COALESCE((SELECT au.estado FROM auditorias au WHERE au.factura_id = f.id
-                                 ORDER BY au.ejecutada_en DESC, au.id DESC LIMIT 1), 'SIN_AUDITORIA') AS estado_auditoria
-                FROM facturas f WHERE f.uuid_cfdi = %s LIMIT 1
+                       {ESTADO_EFECTIVO_SQL} AS estado_auditoria,
+                       COALESCE(a.estado, 'SIN_AUDITORIA') AS estado_automatico,
+                       CASE WHEN r.id IS NOT NULL THEN 'revision'
+                            WHEN aj.id IS NOT NULL THEN 'manual'
+                            WHEN a.id IS NOT NULL THEN 'automatico'
+                            ELSE 'sin_auditoria' END AS fuente_estado
+                FROM facturas f
+                LEFT JOIN LATERAL (
+                    SELECT au.id, au.estado FROM auditorias au WHERE au.factura_id = f.id
+                    ORDER BY au.ejecutada_en DESC, au.id DESC LIMIT 1
+                ) a ON TRUE
+                LEFT JOIN LATERAL (
+                    SELECT am.id, am.valor_nuevo, am.resultado_automatico FROM flujo_ajustes_manuales am
+                    WHERE am.tenant_id = f.tenant_id AND am.factura_id = f.id
+                      AND am.tipo = 'resultado' AND am.estado = 'vigente'
+                    ORDER BY am.creado_en DESC, am.id DESC LIMIT 1
+                ) aj ON TRUE
+                LEFT JOIN LATERAL (
+                    SELECT rr.id FROM flujo_regresos_revision rr
+                    WHERE rr.tenant_id = f.tenant_id AND rr.factura_id = f.id AND rr.estado = 'vigente'
+                    ORDER BY rr.desde DESC, rr.id DESC LIMIT 1
+                ) r ON TRUE
+                WHERE f.tenant_id = %s AND lower(f.uuid_cfdi) = lower(%s) LIMIT 1
                 """,
-                (uuid_norm,),
+                (agente["tenant_id"], uuid_norm),
             ).fetchone()
             if not f:
                 raise HTTPException(status_code=404, detail="Factura no encontrada.")
@@ -288,6 +330,8 @@ def crear_router_agente(conexion, bitacora, sesion_actual, verificar_totp_usuari
                 "ieps": _texto(f["ieps"]),
                 "estatus_sat": f["estatus_sat"],
                 "estado_auditoria": f["estado_auditoria"],
+                "estado_automatico": f["estado_automatico"],
+                "fuente_estado": f["fuente_estado"],
             },
             "conceptos": [
                 {

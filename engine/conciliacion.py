@@ -240,6 +240,9 @@ def conciliar_detalle(
         # Una nota de crédito o un traslado no se compran: no se les exige OC.
         return ResultadoConciliacion(factura.uuid, tipo_gasto)
 
+    rfc_empresa = str(getattr(ctx, "rfc_empresa", "") or "").strip().upper()
+    es_emitida = bool(rfc_empresa) and str(factura.rfc_emisor or "").strip().upper() == rfc_empresa
+
     out: list[Hallazgo] = []
     moneda_factura = (factura.moneda or setup.moneda_base).upper()
 
@@ -269,33 +272,34 @@ def conciliar_detalle(
     comparacion_oc: ComparacionOC | None = None
     cotizacion = ctx.cotizaciones.get(factura.uuid)
 
-    if cotizacion is None:
-        out.append(
-            Hallazgo(
-                "CONC_SIN_OC",
-                "BLOQUEO",
-                "La factura no tiene cotización u orden de compra asociada.",
-                "OC o cotización aprobada",
-                "ninguna",
-                "interno",
-                "tarea a quien originó la compra",
+    if not es_emitida:
+        if cotizacion is None:
+            out.append(
+                Hallazgo(
+                    "CONC_SIN_OC",
+                    "BLOQUEO",
+                    "La factura no tiene cotización u orden de compra asociada.",
+                    "OC o cotización aprobada",
+                    "ninguna",
+                    "interno",
+                    "tarea a quien originó la compra",
+                )
             )
-        )
-    elif not cotizacion.aprobada:
-        out.append(
-            Hallazgo(
-                "CONC_OC_NO_APROBADA",
-                "BLOQUEO",
-                "La cotización existe pero no está aprobada.",
-                "aprobada",
-                "pendiente",
-                "interno",
-                "solicitar aprobación",
+        elif not cotizacion.aprobada:
+            out.append(
+                Hallazgo(
+                    "CONC_OC_NO_APROBADA",
+                    "BLOQUEO",
+                    "La cotización existe pero no está aprobada.",
+                    "aprobada",
+                    "pendiente",
+                    "interno",
+                    "solicitar aprobación",
+                )
             )
-        )
-    elif tolerancia is not None:
-        comparacion_oc, hallazgos_oc = _comparar_oc(factura, cotizacion, tolerancia, setup)
-        out.extend(hallazgos_oc)
+        elif tolerancia is not None:
+            comparacion_oc, hallazgos_oc = _comparar_oc(factura, cotizacion, tolerancia, setup)
+            out.extend(hallazgos_oc)
 
     total_factura = q(factura.total)
     pagos = [p for p in ctx.pagos if p.uuid_factura == factura.uuid]

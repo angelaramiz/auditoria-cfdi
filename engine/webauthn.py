@@ -125,6 +125,8 @@ def _datos_autenticador(auth_data: bytes) -> tuple[int, int]:
     banderas = auth_data[32]
     if not (banderas & BANDERA_UP):
         raise WebAuthnError("El autenticador no confirmó presencia del usuario.")
+    if not (banderas & BANDERA_UV):
+        raise WebAuthnError("El autenticador no confirmó la verificación del usuario (PIN, huella o rostro).")
     contador = int.from_bytes(auth_data[33:37], "big")
     return banderas, contador
 

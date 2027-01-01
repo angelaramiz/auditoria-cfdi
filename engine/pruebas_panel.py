@@ -53,14 +53,14 @@ IDS_GATES = [g["id"] for g in GATES_BASE]
 def test_datos_reales() -> None:
     print("Datos reales de la corrida")
     r = DATOS["resumen"]
-    revisar(len(CASOS) == 43, f"43 casos ({len(CASOS)})")
-    revisar(r["avisos"] == 41, f"41 avisos ({r['avisos']})")
-    revisar(r["veredictos_correctos"] == 43, "43/43 veredictos correctos")
+    revisar(len(CASOS) == 47, f"47 casos ({len(CASOS)})")
+    revisar(r["avisos"] == 43, f"43 avisos ({r['avisos']})")
+    revisar(r["veredictos_correctos"] == 47, "47/47 veredictos correctos")
     revisar(all(c["veredicto"] == "PASA" for c in CASOS), "ningún caso reprueba")
 
     lineas = DATOS["lineas"]
     esperado = {
-        "prov": (23, 27),
+        "prov": (24, 29),
         "teso": (9, 9),
         "fisc": (3, 4),
         "sist": (1, 1),
@@ -78,8 +78,8 @@ def test_datos_reales() -> None:
     for c in CASOS:
         por_categoria[c["categoria"]] += 1
     revisar(
-        por_categoria == {"limpia": 7, "alerta": 4, "bloqueo": 32},
-        f"7 limpias, 4 con alerta y 32 rechazadas ({por_categoria})",
+        por_categoria == {"limpia": 10, "alerta": 4, "bloqueo": 33},
+        f"10 limpias, 4 con alerta y 33 rechazadas ({por_categoria})",
     )
     for clave in ["prov", "teso", "fisc", "sist"]:
         revisar(
@@ -87,11 +87,11 @@ def test_datos_reales() -> None:
             f"la revisión de {clave} corresponde a sus avisos",
         )
     for cat, ids in {
-        "limpia": ["C01", "C02", "C03", "C04", "M01", "M02", "P05"],
+        "limpia": ["C01", "C02", "C03", "C04", "C05", "C06", "C07", "M01", "M02", "P05"],
         "alerta": ["D17", "T01", "T04", "P01"],
     }.items():
         revisar(DATOS["salidas"][cat]["casos"] == ids, f"salida {cat}: casos esperados ({len(ids)})")
-    revisar(DATOS["salidas"]["bloqueo"]["n"] == 32, "salida bloqueo: 32 casos")
+    revisar(DATOS["salidas"]["bloqueo"]["n"] == 33, "salida bloqueo: 33 casos")
     revisar(
         set(PENDIENTES) == {"D05", "M04"},
         "los dos ajustes pendientes están identificados",
@@ -113,13 +113,13 @@ def test_flujo_por_puertas() -> None:
         "ninguna factura se salta puertas aunque ya tenga un bloqueo",
     )
     revisar(
-        all(g["recibidas"] == 43 for g in DATOS["gates"]),
-        "las 6 puertas reciben las 43 facturas",
+        all(g["recibidas"] == 47 for g in DATOS["gates"]),
+        "las 6 puertas reciben las 47 facturas",
     )
     esperado_gates = {
         "G1": (5, 5),
         "G2": (1, 1),
-        "G3": (6, 10),
+        "G3": (7, 12),
         "G4": (23, 23),
         "G5": (1, 1),
         "G6": (1, 1),
@@ -136,10 +136,10 @@ def test_flujo_por_puertas() -> None:
             f"{g['id']}: cada aviso es bloqueo o alerta",
         )
     total_hallazgos = sum(len(p["hallazgos"]) for c in CASOS for p in c["pasos"])
-    revisar(total_hallazgos == 41, f"41 hallazgos en total ({total_hallazgos})")
+    revisar(total_hallazgos == 43, f"43 hallazgos en total ({total_hallazgos})")
     revisar(
-        sum(g["avisos"] for g in DATOS["gates"]) == 41,
-        "la suma de avisos por puerta da 41",
+        sum(g["avisos"] for g in DATOS["gates"]) == 43,
+        "la suma de avisos por puerta da 43",
     )
 
     # Un caso bloqueado en G1 sigue recorriendo G2..G6; D21 falla en G5 y sigue a G6.
@@ -227,16 +227,16 @@ def test_svg() -> None:
     revisar('data-sel="outcome:limpia"' in svg and 'data-sel="outcome:alerta"' in svg, "las otras salidas son clicables")
 
     chips = re.findall(r'class="chip-caso[^"]*" data-caso="([A-Z]\d{2})"', svg)
-    revisar(len(chips) == 43, f"43 fichas de caso en las salidas ({len(chips)})")
-    revisar(len(set(chips)) == 43, "cada caso aparece una sola vez en las salidas")
-    revisar(svg.count("chip-caso llegada") == 43, "las 43 fichas están encendidas en el HTML estático")
+    revisar(len(chips) == 47, f"47 fichas de caso en las salidas ({len(chips)})")
+    revisar(len(set(chips)) == 47, "cada caso aparece una sola vez en las salidas")
+    revisar(svg.count("chip-caso llegada") == 47, "las 47 fichas están encendidas en el HTML estático")
     revisar(svg.count("chip-caso llegada pendiente") == 2, "solo 2 fichas llevan anillo de ajuste pendiente")
     inicio_bloqueo = svg.index('id="salida-bloqueo"')
     bloqueo_svg = svg[inicio_bloqueo:svg.index('class="reparto"', inicio_bloqueo)]
-    revisar(len(re.findall(r'data-caso="[A-Z]\d{2}"', bloqueo_svg)) == 32, "32 fichas en la bandeja de rechazados")
+    revisar(len(re.findall(r'data-caso="[A-Z]\d{2}"', bloqueo_svg)) == 33, "33 fichas en la bandeja de rechazados")
     inicio_limpia = svg.index('id="salida-limpia"')
     limpia_svg = svg[inicio_limpia:svg.index('id="salida-bloqueo"', inicio_limpia)]
-    revisar(len(re.findall(r'data-caso="[A-Z]\d{2}"', limpia_svg)) == 7, "7 fichas en pasa limpia")
+    revisar(len(re.findall(r'data-caso="[A-Z]\d{2}"', limpia_svg)) == 10, "10 fichas en pasa limpia")
     inicio_alerta = svg.index('id="salida-alerta"')
     alerta_svg = svg[inicio_alerta:svg.index('id="salida-limpia"', inicio_alerta)]
     revisar(len(re.findall(r'data-caso="[A-Z]\d{2}"', alerta_svg)) == 4, "4 fichas en pasa con alerta")
@@ -291,8 +291,8 @@ def test_html() -> None:
     revisar(m is not None, "se encontró el bloque JSON")
     if m:
         incrustado = json.loads(m.group(1))
-        revisar(len(incrustado["casos"]) == 43, "el JSON incrustado trae los 43 casos")
-        revisar(incrustado["resumen"]["avisos"] == 41, "el JSON incrustado conserva el resumen")
+        revisar(len(incrustado["casos"]) == 47, "el JSON incrustado trae los 47 casos")
+        revisar(incrustado["resumen"]["avisos"] == 43, "el JSON incrustado conserva el resumen")
         revisar(incrustado["casos"][0]["id"] == "C01", "el orden de generación se conserva")
         revisar(len(incrustado["gates"]) == 6, "el JSON incrustado trae las 6 puertas")
         revisar("geom" in incrustado and "ritmo" in incrustado, "el JSON trae geometría y ritmo para el JS")
@@ -303,8 +303,8 @@ def test_html() -> None:
     for etiqueta in ETQ_PILL.values():
         revisar(etiqueta in HTML, f"etiqueta de veredicto: {etiqueta}")
     revisar(HTML.count("<details") == 3, "3 expedientes desplegables por salida")
-    revisar(len(re.findall(r'class="feed-item"', HTML)) == 43, "43 filas en el feed estático")
-    revisar(HTML.count('class="chip-caso') == 43, "43 chips de caso en el SVG")
+    revisar(len(re.findall(r'class="feed-item"', HTML)) == 47, "47 filas en el feed estático")
+    revisar(HTML.count('class="chip-caso') == 47, "47 chips de caso en el SVG")
     revisar("Ajuste pendiente" in HTML and "$0.01 MXN" in HTML and "Fiscalista" in HTML, "los ajustes pendientes se explican")
     revisar("Toca una puerta" in HTML, "hay una ayuda visible para usar el diagrama")
     revisar("prefers-reduced-motion" in HTML, "el panel respeta la preferencia de menos movimiento")
@@ -328,7 +328,7 @@ def test_semillas_panel() -> None:
         datos = construir_datos(semilla)
         revisiones.append(datos)
         if semilla == 0:
-            revisar(len(datos["casos"]) == 43, "base: 43 casos")
+            revisar(len(datos["casos"]) == 47, "base: 47 casos")
             revisar(all(v.get("revisada") for v in datos["revision"].values()), "base: revisión de agentes registrada")
         else:
             revisar(len(datos["casos"]) >= 47, f"semilla {semilla}: {len(datos['casos'])} casos variados")
@@ -374,7 +374,7 @@ def test_semillas_panel() -> None:
         revisar(set(incrustados) == {str(s) for s in SEMILLAS_PANEL}, "las corridas incrustadas son las semillas pedidas")
         for clave, item in incrustados.items():
             revisar(
-                len(item["datos"]["casos"]) >= 43 and 'class="panel" id="panel"' in item["html"],
+                len(item["datos"]["casos"]) >= 47 and 'class="panel" id="panel"' in item["html"],
                 f"semilla {clave}: trae datos y HTML propio para intercambiar",
             )
     revisar("function activarSemilla" in publicado, "el cambio de semilla reemplaza el panel completo")

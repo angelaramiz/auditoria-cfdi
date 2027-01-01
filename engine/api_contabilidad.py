@@ -5,14 +5,19 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
 import alertas
+import banco_puente
+import cierre_mes
 import cola_contable
 import contabilidad
+import exportacion
+import iva_contabilidad
 import resultados
+import resultados_hoja
 
 
 class CuentaEntrada(BaseModel):
@@ -80,6 +85,19 @@ class ResponderEntrada(BaseModel):
     uso: str | None = Field(default=None, max_length=200)
     responsable: str | None = Field(default=None, max_length=120)
     nota: str | None = Field(default=None, max_length=500)
+    decision: str | None = Field(default=None, max_length=30)
+    motivo: str | None = Field(default=None, max_length=500)
+
+
+class ContextoFacturaEntrada(BaseModel):
+    unidad: str | None = Field(default=None, max_length=120)
+    placas: str | None = Field(default=None, max_length=30)
+    uso: str | None = Field(default=None, max_length=200)
+    kilometraje: Decimal | None = None
+    responsable: str | None = Field(default=None, max_length=120)
+    nota: str | None = Field(default=None, max_length=500)
+    tipo_contexto: str | None = Field(default=None, max_length=30)
+    item_clave: str = Field(default="", max_length=40)
 
 
 class ClasificacionEntrada(BaseModel):
@@ -91,12 +109,111 @@ class ClasificacionEntrada(BaseModel):
     regla: dict | None = None
 
 
+class CerrarEntrada(BaseModel):
+    sin_iva: bool = False
+    confirmar_sin_iva: bool = False
+    confirmar: bool = False
+    motivo_sin_iva: str = Field(default="", max_length=500)
+
+
+class ReabrirEntrada(BaseModel):
+    motivo: str = Field(min_length=1, max_length=500)
+
+
+class RegistroCsvBancoEntrada(BaseModel):
+    anio: int = Field(ge=2000, le=2100)
+    mes: int = Field(ge=1, le=12)
+    filas: int = Field(ge=0, le=500000)
+    columnas: int = Field(ge=0, le=100)
+    estado: Literal["todos", "conciliado", "sin_conciliar"] = "todos"
+    moneda: str = Field(default="todas", pattern=r"^(todas|[A-Z]{3})$")
+    con_busqueda: bool = False
+
+
+def _error_cierre(error: cierre_mes.ErrorCierre) -> JSONResponse:
+    if isinstance(error, cierre_mes.NoEncontradoCierre):
+        codigo_http = 404
+    elif isinstance(error, cierre_mes.ConflictoCierre):
+        codigo_http = 409
+    else:
+        codigo_http = 400
+    contenido = {
+        "detail": str(error),
+        "motivo": str(error),
+        "codigo": getattr(error, "codigo", "error_cierre"),
+    }
+    if isinstance(error, cierre_mes.ConflictoCierre):
+        contenido.update(error.detalles)
+    return JSONResponse(status_code=codigo_http, content=contenido)
+
+
 def _cortar(error: contabilidad.ErrorContabilidad) -> HTTPException:
     if isinstance(error, contabilidad.NoEncontrado):
         return HTTPException(status_code=404, detail=str(error))
     if isinstance(error, contabilidad.ConflictoContable):
         return HTTPException(status_code=409, detail=str(error))
     return HTTPException(status_code=400, detail=str(error))
+
+
+def _es_error_serializacion(error: BaseException) -> bool:
+    """SerializationFailure de PostgreSQL (SQLSTATE 40001) u homólogo de prueba."""
+    return getattr(error, "sqlstate", None) == "40001" or type(error).__name__ == "SerializationFailure"
+
+
+def _conflicto_concurrente() -> JSONResponse:
+    return _error_cierre(
+        cierre_mes.ConflictoCierre(
+            "Otro proceso está cerrando o reabriendo este periodo; vuelve a intentar en unos segundos.",
+            codigo="cierre_concurrente",
+        )
+    )
+
+
+def _conexion_auditoria(conexion, tenant_id) -> tuple[str, str] | None:
+    """Devuelve URL y token descifrado de Auditoría si el puente está configurado."""
+    from boveda import descifrar_secreto
+
+    with conexion(tenant_id) as con:
+        fila = con.execute(
+            "SELECT url, token_cifrado, activo FROM puente_conexiones WHERE servicio_remoto = 'auditoria'"
+        ).fetchone()
+        if not fila or not fila["activo"]:
+            return None
+        url = str(fila["url"])
+        try:
+            token = descifrar_secreto(fila["token_cifrado"])
+        except Exception as error:  # noqa: BLE001
+            raise cierre_mes.ConflictoCierre(
+                "No se pudo leer el token de enlace con Auditoría para verificar la segunda revisión.",
+                codigo="segunda_revision_no_disponible",
+            ) from error
+        return url, token
+
+
+def _liberar_constancia_silencioso(url: str | None, token: str | None, constancia_id: str | None) -> None:
+    if not (url and token and constancia_id):
+        return
+    import logging
+
+    import puente
+
+    try:
+        puente.resolver_constancia_cierre(url, token, constancia_id, "liberar")
+    except Exception as error:  # noqa: BLE001 - se libera sola al vencer
+        logging.getLogger(__name__).warning("No se pudo liberar la constancia de cierre: %s", type(error).__name__)
+
+
+def _avisar_cierre_silencioso(url: str | None, token: str | None, anio: int, mes: int, estado: str, version=None) -> None:
+    if not (url and token):
+        return
+    import logging
+
+    import puente
+
+    try:
+        puente.enviar_aviso_cierre(url, token, anio, mes, estado, version)
+    except Exception as error:  # noqa: BLE001 - la consulta viva sigue funcionando si hay enlace inverso
+        logging.getLogger(__name__).warning("No se pudo avisar el cierre a Auditoría: %s", type(error).__name__)
 
 
 def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
@@ -310,6 +427,43 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             raise _cortar(error) from error
         return resultado
 
+    @router.get("/contextos-gastos")
+    def listar_contextos_gastos(
+        anio: int = Query(..., ge=2000, le=2100),
+        mes: int = Query(..., ge=1, le=12),
+        sesion: dict = Depends(sesion_actual),
+    ) -> dict:
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                return cola_contable.listar_contextos_facturas(con, sesion["tenant_id"], anio, mes)
+        except contabilidad.ErrorContabilidad as error:
+            raise _cortar(error) from error
+
+    @router.put("/contextos-gastos/{factura_uuid}")
+    def guardar_contexto_gasto(
+        factura_uuid: str,
+        entrada: ContextoFacturaEntrada,
+        sesion: dict = Depends(sesion_actual),
+    ) -> dict:
+        _exigir_edicion(sesion, "Solo administrador o fiscalista registran el contexto por factura.")
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                resultado = cola_contable.guardar_contexto_factura(
+                    con, sesion["tenant_id"], sesion["usuario_id"], factura_uuid, entrada.model_dump()
+                )
+                bitacora(
+                    con, sesion["tenant_id"], sesion["usuario_id"], "contabilidad_contexto_factura_guardado",
+                    {
+                        "factura_uuid": resultado["factura_uuid"],
+                        "unidad": resultado["contexto"]["unidad"],
+                        "placas": resultado["contexto"]["placas"],
+                        "tipo_contexto": resultado["contexto"]["tipo_contexto"],
+                    },
+                )
+        except contabilidad.ErrorContabilidad as error:
+            raise _cortar(error) from error
+        return resultado
+
     @router.get("/preguntas")
     def listar_preguntas(
         estado: str = "abierta",
@@ -334,14 +488,19 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                 )
                 pregunta = resultado["pregunta"]
                 regla = resultado.get("regla")
+                detalle_bitacora = {
+                    "pregunta_id": pregunta["id"], "tipo": pregunta["tipo"], "clave": pregunta["clave"],
+                    "cuenta_codigo": (pregunta.get("respuesta") or {}).get("cuenta_codigo"),
+                    "recordar": (pregunta.get("respuesta") or {}).get("recordar"),
+                    "regla_id": regla["id"] if regla else None,
+                }
+                if pregunta["tipo"] == "duplicado":
+                    respuesta_dup = pregunta.get("respuesta") or {}
+                    detalle_bitacora["decision"] = respuesta_dup.get("decision")
+                    detalle_bitacora["motivo"] = respuesta_dup.get("motivo")
                 bitacora(
                     con, sesion["tenant_id"], sesion["usuario_id"], "contabilidad_pregunta_respondida",
-                    {
-                        "pregunta_id": pregunta["id"], "tipo": pregunta["tipo"], "clave": pregunta["clave"],
-                        "cuenta_codigo": (pregunta.get("respuesta") or {}).get("cuenta_codigo"),
-                        "recordar": (pregunta.get("respuesta") or {}).get("recordar"),
-                        "regla_id": regla["id"] if regla else None,
-                    },
+                    detalle_bitacora,
                 )
         except contabilidad.ErrorContabilidad as error:
             raise _cortar(error) from error
@@ -396,42 +555,487 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
     ) -> dict:
         try:
             with conexion(sesion["tenant_id"]) as con:
-                return cola_contable.estado_resultados(con, sesion["tenant_id"], anio, mes)
+                return cola_contable.estado_resultados(
+                    con, sesion["tenant_id"], anio, mes, conexion=conexion
+                )
+        except cierre_mes.ErrorCierre as error:
+            return _error_cierre(error)
         except contabilidad.ErrorContabilidad as error:
             raise _cortar(error) from error
+
+    # --- cierre de mes: foto inmutable y versionada --------------------------
+    @router.post("/periodos/{anio}/{mes}/cerrar")
+    def cerrar_periodo(
+        anio: int,
+        mes: int,
+        entrada: CerrarEntrada | None = None,
+        sesion: dict = Depends(sesion_actual),
+    ):
+        _exigir_edicion(sesion, "Solo administrador o fiscalista cierran el mes.")
+        datos = entrada or CerrarEntrada()
+        sin_iva = bool(datos.sin_iva or datos.confirmar_sin_iva or datos.confirmar)
+        import puente
+
+        url_aud = token_aud = None
+        constancia_id = None
+        revision_param = None
+        try:
+            anio_ok, mes_ok = cierre_mes.validar_periodo(anio, mes)
+            # El Libro se pide fuera de la transacción: sin candados abiertos ni
+            # bloqueo de otras empresas mientras Auditoría responde.
+            libro_iva, fallo_libro = cierre_mes.traer_libro_cierre(
+                conexion, sesion["tenant_id"], anio_ok, mes_ok
+            )
+            if sin_iva:
+                if libro_iva is not None:
+                    raise cierre_mes.ConflictoCierre(
+                        "El Libro de IVA de Auditoría está vigente y disponible para este periodo; "
+                        "no se omite el IVA en silencio. Vuelve a cerrar sin marcar el cierre sin IVA.",
+                        codigo="iva_disponible",
+                    )
+            # La segunda revisión no se toma de una copia local: con puente
+            # configurado se pide a Auditoría una constancia viva. Aplica también
+            # cuando el cierre es sin IVA (no hay atajo para la segunda revisión).
+            remoto = _conexion_auditoria(conexion, sesion["tenant_id"])
+            if remoto:
+                url_aud, token_aud = remoto
+                try:
+                    respuesta = puente.solicitar_constancia_cierre(url_aud, token_aud, anio_ok, mes_ok)
+                except Exception as error:  # noqa: BLE001
+                    raise cierre_mes.ConflictoCierre(
+                        "No se pudo obtener de Auditoría la constancia viva de segunda revisión "
+                        f"({str(error)[:200]}). No se cierra sin verificar que todas las facturas estén corroboradas.",
+                        codigo="segunda_revision_no_disponible",
+                    ) from error
+                if not respuesta.get("otorgada"):
+                    resumen = respuesta.get("resumen") or {}
+                    raise cierre_mes.ConflictoCierre(
+                        respuesta.get("mensaje") or "Faltan segundas revisiones por confirmar.",
+                        codigo=respuesta.get("codigo") or "segunda_revision_faltante",
+                        detalles=resumen,
+                    )
+                constancia = respuesta.get("constancia") or {}
+                constancia_id = constancia.get("id")
+                resumen = constancia.get("resumen") or {}
+                revision_param = {
+                    "generado_en": constancia.get("generado_en"),
+                    "expira_en": constancia.get("expira_en"),
+                    "constancia_id": constancia_id,
+                    "resumen": resumen,
+                }
+                cierre_mes._constancia_fresca(revision_param)
+            with conexion(
+                sesion["tenant_id"],
+                aislamiento="SERIALIZABLE",
+                bloqueo_sesion=cierre_mes.clave_bloqueo_cierre(sesion["tenant_id"], anio_ok, mes_ok),
+            ) as con:
+                cierre = cierre_mes.cerrar_periodo(
+                    con,
+                    sesion["tenant_id"],
+                    sesion["usuario_id"],
+                    anio_ok,
+                    mes_ok,
+                    libro_iva=libro_iva,
+                    fallo_libro=fallo_libro,
+                    sin_iva=sin_iva,
+                    motivo_sin_iva=datos.motivo_sin_iva,
+                    segunda_revision=revision_param,
+                )
+                bitacora(
+                    con,
+                    sesion["tenant_id"],
+                    sesion["usuario_id"],
+                    "contabilidad_periodo_cerrado",
+                    {
+                        "anio": anio_ok,
+                        "mes": mes_ok,
+                        "version": cierre["version"],
+                        "hash": cierre["hash"],
+                        "iva_incluido": cierre["iva_incluido"],
+                        "motivo_sin_iva": cierre.get("motivo_sin_iva"),
+                        "segunda_revision_constancia_id": constancia_id,
+                    },
+                )
+                if constancia_id and url_aud and token_aud:
+                    try:
+                        puente.resolver_constancia_cierre(url_aud, token_aud, constancia_id, "verificar")
+                    except Exception as error:  # noqa: BLE001 - se revalida justo antes de confirmar
+                        raise cierre_mes.ConflictoCierre(
+                            "La constancia de segunda revisión ya no está vigente o hay complementos "
+                            f"pendientes de reauditoría; no se cerró el periodo. ({str(error)[:300]})",
+                            codigo="constancia_no_vigente",
+                        ) from error
+        except cierre_mes.ErrorCierre as error:
+            _liberar_constancia_silencioso(url_aud, token_aud, constancia_id)
+            return _error_cierre(error)
+        except contabilidad.ErrorContabilidad as error:
+            _liberar_constancia_silencioso(url_aud, token_aud, constancia_id)
+            raise _cortar(error) from error
+        except Exception as error:  # noqa: BLE001 - mensaje controlado, sin foto a medias
+            _liberar_constancia_silencioso(url_aud, token_aud, constancia_id)
+            if _es_error_serializacion(error):
+                return _conflicto_concurrente()
+            import logging
+
+            logging.getLogger(__name__).exception("Error interno al cerrar el periodo %04d-%02d", anio, mes)
+            return JSONResponse(
+                status_code=500,
+                content={
+                    "detail": (
+                        "No se pudo completar el cierre del periodo por un error interno; "
+                        "no se guardó ninguna foto ni se cambió el estado del mes. Intenta de nuevo."
+                    ),
+                    "codigo": "error_cierre_interno",
+                },
+            )
+        if constancia_id and url_aud and token_aud:
+            try:
+                puente.resolver_constancia_cierre(url_aud, token_aud, constancia_id, "usar")
+            except Exception:  # noqa: BLE001
+                import logging
+
+                logging.getLogger(__name__).warning("La constancia de cierre no se pudo marcar como usada; vence sola.")
+            _avisar_cierre_silencioso(url_aud, token_aud, anio_ok, mes_ok, "cerrado", cierre.get("version"))
+        return cierre
+
+    @router.post("/periodos/{anio}/{mes}/reabrir")
+    def reabrir_periodo(
+        anio: int,
+        mes: int,
+        entrada: ReabrirEntrada,
+        sesion: dict = Depends(sesion_actual),
+    ):
+        _exigir_edicion(sesion, "Solo administrador o fiscalista reabren el mes.")
+        try:
+            anio_ok, mes_ok = cierre_mes.validar_periodo(anio, mes)
+            with conexion(
+                sesion["tenant_id"],
+                aislamiento="REPEATABLE READ",
+                bloqueo_sesion=cierre_mes.clave_bloqueo_cierre(sesion["tenant_id"], anio_ok, mes_ok),
+            ) as con:
+                resultado = cierre_mes.reabrir_periodo(
+                    con, sesion["tenant_id"], sesion["usuario_id"], anio_ok, mes_ok, entrada.motivo
+                )
+                bitacora(
+                    con,
+                    sesion["tenant_id"],
+                    sesion["usuario_id"],
+                    "contabilidad_periodo_reabierto",
+                    {
+                        "anio": anio_ok,
+                        "mes": mes_ok,
+                        "version_reabierta": resultado["version_reabierta"],
+                        "motivo": resultado["motivo"],
+                    },
+                )
+        except cierre_mes.ErrorCierre as error:
+            return _error_cierre(error)
+        except contabilidad.ErrorContabilidad as error:
+            raise _cortar(error) from error
+        except Exception as error:  # noqa: BLE001 - la carrera se informa como 409
+            if _es_error_serializacion(error):
+                return _conflicto_concurrente()
+            raise
+        try:
+            remoto = _conexion_auditoria(conexion, sesion["tenant_id"])
+            if remoto:
+                _avisar_cierre_silencioso(remoto[0], remoto[1], anio_ok, mes_ok, "abierto", None)
+        except Exception:  # noqa: BLE001 - reabrir ya quedó confirmado
+            pass
+        return resultado
+
+    @router.get("/periodos/{anio}/{mes}/cierre")
+    def obtener_cierre_periodo(
+        anio: int,
+        mes: int,
+        version: int | None = Query(default=None, ge=1),
+        sesion: dict = Depends(sesion_actual),
+    ):
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                return cierre_mes.obtener_cierre(con, sesion["tenant_id"], anio, mes, version, conexion=conexion)
+        except cierre_mes.ErrorCierre as error:
+            return _error_cierre(error)
+
+    @router.get("/cierres/{anio}/{mes}")
+    def obtener_cierre(
+        anio: int,
+        mes: int,
+        version: int | None = Query(default=None, ge=1),
+        sesion: dict = Depends(sesion_actual),
+    ):
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                return cierre_mes.obtener_cierre(con, sesion["tenant_id"], anio, mes, version, conexion=conexion)
+        except cierre_mes.ErrorCierre as error:
+            return _error_cierre(error)
+
+    @router.get("/cierres/{anio}/{mes}/versiones")
+    def historial_cierres(
+        anio: int,
+        mes: int,
+        sesion: dict = Depends(sesion_actual),
+    ):
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                return cierre_mes.historial(con, sesion["tenant_id"], anio, mes)
+        except cierre_mes.ErrorCierre as error:
+            return _error_cierre(error)
+
+    @router.get("/cierres/{anio}/{mes}/versiones/{version}")
+    def obtener_version_cierre(
+        anio: int,
+        mes: int,
+        version: int,
+        sesion: dict = Depends(sesion_actual),
+    ):
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                return cierre_mes.obtener_cierre(con, sesion["tenant_id"], anio, mes, version, conexion=conexion)
+        except cierre_mes.ErrorCierre as error:
+            return _error_cierre(error)
+
+    @router.get("/cierres/{anio}/{mes}/diferencias")
+    def diferencias_cierre(
+        anio: int,
+        mes: int,
+        sesion: dict = Depends(sesion_actual),
+    ):
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                activo = cierre_mes.foto_activa(con, sesion["tenant_id"], anio, mes)
+                if not activo:
+                    raise cierre_mes.ConflictoCierre(
+                        f"El periodo {mes:02d}/{anio} está abierto; las diferencias solo aplican a un mes cerrado.",
+                        codigo="periodo_abierto",
+                    )
+                dif = cierre_mes.diferencias(
+                    con, sesion["tenant_id"], anio, mes, conexion=conexion, verificar_iva=True
+                )
+                cierre = activo["cierre"]
+                return {
+                    **dif,
+                    "aviso_iva": dif["avisos_iva"][0] if dif["avisos_iva"] else None,
+                    "usuario": cierre["usuario"],
+                    "usuario_id": cierre.get("usuario_id"),
+                    "fecha": cierre["fecha"],
+                }
+        except cierre_mes.ErrorCierre as error:
+            return _error_cierre(error)
+
+    def _xlsx_polizas_o_balanza(tipo: str, filas: list[dict], totales: dict, anio: int, mes: int) -> Response:
+        periodo = exportacion.periodo_exportacion(anio, mes)
+        if tipo == "polizas":
+            columnas = [
+                {"clave": "fecha", "etiqueta": "Fecha", "tipo": "fecha", "ancho": 12},
+                {"clave": "cuenta", "etiqueta": "Cuenta", "tipo": "texto", "ancho": 36},
+                {"clave": "tipo_cuenta", "etiqueta": "Tipo de cuenta", "tipo": "texto", "ancho": 14},
+                {"clave": "tipo_cfdi", "etiqueta": "Tipo CFDI", "tipo": "texto", "ancho": 9},
+                {"clave": "ambito", "etiqueta": "Ámbito", "tipo": "texto", "ancho": 10},
+                {"clave": "factura_uuid", "etiqueta": "Factura (UUID)", "tipo": "texto", "ancho": 38},
+                {"clave": "contraparte_rfc", "etiqueta": "RFC contraparte", "tipo": "texto", "ancho": 16},
+                {"clave": "contraparte_nombre", "etiqueta": "Contraparte", "tipo": "texto", "ancho": 34},
+                {"clave": "item_clave", "etiqueta": "Renglón", "tipo": "texto", "ancho": 14},
+                {"clave": "clave_prod_serv", "etiqueta": "Clave SAT", "tipo": "texto", "ancho": 12},
+                {"clave": "descripcion", "etiqueta": "Descripción", "tipo": "texto", "ancho": 40},
+                {"clave": "debe", "etiqueta": "Debe", "tipo": "numero", "ancho": 14},
+                {"clave": "haber", "etiqueta": "Haber", "tipo": "numero", "ancho": 14},
+                {"clave": "origen_clasificacion", "etiqueta": "Origen", "tipo": "texto", "ancho": 14},
+                {"clave": "regla", "etiqueta": "Regla", "tipo": "texto", "ancho": 32},
+                {"clave": "justificacion", "etiqueta": "Justificación", "tipo": "texto", "ancho": 40},
+                {"clave": "registrado_por", "etiqueta": "Clasificó", "tipo": "texto", "ancho": 26},
+                {"clave": "registrado_en", "etiqueta": "Cuándo", "tipo": "fecha_hora", "ancho": 18},
+            ]
+            rows_xlsx = [
+                [
+                    exportacion.fecha_de_iso(f.get("fecha")),
+                    f"{f.get('cuenta_codigo') or ''} {f.get('cuenta_nombre') or ''}".strip(),
+                    f.get("tipo_cuenta") or "",
+                    f.get("tipo_cfdi") or "",
+                    f.get("ambito") or "",
+                    f.get("factura_uuid") or "",
+                    f.get("contraparte_rfc") or "",
+                    f.get("contraparte_nombre") or "",
+                    f.get("item_clave") or "",
+                    f.get("clave_prod_serv") or "",
+                    f.get("descripcion") or "",
+                    exportacion.importe_decimal(f.get("debe")) or Decimal("0.00"),
+                    exportacion.importe_decimal(f.get("haber")) or Decimal("0.00"),
+                    f.get("origen_clasificacion") or "",
+                    f.get("regla") or "",
+                    f.get("justificacion") or "",
+                    f.get("registrado_por") or "",
+                    exportacion.fecha_hora_local(f.get("registrado_en"), None),
+                ]
+                for f in filas
+            ]
+            filas_totales = [
+                ["Renglones", int(totales.get("filas") or 0)],
+                ["Total Debe", exportacion.importe_decimal(totales.get("debe")) or Decimal("0.00")],
+                ["Total Haber", exportacion.importe_decimal(totales.get("haber")) or Decimal("0.00")],
+            ]
+            nombre_hoja = "Pólizas"
+        else:
+            columnas = [
+                {"clave": "cuenta", "etiqueta": "Cuenta", "tipo": "texto", "ancho": 36},
+                {"clave": "tipo_cuenta", "etiqueta": "Tipo de cuenta", "tipo": "texto", "ancho": 14},
+                {"clave": "debe", "etiqueta": "Debe", "tipo": "numero", "ancho": 14},
+                {"clave": "haber", "etiqueta": "Haber", "tipo": "numero", "ancho": 14},
+                {"clave": "saldo_deudor", "etiqueta": "Saldo deudor", "tipo": "numero", "ancho": 15},
+                {"clave": "saldo_acreedor", "etiqueta": "Saldo acreedor", "tipo": "numero", "ancho": 15},
+            ]
+            rows_xlsx = [
+                [
+                    f"{f.get('cuenta_codigo') or ''} {f.get('cuenta_nombre') or ''}".strip(),
+                    f.get("tipo_cuenta") or "",
+                    exportacion.importe_decimal(f.get("debe")) or Decimal("0.00"),
+                    exportacion.importe_decimal(f.get("haber")) or Decimal("0.00"),
+                    exportacion.importe_decimal(f.get("saldo_deudor")) or Decimal("0.00"),
+                    exportacion.importe_decimal(f.get("saldo_acreedor")) or Decimal("0.00"),
+                ]
+                for f in filas
+            ]
+            filas_totales = [
+                ["Cuentas", int(totales.get("cuentas") or 0)],
+                ["Total Debe", exportacion.importe_decimal(totales.get("debe")) or Decimal("0.00")],
+                ["Total Haber", exportacion.importe_decimal(totales.get("haber")) or Decimal("0.00")],
+                ["Total Saldo deudor", exportacion.importe_decimal(totales.get("saldo_deudor")) or Decimal("0.00")],
+                ["Total Saldo acreedor", exportacion.importe_decimal(totales.get("saldo_acreedor")) or Decimal("0.00")],
+            ]
+            nombre_hoja = "Balanza"
+        exportacion.verificar_limite(len(rows_xlsx))
+        return exportacion.respuesta_xlsx(
+            hoja=tipo,
+            periodo=periodo,
+            nombre_hoja=nombre_hoja,
+            columnas=columnas,
+            filas=rows_xlsx,
+            totales=filas_totales,
+        )
 
     @router.get("/exportacion")
     def exportar(
         anio: int = Query(..., ge=2000, le=2100),
         mes: int = Query(..., ge=1, le=12),
         tipo: Literal["polizas", "balanza"] = "polizas",
-        formato: Literal["csv", "json"] = "csv",
+        formato: Literal["csv", "json", "xlsx"] = "csv",
         sesion: dict = Depends(sesion_actual),
     ) -> Response:
+        if formato in ("csv", "xlsx"):
+            exportacion.exigir_exportacion(sesion)
+        campos_cierre: dict = {
+            "cerrado": False,
+            "version": None,
+            "usuario": None,
+            "fecha": None,
+            "hash": None,
+            "numero_diferencias": 0,
+            "estado_cierre": "borrador",
+            "borrador": True,
+        }
         try:
             with conexion(sesion["tenant_id"]) as con:
-                estado = cola_contable.estado_resultados(con, sesion["tenant_id"], anio, mes)
+                activo = cierre_mes.foto_activa(con, sesion["tenant_id"], anio, mes)
+                if activo:
+                    cierre = activo["cierre"]
+                    foto = activo["foto"]
+                    estado = foto["estado_resultados"]
+                    if tipo == "polizas":
+                        filas = foto["polizas"]
+                        columnas = resultados.COLUMNAS_POLIZAS
+                        totales = foto.get("polizas_totales") or resultados.totales_polizas(filas)
+                    else:
+                        filas = foto["balanza"]
+                        columnas = resultados.COLUMNAS_BALANZA
+                        totales = foto.get("balanza_totales") or resultados.totales_balanza(filas)
+                    diferencias = cierre_mes.diferencias(
+                        con, sesion["tenant_id"], anio, mes, conexion=conexion, verificar_iva=True
+                    )
+                    campos_cierre = cierre_mes.campos_cierre_publicos(
+                        cierre,
+                        diferencias=diferencias,
+                        iva=foto.get("iva") or {},
+                        hash_verificado=cierre_mes.verificar_hash_foto(cierre, foto),
+                    )
+                else:
+                    estado = cola_contable.calcular_estado_resultados(
+                        con, sesion["tenant_id"], anio, mes
+                    )
+                    # Borrador: las guardas van antes de generar filas para no
+                    # exportar pólizas o balanza incompletas ni sin cuadre. Un
+                    # mes con cierre activo no recalcula: sale de su foto.
+                    if estado["pendientes"]["filas"]:
+                        raise HTTPException(
+                            status_code=409,
+                            detail=(
+                                "El periodo está incompleto: hay "
+                                f"{len(estado['pendientes']['filas'])} renglón(es) pendiente(s) por "
+                                f"{estado['pendientes']['importe']}. Las pólizas están incompletas, no se contabilizan "
+                                "ni se exportan ni se cierran hasta responder las dudas."
+                            ),
+                        )
+                    if not estado["cuadre"]["cuadra"]:
+                        raise HTTPException(
+                            status_code=409,
+                            detail="El estado de resultados no cuadra contra las facturas; no se exportan pólizas ni balanza.",
+                        )
+                    if tipo == "polizas":
+                        filas = resultados.generar_polizas(estado)
+                        columnas = resultados.COLUMNAS_POLIZAS
+                        totales = resultados.totales_polizas(filas)
+                    else:
+                        filas = resultados.generar_balanza(estado)
+                        columnas = resultados.COLUMNAS_BALANZA
+                        totales = resultados.totales_balanza(filas)
+        except cierre_mes.ErrorCierre as error:
+            return _error_cierre(error)
         except contabilidad.ErrorContabilidad as error:
             raise _cortar(error) from error
-        if tipo == "polizas":
-            filas = resultados.generar_polizas(estado)
-            columnas = resultados.COLUMNAS_POLIZAS
-            totales = resultados.totales_polizas(filas)
-        else:
-            filas = resultados.generar_balanza(estado)
-            columnas = resultados.COLUMNAS_BALANZA
-            totales = resultados.totales_balanza(filas)
+        periodo = exportacion.periodo_exportacion(anio, mes)
         if formato == "csv":
             texto = resultados.filas_a_csv(filas, columnas)
-            return Response(
+            respuesta = Response(
                 content=texto.encode("utf-8"),
                 media_type="text/csv; charset=utf-8",
                 headers={"Content-Disposition": f'attachment; filename="{tipo}_{anio}_{mes:02d}.csv"'},
             )
+            with conexion(sesion["tenant_id"]) as con:
+                bitacora(
+                    con,
+                    sesion["tenant_id"],
+                    sesion["usuario_id"],
+                    "exportacion_csv",
+                    {
+                        "hoja": tipo,
+                        "periodo": periodo,
+                        "filtros": {},
+                        "filas": len(filas),
+                        "formato": "csv",
+                    },
+                )
+            return respuesta
+        if formato == "xlsx":
+            respuesta = _xlsx_polizas_o_balanza(tipo, filas, totales, anio, mes)
+            with conexion(sesion["tenant_id"]) as con:
+                bitacora(
+                    con,
+                    sesion["tenant_id"],
+                    sesion["usuario_id"],
+                    "exportacion_excel",
+                    {
+                        "hoja": tipo,
+                        "periodo": periodo,
+                        "filtros": {},
+                        "filas": len(filas),
+                        "formato": "xlsx",
+                    },
+                )
+            return respuesta
         return JSONResponse(content={
             "tipo": tipo,
             "periodo": estado["periodo"],
             "completo": estado["completo"],
+            "polizas": estado["polizas"],
             "cola_en_cero": estado["estado_clasificacion"]["cola_en_cero"],
             "cuadre": estado["cuadre"],
             "columnas": columnas,
@@ -441,17 +1045,233 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                 "importe": estado["pendientes"]["importe"],
                 "filas": len(estado["pendientes"]["filas"]),
             },
+            **campos_cierre,
         })
+
+    @router.get("/resultados/exportacion")
+    def exportar_resultados(
+        request: Request,
+        anio: int = Query(..., ge=2000, le=2100),
+        mes: int = Query(..., ge=1, le=12),
+        hoja: Literal["cuentas", "detalle"] = "cuentas",
+        q: str | None = Query(default=None, max_length=200),
+        orden_clave: str | None = Query(default=None, max_length=40),
+        orden_direccion: str = Query(default="asc", max_length=4),
+        sesion: dict = Depends(sesion_actual),
+    ):
+        exportacion.exigir_exportacion(sesion)
+        direccion = (orden_direccion or "asc").strip().lower()
+        if direccion not in ("asc", "desc"):
+            raise HTTPException(status_code=422, detail="La dirección debe ser asc o desc.")
+        specs = (
+            resultados_hoja.COLUMNAS_FILTRO_CUENTAS
+            if hoja == "cuentas"
+            else resultados_hoja.COLUMNAS_FILTRO_DETALLE
+        )
+        claves_validas = {col["clave"] for col in specs}
+        clave_orden = (orden_clave or "").strip() or None
+        if clave_orden is not None and clave_orden not in claves_validas:
+            raise HTTPException(status_code=422, detail="La columna de orden no es válida.")
+        filtros_entrada: dict[str, str] = {}
+        for clave, valor in request.query_params.items():
+            if not clave.startswith("col_"):
+                continue
+            columna = clave[4:]
+            if columna not in claves_validas or not str(valor).strip():
+                continue
+            if len(str(valor)) > 200:
+                raise HTTPException(status_code=422, detail="El filtro de la columna es demasiado largo.")
+            filtros_entrada[columna] = str(valor)
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                estado = cola_contable.estado_resultados(
+                    con, sesion["tenant_id"], anio, mes, conexion=conexion
+                )
+                filas_hoja = resultados_hoja.construir_filas(estado)
+                originales = filas_hoja[hoja]
+                visibles = exportacion.filtrar_y_ordenar_hoja(
+                    originales,
+                    specs,
+                    busqueda=q or "",
+                    filtros=filtros_entrada,
+                    orden=clave_orden,
+                    direccion=direccion,
+                )
+                exportacion.verificar_limite(len(visibles))
+                if hoja == "cuentas":
+                    columnas_xlsx = resultados_hoja.COLUMNAS_XLSX_CUENTAS
+                    filas_xlsx = resultados_hoja.filas_xlsx_cuentas(visibles)
+                    totales = resultados_hoja.totales_xlsx_cuentas(estado, originales, visibles)
+                    nombre_hoja = "Estado de resultados"
+                    hoja_log = "resultados_cuentas"
+                else:
+                    columnas_xlsx = resultados_hoja.COLUMNAS_XLSX_DETALLE
+                    filas_xlsx = resultados_hoja.filas_xlsx_detalle(visibles)
+                    totales = resultados_hoja.totales_xlsx_detalle(estado, originales, visibles)
+                    nombre_hoja = "Detalle de resultados"
+                    hoja_log = "resultados_detalle"
+                periodo = exportacion.periodo_exportacion(anio, mes)
+                respuesta = exportacion.respuesta_xlsx(
+                    hoja=hoja_log,
+                    periodo=periodo,
+                    nombre_hoja=nombre_hoja,
+                    columnas=columnas_xlsx,
+                    filas=filas_xlsx,
+                    totales=totales,
+                )
+                filtros_log: dict = {
+                    "hoja": hoja,
+                    "q": q,
+                    "orden_clave": clave_orden,
+                    "orden_direccion": direccion,
+                }
+                for columna, valor in filtros_entrada.items():
+                    filtros_log[f"col_{columna}"] = valor
+                bitacora(
+                    con,
+                    sesion["tenant_id"],
+                    sesion["usuario_id"],
+                    "exportacion_excel",
+                    {
+                        "hoja": hoja_log,
+                        "periodo": periodo,
+                        "filtros": exportacion.sanear_filtros(filtros_log),
+                        "filas": len(visibles),
+                        "formato": "xlsx",
+                    },
+                )
+                return respuesta
+        except cierre_mes.ErrorCierre as error:
+            return _error_cierre(error)
+        except contabilidad.ErrorContabilidad as error:
+            raise _cortar(error) from error
+
+    # --- Libro de IVA: un solo cálculo en Auditoría y copia aislada ----------
+    @router.get("/iva/libro")
+    def obtener_libro_iva(
+        anio: int = Query(..., ge=2000, le=2100),
+        mes: int = Query(..., ge=1, le=12),
+        sesion: dict = Depends(sesion_actual),
+    ):
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                activo = cierre_mes.foto_activa(con, sesion["tenant_id"], anio, mes)
+                if activo:
+                    cierre = activo["cierre"]
+                    foto = activo["foto"]
+                    iva_info = foto.get("iva") or {}
+                    if not iva_info.get("incluido", True) or not isinstance(foto.get("libro_iva"), dict):
+                        raise cierre_mes.ConflictoCierre(
+                            f"El cierre de {mes:02d}/{anio} no incluye IVA: {iva_info.get('etiqueta') or 'IVA no incluido'}. "
+                            "La foto no guarda ceros ni una copia vieja como actual.",
+                            codigo="iva_no_incluido",
+                        )
+                    libro = dict(foto["libro_iva"])
+                    diferencias = cierre_mes.diferencias(
+                        con, sesion["tenant_id"], anio, mes, conexion=conexion, verificar_iva=True
+                    )
+                    libro.update(
+                        cierre_mes.campos_cierre_publicos(
+                            cierre,
+                            diferencias=diferencias,
+                            iva=iva_info,
+                            hash_verificado=cierre_mes.verificar_hash_foto(cierre, foto),
+                        )
+                    )
+                    return libro
+        except cierre_mes.ErrorCierre as error:
+            return _error_cierre(error)
+        try:
+            return iva_contabilidad.obtener_libro(conexion, sesion["tenant_id"], anio, mes)
+        except iva_contabilidad.ErrorIvaContabilidad as error:
+            raise HTTPException(status_code=503, detail=str(error)) from error
+
+    # --- Conciliación bancaria: solo lectura desde Auditoría (sin copia) -----
+    @router.get("/banco/conciliacion")
+    def obtener_conciliacion_bancaria(
+        anio: int = Query(..., ge=2000, le=2100),
+        mes: int = Query(..., ge=1, le=12),
+        sesion: dict = Depends(sesion_actual),
+    ):
+        try:
+            return banco_puente.obtener_conciliacion(
+                conexion, sesion["tenant_id"], anio, mes
+            )
+        except banco_puente.ErrorBancoContabilidad as error:
+            motivo = str(error).strip() or "No disponible."
+            return JSONResponse(
+                status_code=503,
+                content=banco_puente.respuesta_no_disponible(anio, mes, motivo),
+            )
+        except Exception as error:  # noqa: BLE001 - no se filtra detalle ni secretos
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "No se pudo obtener la conciliación bancaria: %s", type(error).__name__
+            )
+            return JSONResponse(
+                status_code=503,
+                content=banco_puente.respuesta_no_disponible(
+                    anio, mes, "No se pudo consultar la conciliación bancaria en Auditoría."
+                ),
+            )
+
+    @router.post("/banco/conciliacion/exportacion", status_code=201)
+    def registrar_exportacion_csv_banco(
+        entrada: RegistroCsvBancoEntrada,
+        sesion: dict = Depends(sesion_actual),
+    ) -> dict:
+        exportacion.exigir_exportacion(sesion)
+        periodo = exportacion.periodo_exportacion(entrada.anio, entrada.mes)
+        with conexion(sesion["tenant_id"]) as con:
+            bitacora(
+                con,
+                sesion["tenant_id"],
+                sesion["usuario_id"],
+                "exportacion_csv",
+                {
+                    "hoja": "banco_conciliacion",
+                    "periodo": periodo,
+                    "filtros": {
+                        "estado": entrada.estado,
+                        "moneda": entrada.moneda,
+                        "buscar": "<omitido>" if entrada.con_busqueda else "",
+                    },
+                    "filas": int(entrada.filas),
+                    "columnas": int(entrada.columnas),
+                    "formato": "csv",
+                },
+            )
+        return {"ok": True, "periodo": periodo, "filas": int(entrada.filas)}
 
     @router.get("/alertas")
     def obtener_alertas(
         anio: int = Query(..., ge=2000, le=2100),
         mes: int = Query(..., ge=1, le=12),
         sesion: dict = Depends(sesion_actual),
-    ) -> dict:
+    ):
         try:
             with conexion(sesion["tenant_id"]) as con:
+                activo = cierre_mes.foto_activa(con, sesion["tenant_id"], anio, mes)
+                if activo:
+                    cierre = activo["cierre"]
+                    foto = activo["foto"]
+                    resultado_alertas = dict(foto.get("alertas") or {})
+                    diferencias = cierre_mes.diferencias(
+                        con, sesion["tenant_id"], anio, mes, conexion=conexion, verificar_iva=True
+                    )
+                    resultado_alertas.update(
+                        cierre_mes.campos_cierre_publicos(
+                            cierre,
+                            diferencias=diferencias,
+                            iva=foto.get("iva") or {},
+                            hash_verificado=cierre_mes.verificar_hash_foto(cierre, foto),
+                        )
+                    )
+                    return resultado_alertas
                 return alertas.generar_alertas(con, sesion["tenant_id"], anio, mes)
+        except cierre_mes.ErrorCierre as error:
+            return _error_cierre(error)
         except contabilidad.ErrorContabilidad as error:
             raise _cortar(error) from error
 

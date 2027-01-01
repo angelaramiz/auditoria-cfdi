@@ -3,12 +3,16 @@
 (() => {
   "use strict";
 
-  const CLAVE_TOKEN = "aprobaciones_token";           // sesión de empresa (tenant)
-  const CLAVE_CUENTA = "aprobaciones_cuenta_token";   // sesión de la cuenta base
-  const CLAVE_EMPRESA = "aprobaciones_empresa";       // última empresa elegida
+  const CLAVE_EMPRESA = "aprobaciones_empresa";       // última empresa elegida (no es secreto)
+  // El token de cuenta vive en una cookie HttpOnly y el de empresa solo en
+  // memoria. No se guardan tokens en localStorage.
+  try {
+    localStorage.removeItem("aprobaciones_token");
+    localStorage.removeItem("aprobaciones_cuenta_token");
+  } catch (_) { /* almacenamiento no disponible */ }
   const estado = {
-    token: localStorage.getItem(CLAVE_TOKEN) || "",
-    cuentaToken: localStorage.getItem(CLAVE_CUENTA) || "",
+    token: "",
+    cuentaToken: "",
     cuenta: null,
     acceso: null,
     accesos: [],
@@ -223,15 +227,15 @@
     if (opciones.body && typeof opciones.body === "string") headers["Content-Type"] = "application/json";
     const publica = ruta.startsWith("/api/v1/cuenta/sesiones") || ruta.startsWith("/api/v1/cuenta/vinculaciones") || ruta.startsWith("/api/v1/cuenta/escritorio/solicitudes/");
     const usaCuenta = ruta.startsWith("/api/v1/cuenta/") && !ruta.startsWith("/api/v1/cuenta/vinculaciones") && !ruta.startsWith("/api/v1/cuenta/escritorio/solicitudes/");
-    const token = usaCuenta ? estado.cuentaToken : estado.token;
+    const token = usaCuenta ? "" : estado.token;
     if (token && !publica) headers.Authorization = "Bearer " + token;
-    const resp = await fetch(ruta, { ...opciones, headers });
+    const resp = await fetch(ruta, { ...opciones, headers, credentials: "same-origin" });
     let datos = null;
     try { datos = await resp.json(); } catch (_) { datos = null; }
     if (!resp.ok) {
       if (resp.status === 401 && !publica) {
         if (usaCuenta) {
-          estado.cuentaToken = ""; localStorage.removeItem(CLAVE_CUENTA);
+          estado.cuentaToken = "";
           estado.cuenta = null; estado.yo = null; estado.acceso = null; estado.accesos = [];
           estado.solicitudesMoviles = []; estado.ignoradas = {}; estado.aprobandoMovil = ""; estado.errorMovil = null;
           if (typeof detenerTiempoReal === "function") detenerTiempoReal();
@@ -253,12 +257,12 @@
             }
           }
           if (!estado.cuentaToken) {
-            estado.token = ""; localStorage.removeItem(CLAVE_TOKEN); estado.yo = null;
+            estado.token = ""; estado.yo = null;
             estado.pantalla = "login"; estado.error = "Tu sesión expiró. Vuelve a entrar.";
             render();
           }
         } else {
-          estado.token = ""; localStorage.removeItem(CLAVE_TOKEN); estado.yo = null;
+          estado.token = ""; estado.yo = null;
           estado.pantalla = "login"; estado.error = "Tu sesión expiró. Vuelve a entrar.";
           render();
         }
@@ -785,7 +789,6 @@
   async function canjearEmpresa(rfc, reintento = true) {
     const ses = await api("/api/v1/cuenta/acceso", { method: "POST", body: JSON.stringify({ empresa: rfc }) });
     estado.token = ses.token;
-    localStorage.setItem(CLAVE_TOKEN, ses.token);
     localStorage.setItem(CLAVE_EMPRESA, rfc);
     await cargarDatos(reintento);
     estado.acceso = null;
@@ -868,7 +871,7 @@
     estado.token = ""; estado.cuentaToken = ""; estado.cuenta = null; estado.yo = null; estado.acceso = null;
     estado.accesos = []; estado.hoja = null; estado.mfa = null; estado.error = ""; estado.vinculo = null; estado.vinculoCuenta = null; estado.accesoSolicitud = null; estado.pantalla = "login";
     estado.solicitudesMoviles = []; estado.ignoradas = {}; estado.aprobandoMovil = ""; estado.errorMovil = null;
-    localStorage.removeItem(CLAVE_TOKEN); localStorage.removeItem(CLAVE_CUENTA); localStorage.removeItem(CLAVE_EMPRESA);
+    localStorage.removeItem(CLAVE_EMPRESA);
   }
 
   // --------------------------------------------------------------- eventos ---
@@ -912,7 +915,7 @@
       const codigo = String(datos.get("codigo") || "").trim();
       if (codigo) cuerpo.codigo = codigo;
       const r = await api("/api/v1/cuenta/sesiones", { method: "POST", body: JSON.stringify(cuerpo) });
-      estado.cuentaToken = r.token; localStorage.setItem(CLAVE_CUENTA, r.token);
+      estado.cuentaToken = "cookie"; estado.token = "";
       estado.error = "";
       await iniciarConCuenta();
       render();
@@ -1027,7 +1030,7 @@
           const cuerpo = { credential, recordar };
           if (email) cuerpo.email = email;
           const r = await api("/api/v1/cuenta/sesiones/passkey", { method: "POST", body: JSON.stringify(cuerpo) });
-          estado.cuentaToken = r.token; localStorage.setItem(CLAVE_CUENTA, r.token);
+          estado.cuentaToken = "cookie"; estado.token = "";
           estado.error = "";
           await iniciarConCuenta(); render(); return;
         } catch (e) {
@@ -1104,7 +1107,7 @@
         const r = await api("/api/v1/cuenta/vinculaciones/" + encodeURIComponent(v.codigo) + "/confirmar", {
           method: "POST", body: JSON.stringify({ credential, nombre: v.info.dispositivo }),
         });
-        estado.cuentaToken = r.token; localStorage.setItem(CLAVE_CUENTA, r.token);
+        estado.cuentaToken = "cookie"; estado.token = "";
         estado.vinculo = null; estado.vinculoCuenta = null; limpiarUrlVinculo();
         toast("Teléfono vinculado como dispositivo de confianza.");
         await iniciarConCuenta(); render(); return;
@@ -1136,7 +1139,7 @@
         render(); return;
       }
       if (accion === "passkey-borrar") {
-        if (!window.confirm("¿Borrar la passkey «" + boton.dataset.nombre + "»?")) return;
+        if (!window.confirm("¿Borrar la passkey «" + boton.dataset.nombre + "»? Se cerrarán las sesiones ligadas a ella y las de contraseña y TOTP de la cuenta (incluida la actual si entraste así); las sesiones abiertas con otra passkey siguen activas.")) return;
         const ruta = usaCuentaBase() ? "/api/v1/cuenta/yo/passkeys/" : "/api/v1/yo/passkeys/";
         await api(ruta + encodeURIComponent(boton.dataset.id), { method: "DELETE" });
         await recargarPasskeys();
@@ -1206,35 +1209,29 @@
     } catch (_) { codigo = ""; codigoEscritorio = ""; }
     if (codigo) { await abrirVinculo(codigo); return; }
     if (codigoEscritorio) {
+      try { await cargarCuentaBase(); estado.cuentaToken = "cookie"; } catch (_) { estado.cuentaToken = ""; }
       if (estado.cuentaToken) void iniciarTiempoReal();
       await abrirAccesoEscritorio(codigoEscritorio);
       return;
     }
     estado.pantalla = "cargando"; render();
-    if (estado.cuentaToken) {
+    try {
+      // Si existe la cookie HttpOnly de la sesión persistente, se restaura sin pedir credenciales.
+      await cargarCuentaBase();
+      estado.cuentaToken = "cookie";
       try {
         await iniciarConCuenta();
       } catch (e) {
-        if (estado.cuentaToken) {
-          estado.error = e && e.message ? e.message : "No se pudo iniciar con tu cuenta.";
-          estado.yo = null; estado.acceso = null;
-          estado.pantalla = estado.cuenta && (estado.cuenta.accesos || []).length ? "sin_acceso" : "login";
-        }
+        estado.error = e && e.message ? e.message : "No se pudo iniciar con tu cuenta.";
+        estado.yo = null; estado.acceso = null;
+        estado.pantalla = estado.cuenta && (estado.cuenta.accesos || []).length ? "sin_acceso" : "login";
       }
       render();
       return;
-    }
-    if (estado.token) {
-      try {
-        await cargarDatos();
-        estado.pantalla = "app";
-      } catch (e) {
-        if (estado.token) { estado.error = e && e.message ? e.message : "No se pudo cargar la información."; estado.pantalla = "app"; }
-      }
+    } catch (_) {
+      estado.cuentaToken = ""; estado.cuenta = null; estado.yo = null; estado.acceso = null;
+      estado.pantalla = "login";
       render();
-      return;
     }
-    estado.pantalla = "login";
-    render();
   })();
 })();

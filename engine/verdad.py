@@ -242,7 +242,7 @@ def resumir_hechos(hechos: list[dict[str, Any]]) -> dict[str, Any]:
             conteo[veredicto] += 1
     if conteo["contradicho"] > 0:
         veredicto = "con_contradicciones"
-    elif conteo["confirmado"] > 0 and conteo["no_verificable"] == 0:
+    elif conteo["confirmado"] > 0 and conteo["no_verificable"] == 0 and conteo["consistente"] == 0:
         veredicto = "verificado"
     elif conteo["confirmado"] > 0 or conteo["consistente"] > 0:
         veredicto = "parcial"
@@ -599,7 +599,7 @@ def _hecho_estatus_sat(con, factura, ahora: datetime) -> dict[str, Any]:
         """
         SELECT estado, codigo, mensaje, consultado_en
           FROM sat_estatus_cfdi
-         WHERE uuid_cfdi = %s
+         WHERE lower(uuid_cfdi) = lower(%s)
          ORDER BY consultado_en DESC, id DESC
          LIMIT 1
         """,
@@ -972,6 +972,52 @@ def _comparar_mes_iva(
     )
 
 
+AVISOS_IVA_CONSISTENTE = {
+    "pue_pago_otro_mes", "pue_pago_no_verificable", "pue_sin_cobro_confirmado",
+    "pue_sin_pago_conciliado", "pue_pago_parcial", "pue_cobro_excede_total",
+    "pue_pago_excede_total", "tasa_8_sin_comprobar", "pago_efectivo",
+    "pago_no_bancario", "cobro_anterior_a_factura",
+}
+
+
+def _con_aviso_pue(resultado: dict[str, Any], libro: dict, uuid: str) -> dict[str, Any]:
+    """Si el libro tiene un aviso visible de la factura, no la confirma.
+
+    Los importes pueden coincidir con el XML, pero hay un aviso (otro mes,
+    pago parcial, sin estado de cuenta, efectivo, tasa 8% u otro control):
+    el hecho queda consistente con el aviso visible, no confirmado.
+    """
+    aviso = next(
+        (
+            a for a in libro.get("avisos", [])
+            if a.get("factura_uuid") == uuid and a.get("tipo") in AVISOS_IVA_CONSISTENTE
+        ),
+        None,
+    )
+    if aviso is None or resultado.get("veredicto") != "confirmado":
+        return resultado
+    resultado["veredicto"] = "consistente"
+    cierre = "El libro coincide en importes pero hay un aviso visible para revisión del fiscalista."
+    if aviso.get("tipo") == "pue_pago_otro_mes":
+        cierre = "El libro coincide en importes pero el pago es de otro mes (periodo distinto); se acredita en el mes del pago."
+    elif aviso.get("tipo") in ("pue_sin_cobro_confirmado", "pue_sin_pago_conciliado"):
+        cierre = "El libro coincide en importes pero el cobro o pago no se pudo comprobar contra banco."
+    elif aviso.get("tipo") in ("pue_pago_parcial", "pue_cobro_excede_total", "pue_pago_excede_total"):
+        cierre = "El libro registra un pago parcial o excedido y lo deja visible para revisión."
+    resultado["motivo"] = (
+        f"{resultado.get('motivo') or ''} Aviso del libro: {aviso.get('mensaje')} {cierre}"
+    ).strip()
+    resultado["evidencia"] = [
+        *resultado.get("evidencia", []),
+        {
+            "fuente": "iva_libro" if aviso.get("tipo") == "tasa_8_sin_comprobar" else "banco",
+            "valor": f"Movimiento o aviso del {aviso.get('fecha_pago') or aviso.get('fecha_corte') or aviso.get('fecha_factura')}",
+            "referencia": aviso.get("mensaje"),
+        },
+    ]
+    return resultado
+
+
 def _hecho_iva_libro(con, tenant_id, factura, factura_xml, empresa_rfc: str | None, cache: dict | None = None) -> dict[str, Any] | None:
     """Contrasta el IVA de la factura con el libro de IVA del mes donde se registra."""
     import iva as modulo_iva
@@ -1025,34 +1071,197 @@ def _hecho_iva_libro(con, tenant_id, factura, factura_xml, empresa_rfc: str | No
             [evidencia_xml],
         )
 
-    # Emitidas: IVA causado del mes.
+    # Emitidas: IVA causado del mes (al cobro) o pendiente de causar.
     if es_emitida:
+        notas_emitidas = [
+            n for n in libro.get("notas_ppd_aplicadas", []) or []
+            if isinstance(n, dict) and n.get("uuid_relacionado") == uuid
+        ]
+        notas_base_c = sum(_centavos(n.get("base_absorbido") or "0") for n in notas_emitidas)
+        notas_iva_c = sum(_centavos(n.get("iva_absorbido") or "0") for n in notas_emitidas)
+        base_cmp_c = base_decl_c - signo * notas_base_c
+        iva_cmp_c = iva_decl_c - signo * notas_iva_c
         filas = [f for f in libro["causado"]["filas"] if f.get("factura_uuid") == uuid]
         suma_base_c = sum(_centavos(f["base"]) for f in filas)
         suma_iva_c = sum(_centavos(f["iva"]) for f in filas)
         if not filas:
+            reclas = next(
+                (
+                    r for r in (libro.get("reclasificados") or {}).get("causado", []) or []
+                    if isinstance(r, dict) and r.get("factura_uuid") == uuid
+                    and r.get("direccion") == "sale" and r.get("periodo_causado")
+                ),
+                None,
+            )
+            if reclas:
+                try:
+                    anio_d, mes_d = (int(p) for p in str(reclas["periodo_causado"]).split("-", 1))
+                except (TypeError, ValueError):
+                    anio_d, mes_d = 0, 0
+                if 2000 <= anio_d <= 2100 and 1 <= mes_d <= 12:
+                    try:
+                        lib_dest = _del_cache(
+                            cache, ("iva", anio_d, mes_d),
+                            lambda a=anio_d, m=mes_d: modulo_iva.libro_iva(con, tenant_id, a, m),
+                        )
+                    except Exception as error:  # noqa: BLE001
+                        return _sin_cruce(
+                            "iva_libro", etiqueta,
+                            f"No se pudo calcular el libro de IVA de {mes_d:02d}/{anio_d} para la PUE cobrada en otro mes: "
+                            f"{type(error).__name__}: {error}"[:500],
+                            [evidencia_xml],
+                        )
+                    filas_dest = [
+                        f for f in lib_dest["causado"]["filas"] if f.get("factura_uuid") == uuid
+                    ]
+                    if filas_dest:
+                        suma_base_d = sum(_centavos(f["base"]) for f in filas_dest)
+                        suma_iva_d = sum(_centavos(f["iva"]) for f in filas_dest)
+                        return _comparar_mes_iva(
+                            etiqueta, "causado", suma_base_d, suma_iva_d, base_decl_c, iva_decl_c,
+                            filas_dest, evidencia_xml,
+                            f"Libro de IVA causado {mes_d:02d}/{anio_d} (PUE cobrada en banco en otro mes)",
+                            moneda,
+                        )
+            pendiente_causar = next(
+                (
+                    p for p in libro.get("pendiente_causar", []) or []
+                    if isinstance(p, dict) and p.get("factura_uuid") == uuid
+                ),
+                None,
+            )
+            if pendiente_causar is not None:
+                p_base_c = _centavos(pendiente_causar.get("base_total"))
+                p_iva_c = _centavos(pendiente_causar.get("iva_total"))
+                if p_base_c is not None and p_iva_c is not None and (
+                    p_base_c != base_decl_c or p_iva_c != iva_decl_c
+                ):
+                    return _comparar_mes_iva(
+                        etiqueta, "causado pendiente", p_base_c, p_iva_c, base_decl_c, iva_decl_c,
+                        [], evidencia_xml, f"Libro de IVA causado {mes:02d}/{anio} (pendiente de causar)", moneda,
+                    )
+                evidencia_pend = [
+                    evidencia_xml,
+                    {
+                        "fuente": "iva_libro",
+                        "valor": f"Pendiente de causar: IVA {pendiente_causar.get('iva_pendiente')}",
+                        "referencia": f"Libro de IVA causado {mes:02d}/{anio}",
+                    },
+                ]
+                return _hecho(
+                    "iva_libro", etiqueta,
+                    f"IVA pendiente de causar: {pendiente_causar.get('iva_pendiente')}",
+                    f"XML declara base {_fmt_dinero(Decimal(base_decl_c) / 100)} e IVA {_fmt_dinero(Decimal(iva_decl_c) / 100)} ({moneda})",
+                    "consistente", "iva_libro", None,
+                    f"La venta a crédito (PPD) o la PUE sin cobro conciliado tiene el IVA de "
+                    f"{_fmt_dinero(Decimal(iva_decl_c) / 100)} pendiente de causar al cobro; no se registra todavía en el causado del mes. "
+                    "No es una contradicción.",
+                    evidencia_pend,
+                )
             return _hecho(
                 "iva_libro", etiqueta, "Sin movimientos en el libro de IVA causado",
                 f"XML declara base {_fmt_dinero(Decimal(base_decl_c) / 100)} e IVA {_fmt_dinero(Decimal(iva_decl_c) / 100)} ({moneda})",
                 "contradicho", "xml_original", "sistema",
-                f"El libro de IVA causado de {mes:02d}/{anio} no registra esta factura emitida; el XML declara base "
+                f"El libro de IVA causado de {mes:02d}/{anio} no registra esta factura emitida ni su pendiente de causar; el XML declara base "
                 f"{_fmt_dinero(Decimal(base_decl_c) / 100)} e IVA {_fmt_dinero(Decimal(iva_decl_c) / 100)} ({moneda}).",
                 [evidencia_xml, {"fuente": "iva_libro", "valor": "0 filas", "referencia": f"Libro de IVA causado {mes:02d}/{anio}"}],
             )
-        return _comparar_mes_iva(
-            etiqueta, "causado", suma_base_c, suma_iva_c, base_decl_c, iva_decl_c, filas,
-            evidencia_xml, f"Libro de IVA causado {mes:02d}/{anio}", moneda,
+        return _con_aviso_pue(
+            _comparar_mes_iva(
+                etiqueta, "causado", suma_base_c, suma_iva_c, base_cmp_c, iva_cmp_c, filas,
+                evidencia_xml, f"Libro de IVA causado {mes:02d}/{anio}", moneda,
+            ),
+            libro,
+            uuid,
         )
 
     # Recibidas PUE y notas de crédito: IVA acreditable o no acreditable del mes de la factura.
     if tipo == "E" or metodo == "PUE":
+        if tipo == "E":
+            nota_aplicada = next(
+                (
+                    n for n in libro.get("notas_ppd_aplicadas", []) or []
+                    if isinstance(n, dict) and n.get("factura_uuid") == uuid
+                ),
+                None,
+            )
+            if nota_aplicada is not None:
+                return _hecho(
+                    "iva_libro", etiqueta,
+                    "Nota de crédito aplicada al saldo de la PPD relacionada",
+                    f"XML declara IVA {_fmt_dinero(Decimal(iva_decl_c) / 100)} ({moneda})",
+                    "consistente", "iva_libro", None,
+                    "La nota de crédito se aplica al saldo de la PPD relacionada del mismo mes antes del pago; "
+                    "reduce el IVA pendiente por acreditar y no se resta otra vez como fila independiente.",
+                    [evidencia_xml],
+                )
+        notas_pue = [
+            n for n in libro.get("notas_ppd_aplicadas", []) or []
+            if isinstance(n, dict) and n.get("uuid_relacionado") == uuid
+        ]
+        notas_base_c = sum(_centavos(n.get("base_absorbido") or "0") for n in notas_pue)
+        notas_iva_c = sum(_centavos(n.get("iva_absorbido") or "0") for n in notas_pue)
+        base_cmp_c = base_decl_c - signo * notas_base_c
+        iva_cmp_c = iva_decl_c - signo * notas_iva_c
         filas = [
             f for f in libro["acreditable"]["filas"] + libro["no_acreditable"]["filas"]
             if f.get("factura_uuid") == uuid
         ]
         suma_base_c = sum(_centavos(f["base"]) for f in filas)
         suma_iva_c = sum(_centavos(f["iva"]) for f in filas)
+        pendiente_pue = next(
+            (
+                p for p in libro.get("pendiente_pue", []) or []
+                if isinstance(p, dict) and p.get("factura_uuid") == uuid
+            ),
+            None,
+        )
         if not filas:
+            if pendiente_pue is not None:
+                p_base_c = _centavos(pendiente_pue.get("base_total"))
+                p_iva_c = _centavos(pendiente_pue.get("iva_total"))
+                if p_base_c is not None and p_iva_c is not None and (
+                    p_base_c != base_decl_c or p_iva_c != iva_decl_c
+                ):
+                    return _comparar_mes_iva(
+                        etiqueta, "acreditable pendiente", p_base_c, p_iva_c, base_decl_c, iva_decl_c,
+                        [], evidencia_xml, f"Libro de IVA acreditable {mes:02d}/{anio} (pendiente de pago)", moneda,
+                    )
+                aviso_pago = next(
+                    (
+                        a for a in libro.get("avisos", [])
+                        if a.get("factura_uuid") == uuid and a.get("tipo") == "pue_pago_otro_mes"
+                    ),
+                    None,
+                )
+                evidencia = [
+                    evidencia_xml,
+                    {
+                        "fuente": "iva_libro",
+                        "valor": f"Pendiente de comprobar pago: IVA {pendiente_pue.get('iva_pendiente')}",
+                        "referencia": f"Libro de IVA {mes:02d}/{anio}",
+                    },
+                ]
+                if aviso_pago is not None:
+                    evidencia.append({
+                        "fuente": "banco",
+                        "valor": f"Pago conciliado {aviso_pago.get('fecha_pago')}",
+                        "referencia": aviso_pago.get("fecha_pago"),
+                    })
+                motivo_pend = (
+                    f"Pago conciliado en otro mes (periodo distinto, {aviso_pago.get('fecha_pago')}): el IVA de "
+                    f"{_fmt_dinero(Decimal(iva_decl_c) / 100)} queda pendiente en el mes de la factura y se acredita en el mes del pago. "
+                    "No es una contradicción y no se confirma el periodo."
+                    if aviso_pago is not None else
+                    f"Sin pago conciliado en banco para esta PUE recibida: el libro mantiene el IVA de "
+                    f"{_fmt_dinero(Decimal(iva_decl_c) / 100)} pendiente de comprobar pago. No es una contradicción."
+                )
+                return _hecho(
+                    "iva_libro", etiqueta,
+                    f"IVA pendiente de comprobar pago: {pendiente_pue.get('iva_pendiente')}",
+                    f"XML declara IVA {_fmt_dinero(Decimal(iva_decl_c) / 100)} ({moneda})",
+                    "consistente", "iva_libro", None, motivo_pend, evidencia,
+                )
             return _hecho(
                 "iva_libro", etiqueta, "Sin movimientos en el libro de IVA acreditable",
                 f"XML declara base {_fmt_dinero(Decimal(base_decl_c) / 100)} e IVA {_fmt_dinero(Decimal(iva_decl_c) / 100)} ({moneda})",
@@ -1061,9 +1270,41 @@ def _hecho_iva_libro(con, tenant_id, factura, factura_xml, empresa_rfc: str | No
                 f"{_fmt_dinero(Decimal(iva_decl_c) / 100)} ({moneda}).",
                 [evidencia_xml, {"fuente": "iva_libro", "valor": "0 filas", "referencia": f"Libro de IVA acreditable {mes:02d}/{anio}"}],
             )
-        return _comparar_mes_iva(
-            etiqueta, "acreditable/no acreditable", suma_base_c, suma_iva_c, base_decl_c, iva_decl_c, filas,
-            evidencia_xml, f"Libro de IVA acreditable {mes:02d}/{anio}", moneda,
+        if pendiente_pue is not None:
+            p_base_c = _centavos(pendiente_pue.get("base_total"))
+            p_iva_c = _centavos(pendiente_pue.get("iva_total"))
+            if p_base_c is not None and p_iva_c is not None and (
+                p_base_c != base_decl_c or p_iva_c != iva_decl_c
+            ):
+                return _comparar_mes_iva(
+                    etiqueta, "acreditable pendiente", p_base_c, p_iva_c, base_decl_c, iva_decl_c,
+                    [], evidencia_xml, f"Libro de IVA acreditable {mes:02d}/{anio} (pago parcial)", moneda,
+                )
+            pend_iva_c = _centavos(pendiente_pue.get("iva_pendiente"))
+            if pend_iva_c is not None and suma_iva_c + pend_iva_c == iva_decl_c:
+                return _hecho(
+                    "iva_libro", etiqueta,
+                    f"IVA registrado en el libro: {_fmt_dinero(Decimal(suma_iva_c) / 100)}",
+                    f"XML declara IVA {_fmt_dinero(Decimal(iva_decl_c) / 100)} ({moneda})",
+                    "consistente", "iva_libro", None,
+                    f"Pago parcial de PUE: el libro acredita {_fmt_dinero(Decimal(suma_iva_c) / 100)} de IVA en proporción a lo pagado y deja "
+                    f"{_fmt_dinero(Decimal(pend_iva_c) / 100)} pendientes de pago. No es una contradicción.",
+                    [
+                        evidencia_xml,
+                        {
+                            "fuente": "iva_libro",
+                            "valor": f"Acreditado {_fmt_dinero(Decimal(suma_iva_c) / 100)}; pendiente {pendiente_pue.get('iva_pendiente')}",
+                            "referencia": f"Libro de IVA {mes:02d}/{anio}",
+                        },
+                    ],
+                )
+        return _con_aviso_pue(
+            _comparar_mes_iva(
+                etiqueta, "acreditable/no acreditable", suma_base_c, suma_iva_c, base_cmp_c, iva_cmp_c, filas,
+                evidencia_xml, f"Libro de IVA acreditable {mes:02d}/{anio}", moneda,
+            ),
+            libro,
+            uuid,
         )
 
     # Recibidas PPD: el IVA se registra conforme a los pagos (REP) de cada mes.
@@ -1148,6 +1389,21 @@ def _hecho_iva_libro(con, tenant_id, factura, factura_xml, empresa_rfc: str | No
 
     pendiente = next((p for p in libro.get("pendiente_ppd", []) if p.get("factura_uuid") == uuid), None)
     evidencia_iva = [evidencia_xml, *evidencia_meses]
+    notas_iva_c = sum(
+        (
+            _centavos(n.get("iva"))
+            for n in libro.get("notas_ppd_aplicadas", []) or []
+            if isinstance(n, dict) and n.get("uuid_relacionado") == uuid
+        ),
+        0,
+    )
+    if notas_iva_c:
+        evidencia_iva.append({
+            "fuente": "iva_libro",
+            "valor": f"Notas de crédito aplicadas al saldo de la PPD: IVA {_fmt_dinero(Decimal(notas_iva_c) / 100)}",
+            "referencia": f"Libro de IVA {mes:02d}/{anio}",
+        })
+    iva_neto_decl_c = iva_decl_c - notas_iva_c
     if pendiente is not None:
         evidencia_iva.append(
             {
@@ -1169,13 +1425,14 @@ def _hecho_iva_libro(con, tenant_id, factura, factura_xml, empresa_rfc: str | No
                 f"{_fmt_dinero(Decimal(iva_decl_c) / 100)} ({moneda}).",
                 evidencia_iva,
             )
-        if acumulado_c + pendiente_c != iva_total_c:
+        if acumulado_c + pendiente_c + notas_iva_c != iva_total_c:
             return _hecho(
                 "iva_libro", etiqueta,
-                f"Pendiente PPD: acumulado {_fmt_dinero(Decimal(acumulado_c) / 100)} + pendiente {_fmt_dinero(Decimal(pendiente_c) / 100)}",
+                f"Pendiente PPD: acumulado {_fmt_dinero(Decimal(acumulado_c) / 100)} + pendiente {_fmt_dinero(Decimal(pendiente_c) / 100)}"
+                + (f" + notas {_fmt_dinero(Decimal(notas_iva_c) / 100)}" if notas_iva_c else ""),
                 f"IVA total de la factura {_fmt_dinero(Decimal(iva_total_c) / 100)}",
                 "contradicho", "xml_original", "sistema",
-                "El pendiente PPD del libro no cuadra: el IVA acreditable acumulado más el pendiente no suman el IVA total de la factura.",
+                "El pendiente PPD del libro no cuadra: el IVA acreditable acumulado más el pendiente y las notas aplicadas no suman el IVA total de la factura.",
                 evidencia_iva,
             )
     if iva_decl_c == 0 and filas_totales == 0:
@@ -1212,18 +1469,21 @@ def _hecho_iva_libro(con, tenant_id, factura, factura_xml, empresa_rfc: str | No
         )
     total_iva_txt = _fmt_dinero(Decimal(total_iva_c) / 100)
     decl_iva_txt = _fmt_dinero(Decimal(iva_decl_c) / 100)
-    if total_iva_c > iva_decl_c:
+    neto_iva_txt = _fmt_dinero(Decimal(iva_neto_decl_c) / 100)
+    if total_iva_c > iva_neto_decl_c:
         return _hecho(
             "iva_libro", etiqueta, f"IVA registrado en el libro: {total_iva_txt}",
             f"XML declara IVA {decl_iva_txt} ({moneda})", "contradicho", "xml_original", "sistema",
-            f"El libro de IVA registra {total_iva_txt} de IVA para esta factura PPD a través de sus pagos y excede el IVA declarado en el XML ({decl_iva_txt} {moneda}).",
+            f"El libro de IVA registra {total_iva_txt} de IVA para esta factura PPD a través de sus pagos y excede el IVA neto declarado ({neto_iva_txt} {moneda}).",
             evidencia_iva,
         )
-    if total_iva_c == iva_decl_c:
+    if total_iva_c == iva_neto_decl_c:
         return _hecho(
             "iva_libro", etiqueta, f"IVA registrado en el libro: {total_iva_txt}",
-            f"IVA del XML: {decl_iva_txt} ({moneda})", "confirmado", "iva_libro", None,
+            f"IVA del XML: {decl_iva_txt} ({moneda})" + (f"; neto de notas: {neto_iva_txt}" if notas_iva_c else ""),
+            "confirmado", "iva_libro", None,
             "El libro de IVA registra, a través de los pagos PPD, el IVA total que declara el XML"
+            + (" (neto de notas de crédito aplicadas al saldo)" if notas_iva_c else "")
             + (" (no acreditable)." if tratamiento == "no_acreditable" else "."),
             evidencia_iva,
         )
@@ -1232,17 +1492,17 @@ def _hecho_iva_libro(con, tenant_id, factura, factura_xml, empresa_rfc: str | No
             "iva_libro", etiqueta, f"IVA registrado en el libro: {total_iva_txt}",
             f"XML declara IVA {decl_iva_txt} ({moneda})", "contradicho", "xml_original", "sistema",
             f"El libro registra pagos parciales por {total_iva_txt} de IVA, pero no reporta el IVA pendiente en pendiente_ppd (faltan "
-            f"{_fmt_dinero(Decimal(iva_decl_c - total_iva_c) / 100)}).",
+            f"{_fmt_dinero(Decimal(iva_neto_decl_c - total_iva_c) / 100)}).",
             evidencia_iva,
         )
     if tratamiento == "no_acreditable":
         motivo_parcial = (
-            f"Pagos PPD parciales registrados como no acreditables: el libro registra {total_iva_txt} de {decl_iva_txt} ({moneda}) de IVA; "
+            f"Pagos PPD parciales registrados como no acreditables: el libro registra {total_iva_txt} de {neto_iva_txt} ({moneda}) de IVA; "
             "el resto se registrará conforme se pague. No es una contradicción."
         )
     else:
         motivo_parcial = (
-            f"Pagos PPD parciales: el libro registra {total_iva_txt} de {decl_iva_txt} ({moneda}) de IVA; "
+            f"Pagos PPD parciales: el libro registra {total_iva_txt} de {neto_iva_txt} ({moneda}) de IVA; "
             "el resto queda pendiente de acreditarse conforme se pague. No es una contradicción."
         )
     return _hecho(
@@ -1278,21 +1538,74 @@ def _hecho_contabilidad_puente(con, uuid: str, tipo: str, factura_xml, evidencia
     """
     clave = "contabilidad"
     etiqueta = "Contabilidad: pólizas del mes"
-    fila = con.execute(
-        "SELECT count(*) AS total FROM puente_contabilidad WHERE periodo_anio = %s AND periodo_mes = %s",
+    marca = con.execute(
+        """
+        SELECT paquete_completo, paquete_pendientes, importado_en
+          FROM puente_contabilidad_periodos
+         WHERE periodo_anio = %s AND periodo_mes = %s
+        """,
         (anio, mes),
     ).fetchone()
-    if not fila or int(fila["total"] or 0) == 0:
+    fila = con.execute(
+        """
+        SELECT count(*) AS total,
+               COALESCE(sum(sin_clasificar), 0) AS sin_clasificar,
+               count(*) FILTER (WHERE paquete_completo IS TRUE) AS filas_completas,
+               count(*) FILTER (WHERE paquete_completo IS NULL) AS filas_sin_marca,
+               MAX(paquete_pendientes) AS pendientes_marca
+          FROM puente_contabilidad
+         WHERE periodo_anio = %s AND periodo_mes = %s
+        """,
+        (anio, mes),
+    ).fetchone()
+    total_mes = int(fila["total"] or 0) if fila else 0
+    if marca is None and total_mes == 0:
         return None
+    sin_clasificar_mes = int(fila["sin_clasificar"] or 0)
+    filas_sin_marca = int(fila["filas_sin_marca"] or 0)
+    filas_completas = int(fila["filas_completas"] or 0)
+    pendientes_filas = int(fila["pendientes_marca"] or 0)
+    if marca is not None:
+        marca_completo = marca["paquete_completo"]
+        try:
+            pendientes_periodo = (
+                int(marca["paquete_pendientes"]) if marca["paquete_pendientes"] is not None else None
+            )
+        except (TypeError, ValueError):
+            pendientes_periodo = None
+        sin_marca = marca_completo is None or (total_mes > 0 and filas_sin_marca > 0)
+        filas_coherentes = (
+            total_mes == 0
+            or (filas_sin_marca == 0 and filas_completas == total_mes)
+        )
+        pendientes_mes = max(
+            [0, sin_clasificar_mes, pendientes_filas]
+            + ([pendientes_periodo] if pendientes_periodo is not None else [])
+        )
+        mes_completo = (
+            marca_completo is True
+            and pendientes_periodo == 0
+            and sin_clasificar_mes == 0
+            and pendientes_filas == 0
+            and filas_coherentes
+        )
+    else:
+        # Filas de antes de la 040 sin marca de periodo: legado incompleto.
+        marca_completo = None
+        pendientes_periodo = None
+        sin_marca = True
+        filas_coherentes = False
+        pendientes_mes = max(sin_clasificar_mes, pendientes_filas)
+        mes_completo = False
     signo = 1 if tipo == "I" else -1
     base_decl_c = signo * _centavos(_dec(factura_xml.sub_total) - _dec(factura_xml.descuento))
     registro = con.execute(
         """
         SELECT base_centavos, lineas, cuentas, sin_clasificar
           FROM puente_contabilidad
-         WHERE factura_uuid = %s
+         WHERE factura_uuid = %s AND periodo_anio = %s AND periodo_mes = %s
         """,
-        (uuid,),
+        (uuid, anio, mes),
     ).fetchone()
     verdad_txt = f"XML declara base {_fmt_dinero(Decimal(base_decl_c) / 100)} (tipo {tipo})"
     if not registro:
@@ -1314,15 +1627,48 @@ def _hecho_contabilidad_puente(con, uuid: str, tipo: str, factura_xml, evidencia
                      f"cuentas: {', '.join(cuentas[:8])}" + ("…" if len(cuentas) > 8 else ""),
             "referencia": f"Pólizas de resultados {mes:02d}/{anio} (recibidas por el puente)",
             "sin_clasificar": sin_clasificar,
+            "mes_completo": mes_completo,
+            "pendientes_mes": pendientes_mes,
+            "paquete_sin_marca": sin_marca,
+            "marca_periodo": marca_completo,
             "origen": "puente_contabilidad",
         },
         evidencia_xml,
     ]
     afirmado = f"Pólizas del mes: base {_fmt_dinero(Decimal(aporte_c) / 100)} en {lineas} línea(s)"
     if aporte_c == base_decl_c:
+        if not mes_completo:
+            if sin_marca:
+                detalle_incompleto = (
+                    "el paquete de Contabilidad no trae marca explícita de mes completo "
+                    "(versión anterior del puente); no se asume completo"
+                )
+                if pendientes_mes or sin_clasificar_mes:
+                    detalle_incompleto += (
+                        f" y se contabilizan {max(pendientes_mes, sin_clasificar_mes)} renglón(es) "
+                        "sin clasificar (SIN-CLASIFICAR)"
+                    )
+            elif marca_completo is True:
+                detalle_incompleto = (
+                    "el paquete se marcó completo pero sus filas o el conteo de pendientes "
+                    "no son coherentes"
+                )
+            else:
+                detalle_incompleto = "el mes está marcado como incompleto"
+                if pendientes_mes or sin_clasificar_mes:
+                    detalle_incompleto += (
+                        f": quedan {max(pendientes_mes, sin_clasificar_mes)} renglón(es) "
+                        "pendientes de clasificar (SIN-CLASIFICAR)"
+                    )
+                else:
+                    detalle_incompleto += " por Contabilidad"
+            motivo = (
+                "Las pólizas del mes (servicio de Contabilidad) registran la misma base con signo que "
+                f"declara el XML, pero {detalle_incompleto}. El hecho no se confirma hasta que el mes "
+                "esté completo y se vuelva a sincronizar."
+            )
+            return _hecho(clave, etiqueta, afirmado, verdad_txt, "consistente", "contabilidad", None, motivo, evidencia)
         motivo = "Las pólizas del mes (servicio de Contabilidad) registran la misma base con signo que declara el XML."
-        if sin_clasificar:
-            motivo += f" Quedan {sin_clasificar} renglón(es) sin clasificar (SIN-CLASIFICAR) en el borrador; la base ya cuadra."
         return _hecho(clave, etiqueta, afirmado, verdad_txt, "confirmado", "contabilidad", None, motivo, evidencia)
     diferencia_c = aporte_c - base_decl_c
     return _hecho(
@@ -1417,6 +1763,7 @@ def _hecho_contabilidad(con, tenant_id, factura, factura_xml, empresa_rfc: str |
             + ("…" if len(codigos) > 8 else ""),
             "referencia": f"Pólizas de resultados {mes:02d}/{anio}",
             "sin_clasificar": sin_clasificar,
+            "mes_completo": sin_clasificar == 0,
             "estado_periodo": estado.get("estado"),
         },
         evidencia_xml,
@@ -1426,7 +1773,11 @@ def _hecho_contabilidad(con, tenant_id, factura, factura_xml, empresa_rfc: str |
     if aporte_c == base_decl_c:
         motivo = "Las pólizas del mes registran la misma base con signo que declara el XML."
         if sin_clasificar:
-            motivo += f" Quedan {sin_clasificar} renglón(es) sin clasificar (SIN-CLASIFICAR) en el borrador; la base ya cuadra."
+            motivo += (
+                f" Quedan {sin_clasificar} renglón(es) sin clasificar (SIN-CLASIFICAR) en el borrador; "
+                "la base ya cuadra, pero el hecho no se confirma hasta completar la clasificación."
+            )
+            return _hecho(clave, etiqueta, afirmado, verdad, "consistente", "contabilidad", None, motivo, evidencia)
         return _hecho(clave, etiqueta, afirmado, verdad, "confirmado", "contabilidad", None, motivo, evidencia)
     diferencia_c = aporte_c - base_decl_c
     return _hecho(
@@ -1630,7 +1981,7 @@ def _hecho_publico(fila: dict[str, Any], descartes: dict[str, dict[str, Any]]) -
 
 def _expediente_publico(con, tenant_id, factura_uuid: str) -> dict[str, Any] | None:
     exp = con.execute(
-        "SELECT * FROM verdad_expedientes WHERE factura_id IN (SELECT id FROM facturas WHERE uuid_cfdi = %s)",
+        "SELECT * FROM verdad_expedientes WHERE factura_id IN (SELECT id FROM facturas WHERE lower(uuid_cfdi) = lower(%s))",
         (factura_uuid,),
     ).fetchone()
     if not exp:
@@ -1672,7 +2023,7 @@ def verificar_factura(
 ) -> dict[str, Any]:
     """Recalcula el expediente de verdad de una factura y lo devuelve."""
     uuid_norm = _normalizar_uuid(factura_uuid)
-    factura = con.execute("SELECT * FROM facturas WHERE uuid_cfdi = %s", (uuid_norm,)).fetchone()
+    factura = con.execute("SELECT * FROM facturas WHERE lower(uuid_cfdi) = lower(%s)", (uuid_norm,)).fetchone()
     if not factura:
         raise NoEncontrada("Factura no encontrada en la empresa.")
     empresa = con.execute("SELECT rfc FROM tenants WHERE id = %s", (str(tenant_id),)).fetchone()
@@ -1764,7 +2115,7 @@ def descartar_hecho(con, tenant_id, factura_uuid: str, clave: str, motivo: str, 
 def reabrir_hecho(con, tenant_id, factura_uuid: str, clave: str) -> dict[str, Any]:
     """Quita el descarte activo de un hecho y vuelve a verificar la factura."""
     uuid_norm = _normalizar_uuid(factura_uuid)
-    factura = con.execute("SELECT id FROM facturas WHERE uuid_cfdi = %s", (uuid_norm,)).fetchone()
+    factura = con.execute("SELECT id FROM facturas WHERE lower(uuid_cfdi) = lower(%s)", (uuid_norm,)).fetchone()
     if not factura:
         raise NoEncontrada("Factura no encontrada en la empresa.")
     fila = con.execute(

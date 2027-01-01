@@ -222,7 +222,9 @@ Pantalla `Banco` (`escritorio/src/BancoVista.tsx`):
   fiscalista) y **Copiar plantilla** copia la ficha en TSV para Excel o Google
   Sheets. Las facturas PPD, canceladas o ya conciliadas se muestran con su
   motivo y no se pueden enlazar; los roles de solo lectura ven la plantilla pero
-  no el botón de conciliar.
+  no el botón de conciliar. Por decisión de Ángel (D-1, 26-dic-2026),
+  **Copiar plantilla no se restringe**: sigue disponible como estaba y no
+  registra en bitácora.
 - **Detalle de conciliación (hoja de cálculo):** arriba de las tarjetas, la hoja
   `HojaCalculo` (`escritorio/src/HojaCalculo.tsx`, estilos `hoja.css`) muestra
   todo el mes como cuadrícula tipo Excel: una fila por cada enlace
@@ -266,6 +268,56 @@ Pantalla `Banco` (`escritorio/src/BancoVista.tsx`):
   el chip **reparto**, lista todos los documentos con su importe y **Quitar
   enlace** elimina todos los enlaces del movimiento.
 
+## Banco en Contabilidad
+
+Pantalla `Banco` de Contabilidad (`escritorio/src/BancoContabilidadVista.tsx`):
+
+- Menú **Cierre mensual → Banco**. Selector de mes y año, sin cuenta editable:
+  consulta `GET /api/v1/contabilidad/banco/conciliacion?anio=&mes=`.
+  Volver a elegir el mismo mes no vacía el panel ya cargado.
+- Texto fijo **«Se concilia en Auditoría»** y chip **Solo lectura**; no hay
+  botones ni endpoints para conciliar, repartir, conciliar automáticamente ni
+  quitar enlaces.
+- Si la consulta responde `503` o `disponible: false`, muestra **«No
+  disponible»** con el motivo y no dibuja ceros, tarjetas ni listas vacías.
+- Si el reporte no trae estados de cuenta, muestra **«Sin estados cargados»**,
+  distinto de **«Todo conciliado»**; si el mes está cerrado en Contabilidad,
+  avisa que el banco es información actual y no forma parte de la foto.
+- Resumen por moneda (MXN, USD u otras por separado, nunca sumadas): abonos,
+  cargos, conciliados, sin conciliar, diferencia y al centavo; tarjetas de
+  movimientos, conciliados, sin conciliar, documentos sin respaldo y estados.
+- Tabla de movimientos conciliados y sin conciliar: emite una fila por enlace
+  (un reparto 1:N se marca `Conciliado (reparto 1:N)`), muestra banco/cuenta
+  enmascarada, documento, UUID, contraparte, importes, diferencia y la columna
+  **En Contabilidad** con chip **Está**, **No está**, **Cancelada** o
+  **Importe distinto** (o **No aplica (REP)** en enlaces a complemento de pago).
+- Filtros por texto (descripción, referencia, UUID, contraparte o cuenta),
+  estado (todos, conciliados, sin conciliar) y moneda; botón **Descargar CSV**
+  con las filas filtradas. Por la decisión D-1 (26-dic-2026), solo
+  administrador, fiscalista y auditor pueden descargarlo; el capturista ve el
+  botón deshabilitado y la API de registro responde 403. Antes de generar el
+  archivo la app llama a `POST /api/v1/contabilidad/banco/conciliacion/exportacion`;
+  si el registro (201) falla, muestra el error y no entrega archivo. Cada
+  descarga queda en bitácora como `exportacion_csv` con hoja
+  `banco_conciliacion`, periodo, filtros de catálogo (`estado`, `moneda` y
+  búsqueda como `<omitido>`) y filas, sin RFC, nombres, UUID ni número de
+  cuenta; el nombre `conciliacion_banco_AAAA_MM.csv` tampoco los lleva. Las
+  celdas que inician con `=`, `+`, `-`, `@` o tabulador se neutralizan con
+  apóstrofo salvo importes numéricos, para evitar fórmulas ejecutables en hoja
+  de cálculo. La descripción y la referencia que llegan del puente ya vienen
+  saneadas: los números de 10 o más dígitos solo muestran `****` y los últimos
+  4, mientras UUID, claves de rastreo, fechas y folios de hasta 9 dígitos quedan
+  visibles; pantalla y CSV usan esos mismos textos sin volver a exponer los
+  números completos.
+- Tablas de **Facturas PUE sin respaldo** y **REP sin respaldo** con sus
+  movimientos parecidos (cuenta enmascarada), y de **Estados de cuenta y
+  diferencia de saldo** con chip **Diferencia de saldo** cuando
+  `cuadre_saldo.cuadra` es falso. También lista las cuentas bancarias
+  consultadas con cuenta enmascarada.
+- Responsive revisado a 1280 y 430 px: las tablas anchas se desplazan dentro
+  de su contenedor, el documento no gana ancho horizontal y el botón CSV queda
+  visible.
+
 ## Contabilidad y resultados
 
 Pantalla `Contabilidad` (`escritorio/src/ContabilidadVista.tsx` y
@@ -300,7 +352,7 @@ parámetros**.
 ### Estado de resultados, cola y alertas
 
 - Selector de mes y año; consulta estado de resultados, preguntas abiertas,
-  alertas y catálogo de cuentas.
+  alertas, catálogo de cuentas y contexto de vehículo por factura.
 - Tarjetas con ingresos, costos, gastos, utilidad bruta, utilidad operativa,
   resultado, pendiente de clasificar, base clasificada y pendientes de la cola;
   chips de estado completo/borrador y cuadre; nota con base total, base de
@@ -308,9 +360,14 @@ parámetros**.
 - Botón **Preparar periodo** (`POST /api/v1/contabilidad/periodos/{anio}/{mes}/preparar`)
   para administrador y fiscalista; muestra el resumen de preguntas creadas,
   actualizadas, reabiertas y cerradas.
-- **Exportar:** botones **Pólizas CSV** y **Balanza CSV** que descargan con el
-  token de la sesión desde `GET /api/v1/contabilidad/exportacion` y muestran el
-  nombre y tamaño del archivo generado. Cualquier rol puede exportar.
+- **Exportar:** botones **Pólizas CSV**, **Balanza CSV** y **Descargar Excel**
+  que descargan con el token de la sesión desde `GET /api/v1/contabilidad/exportacion`
+  (o `/resultados/exportacion` para las hojas de resultados) y muestran el
+  nombre y tamaño del archivo. Solo administrador, fiscalista y auditor pueden
+  exportar; el capturista ve los botones deshabilitados y conserva la lectura
+  JSON de pólizas para la pantalla. Cada descarga queda registrada en bitácora,
+  y los textos con `=`, `+`, `-`, `@` o tabulador se neutralizan en CSV y
+  «Copiar hoja»; los importes negativos siguen numéricos.
 - **Cuentas con movimiento como hoja de cálculo:** el estado de resultados se
   muestra en una hoja tipo Excel por sección (ingresos, costos, gastos) con
   código, cuenta, importe, conceptos, facturas y atributos (no deducible,
@@ -324,7 +381,27 @@ parámetros**.
   Ambas hojas comparten el componente `HojaCalculo` (letras de columna, números
   de fila, encabezado fijo, búsqueda en la hoja, selección de celda con flechas
   y barra de estado con la referencia, **Copiar hoja** en TSV y **Ctrl+C** para
-  copiar la celda seleccionada).
+  copiar la celda seleccionada). Toda copia que toque una hoja (botón, Ctrl+C,
+  Ctrl+A/C con el foco fuera, en una lista, casilla o botón, menú Copiar o
+  arrastre) exige rol autorizado, registra primero en bitácora y neutraliza
+  fórmulas; el capturista no puede seleccionar ni copiar el texto de la hoja,
+  pero sí sus campos de texto. Arrastrar una selección que toque la hoja se
+  cancela.
+- **Contexto de vehículo por factura:** lista las facturas con gasto de
+  vehículo y permite capturar unidad, placas, uso, kilometraje opcional y
+  responsable por factura con `PUT /api/v1/contabilidad/contextos-gastos/{factura_uuid}`.
+  Muestra resumen por unidad (por ejemplo 2,100.00 en Unidad 04 y 900.00 en
+  Unidad 07), cuántas facturas tienen contexto y son de solo lectura para
+  roles sin edición o meses cerrados. La pregunta mensual de contexto se
+  conserva como resumen.
+- **Posible duplicado de facturas:** tarjetas con los dos UUID, RFC, fecha,
+  total e IVA; el fiscalista elige **Es un gasto distinto** (con motivo) o
+  **Es duplicado, excluir (revisión manual)** y responde por
+  `POST /api/v1/contabilidad/preguntas/{id}/responder`. Es una alerta no
+  bloqueante y la interfaz no tiene botones para excluir facturas
+  automáticamente; el resultado y motivo quedan como evidencia. Con el mes
+  cerrado, el formulario queda en solo lectura, con controles deshabilitados y
+  sin botón **Responder**, igual que el contexto por factura.
 - **Cola de dudas:** una tarjeta por pregunta abierta. En preguntas de
   clasificación se elige una cuenta compatible con el ámbito, se escribe la
   justificación y se marca si se recuerda la regla; en la pregunta de contexto

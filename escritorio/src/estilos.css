@@ -244,6 +244,13 @@ select:focus {
   margin-bottom: 14px;
 }
 
+.aviso-warn {
+  background: var(--ambar-suave);
+  border: 1px solid #e6d19a;
+  color: var(--ambar);
+  margin-bottom: 14px;
+}
+
 .conexiones-guardadas {
   margin-top: 22px;
   border-top: 1px solid var(--linea);
@@ -693,9 +700,22 @@ select:focus {
 }
 
 .chip-ok { background: var(--acento-suave); color: #0a5e56; }
+.chip-info { background: var(--acento-suave); color: #0b5459; }
 .chip-warn { background: var(--ambar-suave); color: var(--ambar); }
 .chip-bad { background: var(--rojo-suave); color: var(--rojo); }
 .chip-muted { background: #ece8df; color: #5d686b; }
+
+.chip-simbolo {
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 1;
+}
+
+.chip-cierre {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
 
 .tabla-envoltura {
   overflow: auto;
@@ -1047,6 +1067,7 @@ select:focus {
 
 .puerta-pasa { border-left-color: #4a9d8f; }
 .puerta-falla { border-left-color: #b6463a; }
+.puerta-sin-verificar { border-left-color: #c28b1a; }
 
 .puerta-cabecera {
   display: flex;
@@ -1976,6 +1997,12 @@ select:focus {
   background: #e7f2ec;
   color: #17654a;
   border-color: #c7e1d3;
+}
+
+.chip-info {
+  background: #e4f0ef;
+  color: #0b5459;
+  border-color: #bfdcd9;
 }
 
 .chip-warn {
@@ -3433,8 +3460,780 @@ select:focus {
   min-width: 200px;
 }
 
+.impuestos-concepto {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  font-size: 12px;
+  color: var(--tinta-suave, #555);
+}
+
+.impuestos-concepto li {
+  margin: 2px 0;
+}
+
 @media (max-width: 900px) {
   .mesa-buscadores {
     grid-template-columns: 1fr;
   }
+}
+
+/* En pantalla angosta la barra lateral no impone su ancho mínimo al contenido:
+   el menú ya se desplaza por dentro. Así el panel de cierre, su chip y el botón
+   para reabrir caben en el ancho visible y hacen salto de línea. */
+@media (max-width: 760px) {
+  .app,
+  .app.menu-colapsado {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .lateral,
+  .principal,
+  .panel,
+  .filtros,
+  .acciones-fila {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .acciones-fila {
+    width: 100%;
+  }
+
+  .acciones-fila .chip-cierre {
+    flex: 1 1 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .acciones-fila label,
+  .acciones-fila input {
+    min-width: 0;
+    max-width: 100%;
+  }
+}
+
+/* ---------- Banco en Contabilidad: solo lectura y sin desbordar ---------- */
+.banco-contabilidad {
+  min-width: 0;
+}
+
+.banco-contabilidad > .panel,
+.banco-contabilidad .filtros,
+.banco-contabilidad .fila-tres,
+.banco-contabilidad .acciones-fila,
+.banco-contabilidad .tabla-envoltura {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.banco-contabilidad .tabla-detalle-banco {
+  min-width: 1120px;
+}
+
+.banco-contabilidad h4 {
+  margin: 4px 0 8px;
+  font-size: 13px;
+  color: var(--tinta);
+}
+
+@media (max-width: 760px) {
+  .banco-contabilidad .filtro-periodo {
+    grid-template-columns: minmax(0, 1fr);
+    width: 100%;
+  }
+
+  .banco-contabilidad .tabla-envoltura {
+    overflow-x: auto;
+  }
+}
+
+/* Encabezado y menú dentro del ancho en ventanas angostas */
+@media (max-width: 760px) {
+  .app,
+  .app.menu-colapsado {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .principal,
+  .nav,
+  .cabecera > div {
+    min-width: 0;
+  }
+
+  .cabecera {
+    flex-wrap: wrap;
+  }
+
+  .cabecera > div {
+    flex: 1 1 100%;
+  }
+}
+
+/* Contexto por factura y posible duplicado: textos y botones dentro del ancho. */
+.contexto-factura .subtexto,
+.pregunta-duplicado .subtexto,
+.pregunta-duplicado .nota {
+  overflow-wrap: anywhere;
+}
+
+.contexto-factura .trabajo-fila,
+.pregunta-duplicado .trabajo-fila {
+  min-width: 0;
+}
+
+.contexto-factura .acciones-fila,
+.pregunta-duplicado .acciones-fila {
+  min-width: 0;
+  max-width: 100%;
+}
+
+@media (max-width: 760px) {
+  .contexto-factura .acciones-fila,
+  .pregunta-duplicado .acciones-fila {
+    width: 100%;
+  }
+}
+
+/* ---------- Facturas: Excepciones y Fuente de verdad integradas ---------- */
+.facturas-integradas {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 10px;
+  margin: 10px 0 8px;
+  align-items: start;
+}
+
+.facturas-integradas > .panel {
+  margin: 0;
+  padding: 12px 14px;
+  min-width: 0;
+}
+
+.integrada-cabecera {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.integrada-cabecera h3 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.integrada-cabecera .subtexto {
+  margin: 2px 0 0;
+}
+
+.integrada-cuerpo {
+  margin-top: 12px;
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.fuente-verdad-periodo > summary {
+  cursor: pointer;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  list-style: none;
+}
+
+.fuente-verdad-periodo > summary::-webkit-details-marker {
+  display: none;
+}
+
+.fuente-verdad-periodo > summary::before {
+  content: "▸";
+  color: var(--acento);
+  font-size: 12px;
+}
+
+.fuente-verdad-periodo[open] > summary::before {
+  content: "▾";
+}
+
+.fuente-verdad-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.fuente-verdad-periodo .filtros {
+  margin-bottom: 8px;
+}
+
+.fuente-verdad-periodo .resumen-factura {
+  margin-top: 0;
+}
+
+.fuente-verdad-periodo .nota {
+  margin: 8px 0 0;
+}
+
+.fuentes-jerarquia summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--acento);
+}
+
+.comprobaciones-verdad {
+  border-top: 1px solid var(--linea);
+  border-bottom: 1px solid var(--linea);
+  padding: 14px 0;
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.comprobaciones-cabecera {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.comprobaciones-cabecera h3 {
+  margin: 0 0 4px;
+}
+
+.comprobaciones-cabecera .nota {
+  margin: 0;
+}
+
+.comprobaciones-resumen {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.comprobaciones-resumen .subtitulo {
+  overflow-wrap: anywhere;
+}
+
+.comprobaciones-veredicto {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-top: 4px;
+}
+
+.comprobaciones-verdad .hechos-verdad {
+  margin-top: 0;
+}
+
+@media (max-width: 900px) {
+  .facturas-integradas {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 720px) {
+  .excepciones-embebidas .integrada-cabecera,
+  .comprobaciones-cabecera {
+    align-items: stretch;
+  }
+
+  .integrada-cabecera .boton,
+  .comprobaciones-cabecera .boton,
+  .acciones-excepcion .boton,
+  .excepciones-embebidas .boton-fantasma,
+  .comprobaciones-verdad .chip-filtro {
+    min-height: 44px;
+  }
+
+  .excepciones-filtros .select {
+    width: 100%;
+    min-width: 0;
+  }
+}
+
+/* M-2: los conteos de Fuente de verdad filtran la hoja de Facturas. */
+.fuente-verdad-chip {
+  border: 0;
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.fuente-verdad-chip.activo {
+  box-shadow: 0 0 0 2px var(--tinta);
+}
+
+.fuente-verdad-chip:focus-visible {
+  outline: 2px solid var(--acento);
+  outline-offset: 2px;
+}
+
+/* === F3 === */
+
+/* ---------- H4-F3: Por qué quedó así ---------- */
+.porque-caso {
+  border: 1px solid var(--linea);
+  border-left: 4px solid var(--rojo);
+  border-radius: 12px;
+  padding: 12px 14px;
+  background: #fff8f6;
+  display: grid;
+  gap: 10px;
+}
+
+.porque-caso.porque-estado-ok {
+  border-left-color: var(--acento);
+  background: #f4fbf8;
+}
+
+.porque-caso.porque-estado-neutro {
+  border-left-color: #b9b3a6;
+  background: #faf7f1;
+}
+
+.porque-cabecera {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.porque-cabecera h3 {
+  margin: 0 0 3px;
+}
+
+.porque-cabecera .nota {
+  margin: 0;
+}
+
+.porque-items {
+  margin: 0;
+  padding-left: 20px;
+  display: grid;
+  gap: 8px;
+}
+
+.porque-item strong {
+  display: block;
+  margin-bottom: 2px;
+}
+
+.porque-item p {
+  margin: 0;
+}
+
+.porque-item.porque-bloqueo strong,
+.porque-item.porque-regreso strong,
+.porque-item.porque-sat_no_vigente strong,
+.porque-caso.porque-estado-peligro .porque-item.porque-ajuste_manual strong {
+  color: var(--rojo);
+}
+
+.porque-detalles {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 6px 12px;
+  margin: 6px 0 0;
+}
+
+.porque-detalles dt {
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--tinta-suave);
+  font-weight: 700;
+}
+
+.porque-detalles dd {
+  margin: 2px 0 0;
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+
+.drawer:focus {
+  outline: none;
+}
+
+.menu-movil-boton,
+.menu-movil-cerrar,
+.menu-movil-fondo {
+  display: none;
+}
+
+/* ---------- H4-F3: celular con cajón, columnas adaptadas y tacto ---------- */
+@media (max-width: 720px) {
+  .menu-movil-fondo {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 55;
+    background: rgba(22, 31, 34, 0.48);
+  }
+
+  .lateral {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    z-index: 60;
+    width: min(300px, 86vw);
+    height: 100dvh;
+    min-height: 0;
+    padding: 16px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    overflow-y: auto;
+    overflow-x: hidden;
+    transform: translateX(-105%);
+    transition: transform 180ms ease;
+    box-shadow: none;
+  }
+
+  .lateral.lateral-movil-abierta {
+    transform: translateX(0);
+    box-shadow: 12px 0 34px rgba(0, 0, 0, 0.32);
+  }
+
+  .app,
+  .app.menu-colapsado {
+    grid-template-columns: minmax(0, 1fr);
+    height: auto;
+    min-height: 100%;
+    overflow: visible;
+  }
+
+  .principal {
+    width: 100%;
+    min-width: 0;
+    padding: 16px 14px 28px;
+    overflow: visible;
+  }
+
+  .lateral-cabecera,
+  .menu-colapsado .lateral-cabecera {
+    width: 100%;
+    flex-direction: row;
+  }
+
+  .menu-colapsado .marca-texto {
+    display: block;
+  }
+
+  .menu-toggle {
+    display: none !important;
+  }
+
+  .menu-movil-cerrar {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 44px;
+    min-height: 44px;
+    border: 1px solid rgba(243, 239, 230, 0.35);
+    border-radius: 10px;
+    background: transparent;
+    color: #f3efe6;
+    font-size: 18px;
+    cursor: pointer;
+  }
+
+  .menu-movil-boton {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 44px;
+    padding: 8px 12px;
+    border: 1px solid var(--linea);
+    border-radius: 10px;
+    background: #fff;
+    color: var(--tinta);
+    font-weight: 700;
+    cursor: pointer;
+  }
+
+  .nav {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    width: 100%;
+    overflow: visible;
+    padding-bottom: 0;
+  }
+
+  .nav-grupo {
+    display: block;
+  }
+
+  .nav-item,
+  .menu-colapsado .nav-item {
+    justify-content: flex-start;
+    padding: 10px 11px;
+    gap: 10px;
+    white-space: normal;
+    min-height: 44px;
+    width: 100%;
+  }
+
+  .nav-item-texto,
+  .menu-colapsado .nav-item-texto {
+    display: inline;
+  }
+
+  .nav-item em {
+    margin-left: auto;
+  }
+
+  .nav-item.activo::before {
+    display: block;
+  }
+
+  .lateral-pie {
+    margin-top: auto;
+  }
+
+  .cabecera {
+    align-items: flex-start;
+    gap: 10px;
+  }
+
+  .drawer {
+    width: 100vw;
+    max-width: 100vw;
+  }
+
+  .drawer button,
+  .drawer summary,
+  .boton,
+  .chip-filtro {
+    min-height: 44px;
+  }
+
+  .hoja-calculo .hoja-col-secundaria {
+    display: none !important;
+  }
+
+  .hoja-fila-detalle-movil > td {
+    display: table-cell;
+    padding: 0 8px 8px !important;
+    border-bottom: 1px solid var(--linea);
+    background: #fff;
+    width: auto !important;
+  }
+
+  .hoja-mas-datos > summary {
+    min-height: 44px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    font-size: 12.5px;
+    font-weight: 700;
+    color: var(--acento);
+  }
+
+  .hoja-mas-datos > summary::before {
+    content: "▸";
+  }
+
+  .hoja-mas-datos[open] > summary::before {
+    content: "▾";
+  }
+
+  .hoja-mas-datos dl {
+    display: grid;
+    gap: 8px;
+    margin: 0 0 10px;
+  }
+
+  .hoja-mas-datos dl > div {
+    display: grid;
+    gap: 2px;
+    padding: 7px 8px;
+    border: 1px solid var(--linea);
+    border-radius: 8px;
+    background: #faf7f1;
+  }
+
+  .hoja-mas-datos dt {
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--tinta-suave);
+    font-weight: 700;
+  }
+
+  .hoja-mas-datos dd {
+    margin: 0;
+    font-size: 13px;
+    overflow-wrap: anywhere;
+  }
+
+  .hoja-calculo .hoja-filtro-control,
+  .hoja-calculo .hoja-orden,
+  .hoja-calculo button,
+  .hoja-mas-datos > summary {
+    min-height: 44px;
+  }
+
+  .porque-detalles {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* H4-F3 / B-3: el expediente cabe en el ancho visible en celular. */
+@media (max-width: 720px) {
+  .drawer-cabecera {
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 14px;
+  }
+
+  .drawer-cabecera > div {
+    min-width: 0;
+  }
+
+  .drawer-cabecera h2,
+  .drawer-cabecera .mono {
+    overflow-wrap: anywhere;
+  }
+
+  .drawer-cuerpo {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 14px 14px 24px;
+    overflow-x: hidden;
+  }
+
+  .drawer-cuerpo > *,
+  .porque-caso,
+  .comprobaciones-verdad,
+  .resumen-factura,
+  .drawer-cuerpo .aviso {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .porque-cabecera > div,
+  .comprobaciones-cabecera > div,
+  .comprobaciones-resumen,
+  .hecho-verdad {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .hecho-cabecera,
+  .hecho-pie {
+    flex-wrap: wrap;
+  }
+
+  .hecho-valores {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .hecho-valores strong,
+  .hecho-motivo,
+  .porque-item p,
+  .porque-detalles dd {
+    overflow-wrap: anywhere;
+  }
+
+  .drawer-cuerpo .tabla {
+    table-layout: fixed;
+    width: 100%;
+  }
+
+  .drawer-cuerpo .tabla th,
+  .drawer-cuerpo .tabla td {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    padding: 6px 4px;
+    font-size: 11.5px;
+  }
+}
+
+/* H4-F3: los chips y textos de Comprobaciones también caben sin recorte en celular. */
+@media (max-width: 720px) {
+  .comprobaciones-resumen {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .comprobaciones-resumen .grupo-chips {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .comprobaciones-resumen .chip-filtro {
+    white-space: normal;
+    max-width: 100%;
+    text-align: left;
+  }
+
+  .comprobaciones-veredicto {
+    min-width: 0;
+  }
+
+  .comprobaciones-veredicto .subtexto {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .comprobaciones-veredicto .chip {
+    max-width: 100%;
+    white-space: normal;
+  }
+}
+
+/* H4-F3 / B-3: las rejillas internas del expediente no empujan el ancho. */
+@media (max-width: 720px) {
+  .porque-caso,
+  .comprobaciones-verdad,
+  .comprobaciones-resumen,
+  .hechos-verdad,
+  .hecho-verdad {
+    grid-template-columns: minmax(0, 1fr);
+    min-width: 0;
+    width: 100%;
+  }
+
+  .comprobaciones-resumen .grupo-chips {
+    width: 100%;
+  }
+
+  .comprobaciones-resumen .chip-filtro {
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+
+  .comprobaciones-veredicto .subtexto {
+    flex: 1 1 140px;
+  }
+
+  .hecho-cabecera > div,
+  .hecho-pie,
+  .hecho-valores > div {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .hecho-cabecera strong,
+  .hecho-cabecera .mono,
+  .hecho-pie .chip,
+  .hecho-descarte {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+
+.solo-lectores {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
