@@ -147,6 +147,7 @@ class ComplementoPago:
     tipo_cambio: Decimal
     monto_total_pagos: Decimal
     doctos: list[DoctoRelacionado] = field(default_factory=list)
+    fechas_pago: list[date] = field(default_factory=list)
 
 
 @dataclass

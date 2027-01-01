@@ -17,6 +17,7 @@ contextBridge.exposeInMainWorld("escritorio", {
   guardarConfig: (datos) => ipcRenderer.invoke("config:guardar", datos),
   abrirPasskey: (url) => ipcRenderer.invoke("auth:abrir-passkey", url),
   abrirNavegador: (url) => ipcRenderer.invoke("auth:abrir-navegador", url),
+  elegirArchivoEfirma: () => ipcRenderer.invoke("boveda:elegir-archivos"),
   otaEstado: () => ipcRenderer.invoke("ota:estado"),
   otaBuscar: (servidor, forzar = false) => ipcRenderer.invoke("ota:buscar", servidor, forzar),
   otaDescargarInstalar: () => ipcRenderer.invoke("ota:descargar-instalar"),

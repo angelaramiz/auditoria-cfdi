@@ -66,6 +66,75 @@ revisar("rechaza barra invertida codificada", () => assert.equal(urls.resolverAr
 revisar("rechaza dos puntos en la ruta", () => assert.equal(urls.resolverArchivoApp("app://auditoria/C:/Windows/win.ini", "auditoria", DIST), null));
 revisar("rechaza URL inválida", () => assert.equal(urls.resolverArchivoApp("no es una url", "auditoria", DIST), null));
 
+console.log("H5-F5: archivos de e.firma leídos por el proceso principal");
+const fs = require("node:fs");
+const os = require("node:os");
+const boveda = require("../electron/boveda.cjs");
+const tmpFiel = fs.mkdtempSync(path.join(os.tmpdir(), "h5f5-"));
+try {
+  const cer = path.join(tmpFiel, "prueba.cer");
+  const key = path.join(tmpFiel, "prueba.KEY");
+  const txt = path.join(tmpFiel, "notas.txt");
+  const vacio = path.join(tmpFiel, "vacio.cer");
+  const grande = path.join(tmpFiel, "grande.cer");
+  fs.writeFileSync(cer, Buffer.from([1, 2, 3, 0, 255]));
+  fs.writeFileSync(key, Buffer.from([9, 8, 7]));
+  fs.writeFileSync(txt, "no es e.firma");
+  fs.writeFileSync(vacio, Buffer.alloc(0));
+  fs.writeFileSync(grande, Buffer.alloc(boveda.MAX_BYTES_FIEL + 1, 65));
+  const leidoCer = boveda.leerArchivoFiel(cer);
+  revisar("lee un .cer válido y devuelve base64", () => {
+    assert.equal(leidoCer.ok, true);
+    assert.equal(leidoCer.tipo, "cer");
+    assert.equal(leidoCer.nombre, "prueba.cer");
+    assert.equal(leidoCer.contenido_base64, Buffer.from([1, 2, 3, 0, 255]).toString("base64"));
+  });
+  revisar("acepta extensión .KEY sin distinguir mayúsculas", () => assert.equal(boveda.leerArchivoFiel(key).tipo, "key"));
+  revisar("rechaza extensiones que no son .cer o .key", () => assert.equal(boveda.leerArchivoFiel(txt).ok, false));
+  revisar("rechaza archivo vacío", () => assert.equal(boveda.leerArchivoFiel(vacio).ok, false));
+  revisar("rechaza archivo mayor a 512 KB", () => assert.equal(boveda.leerArchivoFiel(grande).ok, false));
+  revisar("rechaza ruta inexistente o vacía", () => {
+    assert.equal(boveda.leerArchivoFiel(path.join(tmpFiel, "no-existe.cer")).ok, false);
+    assert.equal(boveda.leerArchivoFiel("").ok, false);
+  });
+} finally {
+  fs.rmSync(tmpFiel, { recursive: true, force: true });
+}
+
+console.log("H5-F5: puente acotado, HTTPS y memoria");
+const mainCjs = fs.readFileSync(path.resolve(__dirname, "..", "electron", "main.cjs"), "utf8");
+const preloadCjs = fs.readFileSync(path.resolve(__dirname, "..", "electron", "preload.cjs"), "utf8");
+const apiTs = fs.readFileSync(path.resolve(__dirname, "..", "src", "api.ts"), "utf8");
+const efirmaTsx = fs.readFileSync(path.resolve(__dirname, "..", "src", "EfirmaVista.tsx"), "utf8");
+revisar("el IPC de e.firma no acepta rutas del renderer", () => {
+  assert.match(mainCjs, /ipcMain\.handle\("boveda:elegir-archivos", async \(\) =>/);
+  assert.match(mainCjs, /dialog\.showOpenDialog\(ventana/);
+});
+revisar("se conservan contextIsolation, sandbox y nodeIntegration apagado", () => {
+  assert.match(mainCjs, /contextIsolation:\s*true/);
+  assert.match(mainCjs, /nodeIntegration:\s*false/);
+  assert.match(mainCjs, /sandbox:\s*true/);
+});
+revisar("preload expone elegirArchivoEfirma sin parámetros", () => {
+  assert.match(preloadCjs, /elegirArchivoEfirma:\s*\(\)\s*=>\s*ipcRenderer\.invoke\("boveda:elegir-archivos"\)/);
+});
+revisar("api.ts exige HTTPS o HTTP local y no sigue redirecciones", () => {
+  assert.match(apiTs, /origenServidorSeguro/);
+  assert.match(apiTs, /url\.protocol !== "https:"/);
+  assert.match(apiTs, /redirect:\s*"error"/);
+  assert.match(apiTs, /El servidor debe usar HTTPS/);
+});
+revisar("el formulario de e.firma no usa almacenamiento, portapapeles ni fs", () => {
+  assert.ok(!/localStorage|sessionStorage|clipboard\.writeText|writeFile|readFile/.test(efirmaTsx));
+});
+revisar("el formulario de e.firma limpia secretos y protege la contraseña", () => {
+  assert.match(efirmaTsx, /function limpiarSecretos\(\)/);
+  assert.match(efirmaTsx, /type="password"/);
+  assert.match(efirmaTsx, /autoComplete="off"/);
+  assert.match(efirmaTsx, /onCopy=/);
+  assert.match(efirmaTsx, /setPassword\(""\)/);
+});
+
 if (fallos) {
   console.log(`\n${fallos} prueba(s) fallaron.`);
   process.exit(1);

@@ -286,17 +286,22 @@ def _complementos_de_pago(root, ns: str, uuid_rep: str, lector: _Lector,
                 "INFO",
             )
 
+        fechas_pago = [
+            fecha for fecha in (_fecha(_texto(pago, "FechaPago")) for pago in nodos_pago)
+            if fecha is not None
+        ]
         salida.append(
             ComplementoPago(
                 uuid=uuid_rep,
                 rfc_emisor=_texto(_hijo(root, ns, "Emisor"), "Rfc"),
                 rfc_receptor=_texto(_hijo(root, ns, "Receptor"), "Rfc"),
-                fecha_pago=_fecha(_texto(primero, "FechaPago")) or date(1970, 1, 1),
+                fecha_pago=fechas_pago[0] if fechas_pago else date(1970, 1, 1),
                 forma_pago=_texto(primero, "FormaDePagoP") or "99",
                 moneda=moneda,
                 tipo_cambio=tipo_cambio,
                 monto_total_pagos=monto,
                 doctos=doctos,
+                fechas_pago=fechas_pago,
             )
         )
 

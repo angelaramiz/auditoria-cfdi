@@ -145,6 +145,7 @@ def preparar(args: argparse.Namespace) -> dict:
     extras = {
         "fiscalista": ("fiscalista", "fiscalista@e2e.mx", "Fiscalista E2E", "fiscalista"),
         "auditor": ("auditor", "auditor@e2e.mx", "Auditor E2E", "auditor"),
+        "administrador2": ("administrador2", "admin2@e2e.mx", "Admin Dos E2E", "administrador"),
     }
     roles_extra = [r.strip().lower() for r in (getattr(args, "roles_extra", "") or "").split(",") if r.strip()]
     usuarios = list(USUARIOS) + [extras[rol] for rol in roles_extra]

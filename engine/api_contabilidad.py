@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from datetime import date
 from decimal import Decimal
 from typing import Literal
 
+import psycopg
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
@@ -14,8 +16,10 @@ import banco_puente
 import cierre_mes
 import cola_contable
 import contabilidad
+import contabilidad_base
 import exportacion
 import iva_contabilidad
+import polizas_contables
 import resultados
 import resultados_hoja
 
@@ -24,9 +28,13 @@ class CuentaEntrada(BaseModel):
     codigo: str = Field(min_length=1, max_length=20)
     nombre: str = Field(min_length=1, max_length=120)
     tipo: str = Field(min_length=1, max_length=10)
+    naturaleza: str | None = Field(default=None, max_length=20)
     deducible: bool = True
     contexto: str | None = Field(default=None, max_length=30)
     presupuesto_mensual: Decimal | None = None
+    padre_id: str | None = Field(default=None, max_length=64)
+    codigo_agrupador_sat: str | None = Field(default=None, max_length=20)
+    es_agrupacion: bool = False
     activa: bool = True
 
 
@@ -34,10 +42,40 @@ class CuentaEdicion(BaseModel):
     codigo: str | None = Field(default=None, max_length=20)
     nombre: str | None = Field(default=None, max_length=120)
     tipo: str | None = Field(default=None, max_length=10)
+    naturaleza: str | None = Field(default=None, max_length=20)
     deducible: bool | None = None
     contexto: str | None = Field(default=None, max_length=30)
     presupuesto_mensual: Decimal | None = None
+    padre_id: str | None = Field(default=None, max_length=64)
+    codigo_agrupador_sat: str | None = Field(default=None, max_length=20)
+    es_agrupacion: bool | None = None
     activa: bool | None = None
+
+
+class ConfiguracionContableEntrada(BaseModel):
+    fecha_arranque: date
+    motivo: str = Field(min_length=1, max_length=500)
+    cuenta_transito_id: str | None = Field(default=None, max_length=64)
+
+
+class TerceroEntrada(BaseModel):
+    rfc: str = Field(min_length=1, max_length=20)
+    nombre: str = Field(min_length=1, max_length=200)
+    regimen_fiscal: str | None = Field(default=None, max_length=20)
+    es_cliente: bool = False
+    es_proveedor: bool = False
+    es_otro: bool = False
+    activo: bool = True
+
+
+class TerceroEdicion(BaseModel):
+    rfc: str | None = Field(default=None, max_length=20)
+    nombre: str | None = Field(default=None, max_length=200)
+    regimen_fiscal: str | None = Field(default=None, max_length=20)
+    es_cliente: bool | None = None
+    es_proveedor: bool | None = None
+    es_otro: bool | None = None
+    activo: bool | None = None
 
 
 class ReglaEntrada(BaseModel):
@@ -128,6 +166,43 @@ class RegistroCsvBancoEntrada(BaseModel):
     estado: Literal["todos", "conciliado", "sin_conciliar"] = "todos"
     moneda: str = Field(default="todas", pattern=r"^(todas|[A-Z]{3})$")
     con_busqueda: bool = False
+
+
+class PolizaLineaEntrada(BaseModel):
+    cuenta_id: str = Field(min_length=1, max_length=64)
+    tercero_id: str | None = Field(default=None, max_length=64)
+    debe: Decimal | None = None
+    haber: Decimal | None = None
+    descripcion: str = Field(default="", max_length=300)
+    origen_clave: str | None = Field(default=None, max_length=240)
+    bloque_iva: str | None = Field(default=None, max_length=40)
+    documento_ref: str | None = Field(default=None, max_length=240)
+    metadata: dict | None = None
+
+
+class PolizaManualEntrada(BaseModel):
+    fecha: date
+    concepto: str = Field(min_length=1, max_length=500)
+    motivo: str | None = Field(default=None, max_length=500)
+    lineas: list[PolizaLineaEntrada] = Field(min_length=1, max_length=200)
+
+
+class ReversaPolizaEntrada(BaseModel):
+    motivo: str = Field(min_length=1, max_length=500)
+    fecha: date | None = None
+
+
+class AnularPolizaEntrada(BaseModel):
+    motivo: str = Field(min_length=1, max_length=500)
+
+
+class ConfirmacionPueEntrada(BaseModel):
+    factura_uuid: str = Field(min_length=1, max_length=64)
+    anio: int | None = Field(default=None, ge=2000, le=2100)
+    mes: int | None = Field(default=None, ge=1, le=12)
+    direccion: Literal["cobro", "pago"] | None = None
+    importe: Decimal | None = None
+    motivo: str = Field(min_length=1, max_length=500)
 
 
 def _error_cierre(error: cierre_mes.ErrorCierre) -> JSONResponse:
@@ -273,6 +348,112 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
         except contabilidad.ErrorContabilidad as error:
             raise _cortar(error) from error
         return {"cuenta": cuenta}
+
+    # --- configuración contable y terceros (H7-F1.5) --------------------------
+    def _estado_tercero_bitacora(tercero: dict) -> dict:
+        return {
+            "es_cliente": bool(tercero["es_cliente"]),
+            "es_proveedor": bool(tercero["es_proveedor"]),
+            "es_otro": bool(tercero["es_otro"]),
+            "es_generico": bool(tercero["es_generico"]),
+            "activo": bool(tercero["activo"]),
+        }
+
+    @router.get("/configuracion")
+    def obtener_configuracion(sesion: dict = Depends(sesion_actual)) -> dict:
+        with conexion(sesion["tenant_id"]) as con:
+            return {"configuracion": contabilidad_base.obtener_configuracion(con, sesion["tenant_id"])}
+
+    @router.put("/configuracion")
+    def guardar_configuracion(entrada: ConfiguracionContableEntrada, sesion: dict = Depends(sesion_actual)) -> dict:
+        _exigir_edicion(sesion, "Solo administrador o fiscalista fijan la configuración contable.")
+        datos = entrada.model_dump(exclude_unset=True)
+        datos["fecha_arranque"] = entrada.fecha_arranque.isoformat()
+        try:
+            with conexion(
+                sesion["tenant_id"], usuario_id=sesion["usuario_id"], rol=sesion["rol"]
+            ) as con:
+                anterior = contabilidad_base.obtener_configuracion(con, sesion["tenant_id"])
+                configuracion = contabilidad_base.guardar_configuracion(
+                    con, sesion["tenant_id"], sesion["usuario_id"], datos
+                )
+                bitacora(
+                    con, sesion["tenant_id"], sesion["usuario_id"], "contabilidad_configuracion_guardada",
+                    {
+                        "fecha_arranque_anterior": anterior["fecha_arranque"] if anterior else None,
+                        "fecha_arranque": configuracion["fecha_arranque"],
+                        "cuenta_transito_anterior": anterior["cuenta_transito_id"] if anterior else None,
+                        "cuenta_transito_id": configuracion["cuenta_transito_id"],
+                        "motivo": datos["motivo"],
+                    },
+                )
+        except contabilidad.ErrorContabilidad as error:
+            raise _cortar(error) from error
+        return {"configuracion": configuracion}
+
+    @router.get("/terceros")
+    def listar_terceros(
+        solo_activos: bool = False,
+        pagina: int = Query(1, ge=1),
+        limite: int = Query(100, ge=1, le=500),
+        sesion: dict = Depends(sesion_actual),
+    ) -> dict:
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                return contabilidad_base.listar_terceros(
+                    con, solo_activos=solo_activos, pagina=pagina, limite=limite
+                )
+        except contabilidad.ErrorContabilidad as error:
+            raise _cortar(error) from error
+
+    @router.post("/terceros", status_code=201)
+    def crear_tercero(entrada: TerceroEntrada, sesion: dict = Depends(sesion_actual)) -> dict:
+        _exigir_edicion(sesion, "Solo administrador o fiscalista modifican los terceros.")
+        cambios = entrada.model_dump()
+        try:
+            with conexion(
+                sesion["tenant_id"], usuario_id=sesion["usuario_id"], rol=sesion["rol"]
+            ) as con:
+                tercero = contabilidad_base.crear_tercero(con, sesion["tenant_id"], cambios)
+                bitacora(
+                    con, sesion["tenant_id"], sesion["usuario_id"], "contabilidad_tercero_creado",
+                    {
+                        "tercero_id": tercero["id"],
+                        "campos": sorted(cambios.keys()),
+                        "antes": None,
+                        "despues": _estado_tercero_bitacora(tercero),
+                    },
+                )
+        except contabilidad.ErrorContabilidad as error:
+            raise _cortar(error) from error
+        return {"tercero": tercero}
+
+    @router.put("/terceros/{tercero_id}")
+    def actualizar_tercero(
+        tercero_id: str, entrada: TerceroEdicion, sesion: dict = Depends(sesion_actual)
+    ) -> dict:
+        _exigir_edicion(sesion, "Solo administrador o fiscalista modifican los terceros.")
+        cambios = entrada.model_dump(exclude_unset=True)
+        if not cambios:
+            raise HTTPException(status_code=400, detail="No se indicó ningún cambio para el tercero.")
+        try:
+            with conexion(
+                sesion["tenant_id"], usuario_id=sesion["usuario_id"], rol=sesion["rol"]
+            ) as con:
+                anterior = contabilidad_base.obtener_tercero(con, tercero_id)
+                tercero = contabilidad_base.actualizar_tercero(con, tercero_id, cambios)
+                bitacora(
+                    con, sesion["tenant_id"], sesion["usuario_id"], "contabilidad_tercero_editado",
+                    {
+                        "tercero_id": tercero["id"],
+                        "campos": sorted(cambios.keys()),
+                        "antes": _estado_tercero_bitacora(anterior),
+                        "despues": _estado_tercero_bitacora(tercero),
+                    },
+                )
+        except contabilidad.ErrorContabilidad as error:
+            raise _cortar(error) from error
+        return {"tercero": tercero}
 
     # --- reglas contables ----------------------------------------------------
     @router.get("/reglas")
@@ -1274,5 +1455,220 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
             return _error_cierre(error)
         except contabilidad.ErrorContabilidad as error:
             raise _cortar(error) from error
+
+    # --- H7-F2: pólizas de doble entrada, pagos y comparación con el Libro ----
+    def _cortar_poliza(error: BaseException) -> HTTPException:
+        if isinstance(error, contabilidad.ErrorContabilidad):
+            return _cortar(error)
+        if isinstance(error, psycopg.errors.CheckViolation):
+            mensaje = getattr(error.diag, "message_primary", None) or "La póliza no cumple las reglas de integridad."
+            return HTTPException(status_code=409, detail=mensaje)
+        if isinstance(error, psycopg.errors.UniqueViolation):
+            mensaje = getattr(error.diag, "message_primary", None) or "Ya existe una póliza activa para ese hecho."
+            return HTTPException(status_code=409, detail=mensaje)
+        if isinstance(error, psycopg.errors.InsufficientPrivilege):
+            return HTTPException(status_code=403, detail="La operación requiere rol fiscalista o administrador.")
+        if isinstance(error, psycopg.errors.ForeignKeyViolation):
+            return HTTPException(status_code=400, detail="La póliza referencia una cuenta, tercero o documento inexistente.")
+        return HTTPException(status_code=400, detail=str(error) or "No se pudo procesar la póliza.")
+
+    @router.post("/polizas/catalogo")
+    def cargar_catalogo_polizas(sesion: dict = Depends(sesion_actual)) -> dict:
+        _exigir_edicion(sesion, "Solo administrador o fiscalista modifican el catálogo de cuentas.")
+        try:
+            with conexion(sesion["tenant_id"], usuario_id=sesion["usuario_id"], rol=sesion["rol"]) as con:
+                resultado = polizas_contables.crear_catalogo_polizas(con, sesion["tenant_id"])
+                bitacora(
+                    con, sesion["tenant_id"], sesion["usuario_id"], "contabilidad_catalogo_polizas",
+                    {"creadas": [c["codigo"] for c in resultado["creadas"]], "existentes": resultado["existentes"]},
+                )
+                return resultado
+        except (contabilidad.ErrorContabilidad, psycopg.errors.Error) as error:
+            raise _cortar_poliza(error) from error
+
+    @router.post("/periodos/{anio}/{mes}/polizas/generar")
+    def generar_polizas_periodo(anio: int, mes: int, sesion: dict = Depends(sesion_actual)) -> dict:
+        _exigir_edicion(sesion, "Solo administrador o fiscalista generan pólizas del periodo.")
+        try:
+            with conexion(sesion["tenant_id"], usuario_id=sesion["usuario_id"], rol=sesion["rol"]) as con:
+                resultado = polizas_contables.generar_polizas(con, sesion["tenant_id"], anio, mes)
+                bitacora(
+                    con, sesion["tenant_id"], sesion["usuario_id"], "contabilidad_polizas_generadas",
+                    {
+                        "anio": anio, "mes": mes, "creadas": resultado["creadas"],
+                        "existentes": resultado["existentes"],
+                        "bloqueos": [b["codigo"] for b in resultado["bloqueos"]],
+                    },
+                )
+                return resultado
+        except (contabilidad.ErrorContabilidad, psycopg.errors.Error) as error:
+            raise _cortar_poliza(error) from error
+
+    @router.get("/polizas")
+    def listar_polizas_contables(
+        anio: int | None = Query(default=None, ge=2000, le=2100),
+        mes: int | None = Query(default=None, ge=1, le=12),
+        estado: str | None = Query(default=None, max_length=20),
+        tipo: str | None = Query(default=None, max_length=30),
+        sesion: dict = Depends(sesion_actual),
+    ) -> dict:
+        if (anio is None) != (mes is None):
+            raise HTTPException(status_code=400, detail="Indica año y mes juntos o ninguno.")
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                return {
+                    "polizas": polizas_contables.listar_polizas(
+                        con, anio=anio, mes=mes, estado=estado, tipo=tipo
+                    )
+                }
+        except (contabilidad.ErrorContabilidad, psycopg.errors.Error) as error:
+            raise _cortar_poliza(error) from error
+
+    @router.get("/polizas/bloqueos")
+    def listar_bloqueos_polizas(
+        anio: int = Query(..., ge=2000, le=2100),
+        mes: int = Query(..., ge=1, le=12),
+        estado: str = Query(default="abierto", max_length=20),
+        sesion: dict = Depends(sesion_actual),
+    ) -> dict:
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                return {"bloqueos": polizas_contables.listar_bloqueos(con, anio, mes, estado)}
+        except (contabilidad.ErrorContabilidad, psycopg.errors.Error) as error:
+            raise _cortar_poliza(error) from error
+
+    @router.get("/polizas/saldos")
+    def saldos_polizas(
+        anio: int | None = Query(default=None, ge=2000, le=2100),
+        mes: int | None = Query(default=None, ge=1, le=12),
+        sesion: dict = Depends(sesion_actual),
+    ) -> dict:
+        if (anio is None) != (mes is None):
+            raise HTTPException(status_code=400, detail="Indica año y mes juntos o ninguno.")
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                return polizas_contables.saldos_cuentas(con, sesion["tenant_id"], anio, mes)
+        except (contabilidad.ErrorContabilidad, psycopg.errors.Error) as error:
+            raise _cortar_poliza(error) from error
+
+    @router.get("/polizas/comparacion-iva")
+    def comparar_iva_polizas(
+        anio: int = Query(..., ge=2000, le=2100),
+        mes: int = Query(..., ge=1, le=12),
+        sesion: dict = Depends(sesion_actual),
+    ) -> dict:
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                return polizas_contables.comparar_libro_iva(con, sesion["tenant_id"], anio, mes)
+        except (contabilidad.ErrorContabilidad, psycopg.errors.Error) as error:
+            raise _cortar_poliza(error) from error
+
+    @router.post("/polizas/manual", status_code=201)
+    def crear_poliza_manual(entrada: PolizaManualEntrada, sesion: dict = Depends(sesion_actual)) -> dict:
+        if sesion["rol"] not in polizas_contables.ROLES_MANUAL:
+            raise HTTPException(status_code=403, detail="Solo capturista, fiscalista o administrador capturan pólizas manuales.")
+        datos = entrada.model_dump(mode="json")
+        datos["lineas"] = [
+            {**linea, "debe": linea.get("debe"), "haber": linea.get("haber")}
+            for linea in datos.get("lineas", [])
+        ]
+        try:
+            with conexion(sesion["tenant_id"], usuario_id=sesion["usuario_id"], rol=sesion["rol"]) as con:
+                poliza = polizas_contables.crear_poliza_manual(
+                    con, sesion["tenant_id"], sesion["usuario_id"], datos
+                )
+                bitacora(
+                    con, sesion["tenant_id"], sesion["usuario_id"], "contabilidad_poliza_manual_creada",
+                    {"poliza_id": poliza["id"], "fecha": poliza["fecha"],
+                     "total": poliza["total_debe"], "lineas": len(poliza["lineas"])},
+                )
+                return {"poliza": poliza}
+        except (contabilidad.ErrorContabilidad, psycopg.errors.Error) as error:
+            raise _cortar_poliza(error) from error
+
+    @router.post("/polizas/pue-pendiente/confirmar")
+    def confirmar_pue_pendiente(entrada: ConfirmacionPueEntrada, sesion: dict = Depends(sesion_actual)) -> dict:
+        _exigir_edicion(sesion, "Solo administrador o fiscalista confirman una PUE pendiente.")
+        try:
+            with conexion(sesion["tenant_id"], usuario_id=sesion["usuario_id"], rol=sesion["rol"]) as con:
+                confirmacion = polizas_contables.confirmar_pue_pendiente(
+                    con, sesion["tenant_id"], sesion["usuario_id"], sesion["rol"],
+                    entrada.model_dump(mode="json"),
+                )
+                bitacora(
+                    con, sesion["tenant_id"], sesion["usuario_id"], "contabilidad_pue_pendiente_confirmada",
+                    {"confirmacion_id": confirmacion["id"], "factura_uuid": confirmacion["factura_uuid"],
+                     "direccion": confirmacion["direccion"], "importe": confirmacion["importe"]},
+                )
+                return {"confirmacion": confirmacion}
+        except (contabilidad.ErrorContabilidad, psycopg.errors.Error) as error:
+            raise _cortar_poliza(error) from error
+
+    @router.post("/polizas/{poliza_id}/aprobar")
+    def aprobar_poliza_contable(poliza_id: str, sesion: dict = Depends(sesion_actual)) -> dict:
+        if sesion["rol"] not in polizas_contables.ROLES_APROBADOR:
+            raise HTTPException(status_code=403, detail="Solo fiscalista o administrador aprueban pólizas.")
+        try:
+            with conexion(sesion["tenant_id"], usuario_id=sesion["usuario_id"], rol=sesion["rol"]) as con:
+                poliza = polizas_contables.aprobar_poliza(
+                    con, sesion["tenant_id"], sesion["usuario_id"], sesion["rol"], poliza_id, {}
+                )
+                bitacora(
+                    con, sesion["tenant_id"], sesion["usuario_id"], "contabilidad_poliza_aprobada",
+                    {"poliza_id": poliza["id"], "tipo": poliza["tipo"], "fecha": poliza["fecha"],
+                     "total": poliza["total_debe"]},
+                )
+                return {"poliza": poliza}
+        except (contabilidad.ErrorContabilidad, psycopg.errors.Error) as error:
+            raise _cortar_poliza(error) from error
+
+    @router.post("/polizas/{poliza_id}/reversar", status_code=201)
+    def reversar_poliza_contable(
+        poliza_id: str, entrada: ReversaPolizaEntrada, sesion: dict = Depends(sesion_actual)
+    ) -> dict:
+        if sesion["rol"] not in polizas_contables.ROLES_APROBADOR:
+            raise HTTPException(status_code=403, detail="Solo fiscalista o administrador solicitan reversas.")
+        try:
+            with conexion(sesion["tenant_id"], usuario_id=sesion["usuario_id"], rol=sesion["rol"]) as con:
+                poliza = polizas_contables.reversar_poliza(
+                    con, sesion["tenant_id"], sesion["usuario_id"], poliza_id,
+                    entrada.model_dump(mode="json"),
+                )
+                bitacora(
+                    con, sesion["tenant_id"], sesion["usuario_id"], "contabilidad_poliza_reversa_creada",
+                    {"poliza_id": poliza["id"], "reversa_de_id": poliza["reversa_de_id"]},
+                )
+                return {"poliza": poliza, "avisos": poliza.get("avisos") or []}
+        except (contabilidad.ErrorContabilidad, psycopg.errors.Error) as error:
+            raise _cortar_poliza(error) from error
+
+    @router.post("/polizas/{poliza_id}/anular")
+    def anular_poliza_contable(
+        poliza_id: str, entrada: AnularPolizaEntrada, sesion: dict = Depends(sesion_actual)
+    ) -> dict:
+        if sesion["rol"] not in polizas_contables.ROLES_APROBADOR:
+            raise HTTPException(status_code=403, detail="Solo fiscalista o administrador anulan pólizas.")
+        try:
+            with conexion(sesion["tenant_id"], usuario_id=sesion["usuario_id"], rol=sesion["rol"]) as con:
+                poliza = polizas_contables.anular_poliza(
+                    con, sesion["tenant_id"], sesion["usuario_id"], poliza_id,
+                    entrada.model_dump(mode="json"),
+                )
+                bitacora(
+                    con, sesion["tenant_id"], sesion["usuario_id"], "contabilidad_poliza_anulada",
+                    {"poliza_id": poliza["id"], "tipo": poliza["tipo"],
+                     "motivo_anulacion": poliza.get("motivo_anulacion")},
+                )
+                return {"poliza": poliza}
+        except (contabilidad.ErrorContabilidad, psycopg.errors.Error) as error:
+            raise _cortar_poliza(error) from error
+
+    @router.get("/polizas/{poliza_id}")
+    def obtener_poliza_contable(poliza_id: str, sesion: dict = Depends(sesion_actual)) -> dict:
+        try:
+            with conexion(sesion["tenant_id"]) as con:
+                return {"poliza": polizas_contables.obtener_poliza(con, poliza_id)}
+        except (contabilidad.ErrorContabilidad, psycopg.errors.Error) as error:
+            raise _cortar_poliza(error) from error
 
     return router

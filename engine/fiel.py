@@ -27,6 +27,7 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.x509.oid import NameOID
 
 RFC_RE = re.compile(r"^[A-ZÑ&]{3,4}\d{6}[A-Z0-9]{3}$")
+OID_RFC_SAT = "2.5.4.45"  # x500UniqueIdentifier: el SAT guarda aquí "RFC / CURP" o "RFC empresa / RFC representante"
 DSN_POR_OMISION = "postgresql://auditoria:auditoria@127.0.0.1:5433/auditoria"
 VERSION_PAQUETE = 1
 
@@ -122,11 +123,33 @@ class Fiel:
         return cargar_fiel(cer, key, password, rfc=sobre.get("rfc"))
 
 
-def _rfc_del_certificado(certificado: x509.Certificate) -> str | None:
-    for atributo in certificado.subject.get_attributes_for_oid(NameOID.SERIAL_NUMBER):
-        valor = str(atributo.value or "").strip().upper()
-        if RFC_RE.fullmatch(valor):
-            return valor
+def _rfc_en_certificado(certificado: x509.Certificate) -> str | None:
+    """Devuelve el RFC del titular como lo emite el SAT, o None si no lo trae.
+
+    El SAT guarda en 2.5.4.45 (x500UniqueIdentifier) ``RFC / CURP`` o, en
+    persona moral, ``RFC empresa / RFC representante``: se toma sólo lo anterior
+    a ``/``. El campo 2.5.4.5 (serialNumber) se usa únicamente si su valor
+    completo es un RFC (certificados legados); en el formato actual ahí va la
+    CURP. Nunca se sustituye por un RFC indicado por el llamador.
+    """
+    try:
+        atributos = list(certificado.subject)
+    except Exception:  # noqa: BLE001 - certificados con codificaciones raras
+        return None
+    valores_sat = [
+        str(getattr(a, "value", "") or "")
+        for a in atributos
+        if a.oid.dotted_string == OID_RFC_SAT
+    ]
+    for valor in valores_sat:
+        antes = valor.split("/", 1)[0].strip().upper()
+        if RFC_RE.fullmatch(antes):
+            return antes
+    for atributo in atributos:
+        if atributo.oid == NameOID.SERIAL_NUMBER:
+            valor = str(getattr(atributo, "value", "") or "").strip().upper()
+            if RFC_RE.fullmatch(valor):
+                return valor
     return None
 
 
@@ -161,15 +184,15 @@ def cargar_fiel(cer: bytes, key: bytes, password: str, rfc: str | None = None) -
     ):
         raise ErrorFiel("La llave privada .key no corresponde al certificado .cer.")
 
-    rfc_cert = _rfc_del_certificado(certificado)
+    rfc_cert = _rfc_en_certificado(certificado)
     rfc_dado = str(rfc or "").strip().upper() or None
     if rfc_dado is not None and not RFC_RE.fullmatch(rfc_dado):
         raise ErrorFiel("El RFC indicado para la e.firma no tiene un formato válido.")
-    if rfc_cert and rfc_dado and rfc_cert != rfc_dado:
+    if rfc_cert is None:
+        raise ErrorFiel("El certificado no trae un RFC válido del titular en el formato del SAT.")
+    if rfc_dado is not None and rfc_cert != rfc_dado:
         raise ErrorFiel(f"El certificado pertenece a {rfc_cert}, no a {rfc_dado}.")
-    rfc_final = rfc_cert or rfc_dado
-    if not rfc_final:
-        raise ErrorFiel("No se pudo leer el RFC del certificado; indícalo al cargar la e.firma.")
+    rfc_final = rfc_cert
 
     ahora = datetime.now(timezone.utc)
     if ahora > certificado.not_valid_after_utc:
@@ -212,8 +235,8 @@ def cargar_fiel_boveda(tenant_id, dsn: str | None = None) -> Fiel:
         raise ErrorFiel(f"No se pudo consultar la bóveda de la empresa: {error}") from error
     if not fila:
         raise FielNoConfigurada(
-            "No hay e.firma guardada en la bóveda de esta empresa. Un administrador debe cargarla "
-            "con autorización temporal en /api/v1/boveda/secretos/fiel."
+            "No hay e.firma guardada en la bóveda de esta empresa. Un administrador o fiscalista "
+            "debe cargarla desde el escritorio con autorización de dos personas en /api/v1/boveda/fiel."
         )
     try:
         datos = boveda().descifrar(fila["contenido_cifrado"])

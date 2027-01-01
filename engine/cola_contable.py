@@ -21,6 +21,8 @@ from __future__ import annotations
 import json
 from decimal import Decimal
 
+import psycopg
+
 from contabilidad import (
     ConflictoContable,
     ErrorContabilidad,
@@ -592,6 +594,8 @@ def _cuenta_para_ambito(con, cuenta_id, ambito: str | None) -> dict:
     cuenta = obtener_cuenta(con, str(cuenta_id).strip())
     if not cuenta["activa"]:
         raise ErrorContabilidad(f"La cuenta {cuenta['codigo']} está inactiva; elige una cuenta activa.")
+    if cuenta.get("es_agrupacion"):
+        raise ErrorContabilidad(f"La cuenta {cuenta['codigo']} es de agrupación y no recibe asientos ni clasificaciones.")
     if ambito == "emitida" and cuenta["tipo"] != "ingreso":
         raise ErrorContabilidad("Una factura emitida (ingreso) solo se clasifica en cuentas de tipo ingreso.")
     if ambito == "recibida" and cuenta["tipo"] not in ("costo", "gasto"):
@@ -625,22 +629,32 @@ def _datos_regla_recordada(item: dict, cuenta_id, regla_dada, ambito: str | None
 
 
 def _upsert_override(con, tenant_id, usuario_id, factura_id, item_clave: str, cuenta_id, justificacion: str, pregunta_id=None) -> dict:
-    return con.execute(
-        """
-        INSERT INTO clasificaciones_manuales
-            (tenant_id, factura_id, item_clave, cuenta_id, justificacion, pregunta_id, registrado_por)
-        VALUES (%s, %s, %s, %s, %s, %s, %s)
-        ON CONFLICT (tenant_id, factura_id, item_clave) DO UPDATE
-           SET cuenta_id = EXCLUDED.cuenta_id, justificacion = EXCLUDED.justificacion,
-               pregunta_id = COALESCE(EXCLUDED.pregunta_id, clasificaciones_manuales.pregunta_id),
-               registrado_por = EXCLUDED.registrado_por, actualizado_en = now()
-        RETURNING *
-        """,
-        (
-            str(tenant_id), str(factura_id), str(item_clave), str(cuenta_id), justificacion or "",
-            str(pregunta_id) if pregunta_id else None, str(usuario_id) if usuario_id else None,
-        ),
-    ).fetchone()
+    # Mismo candado por empresa que actualizar_cuenta: clasificar a mano y
+    # marcar la cuenta como agrupación no pueden cruzarse y dejar una
+    # clasificación sobre una cuenta de agrupación (O-4).
+    con.execute("SELECT pg_advisory_xact_lock(742028, hashtext(%s::text))", (str(tenant_id),))
+    try:
+        return con.execute(
+            """
+            INSERT INTO clasificaciones_manuales
+                (tenant_id, factura_id, item_clave, cuenta_id, justificacion, pregunta_id, registrado_por)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (tenant_id, factura_id, item_clave) DO UPDATE
+               SET cuenta_id = EXCLUDED.cuenta_id, justificacion = EXCLUDED.justificacion,
+                   pregunta_id = COALESCE(EXCLUDED.pregunta_id, clasificaciones_manuales.pregunta_id),
+                   registrado_por = EXCLUDED.registrado_por, actualizado_en = now()
+            RETURNING *
+            """,
+            (
+                str(tenant_id), str(factura_id), str(item_clave), str(cuenta_id), justificacion or "",
+                str(pregunta_id) if pregunta_id else None, str(usuario_id) if usuario_id else None,
+            ),
+        ).fetchone()
+    except psycopg.errors.CheckViolation as error:
+        mensaje = getattr(error.diag, "message_primary", None) or (
+            "La cuenta ya no puede recibir clasificaciones (es de agrupación o cambió de tipo)."
+        )
+        raise ConflictoContable(mensaje) from error
 
 
 def _override_publico(con, fila: dict) -> dict:

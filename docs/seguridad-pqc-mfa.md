@@ -113,3 +113,68 @@ Falta de M5: TLS híbrido verificado en el proxy real, rotación de llaves con
 re-cifrado masivo, llave maestra en KMS/HSM externo al servidor y firma de los
 instaladores de escritorio. La bóveda usa la llave de `AUDITORIA_BOVEDA_LLAVE`
 (o la derivada local en desarrollo).
+
+## H5-F5: carga de e.firma desde el escritorio (implementado en rama)
+
+La e.firma de la empresa se carga o reemplaza desde la pantalla **Bóveda
+e.firma** de las dos apps de escritorio (Auditoría CFDI y Contabilidad CFDI),
+sin abrir la web:
+
+- **Memoria y diálogo nativo:** el proceso principal de Electron abre el
+  diálogo de archivos y lee el `.cer` o `.key` elegido; el puente sólo expone
+  `elegirArchivoEfirma()` sin parámetros, sin aceptar rutas del renderer y sin
+  leer rutas arbitrarias. Se conservan `contextIsolation: true`, `sandbox:
+  true` y `nodeIntegration: false`. La llave y la contraseña sólo viven en la
+  memoria del formulario; no se escriben en disco, `config.json`, almacenamiento
+  local, portapapeles, registros ni mensajes de error, y el formulario se
+  limpia al terminar, fallar, cancelar, cambiar de empresa o cerrar sesión.
+- **Transporte:** el cliente sólo habla con `https://` (o `http://` en
+  `localhost`/`127.0.0.1`/`::1`), rechaza credenciales en la URL, valida que
+  la ruta sea relativa y no cambia de origen, y no sigue redirecciones
+  (`redirect: "error"`).
+- **Validación antes de guardar:** `PUT /api/v1/boveda/fiel` valida en el
+  servidor, antes de cifrar o tocar la bóveda, el tamaño (.cer y .key hasta
+  512 KB), la pareja certificado–llave, la contraseña, la vigencia, que el RFC
+  del certificado sea el de la empresa de la sesión y extrae RFC, titular y
+  vigencia del propio certificado. El RFC se lee como lo emite el SAT en
+  2.5.4.45 tomando lo anterior a `/` (`RFC / CURP` o `RFC empresa / RFC
+  representante`); 2.5.4.5 sólo se usa si contiene un RFC completo. Si el
+  certificado no trae RFC se rechaza y nunca se sustituye por el indicado.
+  Sólo entonces cifra el paquete con la bóveda híbrida y lo guarda en una
+  transacción; un fallo deja intacta la e.firma anterior y un doble clic no deja
+  datos a medias. El contenido cifrado nunca se devuelve ni se puede descargar
+  por la API.
+- **Errores de validación sin secretos:** un manejador global responde los
+  422 con sólo campo (`loc`), motivo (`msg`) y tipo, sin `input` ni `ctx`, así
+  que ninguna ruta (bóveda, soporte, secretos o accesos) devuelve en la
+  respuesta la contraseña, la llave o los archivos recibidos.
+- **Dos personas y MFA:** la carga en la ruta de empresa la solicita un
+  administrador o fiscalista con su MFA (TOTP/passkey) y la aprueba otro
+  administrador distinto con su propio MFA; el servidor rechaza misma persona,
+  rol no autorizado (capturista/auditor 403 incluso llamando directo), token
+  ausente, vencido, repetido, de otra empresa, de otro usuario o emitido para
+  otros archivos. La autorización temporal dura 5 minutos, es de un solo uso y
+  queda atada a la huella SHA-256 de la pareja `.cer`+`.key` (sin la
+  contraseña). La ruta genérica de secretos ya no permite cargar `fiel` sin
+  este flujo.
+- **Bitácora:** cada carga registra quién, cuándo, empresa, RFC, titular,
+  vigencia, tamaño, huella de los archivos e ID de autorización, sin contraseña
+  ni llave privada. La lista de la bóveda y la consulta de e.firma devuelven
+  sólo metadatos y huella.
+- **Excepción de soporte:** el equipo de soporte técnico conserva su ruta
+  `PUT /api/v1/soporte/empresas/{rfc}/boveda/fiel`, que también valida la
+  e.firma con `fiel.cargar_fiel` pero **no exige segundo aprobador** porque es
+  una operación de soporte con su propia sesión técnica y bitácora. La regla de
+  dos personas aplica a la ruta de empresa (administrador/fiscalista solicita y
+  otro administrador aprueba).
+- **Pruebas:** `engine/pruebas_h5_f5.py` genera certificados y llaves
+  inventados en memoria (nunca se suben al repo), y cubre validación, RFC,
+  vigencia, tamaño, roles, dos personas, huella, token vencido/repetido/de
+  otra empresa/usuario/archivo, fallo que conserva la anterior, doble envío,
+  cifrado en reposo, ausencia de descarga y bitácora sin secretos.
+  `escritorio/e2e/efirma.spec.ts` recorre el flujo completo en las dos apps
+  empaquetadas (Linux unpacked) con certificados inventados generados en
+  tiempo de ejecución; también verifica que la contraseña no quede en
+  `config.json` ni en almacenamiento local y que cancelar limpie el formulario.
+  La prueba con una e.firma real requiere permiso expreso de Ángel; no se usó
+  ninguna.

@@ -1477,6 +1477,10 @@ test("F4-3: CSV de Banco solo para administrador, fiscalista y auditor, con regi
     });
     await entrar(page, email, datos.password);
     await irASeccion(page, "Banco", "Conciliación bancaria");
+    // La vista abre en el mes anterior a hoy; la prueba usa el periodo de sus datos.
+    const periodoBanco = page.locator(".filtro-periodo").first();
+    await periodoBanco.locator("select").first().selectOption(String(mes));
+    await periodoBanco.locator("input[type='number']").fill(String(anio));
     const boton = page.getByRole("button", { name: "Descargar CSV", exact: true });
     await expect(boton).toBeVisible({ timeout: 15_000 });
     return { app, page, boton, carpeta, estado };
@@ -1794,6 +1798,9 @@ test("banco en Contabilidad: consulta de solo lectura, estados, CSV seguro, no d
       });
     });
     await irASeccion(page, "Banco", "Conciliación bancaria");
+    // Periodo fijo: la vista abre en el mes anterior a hoy y más abajo se cambia a diciembre.
+    await page.locator(".filtro-periodo select").first().selectOption("11");
+    await page.locator(".filtro-periodo input[type='number']").first().fill("2026");
     await expect(page.getByText("Se concilia en Auditoría").first()).toBeVisible({ timeout: 15_000 });
     await expect(page.getByText("Solo lectura", { exact: true }).first()).toBeVisible();
     await expect(page.getByText("no forma parte de la foto").first()).toBeVisible();
