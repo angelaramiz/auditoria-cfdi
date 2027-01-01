@@ -412,6 +412,15 @@ declare global {
       guardarConfig: (datos: Config) => Promise<boolean>;
       abrirPasskey?: (url: string) => Promise<{ ok: boolean; error?: string }>;
       abrirNavegador?: (url: string) => Promise<{ ok: boolean; error?: string }>;
+      elegirArchivoEfirma?: () => Promise<{
+        ok: boolean;
+        cancelado?: boolean;
+        error?: string;
+        tipo?: "cer" | "key";
+        nombre?: string;
+        contenido_base64?: string;
+        tamano?: number;
+      }>;
       otaEstado?: () => Promise<OtaEstado>;
       otaBuscar?: (servidor: string, forzar?: boolean) => Promise<OtaEstado>;
       otaDescargarInstalar?: () => Promise<OtaEstado>;
@@ -436,6 +445,41 @@ function normalizar(servidor: string): string {
   return servidor.trim().replace(/\/+$/, "");
 }
 
+// H5-F5: sólo HTTPS al servidor permitido; HTTP únicamente en loopback local.
+// Las rutas son relativas y nunca pueden cambiar el origen; fetch además no
+// sigue redirecciones (una redirección a otro origen se rechaza).
+export function origenServidorSeguro(servidor: string): URL {
+  const limpio = normalizar(servidor);
+  let url: URL;
+  try {
+    url = new URL(limpio);
+  } catch {
+    throw new ErrorApi(0, "La dirección del servidor no es válida.");
+  }
+  const loopback = ["localhost", "127.0.0.1", "::1", "[::1]"].includes(url.hostname.toLowerCase());
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) {
+    throw new ErrorApi(0, "El servidor debe usar HTTPS (solo se permite HTTP en local).");
+  }
+  if (url.username || url.password) {
+    throw new ErrorApi(0, "La dirección del servidor no es válida.");
+  }
+  return url;
+}
+
+export function urlServidorSegura(servidor: string, ruta: string): string {
+  const base = origenServidorSeguro(servidor);
+  if (typeof ruta !== "string" || !ruta.startsWith("/") || ruta.startsWith("//") || ruta.includes("\\")) {
+    throw new ErrorApi(0, "La ruta solicitada no es válida.");
+  }
+  try {
+    const destino = new URL(ruta, base.origin);
+    if (destino.origin !== base.origin) throw new Error("origen distinto");
+    return `${base.origin}${destino.pathname}${destino.search}`;
+  } catch {
+    throw new ErrorApi(0, "La ruta solicitada no es válida.");
+  }
+}
+
 export async function pedir<T>(
   servidor: string,
   token: string | null,
@@ -447,10 +491,12 @@ export async function pedir<T>(
   if (opciones.body && !(opciones.body instanceof FormData) && !cabeceras.has("Content-Type")) {
     cabeceras.set("Content-Type", "application/json");
   }
+  const destino = urlServidorSegura(servidor, ruta);
   let respuesta: Response;
   try {
-    respuesta = await fetch(`${normalizar(servidor)}${ruta}`, { ...opciones, headers: cabeceras });
-  } catch {
+    respuesta = await fetch(destino, { ...opciones, headers: cabeceras, redirect: "error" });
+  } catch (error) {
+    if (error instanceof ErrorApi) throw error;
     throw new ErrorApi(0, "No se pudo conectar con el servidor. Revisa la dirección y que el servicio esté encendido.");
   }
   const texto = await respuesta.text();
@@ -514,9 +560,10 @@ export async function descargarArchivo(
 ): Promise<{ nombre: string; tamano: number }> {
   const cabeceras = new Headers();
   if (token) cabeceras.set("Authorization", `Bearer ${token}`);
+  const destino = urlServidorSegura(servidor, ruta);
   let respuesta: Response;
   try {
-    respuesta = await fetch(`${normalizar(servidor)}${ruta}`, { headers: cabeceras });
+    respuesta = await fetch(destino, { headers: cabeceras, redirect: "error" });
   } catch {
     throw new ErrorApi(0, "No se pudo conectar con el servidor. Revisa la dirección y que el servicio esté encendido.");
   }

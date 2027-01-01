@@ -485,8 +485,13 @@ Pantalla `Fuente de verdad` (`escritorio/src/VerdadVista.tsx`):
 - La exportación desde la app es CSV de pólizas y balanza; no genera formatos
   propietarios de ERP ni descarga JSON desde la pantalla.
 - La pantalla SAT habilita altas y consulta de estatus cuando `pac_modo` es
-  `simulado` o `sat`. No incluye pantalla para cargar la e.firma ni otros
-  secretos de la bóveda, que se administran por API con autorización temporal.
+  `simulado` o `sat`.
+- La pantalla **Bóveda e.firma** (`escritorio/src/EfirmaVista.tsx`, H5-F5) está
+  en las dos apps (Auditoría y Contabilidad): selecciona `.cer` y `.key` con el
+  diálogo nativo de Electron, captura la contraseña sólo en memoria, pide la
+  autorización de dos personas con MFA y carga o reemplaza la e.firma cifrada.
+  No administra CIEC, llaves del PAC ni otros secretos de la bóveda, que siguen
+  por API con autorización temporal.
 - La pantalla de fuente de verdad lista expedientes del mes y permite verificar
   y descartar o reabrir contradicciones con motivo; no edita valores ni muestra
   el XML completo. La evidencia se presenta como JSON desplegable. Los sellos
