@@ -1741,6 +1741,12 @@ def _fechas_pago_complemento(
         nombre_archivo = str(ruta).rsplit("/", 1)[-1]
         try:
             contenido = almacen.leer(str(ruta))
+        except almacen.ErrorAlmacen as error:
+            # Sin almacén no se sabe si falta el original: no se registra un
+            # bloqueo que pida volver a cargarlo.
+            raise ErrorContabilidad(
+                "El almacén de archivos originales no responde; no se generaron pólizas. Inténtalo de nuevo."
+            ) from error
         except (OSError, ValueError):
             if faltantes is not None:
                 faltantes.append({"trabajo_id": str(trabajo_id), "archivo": original or nombre_archivo})

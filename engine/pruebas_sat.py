@@ -395,6 +395,7 @@ def probar_con_base() -> None:
     import psycopg
     from fastapi.testclient import TestClient
 
+    import almacen
     import api_cli
     import sat
     import worker
@@ -847,6 +848,47 @@ def probar_con_base() -> None:
         pausa = json_ok(put_json("/api/v1/sat/programacion", tok_admin, {"activa": False, "dia_mes": 1, "hora": "08:00"}))["programacion"]
         revisar(pausa["activa"] is False and pausa["proxima_ejecucion"] is None and pausa["origen"] == "guardado", "poner la programación inactiva borra la próxima ejecución")
         revisar(sat.encolar_programadas(dsn=dsn, ahora=datetime(2027, 3, 1, 15, 0, tzinfo=timezone.utc)) == 0, "con la programación pausada no se encola nada para el mes siguiente")
+
+        print("El almacén de originales se cae a la mitad de un paquete")
+        carpeta_caida = pac_dir / GHA / "recibidas" / "2026-10"
+        carpeta_caida.mkdir(parents=True, exist_ok=True)
+        for n in (1, 2, 3):
+            (carpeta_caida / f"0{n}_caida.xml").write_bytes(xml_fresco(f"fa000000-0000-4000-8000-00000000000{n}", "2026-10-15T10:15:30"))
+        escribir_control({"consultas_en_proceso": 1, "tamano_paquete": 4})
+
+        def importaciones_gha() -> int:
+            return contar("SELECT count(*) FROM trabajos WHERE tenant_id = %s AND tipo = 'importacion'", (gha_id,))
+
+        antes_caida = importaciones_gha()
+        guardar_real = almacen.guardar
+        guardados: list[str] = []
+
+        def guardar_que_se_cae(tenant_id, trabajo_id, nombre, datos):
+            if len(guardados) >= 1:
+                raise almacen.ErrorAlmacen("sin conexión con el almacén")
+            guardados.append(nombre)
+            return guardar_real(tenant_id, trabajo_id, nombre, datos)
+
+        sol_caida = crear_descarga(tok_admin, "recibidas", 2026, 10)["solicitud"]["id"]
+        almacen.guardar = guardar_que_se_cae
+        try:
+            for _ in range(10):
+                worker.procesar_todos(tenant_id=gha_id, limite=300)
+                a_medias = detalle(tok_admin, sol_caida)
+                if a_medias["ultimo_error"] or a_medias["terminado_en"]:
+                    break
+                worker.encolar_sat(dsn=dsn, ahora=fut())
+        finally:
+            almacen.guardar = guardar_real
+        revisar(len(guardados) == 1 and a_medias["terminado_en"] is None and "se reintentará" in str(a_medias["ultimo_error"]), "el paquete queda pendiente de reintento, con el motivo")
+        revisar(importaciones_gha() == antes_caida and not a_medias["paquetes_procesados"], "no queda importado medio paquete ni se marca como procesado")
+        final_caida = avanzar_hasta(gha_id, tok_admin, sol_caida)
+        revisar(
+            final_caida["estado"] == "terminada" and final_caida["resumen"]["archivos"] == 3
+            and final_caida["resumen"]["encolados"] == 3 and final_caida["resumen"]["duplicados"] == 0,
+            "al volver el almacén, el reintento importa los 3 archivos una sola vez",
+        )
+        revisar(importaciones_gha() == antes_caida + 3, "el reintento crea exactamente 3 trabajos de importación")
 
         print("Aislamiento, bitácora y cadena firmada")
         creada_ajena = crear_descarga(tok_ajena, "recibidas", 2026, 11)

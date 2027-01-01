@@ -103,6 +103,9 @@ Detalles de correo:
   cambió, ese mismo archivo lo repone sin importar dos veces y la respuesta
   lleva además `original_repuesto: true`. Si no se pudo reponer, el duplicado se
   acepta igual y lleva `original_repuesto: false`.
+- **Almacén sin respuesta**: un archivo nuevo responde `503`, no queda nada a
+  medias y se puede reenviar. Uno más grande que el máximo va a cuarentena
+  como carga inválida, con el límite en el motivo.
 - **Cuarentena** (`GET /api/v1/canales/cuarentena`): firma inválida, carga
   inválida o clave desconocida no entran a la cola; quedan registrados el
   motivo, prefijo, tamaño y hash. La empresa ve lo suyo; lo de claves

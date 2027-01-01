@@ -51,6 +51,7 @@ os.environ["AUDITORIA_ARCHIVOS"] = _TMP
 import psycopg  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
+import almacen  # noqa: E402
 import api_cli  # noqa: E402
 import worker  # noqa: E402
 from api import aplicacion  # noqa: E402
@@ -189,6 +190,39 @@ def main() -> int:
         revisar(r_canal3.status_code == 200 and r_canal3.json()["duplicado"] is True, "el canal detecta el XML ya procesado por escritorio")
         revisar(cliente.get("/api/v1/facturas", headers=cab(tok_admin)).json()["total"] == 3, "no se duplica la factura entre canales")
         revisar(worker.procesar_siguiente(tenant_id=empresa_a) is None, "no queda trabajo extra en la cola")
+
+        print("Almacén de originales caído")
+
+        class DepositoCaido:
+            def escribir(self, clave: str, contenido: bytes) -> None:
+                raise almacen.ErrorAlmacen("sin conexión con el almacén")
+
+            leer = escribir
+
+        def contar_canal() -> tuple:
+            with psycopg.connect(DSN) as con:
+                return con.execute(
+                    "SELECT (SELECT count(*) FROM trabajos WHERE tenant_id = %s), (SELECT count(*) FROM cuarentena_canal)",
+                    (empresa_a,),
+                ).fetchone()
+
+        xml4 = (FIX / "04_retenciones_honorarios.xml").read_bytes()
+        cuerpo4 = cuerpo_canal("nuevo_con_almacen_caido.xml", xml4)
+        antes = contar_canal()
+        previo = os.environ.get("AUDITORIA_ALMACEN")
+        almacen._DEPOSITOS["caido"] = DepositoCaido
+        os.environ["AUDITORIA_ALMACEN"] = "caido"
+        try:
+            r_caido = enviar(clave, cuerpo4, firma=firmar(clave, cuerpo4))
+        finally:
+            almacen._DEPOSITOS.pop("caido", None)
+            if previo is None:
+                os.environ.pop("AUDITORIA_ALMACEN", None)
+            else:
+                os.environ["AUDITORIA_ALMACEN"] = previo
+        revisar(r_caido.status_code == 503 and "no se importó nada" in r_caido.json()["detail"], "con el almacén caído el canal responde 503 y lo dice claro")
+        revisar("sin conexión" not in r_caido.text, "la respuesta no muestra el detalle interno del almacén")
+        revisar(contar_canal() == antes, "no queda trabajo ni cuarentena a medias")
 
         print("Configuración cifrada")
         config = {

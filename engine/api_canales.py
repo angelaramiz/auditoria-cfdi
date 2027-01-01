@@ -21,6 +21,7 @@ from collections import deque
 from uuid import UUID, uuid4  # noqa: F401  (compatibilidad con pruebas que parchean)
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
 import almacen
@@ -394,7 +395,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
         if not datos:
             raise HTTPException(status_code=400, detail="El archivo está vacío.")
         if len(datos) > almacen.maximo_bytes():
-            raise HTTPException(status_code=413, detail="El archivo supera el tamaño máximo permitido.")
+            raise HTTPException(status_code=413, detail=almacen.texto_maximo())
         if entrada.mapeo is not None:
             try:
                 normalizar_mapeo(entrada.mapeo)
@@ -722,7 +723,7 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                     if not datos:
                         raise ValueError("El archivo está vacío.")
                     if len(datos) > almacen.maximo_bytes():
-                        raise ValueError("El archivo supera el tamaño máximo.")
+                        raise ValueError(almacen.texto_maximo())
                 except Exception as exc:  # noqa: BLE001
                     con.execute(
                         "SELECT registrar_cuarentena(%s, %s, %s, %s, %s, %s, %s)",
@@ -759,7 +760,8 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                         contexto = {"clave_id": clave_id, "prefijo": clave["prefijo"]}
                         if mapeo_nombre:
                             contexto["mapeo"] = mapeo_nombre
-                        resultado = recibir_archivo(
+                        resultado = await run_in_threadpool(
+                            recibir_archivo,
                             con,
                             tenant_id,
                             nombre_meta,
@@ -773,6 +775,12 @@ def crear_router(conexion, bitacora, sesion_actual) -> APIRouter:
                         con.execute("UPDATE claves_canal SET ultimo_uso_en = now() WHERE id = %s", (clave["id"],))
                     except ValueError as exc:
                         error = (400, str(exc))
+                    except OSError as exc:
+                        # Al salir con excepción no queda nada a medias en la base.
+                        raise HTTPException(
+                            status_code=503,
+                            detail="No se pudo guardar el archivo original; no se importó nada. Inténtalo de nuevo.",
+                        ) from exc
 
         if error is not None:
             raise HTTPException(status_code=error[0], detail=error[1])

@@ -100,13 +100,16 @@ auditoría, lo cual permite comparar corridas.
 | Variable | Uso | Omisión |
 |---|---|---|
 | `AUDITORIA_ARCHIVOS` | Carpeta raíz del almacén local | `datos/archivos` en la raíz del repo |
-| `AUDITORIA_ALMACEN` | Dónde se guardan los originales. Hoy solo existe `local` (disco de `AUDITORIA_ARCHIVOS`); otro valor da error | `local` |
-| `AUDITORIA_MAX_ARCHIVO_MB` | Tamaño máximo por archivo | `200` |
+| `AUDITORIA_ALMACEN` | Dónde se guardan los originales: `local` (disco de `AUDITORIA_ARCHIVOS`) o `s3` (bucket privado, ver `docs/despliegues.md`); otro valor da error | `local` |
+| `AUDITORIA_MAX_ARCHIVO_MB` | Tamaño máximo por archivo. Con `s3` manda el menor entre este y `AUDITORIA_S3_MAX_MB` (50) | `200` |
 
 ### Cuando falta un archivo original
 
 - La base guarda la ruta y la huella de cada original, no su contenido. Si el
-  disco es efímero, los originales se pierden al reiniciar o publicar.
+  disco es efímero, los originales se pierden al reiniciar o publicar; con
+  `AUDITORIA_ALMACEN=s3` quedan en el bucket privado.
+- Si el almacén no responde, no se importa nada y se pide reintentar. No se
+  reporta como archivo perdido.
 - Si un original se recibió y ya no está, o cambió, se dice con su nombre en la
   Fuente de verdad, en el reproceso, en los bloqueos de pólizas y en el trabajo
   fallido. Nunca se confunde con un archivo que no se recibió.

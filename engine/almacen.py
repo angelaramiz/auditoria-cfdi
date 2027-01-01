@@ -5,8 +5,9 @@ que es lo que guarda la base. El resto del sistema sólo usa las funciones de
 este módulo; dónde quedan los bytes lo decide un ``Deposito``:
 
 * ``local`` (por omisión): disco, bajo ``AUDITORIA_ARCHIVOS``.
-* Un servicio externo (por ejemplo, compatible con S3) se agrega con otra clase
-  que cumpla ``Deposito`` y su entrada en ``_DEPOSITOS``. Todavía no hay ninguno.
+* ``s3``: un bucket privado con protocolo S3, como Supabase Storage
+  (``almacen_s3.py``). Otro servicio se agrega con una clase que cumpla
+  ``Deposito`` y su entrada en ``_DEPOSITOS``.
 
 ``AUDITORIA_ALMACEN`` elige el depósito. Un valor desconocido es un error: nunca
 se guarda en disco en silencio cuando se pidió otra cosa.
@@ -21,10 +22,11 @@ import hashlib
 import os
 import re
 import tempfile
+import threading
 import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator, Protocol
+from typing import Callable, Iterator, Protocol
 
 
 class ErrorAlmacen(OSError):
@@ -54,11 +56,27 @@ def _base() -> Path:
 
 
 def maximo_bytes() -> int:
+    """Tope por archivo: el configurado o el del almacén externo, el que sea menor."""
     try:
         megas = int(os.environ.get("AUDITORIA_MAX_ARCHIVO_MB", "200"))
     except ValueError:
         megas = 200
-    return max(1, min(megas, 2048)) * 1024 * 1024
+    limite = max(1, min(megas, 2048)) * 1024 * 1024
+    if es_externo():
+        import almacen_s3
+
+        limite = min(limite, almacen_s3.tope_bytes())
+    return limite
+
+
+def texto_maximo() -> str:
+    return f"El archivo supera el máximo de {maximo_bytes() // (1024 * 1024)} MB."
+
+
+def clave_valida(clave: str) -> None:
+    partes = str(clave).split("/")
+    if "\\" in clave or any(p in ("", ".", "..") for p in partes):
+        raise ValueError("La ruta del archivo queda fuera del almacén.")
 
 
 def nombre_seguro(nombre: str) -> str:
@@ -96,19 +114,65 @@ class DepositoLocal:
         try:
             return self._ruta(clave).read_bytes()
         except (FileNotFoundError, IsADirectoryError, NotADirectoryError) as error:
-            raise ArchivoAusente(_texto_ausente(clave)) from error
+            raise ArchivoAusente(texto_ausente(clave)) from error
 
 
-_DEPOSITOS = {"local": DepositoLocal}
+def _deposito_s3() -> Deposito:
+    import almacen_s3
+
+    return almacen_s3.DepositoS3()
+
+
+_DEPOSITOS = {"local": DepositoLocal, "s3": _deposito_s3}
+
+
+def _nombre_deposito() -> str:
+    return (os.environ.get("AUDITORIA_ALMACEN") or "local").strip().lower()
+
+
+def es_externo() -> bool:
+    return _nombre_deposito() == "s3"
+
+
+def deposito_externo():
+    """El depósito externo configurado, para comprobarlo o llenarlo."""
+    return _deposito_s3()
+
+
+def carpeta_local() -> Path:
+    return _base()
+
+
+def comprobar_configuracion() -> None:
+    """Lanza ``ErrorAlmacen`` si el almacén elegido no existe o le faltan datos."""
+    _deposito()
 
 
 def _deposito() -> Deposito:
-    nombre = (os.environ.get("AUDITORIA_ALMACEN") or "local").strip().lower()
+    _avisar_actividad()
+    nombre = _nombre_deposito()
     if nombre not in _DEPOSITOS:
         raise ErrorAlmacen(
             f"AUDITORIA_ALMACEN no admite «{nombre}»; opciones: {', '.join(sorted(_DEPOSITOS))}."
         )
     return _DEPOSITOS[nombre]()
+
+
+_actividad = threading.local()
+
+
+def al_usar(aviso: Callable[[], None] | None) -> None:
+    """Registra para este hilo un aviso por cada uso del almacén.
+
+    El worker lo usa para dar señales de vida mientras guarda un lote por red.
+    """
+    _actividad.aviso = aviso
+
+
+def _avisar_actividad() -> None:
+    aviso = getattr(_actividad, "aviso", None)
+    if aviso:
+        aviso()
 
 
 def huella(datos: bytes) -> str:
@@ -118,7 +182,7 @@ def huella(datos: bytes) -> str:
 def guardar(tenant_id: str, trabajo_id: str, nombre: str, datos: bytes) -> dict:
     """Guarda el contenido y devuelve metadatos con ruta relativa segura."""
     if len(datos) > maximo_bytes():
-        raise ValueError(f"El archivo supera el máximo de {maximo_bytes() // (1024 * 1024)} MB.")
+        raise ValueError(texto_maximo())
     relativa = (Path(str(tenant_id)) / str(trabajo_id) / nombre_seguro(nombre)).as_posix()
     _deposito().escribir(relativa, datos)
     return {
@@ -129,7 +193,7 @@ def guardar(tenant_id: str, trabajo_id: str, nombre: str, datos: bytes) -> dict:
     }
 
 
-def _texto_ausente(ruta_relativa: str) -> str:
+def texto_ausente(ruta_relativa: str) -> str:
     return f"El archivo original «{Path(str(ruta_relativa)).name}» ya no está en el almacén; vuelve a subirlo."
 
 
@@ -197,5 +261,5 @@ def resolver(ruta_relativa: str) -> Path:
         raise ErrorAlmacen("El almacén configurado no guarda los archivos en disco.")
     destino = deposito._ruta(str(ruta_relativa))
     if not destino.is_file():
-        raise ArchivoAusente(_texto_ausente(ruta_relativa))
+        raise ArchivoAusente(texto_ausente(ruta_relativa))
     return destino

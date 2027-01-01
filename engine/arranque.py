@@ -48,6 +48,16 @@ def _esperar_base() -> None:
     raise SystemExit(f"La base no respondió en {segundos} s: {ultimo}")
 
 
+def _comprobar_almacen() -> None:
+    """Un almacén mal configurado detiene el arranque antes de tocar la base."""
+    import almacen
+
+    try:
+        almacen.comprobar_configuracion()
+    except almacen.ErrorAlmacen as error:
+        raise SystemExit(str(error)) from error
+
+
 def _migrar() -> None:
     if os.environ.get("AUDITORIA_MIGRAR", "1") in ("0", "false", "no"):
         return
@@ -68,6 +78,7 @@ def main(argv: list[str] | None = None) -> int:
         modo = "api-con-worker"
     motor = Path(__file__).resolve().parent
     os.chdir(motor)
+    _comprobar_almacen()
     _esperar_base()
     _migrar()
     if modo == "migrar":

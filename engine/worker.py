@@ -25,6 +25,7 @@ from typing import Any
 import psycopg
 from psycopg.rows import dict_row
 
+import almacen
 import correo
 from almacen import como_archivo
 from bitacora import registrar_evento
@@ -85,6 +86,7 @@ def estado_worker() -> dict:
 
 def _hilo_worker(intervalo: float, dsn: str | None) -> None:
     """Corre el bucle del worker dentro del proceso de la API y lo reinicia si falla."""
+    almacen.al_usar(_latir)
     while True:
         try:
             bucle(intervalo=intervalo, dsn=dsn)

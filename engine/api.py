@@ -38,6 +38,7 @@ except ImportError as error:  # pragma: no cover
 
 import identidad
 import ota
+import subir_originales
 import webauthn as W
 from bitacora import hash_evento as _hash_bitacora, registrar_evento as _bitacora
 from boveda import cifrar_secreto, descifrar_secreto, es_sobre
@@ -148,6 +149,7 @@ def _worker_en_hilo_con_latido(info_worker: dict) -> bool:
 @asynccontextmanager
 async def _ciclo_vida(_aplicacion):
     _iniciar_worker_si_configurado()
+    subir_originales.iniciar_en_hilo()
     yield
 
 

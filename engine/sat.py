@@ -731,16 +731,22 @@ def _descargar_paquetes(
             if pid in procesados:
                 continue
             for nombre, contenido in archivos:
-                resultado = contrato_ingesta.recibir_archivo(
-                    con,
-                    tenant_id,
-                    nombre,
-                    contenido,
-                    origen="sat",
-                    contexto={"sat_solicitud_id": solicitud_id, "paquete": pid},
-                    bitacora=registrar_evento,
-                    usuario_id=actual.get("creado_por"),
-                )
+                try:
+                    resultado = contrato_ingesta.recibir_archivo(
+                        con,
+                        tenant_id,
+                        nombre,
+                        contenido,
+                        origen="sat",
+                        contexto={"sat_solicitud_id": solicitud_id, "paquete": pid},
+                        bitacora=registrar_evento,
+                        usuario_id=actual.get("creado_por"),
+                    )
+                except OSError as error:
+                    # El paquete se deshace completo y se vuelve a intentar.
+                    raise pac.ErrorPacReintentable(
+                        "No se pudieron guardar los archivos originales del paquete; se reintentará."
+                    ) from error
                 if resultado.get("duplicado"):
                     resumen["duplicados"] += 1
                 else:

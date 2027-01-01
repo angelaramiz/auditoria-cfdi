@@ -65,7 +65,7 @@ def probar_almacen(raiz: pathlib.Path) -> None:
             and not (raiz / ruta).exists(), "una empresa no repone archivos de otra")
     revisar(lanza(ValueError, almacen.leer, "../../etc/passwd") is not None, "no se lee fuera del almacén")
     revisar(lanza(almacen.ArchivoAusente, almacen.leer, "") is not None, "un trabajo sin ruta se reporta como ausente")
-    os.environ["AUDITORIA_ALMACEN"] = "s3"
+    os.environ["AUDITORIA_ALMACEN"] = "memoria"
     try:
         revisar(lanza(almacen.ErrorAlmacen, almacen.guardar, "emp-a", "t2", "dos.xml", datos) is not None
                 and not (raiz / "emp-a" / "t2").exists(),
@@ -81,7 +81,7 @@ def probar_almacen(raiz: pathlib.Path) -> None:
                     raise almacen.ArchivoAusente(clave)
                 return memoria[clave]
 
-        almacen._DEPOSITOS["s3"] = DepositoMemoria
+        almacen._DEPOSITOS["memoria"] = DepositoMemoria
         ruta2 = almacen.guardar("emp-a", "t2", "dos.xml", datos)["ruta_relativa"]
         with almacen.como_archivo(ruta2, sha) as archivo:
             revisar(archivo.name == "dos.xml" and archivo.read_bytes() == datos,
@@ -90,7 +90,7 @@ def probar_almacen(raiz: pathlib.Path) -> None:
         revisar(almacen.reponer("emp-a", ruta2, sha, datos) and almacen.leer(ruta2, sha) == datos,
                 "otro depósito también repone")
     finally:
-        almacen._DEPOSITOS.pop("s3", None)
+        almacen._DEPOSITOS.pop("memoria", None)
         os.environ.pop("AUDITORIA_ALMACEN", None)
 
 

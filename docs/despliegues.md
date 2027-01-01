@@ -220,6 +220,42 @@ La imagen descarga los XSD oficiales del SAT durante la construcción
 del borde lo pone Render; el TLS híbrido post-cuántico depende de que su
 balanceador negocie X25519MLKEM768.
 
+### Originales en un bucket privado (Supabase Storage)
+
+El disco de Render es efímero en el plan gratuito. Con `AUDITORIA_ALMACEN=s3`
+los originales se guardan en un bucket **privado** por protocolo S3. Sin estas
+variables todo sigue en el disco.
+
+| Variable | Valor |
+|---|---|
+| `AUDITORIA_ALMACEN` | `s3` |
+| `AUDITORIA_S3_ENDPOINT` | `https://<ref>.storage.supabase.co/storage/v1/s3` |
+| `AUDITORIA_S3_REGION` | Región del proyecto |
+| `AUDITORIA_S3_BUCKET` | Nombre del bucket, creado como privado |
+| `AUDITORIA_S3_ACCESS_KEY_ID` | Secreto (`sync: false`) |
+| `AUDITORIA_S3_SECRET_ACCESS_KEY` | Secreto (`sync: false`) |
+| `AUDITORIA_S3_MAX_MB` | Opcional; 50 por omisión (tope del plan gratuito) |
+
+- Van en los dos servicios. Cada archivo queda en `<empresa>/<trabajo>/<nombre>`.
+  Auditoría y Contabilidad pueden compartir bucket: los identificadores no se
+  repiten.
+- Las llaves S3 de Supabase abren **todos** los buckets del proyecto y no pasan
+  por RLS. Solo viven en el servidor: la app de escritorio no las recibe. No se
+  generan direcciones públicas ni firmadas, y hoy ninguna pantalla descarga
+  originales.
+- Si falta una variable, el servicio no arranca y dice cuál. Al arrancar se
+  comprueba en segundo plano que el bucket guarde, lea y no sea público; si es
+  público, no se guarda nada hasta corregirlo. También se puede comprobar a mano:
+  `python engine/almacen_s3.py comprobar`.
+- Cada archivo se lee de vuelta y se compara su huella antes de darlo por
+  guardado, y otra vez cada que se lee.
+- Los originales que sigan en el disco se suben solos al arrancar, sin borrar
+  nada. `python engine/subir_originales.py` dice qué falta y `--aplicar` lo sube.
+- El respaldo de `scripts/` copia la base y la carpeta del disco. **No incluye
+  el bucket**: hay que respaldarlo aparte.
+- Para regresar al disco se quita `AUDITORIA_ALMACEN`. Lo guardado en el bucket
+  mientras tanto se mostrará como ausente hasta volver a activarlo.
+
 ## 3. VPS
 
 ```bash
