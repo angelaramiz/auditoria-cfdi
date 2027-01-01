@@ -263,8 +263,53 @@ python scripts/humo.py --url https://auditoria.tudominio.mx
   temporal. Con `--archivos-destino` extrae también los archivos.
 - `deploy/respaldo.sh` y `deploy/restaurar-prueba.sh` son la variante shell
   para cron/systemd (AES-256-CBC con PBKDF2 y frase `RESPALDO_CLAVE` separada).
+- Estos programas solo sirven para las bases de Docker Compose. Las bases
+  publicadas usan `scripts/respaldo_directo.py` (sección siguiente).
 - Frecuencia recomendada: diaria a las 02:00 (cron o Task Scheduler), retención
   30 días, copia fuera del servidor y prueba de restauración mensual.
+
+### Bases publicadas: respaldo por conexión directa
+
+`scripts/respaldo_directo.py` respalda y restaura cualquiera de las tres bases
+(`auditoria`, `contabilidad`, `identidad`), una por archivo. Requiere el cliente
+de PostgreSQL de la versión del servidor o mayor; con Docker o Podman basta
+agregar `--imagen postgres:17`.
+
+Las conexiones y la llave se ponen **solo en el entorno** de la terminal:
+
+| Variable | Para qué |
+|---|---|
+| `RESPALDO_DSN` | Base que se respalda. Conexión directa o pooler por sesión (puerto 5432); el 6543 se rechaza |
+| `RESTAURACION_DSN` | Base **nueva y vacía** donde se restaura |
+| `AUDITORIA_BOVEDA_LLAVE` | La misma llave del servidor. Guárdala aparte del respaldo: sin ella no se abre, y los secretos guardados en la base tampoco |
+
+```bash
+python scripts/respaldo_directo.py crear --salida respaldos/auditoria-AAAAMMDD.pqc --imagen postgres:17
+python scripts/respaldo_directo.py revisar --entrada respaldos/auditoria-AAAAMMDD.pqc
+python scripts/respaldo_directo.py restaurar --entrada respaldos/auditoria-AAAAMMDD.pqc --imagen postgres:17 --crear-roles
+```
+
+1. **Crear** solo lee. El volcado y las huellas salen de la misma foto de la
+   base. Muestra tablas, filas, última migración y cuántos archivos originales
+   cita la base; con `--archivos CARPETA` también los incluye.
+2. **Revisar** comprueba que abre y está completo, sin conectarse.
+3. **Restaurar** se niega si la base de destino tiene algo: nunca borra ni
+   reemplaza. Carga todo o nada, repone permisos, quita los que el destino haya
+   agregado por su cuenta y compara con el origen tablas, filas, numeración,
+   reglas, aislamiento entre empresas, funciones y permisos.
+
+Códigos de salida: `0` igual al origen; `1` cargó pero **no es igual, no la
+uses**; `2` no se hizo. El respaldo solo cuenta como bueno cuando una
+restauración terminó en `0`.
+
+Para volver a operar tras una pérdida: crea la base vacía, restaura, confirma
+el código `0`, pon la conexión nueva en el servicio con la misma
+`AUDITORIA_BOVEDA_LLAVE` y revisa `/salud`. Haz lo mismo con las tres bases, con
+respaldos de la misma hora: cada archivo es una foto independiente.
+
+Límites: el respaldo se arma en memoria (pensado para bases de cientos de MB) y
+no contiene los archivos originales si no se indica `--archivos`. Solo cubre el
+esquema `public`. Pruebas: `engine/pruebas_respaldo_directo.py`.
 
 ## Qué se verificó en esta máquina
 
