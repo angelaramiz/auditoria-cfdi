@@ -140,8 +140,10 @@ def main() -> int:
         pqc = t / "respaldo.pqc"
         codigo, salida = ejecutar("crear", "--salida", pqc, "--archivos", t / "originales", *cliente, origen=origen)
         todo = salida
-        revisar(codigo == 0 and pqc.is_file(), "crea el respaldo")
-        if codigo:
+        revisar(codigo == 1 and pqc.is_file() and "INCOMPLETO" in salida, "O-57: con originales perdidos o cambiados guarda el respaldo y termina en 1")
+        revisar(f"falta: {B}/ausente.xml" in salida and f"cambió: {B}/alterado.xml" in salida and "sin_huella.xml" not in salida.split("INCOMPLETO")[-1],
+                "O-57: dice cuáles son")
+        if not pqc.is_file():
             print(salida)
             return 1
         revisar("cita 4 archivo(s) original(es): 2 íntegro(s), 1 sin archivo y 1 con contenido distinto" in salida, "avisa qué originales faltan o cambiaron")
@@ -219,18 +221,40 @@ def main() -> int:
             codigo, salida = ejecutar("restaurar", "--entrada", t / "malo.pqc", *cliente, destino=vacia)
             revisar(codigo == 2 and "dañado" in salida, f"rechaza un respaldo {nombre}")
         revisar(ejecutar("revisar", "--entrada", pqc, llave="otra-llave")[0] == 2, "otra llave no lo abre")
-        revisar(ejecutar("revisar", "--entrada", pqc)[0] == 0, "la llave correcta lo abre sin conectarse")
+        codigo, salida = ejecutar("revisar", "--entrada", pqc)
+        revisar(codigo == 1 and "INCOMPLETO" in salida and "está completo" not in salida, "O-57: revisar lo abre sin conectarse y no dice que está completo")
         # Un objeto fuera de public hace fallar la carga a la mitad.
         with psycopg.connect(origen) as con:
             con.execute("CREATE SCHEMA ajeno")
             con.execute("CREATE FUNCTION ajeno.f() RETURNS int LANGUAGE sql AS 'SELECT 1'")
             con.execute("CREATE TABLE zz_ultima (n int DEFAULT ajeno.f())")
-        revisar(ejecutar("crear", "--salida", t / "roto.pqc", *cliente, origen=origen)[0] == 0, "respalda una base con dependencia externa")
+        codigo, salida = ejecutar("crear", "--salida", t / "roto.pqc", "--sin-originales", *cliente, origen=origen)
+        revisar(codigo == 0 and "no incluye" in salida, "respalda solo la base si se pide con --sin-originales, y lo advierte")
+        codigo, salida = ejecutar("revisar", "--entrada", t / "roto.pqc")
+        revisar(codigo == 0 and "no incluye" in salida and "está completo" not in salida, "y revisar también lo advierte")
         codigo, salida = ejecutar("restaurar", "--entrada", t / "roto.pqc", *cliente, destino=vacia)
         todo += salida
         with psycopg.connect(vacia) as con:
             quedaron = con.execute("SELECT count(*) FROM pg_class WHERE relnamespace = 'public'::regnamespace").fetchone()[0]
         revisar(codigo == 2 and "falló" in salida and quedaron == 0, "si la carga falla a la mitad no deja nada")
+
+        print("\n[4b] Los originales no se pudieron restaurar (O-56)")
+        (t / "ocupado").write_text("no es una carpeta")
+        parcial = base("parcial")
+        codigo, salida = ejecutar("restaurar", "--entrada", pqc, "--archivos-destino", t / "ocupado" / "x", *cliente, destino=parcial)
+        todo += salida
+        with psycopg.connect(parcial) as con:
+            filas = con.execute("SELECT count(*) FROM tenants").fetchone()[0]
+        _revisar_parcial(codigo, salida, "carpeta")
+        revisar(filas == 2 and "Traceback" not in salida, "la base sí quedó cargada, como dice el mensaje")
+        codigo, salida = ejecutar("restaurar", "--entrada", pqc, "--archivos-destino", t / "segundo", *cliente, destino=parcial)
+        revisar(codigo == 2 and "base nueva" in salida, "repetir encima no se permite: pide una base nueva")
+        comparar, rd._igualar_permisos = rd._igualar_permisos, _falla_base
+        sin_comprobar = base("sincomprobar")
+        codigo, salida = ejecutar("restaurar", "--entrada", pqc, "--archivos-destino", t / "tercero", *cliente, destino=sin_comprobar)
+        rd._igualar_permisos = comparar
+        revisar(codigo == 1 and "ESTADO PARCIAL" in salida and "sin comprobar" in salida and not (t / "tercero").exists(),
+                "si se corta después de cargar la base, no dice que no se hizo nada")
 
         probar_bucket(t, base, origen, cliente)
 
@@ -256,6 +280,18 @@ def main() -> int:
 
     print(f"\n{TOTAL - len(FALLAS)}/{TOTAL} comprobaciones correctas")
     return 1 if FALLAS else 0
+
+
+def _falla_base(*_args) -> None:
+    raise psycopg.OperationalError("conexión cortada")
+
+
+def _revisar_parcial(codigo: int, salida: str, caso: str) -> None:
+    """O-56: el mensaje dice qué quedó hecho, qué no y qué hacer."""
+    revisar(codigo == 1 and "ESTADO PARCIAL" in salida and "Base de datos: restaurada" in salida and "Originales: NO " in salida,
+            f"{caso}: termina en 1 y separa la base restaurada de los originales que no")
+    revisar("Qué hacer" in salida and "base nueva" in salida and "Restauración comprobada" not in salida,
+            f"{caso}: da los pasos para repetir y no la da por buena")
 
 
 def _ver(pqc: Path) -> tuple[dict, dict[str, bytes]]:
@@ -319,8 +355,8 @@ def probar_bucket(t: Path, base, origen: str, cliente: list[str]) -> None:
         Servidor.vistas = []
         pqc = t / f"{titulo}.pqc"
         codigo, salida = correr("crear", "--salida", pqc, "--bucket", origen=origen)
-        revisar(codigo == 0 and pqc.is_file(), f"{titulo}: crea el respaldo con los originales del bucket")
-        if codigo:
+        revisar(codigo == 1 and pqc.is_file() and f"falta: {B}/ausente.xml" in salida, f"{titulo}: crea el respaldo con los originales del bucket y avisa que falta uno")
+        if not pqc.is_file():
             print(salida)
             return pqc
         revisar(all(v[0] == "GET" for v in Servidor.vistas), f"{titulo}: respaldar no escribe en el bucket")
@@ -383,6 +419,33 @@ def probar_bucket(t: Path, base, origen: str, cliente: list[str]) -> None:
         revisar(codigo == 1 and f"original: {B}/integro.xml" in salida and f"original: {B}/sin_huella.xml" in salida
                 and f"original: {B}/alterado.xml" not in salida,
                 "si un original se daña o se pierde después de subirlo, termina en 1 y dice cuál")
+        _revisar_parcial(codigo, salida, "original dañado")
+
+        def subir_y_cortar(*args) -> None:
+            subir(*args)
+            s3.limpiar(siempre="corte")
+
+        for clave in [k for k in Servidor.objetos if k.startswith(f"{prefijo}nuevo/")]:
+            del Servidor.objetos[clave]
+        rd._subir = subir_y_cortar
+        codigo, salida = correr("restaurar", "--entrada", pqc, "--bucket-destino", destino=base("cortada"))
+        rd._subir = subir
+        s3.limpiar()
+        _revisar_parcial(codigo, salida, "bucket caído al comprobar")
+        revisar("no responde" in salida, "bucket caído al comprobar: dice la causa")
+        pequena = base("sincarga")
+        correr_cliente = rd.Cliente.correr
+
+        def falla_carga(self, programa, *args, **kwargs):
+            if "-d" in args[0]:
+                raise rd.ErrorRespaldo("pg_restore falló: corte inventado")
+            return correr_cliente(self, programa, *args, **kwargs)
+
+        rd.Cliente.correr = falla_carga
+        codigo, salida = correr("restaurar", "--entrada", pqc, "--bucket-destino", destino=pequena)
+        rd.Cliente.correr = correr_cliente
+        revisar(codigo == 2 and "corte inventado" in salida and "originales ya están en el bucket" in salida and "sigue vacía" in salida
+                and sin_tablas(pequena), "si falla la base después de subir los originales, lo dice y se puede repetir")
 
         s3.configurar(**simulado)
         for texto, falla in (("caído", "corte"), ("con la llave vencida", (403, "InvalidAccessKeyId"))):
@@ -391,10 +454,10 @@ def probar_bucket(t: Path, base, origen: str, cliente: list[str]) -> None:
             revisar(codigo == 2 and not (t / "x.pqc").exists() and "Traceback" not in salida, f"con el bucket {texto} no deja un respaldo incompleto")
         s3.limpiar()
         codigo, salida = correr("crear", "--salida", t / "auto.pqc", origen=origen)
-        revisar(codigo == 0 and len(_ver(t / "auto.pqc")[1]) == 3, "con AUDITORIA_ALMACEN=s3 incluye el bucket sin pedirlo")
+        revisar(codigo == 1 and len(_ver(t / "auto.pqc")[1]) == 3, "con AUDITORIA_ALMACEN=s3 incluye el bucket sin pedirlo")
         os.environ.pop("AUDITORIA_ALMACEN")
         codigo, salida = correr("crear", "--salida", t / "sin.pqc", origen=origen)
-        revisar(codigo == 0 and "no incluye" in salida, "sin originales el respaldo lo advierte")
+        revisar(codigo == 1 and "no incluye" in salida and "--sin-originales" in salida, "O-57: si se olvidan los originales, termina en 1 y dice cómo incluirlos")
         os.environ["AUDITORIA_BOVEDA_LLAVE"] = "llave-inventada-de-prueba"
         clave = f"{B}/integro.xml"
         for texto, cambio in (("cambiado", lambda a: a.update({clave: b"<z/>"})), ("quitado", lambda a: a.pop(clave)),
@@ -406,11 +469,19 @@ def probar_bucket(t: Path, base, origen: str, cliente: list[str]) -> None:
 
         _alterar(pqc, t / "anterior.pqc", lambda a: None, lambda m: m.pop("objetos"))
         codigo, _ = correr("revisar", "--entrada", t / "anterior.pqc")
-        revisar(codigo == 0, "un respaldo anterior, sin huella por original, todavía abre")
+        revisar(codigo == 1 and "INCOMPLETO" in _, "un respaldo anterior, sin huella por original, todavía abre")
         maximo, rd.MAXIMO_PAQUETE = rd.MAXIMO_PAQUETE, 1000
         codigo, salida = correr("crear", "--salida", t / "enorme.pqc", origen=origen)
         rd.MAXIMO_PAQUETE = maximo
         revisar(codigo == 2 and "2 GB" in salida and not (t / "enorme.pqc").exists(), "si no cabe en un respaldo lo dice y no lo crea")
+
+        with psycopg.connect(origen) as con:
+            con.execute("DELETE FROM trabajos WHERE parametros->>'ruta_relativa' ~ '(alterado|ausente)'")
+        os.environ["AUDITORIA_ALMACEN"] = "s3"
+        codigo, salida = correr("crear", "--salida", t / "completo.pqc", "--bucket", origen=origen)
+        revisar(codigo == 0 and "INCOMPLETO" not in salida and "AVISO" not in salida, "con todos los originales íntegros termina en 0 sin avisos")
+        codigo, salida = correr("revisar", "--entrada", t / "completo.pqc")
+        revisar(codigo == 0 and "está completo" in salida, "y revisar dice que está completo")
 
         reales = {n: os.environ.get(f"AUDITORIA_PRUEBA_S3_{n}", "") for n in s3.VARIABLES[:5]}
         otro = os.environ.get("AUDITORIA_PRUEBA_S3_BUCKET_DESTINO")

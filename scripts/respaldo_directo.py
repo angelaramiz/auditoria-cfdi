@@ -21,6 +21,11 @@ uno en el manifiesto: ``crear --archivos CARPETA`` los toma del disco y
 otro bucket privado con ``--bucket-destino``, sin pisar nada, y vuelve a
 leerlos para comparar huellas.
 
+Si un original que cita la base falta o cambió, ``crear`` guarda el respaldo
+pero termina con código 1 y dice cuáles; ``--sin-originales`` respalda solo la
+base a propósito. Si ``restaurar`` carga la base pero no los originales, termina
+con código 1, dice qué quedó hecho y cómo repetir.
+
 El cliente de PostgreSQL debe ser de la misma versión que el servidor o mayor.
 Si el equipo no lo tiene, ``--imagen postgres:17`` usa el de un contenedor.
 """
@@ -348,6 +353,18 @@ def _contar(citados: list[tuple[str, str]] | None, objetos: dict[str, dict]) -> 
     return cuenta
 
 
+def _incompletos(citados: list[tuple[str, str]] | None, objetos: dict[str, dict]) -> list[str]:
+    """Los originales citados que no están o no son los que se recibieron."""
+    lista = []
+    for ruta, esperado in citados or []:
+        objeto = objetos.get(ruta)
+        if objeto is None:
+            lista.append(f"falta: {ruta}")
+        elif esperado and objeto["sha256"] != esperado:
+            lista.append(f"cambió: {ruta}")
+    return lista
+
+
 def _ficha(datos: bytes) -> dict:
     return {"sha256": hashlib.sha256(datos).hexdigest(), "bytes": len(datos)}
 
@@ -414,6 +431,32 @@ def _releer(leer, rutas) -> dict[str, dict]:
     return fichas
 
 
+def _listar(lineas: list[str], maximo: int = 40) -> None:
+    for linea in lineas[:maximo]:
+        print("  - " + linea, file=sys.stderr)
+    if len(lineas) > maximo:
+        print(f"  - y {len(lineas) - maximo} más", file=sys.stderr)
+
+
+def _aviso_parcial(base: str, originales: str, en_bucket: bool) -> None:
+    """La base ya quedó cargada y no se puede repetir encima: di qué hay y qué sigue."""
+    otro = (
+        "Usa el mismo bucket si sus originales están bien; si alguno cambió, usa otro bucket vacío y privado."
+        if en_bucket else "Usa otra carpeta vacía en --archivos-destino."
+    )
+    print(
+        "ESTADO PARCIAL: la restauración no terminó. No la uses.\n"
+        f"  Base de datos: {base}\n"
+        f"  Originales: {originales}\n"
+        "Qué hacer:\n"
+        "  1. Corrige la causa.\n"
+        "  2. Crea otra base nueva y vacía: la de este intento ya tiene datos y no se restaura encima.\n"
+        f"  3. {otro}\n"
+        "  4. Repite «restaurar» y usa solo la restauración que termine con código 0.",
+        file=sys.stderr,
+    )
+
+
 def _aviso_originales(cuenta: dict | None) -> None:
     if cuenta and cuenta["citados"] != cuenta["integros"]:
         print(
@@ -474,7 +517,8 @@ def crear(opciones) -> int:
         raise ErrorRespaldo(f"No existe la carpeta {carpeta}")
     import almacen
 
-    deposito = almacen.deposito_externo() if opciones.bucket or (not carpeta and almacen.es_externo()) else None
+    externo = opciones.bucket or (not carpeta and not opciones.sin_originales and almacen.es_externo())
+    deposito = almacen.deposito_externo() if externo else None
     with _conectar(datos) as con:
         servidor = con.info.server_version // 10000
         cliente = Cliente(datos, opciones.imagen, servidor)
@@ -514,6 +558,8 @@ def crear(opciones) -> int:
         archivos = _empacar_carpeta(carpeta)
     manifiesto["objetos"] = _fichas(archivos)
     manifiesto["originales"] = _contar(citados, manifiesto["objetos"])
+    if opciones.sin_originales:
+        manifiesto["sin_originales"] = True
 
     memoria = io.BytesIO()
     with zipfile.ZipFile(memoria, "w", compression=zipfile.ZIP_DEFLATED) as paquete:
@@ -538,15 +584,40 @@ def crear(opciones) -> int:
     finally:
         Path(temporal).unlink(missing_ok=True)
     print(json.dumps({"archivo": str(salida), "sha256": hashlib.sha256(salida.read_bytes()).hexdigest(), **_resumen(manifiesto)}, ensure_ascii=False, indent=2))
-    if archivos is None and manifiesto["originales"] and manifiesto["originales"]["citados"]:
-        print("AVISO: este respaldo no incluye los archivos originales; usa --archivos o --bucket.", file=sys.stderr)
+    if _avisar_sin_originales(manifiesto):
+        return 0
+    faltan = _incompletos(citados, manifiesto["objetos"])
+    if not faltan:
+        return 0
     _aviso_originales(manifiesto["originales"])
-    return 0
+    print("ERROR: el respaldo se guardó, pero está INCOMPLETO. Estos originales que cita la base no van íntegros:", file=sys.stderr)
+    _listar(faltan)
+    if archivos is None:
+        print("Este respaldo no incluye los archivos originales: usa --archivos o --bucket, o --sin-originales si "
+              "solo quieres la base.", file=sys.stderr)
+    return 1
+
+
+def _avisar_sin_originales(manifiesto: dict) -> bool:
+    """El respaldo se pidió solo de la base: es válido, pero se dice."""
+    if not manifiesto.get("sin_originales"):
+        return False
+    citados = (manifiesto["originales"] or {}).get("citados", 0)
+    print(f"AVISO: respaldo solo de la base; no incluye los {citados} archivo(s) original(es) que cita.", file=sys.stderr)
+    return True
 
 
 def revisar(opciones) -> int:
     manifiesto, _, _ = _leer(opciones.entrada)
     print(json.dumps(_resumen(manifiesto), ensure_ascii=False, indent=2))
+    cuenta = manifiesto["originales"]
+    if _avisar_sin_originales(manifiesto):
+        print("El respaldo abre con esta llave. Falta probarlo con «restaurar».")
+        return 0
+    if cuenta and cuenta["citados"] != cuenta["integros"]:
+        _aviso_originales(cuenta)
+        print("ERROR: el respaldo abre con esta llave, pero está INCOMPLETO: le faltan originales o cambiaron.", file=sys.stderr)
+        return 1
     print("El respaldo abre con esta llave y está completo. Falta probarlo con «restaurar».")
     return 0
 
@@ -620,49 +691,78 @@ def restaurar(opciones) -> int:
             _subir(deposito, archivos)
 
         print("Cargando en la base vacía (todo o nada)...", flush=True)
-        with tempfile.TemporaryDirectory(prefix="restauracion-") as temporal:
-            lista = Path(temporal) / "contenido.lst"
-            # El esquema public ya existe, y los permisos futuros van a nombre
-            # del dueño anterior: esos se reponen abajo para el usuario actual.
-            lista.write_text("\n".join(
-                linea for linea in cliente.correr("pg_restore", ["-l"], volcado).decode("utf-8").splitlines()
-                if not re.match(r"\d+; \d+ \d+ (SCHEMA - public |COMMENT - SCHEMA public |DEFAULT ACL )", linea)
-            ) + "\n", encoding="utf-8")
-            ruta_lista = "/trabajo/contenido.lst" if opciones.imagen else str(lista)
-            cliente.correr(
-                "pg_restore",
-                ["-d", datos["dbname"], "--no-owner", "--single-transaction", "--exit-on-error", "--no-password", "-L", ruta_lista],
-                volcado, Path(temporal),
-            )
-        origen = manifiesto["huella"]
-        with con.transaction():
-            _igualar_permisos(con, origen)
-        if "rol_app" in manifiesto["roles"]:
-            if not con.execute("SELECT pg_has_role(current_user, 'rol_app', 'SET')").fetchone()[0]:
-                con.execute("GRANT rol_app TO CURRENT_USER")
-        print("Comparando con el origen...", flush=True)
-        distintas = diferencias(origen, huella(con))
-        citados = _citados(con)
+        try:
+            with tempfile.TemporaryDirectory(prefix="restauracion-") as temporal:
+                lista = Path(temporal) / "contenido.lst"
+                # El esquema public ya existe, y los permisos futuros van a nombre
+                # del dueño anterior: esos se reponen abajo para el usuario actual.
+                lista.write_text("\n".join(
+                    linea for linea in cliente.correr("pg_restore", ["-l"], volcado).decode("utf-8").splitlines()
+                    if not re.match(r"\d+; \d+ \d+ (SCHEMA - public |COMMENT - SCHEMA public |DEFAULT ACL )", linea)
+                ) + "\n", encoding="utf-8")
+                ruta_lista = "/trabajo/contenido.lst" if opciones.imagen else str(lista)
+                cliente.correr(
+                    "pg_restore",
+                    ["-d", datos["dbname"], "--no-owner", "--single-transaction", "--exit-on-error", "--no-password", "-L", ruta_lista],
+                    volcado, Path(temporal),
+                )
+        except ErrorRespaldo as error:
+            if not deposito:
+                raise
+            raise ErrorRespaldo(
+                f"{error}\nLos originales ya están en el bucket de destino y la base sigue vacía. Corrige la causa y "
+                "repite con la misma base y el mismo bucket."
+            ) from None
+        try:
+            origen = manifiesto["huella"]
+            with con.transaction():
+                _igualar_permisos(con, origen)
+            if "rol_app" in manifiesto["roles"]:
+                if not con.execute("SELECT pg_has_role(current_user, 'rol_app', 'SET')").fetchone()[0]:
+                    con.execute("GRANT rol_app TO CURRENT_USER")
+            print("Comparando con el origen...", flush=True)
+            distintas = diferencias(origen, huella(con))
+            citados = _citados(con)
+        except (psycopg.Error, ErrorRespaldo) as error:
+            print(f"ERROR: {str(error).strip()[:500]}", file=sys.stderr)
+            pendientes = "subidos, sin comprobar." if deposito else "NO restaurados." if archivos else "este respaldo no los incluye."
+            _aviso_parcial("cargada, sin comprobar que sea igual al origen.", pendientes, bool(deposito))
+            return 1
 
-    esperados, leidos = _fichas(archivos), {}
-    if destino_archivos:
-        from restaurar import _extraer_tar
+    esperados, leidos, fallo = _fichas(archivos), {}, None
+    try:
+        if destino_archivos:
+            from restaurar import _extraer_tar
 
-        _extraer_tar(archivos, destino_archivos)
-        leidos = _releer(lambda ruta: (destino_archivos / "archivos" / ruta).read_bytes(), esperados)
-    elif deposito:
-        leidos = _releer(deposito.leer, esperados)
-    elif esperados:
-        print("AVISO: el respaldo trae originales y no se restauraron; usa --archivos-destino o --bucket-destino.", file=sys.stderr)
-    if destino_archivos or deposito:
-        distintas += [f"original: {ruta}" for ruta in esperados if leidos.get(ruta) != esperados[ruta]]
-    cuenta = _contar(citados, leidos)
-    _aviso_originales(cuenta)
+            _extraer_tar(archivos, destino_archivos)
+            leidos = _releer(lambda ruta: (destino_archivos / "archivos" / ruta).read_bytes(), esperados)
+        elif deposito:
+            leidos = _releer(deposito.leer, esperados)
+        elif esperados:
+            print("AVISO: el respaldo trae originales y no se restauraron; usa --archivos-destino o --bucket-destino.", file=sys.stderr)
+    except (OSError, ValueError, tarfile.TarError) as error:  # incluye el almacén, que nunca cita sus llaves
+        fallo = str(error)
     if distintas:
         print("ERROR: lo restaurado no es igual al origen. No la uses:", file=sys.stderr)
-        for linea in distintas[:40]:
-            print("  - " + linea, file=sys.stderr)
+        _listar(distintas)
+    danados = []
+    if fallo is None and (destino_archivos or deposito):
+        danados = [f"original: {ruta}" for ruta in esperados if leidos.get(ruta) != esperados[ruta]]
+    if fallo is not None or danados:
+        if fallo is not None:
+            motivo = f"NO comprobados ({fallo})." if deposito else f"NO restaurados ({fallo})."
+        else:
+            print("ERROR: estos originales no quedaron iguales a los del respaldo:", file=sys.stderr)
+            _listar(danados)
+            motivo = f"NO quedaron iguales {len(danados)} de {len(esperados)} (lista de arriba)."
+        _aviso_parcial(
+            "restaurada, pero NO es igual al origen (lista de arriba)." if distintas else "restaurada y comprobada igual al origen.",
+            motivo, bool(deposito),
+        )
+    if distintas or danados or fallo is not None:
         return 1
+    cuenta = _contar(citados, leidos)
+    _aviso_originales(cuenta)
     print(json.dumps({**_resumen(manifiesto), "originales": cuenta}, ensure_ascii=False, indent=2))
     print("Restauración comprobada: datos, estructura, aislamiento y permisos iguales al origen.")
     if leidos:
@@ -678,6 +778,7 @@ def main(argv: list[str] | None = None) -> int:
     de = o.add_mutually_exclusive_group()
     de.add_argument("--archivos", help="Carpeta de originales (AUDITORIA_ARCHIVOS) para incluirla")
     de.add_argument("--bucket", action="store_true", help="Incluye los originales del bucket configurado en AUDITORIA_S3_*")
+    de.add_argument("--sin-originales", action="store_true", help="Respalda solo la base, a propósito, aunque cite originales")
     o.add_argument("--imagen", help="Imagen con el cliente, por ejemplo postgres:17")
     o = ordenes.add_parser("revisar", help="Abre el respaldo sin conectarse a ninguna base")
     o.add_argument("--entrada", required=True)
