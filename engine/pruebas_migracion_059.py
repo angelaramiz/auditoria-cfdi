@@ -290,6 +290,31 @@ def main() -> int:
             revisar(noop, "reejecutar 059 sobre tablas ya revocadas no falla (no-op)")
             _revisar_revocadas(dsn_prod, "producción tras reejecutar 059")
 
+        print("PUBLIC con SELECT antes de 059 (O-51)")
+        dsn_public = crear_db("public")
+        _aplicar(dsn_public, resto)
+        with psycopg.connect(dsn_public) as con:
+            con.execute("GRANT SELECT ON TABLE public.cuarentena_canal TO PUBLIC")
+            con.execute("GRANT SELECT ON TABLE public.migraciones_aplicadas TO PUBLIC")
+            con.commit()
+        publicos_antes = {tabla: _privilegios_public(dsn_public, tabla) for tabla in TABLAS_INTERNAS}
+        revisar(
+            all("SELECT" in permisos for permisos in publicos_antes.values()),
+            f"antes de 059 PUBLIC tiene SELECT en ambas tablas ({publicos_antes})",
+        )
+        if nombre_059:
+            salida_public = _aplicar(dsn_public, migraciones)
+            aplicadas_public = [
+                linea.removeprefix("aplicada  ").strip()
+                for linea in salida_public.splitlines()
+                if linea.startswith("aplicada  ")
+            ]
+            revisar(
+                aplicadas_public == [nombre_059],
+                f"la 059 revoca el SELECT de PUBLIC al aplicarse ({aplicadas_public})",
+            )
+            _revisar_revocadas(dsn_public, "PUBLIC con SELECT antes de 059")
+
         print("Tablas internas recreadas después de las migraciones")
         dsn_recrea = crear_db("recrea")
         _aplicar(dsn_recrea, resto, filtro=lambda a: not a.name.startswith("059_"))
