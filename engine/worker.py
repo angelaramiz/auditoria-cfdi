@@ -26,7 +26,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 import correo
-from almacen import resolver
+from almacen import como_archivo
 from bitacora import registrar_evento
 from boveda import descifrar_secreto
 from cargador import cargar
@@ -562,7 +562,6 @@ def procesar_trabajo(trabajo: dict, dsn: str | None = None) -> dict:
         parametros = json.loads(parametros)
     observador = flujo.ObservadorFlujo(dsn, tenant_id, trabajo_id)
     try:
-        ruta = resolver(parametros.get("ruta_relativa", ""))
         with psycopg.connect(dsn, row_factory=dict_row) as con:
             con.execute("SET ROLE rol_app")
             con.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
@@ -570,13 +569,14 @@ def procesar_trabajo(trabajo: dict, dsn: str | None = None) -> dict:
             mapeo = _mapeo_de_trabajo(con, parametros)
         if not empresa:
             raise ValueError("La empresa del trabajo ya no existe.")
-        lote = cargar(
-            str(ruta),
-            tenant_rfc=empresa["rfc"],
-            usar_ia=bool(parametros.get("usar_ia", False)),
-            mapeo=mapeo,
-        )
-        lote.origen = parametros.get("nombre_original") or str(ruta)
+        with como_archivo(parametros.get("ruta_relativa", ""), parametros.get("sha256")) as ruta:
+            lote = cargar(
+                str(ruta),
+                tenant_rfc=empresa["rfc"],
+                usar_ia=bool(parametros.get("usar_ia", False)),
+                mapeo=mapeo,
+            )
+            lote.origen = parametros.get("nombre_original") or ruta.name
         repo = Repositorio(dsn)
         resumen = guardar_lote(
             repo,

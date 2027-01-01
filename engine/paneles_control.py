@@ -2868,12 +2868,17 @@ def _entradas_documento(nombre: str, datos: bytes) -> list[tuple[str, bytes, str
     return []
 
 
-def _candidatos_guardados(con, tenant_id: str, fila: dict) -> list[dict]:
+def _candidatos_guardados(con, tenant_id: str, fila: dict, problemas: list[dict] | None = None) -> list[dict]:
+    """Documentos guardados que podrían ser el original de la factura.
+
+    ``problemas`` recibe los originales registrados que faltan, no se pudieron
+    leer o cambiaron, para que quien llama lo diga en vez de omitirlos.
+    """
     xml_hash = str(fila.get("xml_hash") or "").strip().lower()
     uuid_cfdi = str(fila.get("uuid_cfdi") or "").strip()
     trabajos = con.execute(
         """
-        SELECT t.id, t.parametros, t.estado
+        SELECT t.id, t.parametros, t.estado, t.sha256
           FROM trabajos t
          WHERE t.tenant_id = %s AND t.tipo = 'importacion'
            AND t.estado <> 'fallido'
@@ -2904,12 +2909,21 @@ def _candidatos_guardados(con, tenant_id: str, fila: dict) -> list[dict]:
         ruta_relativa = parametros.get("ruta_relativa") if isinstance(parametros, dict) else None
         if not ruta_relativa:
             continue
+        nombre_archivo = str(ruta_relativa).rsplit("/", 1)[-1]
+        problema = {"archivo": parametros.get("nombre_original") or nombre_archivo, "trabajo_id": str(trabajo["id"])}
         try:
-            ruta = almacen.resolver(str(ruta_relativa))
-            datos_archivo = ruta.read_bytes()
-        except (FileNotFoundError, ValueError, OSError):
+            datos_archivo = almacen.leer(str(ruta_relativa))
+        except FileNotFoundError:
+            if problemas is not None:
+                problemas.append({**problema, "estado": "ausente"})
             continue
-        for nombre, datos, clase in _entradas_documento(ruta.name, datos_archivo):
+        except (ValueError, OSError):
+            if problemas is not None:
+                problemas.append({**problema, "estado": "ilegible"})
+            continue
+        if problemas is not None and trabajo.get("sha256") and almacen.huella(datos_archivo) != trabajo["sha256"]:
+            problemas.append({**problema, "estado": "alterado"})
+        for nombre, datos, clase in _entradas_documento(nombre_archivo, datos_archivo):
             digest = hashlib.sha256(datos).hexdigest()
             candidatos.append({
                 "clase": clase,
@@ -2921,14 +2935,16 @@ def _candidatos_guardados(con, tenant_id: str, fila: dict) -> list[dict]:
     return candidatos
 
 
-def _recuperar_procedencia_guardada(con, tenant_id: str, fila: dict) -> str | None:
+def _recuperar_procedencia_guardada(
+    con, tenant_id: str, fila: dict, problemas: list[dict] | None = None
+) -> str | None:
     """Recupera el origen real del archivo original sin adivinar.
 
     Orden: primero el documento cuyo sha256 coincide con xml_hash (el XML
     original); si no hay, hojas/CSV/PDF cuyo folio aparezca en sus filas, solo
     si no hay ambigüedad ni un XML sustituido. Ante duda devuelve None (409).
     """
-    candidatos = _candidatos_guardados(con, tenant_id, fila)
+    candidatos = _candidatos_guardados(con, tenant_id, fila, problemas)
     for candidato in candidatos:
         if candidato["coincide_hash"] and candidato["clase_final"]:
             return candidato["clase_final"]
@@ -2944,6 +2960,23 @@ def _recuperar_procedencia_guardada(con, tenant_id: str, fila: dict) -> str | No
     return None
 
 
+def _mensaje_originales(problemas: list[dict]) -> str:
+    textos = {
+        "ausente": "se recibió, pero ya no está en el almacén",
+        "alterado": "está en el almacén, pero ya no es el mismo que se recibió",
+        "ilegible": "se recibió, pero el almacén no lo pudo leer",
+    }
+    vistos = list(dict.fromkeys((p["archivo"], p["estado"]) for p in problemas))
+    partes = [f"«{archivo}» {textos[estado]}" for archivo, estado in vistos[:5]]
+    if len(vistos) > 5:
+        partes.append(f"y {len(vistos) - 5} más")
+    return (
+        "No se puede saber si esta factura vino de XML, Excel, CSV o PDF porque falta su archivo original: "
+        + "; ".join(partes)
+        + ". Vuelve a subir el mismo archivo y reintenta el reproceso; no se creó una auditoría nueva."
+    )
+
+
 def _procedencia_para_reproceso(con, tenant_id: str, fila: dict) -> str:
     """Procedencia real para reprocesar; rechaza con 409 si no se puede saber."""
     actual = fila.get("procedencia")
@@ -2951,13 +2984,16 @@ def _procedencia_para_reproceso(con, tenant_id: str, fila: dict) -> str:
         return str(actual).strip().lower()
     if fila.get("desglose_impuestos"):
         return "xml"
-    recuperada = _recuperar_procedencia_guardada(con, tenant_id, fila)
+    problemas: list[dict] = []
+    recuperada = _recuperar_procedencia_guardada(con, tenant_id, fila, problemas)
     if recuperada:
         con.execute(
             "UPDATE facturas SET procedencia = %s WHERE tenant_id = %s AND id = %s",
             (recuperada, str(tenant_id), str(fila["id"])),
         )
         return recuperada
+    if problemas:
+        raise ErrorPanel(_mensaje_originales(problemas), 409, "procedencia_desconocida")
     raise ErrorPanel(
         "Esta factura es anterior a la migración de procedencia y no se encontró su archivo original "
         "guardado para saber si vino de XML, Excel, CSV o PDF. Vuelve a cargar el archivo original "

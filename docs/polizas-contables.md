@@ -193,7 +193,7 @@ código y motivo para la bandeja y el cierre:
 | `total_cero_o_factura_propia_pendiente_criterio_d11` | D11 | Total cero o emisor = receptor |
 | `redondeo_pendiente_criterio_d16` | D16 | Diferencia de un centavo entre líneas, base, IVA y total; el sistema no inventa cuenta de redondeo |
 | `rep_multipago_otro_mes_pendiente_criterio` | D27 | El REP trae pagos en fechas de meses distintos (fechas guardadas al cargar o revisadas desde su XML, incluso dentro de ZIP); se bloquea el complemento completo sin póliza parcial |
-| `rep_fechas_pago_sin_comprobar` | D27 | No se pudieron comprobar las fechas de pago del REP: falta el archivo, no se localizó su XML o no trae fechas válidas; se bloquea sin suponer la primera fecha y se pide volver a cargar el XML |
+| `rep_fechas_pago_sin_comprobar` | D27 | No se pudieron comprobar las fechas de pago del REP: falta el archivo, no se localizó su XML o no trae fechas válidas; se bloquea sin suponer la primera fecha y se pide volver a cargar el XML. Si el original se recibió y ya no está, el motivo lo nombra |
 
 D27 sigue pendiente de David/fiscalista. El parser guarda la fecha de cada
 nodo Pago en `complementos_pago.fechas_pago`; dos pagos del mismo mes se

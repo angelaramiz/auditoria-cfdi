@@ -53,13 +53,28 @@ def recibir_archivo(
 
     existente = con.execute(
         """
-        SELECT id, estado FROM trabajos
+        SELECT id, estado, parametros->>'ruta_relativa' AS ruta FROM trabajos
         WHERE sha256 = %s AND estado IN ('pendiente', 'procesando', 'terminado')
         ORDER BY creado_en DESC LIMIT 1
         """,
         (sha,),
     ).fetchone()
     if existente:
+        # Mismo archivo: no se vuelve a importar, pero si el original se perdió o
+        # cambió en el almacén, se aprovecha para reponerlo.
+        # Si no se puede reponer, el duplicado se acepta igual y el fallo se dice.
+        repuesto = None
+        if existente["ruta"]:
+            try:
+                repuesto = almacen.reponer(str(tenant_id), existente["ruta"], sha, datos) or None
+            except (OSError, ValueError):
+                repuesto = False
+        if repuesto is not None and bitacora:
+            bitacora(
+                con, tenant_id, usuario_id,
+                "archivo_original_repuesto" if repuesto else "archivo_original_no_repuesto",
+                {"sha256": sha, "trabajo_id": str(existente["id"]), "origen": origen, **ctx},
+            )
         if bitacora:
             bitacora(
                 con, tenant_id, usuario_id, "archivo_canal_duplicado",
@@ -71,6 +86,7 @@ def recibir_archivo(
             "trabajo_id": str(existente["id"]),
             "estado": existente["estado"],
             "sha256": sha,
+            **({} if repuesto is None else {"original_repuesto": repuesto}),
         }
 
     previa = con.execute(

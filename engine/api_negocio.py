@@ -563,6 +563,11 @@ def crear_router(conexion, bitacora, sesion_actual) -> tuple[APIRouter, APIRoute
             meta = almacen.guardar(str(sesion["tenant_id"]), str(trabajo_id), nombre, datos)
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
+        except OSError as error:
+            raise HTTPException(
+                status_code=503,
+                detail="No se pudo guardar el archivo original; no se importó nada. Inténtalo de nuevo.",
+            ) from error
         parametros = {
             "ruta_relativa": meta["ruta_relativa"],
             "nombre_original": meta["nombre_original"],

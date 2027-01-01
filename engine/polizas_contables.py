@@ -1657,13 +1657,49 @@ def _generar_retenciones_liberadas(con, tenant_id, anio: int, mes: int, cuentas:
 # Generación del periodo
 # ---------------------------------------------------------------------------
 
-def _fechas_pago_complemento(con, tenant_id, comp: dict) -> list[date] | None:
+def _motivo_fechas_sin_comprobar(con, tenant_id, uuid_rep: str, faltantes: list[dict]) -> tuple[str, dict]:
+    """Distingue el REP cuyo original se perdió del que no trae fechas válidas."""
+    base = "No se pudieron comprobar las fechas de pago"
+    if not faltantes:
+        return f"{base}; vuelve a cargar el XML.", {}
+    propios = {
+        str(f["id"]) for f in con.execute(
+            """
+            SELECT t.id FROM trabajos t
+             WHERE t.tenant_id = %s
+               AND (lower(t.parametros->>'uuid_cfdi') = lower(%s)
+                    OR t.resultado->>'importacion_id' IN (
+                       SELECT ia.importacion_id::text FROM importacion_archivos ia
+                        WHERE ia.tenant_id = %s AND lower(ia.uuid_cfdi) = lower(%s)))
+            """,
+            (str(tenant_id), uuid_rep, str(tenant_id), uuid_rep),
+        ).fetchall()
+    }
+    suyos = [f for f in faltantes if f["trabajo_id"] in propios]
+    if suyos:
+        nombres = ", ".join(f"«{n}»" for n in dict.fromkeys(f["archivo"] for f in suyos[:5]))
+        return (
+            f"{base}: el archivo original {nombres} se recibió, pero el almacén ya no lo tiene o no lo pudo "
+            "leer. Vuelve a cargar el XML original.",
+            {"original": "no_disponible", "archivos": [f["archivo"] for f in suyos[:20]]},
+        )
+    return (
+        f"{base}: no se encontró el XML y la empresa tiene {len(faltantes)} archivos originales que ya no "
+        "están disponibles. Vuelve a cargar el XML del complemento.",
+        {"original": "no_localizado", "originales_no_disponibles": len(faltantes)},
+    )
+
+
+def _fechas_pago_complemento(
+    con, tenant_id, comp: dict, faltantes: list[dict] | None = None
+) -> list[date] | None:
     """Fechas de todos los pagos del REP; revisa el XML original si es un registro viejo.
 
     Devuelve None si no se pueden comprobar las fechas: no supone la primera
     fecha del complemento cuando falta el archivo o no trae fechas válidas.
     Revisa todos los trabajos de la empresa, sin tope, y abre los ZIP de lote;
-    un ZIP ilegible se omite y se sigue con el siguiente archivo.
+    un ZIP ilegible se omite y se sigue con el siguiente archivo. ``faltantes``
+    recibe los originales registrados que el almacén ya no pudo entregar.
     """
     crudas = comp.get("fechas_pago")
     if isinstance(crudas, str):
@@ -1685,7 +1721,7 @@ def _fechas_pago_complemento(con, tenant_id, comp: dict) -> list[date] | None:
         return None
     filas = con.execute(
         """
-        SELECT parametros->>'ruta_relativa' AS ruta
+        SELECT parametros->>'ruta_relativa' AS ruta, id, parametros->>'nombre_original' AS nombre
           FROM trabajos
          WHERE tenant_id = %s AND parametros->>'ruta_relativa' IS NOT NULL
          ORDER BY creado_en DESC
@@ -1697,24 +1733,28 @@ def _fechas_pago_complemento(con, tenant_id, comp: dict) -> list[date] | None:
 
     aguja = uuid_rep.lower().encode("utf-8")
     for fila in filas:
-        ruta = fila["ruta"] if isinstance(fila, dict) else fila[0]
+        ruta, trabajo_id, original = (
+            (fila["ruta"], fila["id"], fila["nombre"]) if isinstance(fila, dict) else fila
+        )
         if not ruta:
             continue
+        nombre_archivo = str(ruta).rsplit("/", 1)[-1]
         try:
-            archivo = almacen.resolver(str(ruta))
-            contenido = archivo.read_bytes()
-        except Exception:  # noqa: BLE001 - archivo ausente o ruta no disponible
+            contenido = almacen.leer(str(ruta))
+        except (OSError, ValueError):
+            if faltantes is not None:
+                faltantes.append({"trabajo_id": str(trabajo_id), "archivo": original or nombre_archivo})
             continue
         es_zip = contenido[:2] == b"PK"
         if not es_zip and aguja not in contenido.lower():
             continue
         if es_zip:
             try:
-                documentos = paneles_control._entradas_documento(archivo.name, contenido)
+                documentos = paneles_control._entradas_documento(nombre_archivo, contenido)
             except Exception:  # noqa: BLE001 - ZIP cifrado, compresión no soportada o dañado
                 continue
         else:
-            documentos = [(archivo.name, contenido, "xml")]
+            documentos = [(nombre_archivo, contenido, "xml")]
         for nombre, datos, clase in documentos:
             if clase != "xml" or aguja not in datos.lower():
                 continue
@@ -1821,8 +1861,12 @@ def generar_polizas(con, tenant_id, anio: int, mes: int) -> dict:
     for comp_row in complementos:
         comp = dict(comp_row)
         origen_rep = f"rep:{comp['uuid_rep']}"
-        fechas = _fechas_pago_complemento(con, tenant_id, comp)
+        faltantes: list[dict] = []
+        fechas = _fechas_pago_complemento(con, tenant_id, comp, faltantes)
         if not fechas:
+            motivo, detalle_original = _motivo_fechas_sin_comprobar(
+                con, tenant_id, str(comp["uuid_rep"]), faltantes
+            )
             _resolver_bloqueo_por_codigo(
                 con, tenant_id, anio, mes, "complemento", origen_rep,
                 "rep_multipago_otro_mes_pendiente_criterio",
@@ -1830,8 +1874,8 @@ def generar_polizas(con, tenant_id, anio: int, mes: int) -> dict:
             bloqueos.append(_guardar_bloqueo(
                 con, tenant_id, anio, mes, "complemento", origen_rep,
                 "rep_fechas_pago_sin_comprobar",
-                "No se pudieron comprobar las fechas de pago; vuelve a cargar el XML.",
-                detalle={"uuid_rep": comp["uuid_rep"]},
+                motivo,
+                detalle={"uuid_rep": comp["uuid_rep"], **detalle_original},
             ))
             continue
         meses_pago = {(f.year, f.month) for f in fechas}

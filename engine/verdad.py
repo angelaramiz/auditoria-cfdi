@@ -273,7 +273,12 @@ def _intervalo_mes(anio: int, mes: int) -> tuple[date, date]:
 # ---------------------------------------------------------------------------
 
 def localizar_xml(con, tenant_id, factura: dict[str, Any] | Any) -> tuple[bytes | None, dict[str, Any] | None]:
-    """Busca el XML original de la factura en el almacén por huella o UUID."""
+    """Busca el XML original de la factura en el almacén por huella o UUID.
+
+    Revisa todos los envíos del mismo archivo: si uno se perdió y se volvió a
+    subir, usa el que sí está. Sin XML devuelve ``(None, {"falta": ...})`` si hay
+    constancia de que existió, y ``(None, None)`` si no la hay.
+    """
     filas = []
     if factura.get("xml_hash"):
         filas = con.execute(
@@ -283,8 +288,7 @@ def localizar_xml(con, tenant_id, factura: dict[str, Any] | Any) -> tuple[bytes 
              WHERE tipo = 'importacion'
                AND estado IN ('pendiente', 'procesando', 'terminado')
                AND sha256 = %s
-             ORDER BY creado_en ASC
-             LIMIT 1
+             ORDER BY creado_en ASC, id
             """,
             (factura["xml_hash"],),
         ).fetchall()
@@ -296,11 +300,12 @@ def localizar_xml(con, tenant_id, factura: dict[str, Any] | Any) -> tuple[bytes 
              WHERE tipo = 'importacion'
                AND estado IN ('pendiente', 'procesando', 'terminado')
                AND parametros->>'uuid_cfdi' = %s
-             ORDER BY creado_en ASC
-             LIMIT 1
+             ORDER BY creado_en ASC, id
             """,
             (str(factura.get("uuid_cfdi") or "").strip().lower(),),
         ).fetchall()
+    alterado = None
+    falta = None
     for fila in filas:
         parametros = fila.get("parametros") or {}
         if isinstance(parametros, str):
@@ -311,17 +316,45 @@ def localizar_xml(con, tenant_id, factura: dict[str, Any] | Any) -> tuple[bytes 
         ruta = parametros.get("ruta_relativa")
         if not ruta:
             continue
+        nombre = parametros.get("nombre_original")
         try:
-            datos = almacen.resolver(str(ruta)).read_bytes()
-        except (FileNotFoundError, ValueError, OSError):
+            datos = almacen.leer(str(ruta))
+        except FileNotFoundError:
+            falta = falta or {"falta": "ausente", "archivo": nombre, "trabajo_id": str(fila["id"])}
             continue
-        return datos, {
+        except (ValueError, OSError):
+            falta = falta or {"falta": "ilegible", "archivo": nombre, "trabajo_id": str(fila["id"])}
+            continue
+        origen = {
             "trabajo_id": str(fila["id"]),
             "origen": fila.get("origen"),
             "sha256": fila.get("sha256"),
-            "archivo": parametros.get("nombre_original"),
+            "archivo": nombre,
         }
-    return None, None
+        if not fila.get("sha256") or almacen.huella(datos) == fila["sha256"]:
+            return datos, origen
+        # Un archivo cambiado sólo se usa si no hay otro íntegro; la comparación
+        # de huellas lo señala después.
+        alterado = alterado or (datos, origen)
+    if alterado:
+        return alterado
+    return None, falta
+
+
+def _motivo_sin_xml(falta: dict[str, Any] | None) -> str:
+    cierre = "no se puede contrastar la copia local contra la fuente."
+    if not falta:
+        return (
+            "No se encontró el archivo XML original en el almacén de la empresa ni registro de que se "
+            f"haya recibido suelto; {cierre}"
+        )
+    nombre = f" «{falta['archivo']}»" if falta.get("archivo") else ""
+    if falta["falta"] == "ilegible":
+        return f"El archivo XML original{nombre} se recibió, pero el almacén no lo pudo leer; {cierre}"
+    return (
+        f"No se encontró el archivo XML original{nombre}: se recibió, pero ya no está en el almacén. "
+        f"Vuelve a subir el mismo archivo; mientras tanto {cierre}"
+    )
 
 
 def _hechos_xml(factura, datos: bytes, origen: dict[str, Any], empresa_rfc: str | None) -> list[dict[str, Any]]:
@@ -1802,7 +1835,7 @@ def construir_hechos(
             _hecho(
                 "huella_xml", "Huella del XML original", str(factura.get("xml_hash") or "sin huella"), "XML original no disponible",
                 "no_verificable", None, "dato_faltante",
-                "No se encontró el archivo XML original en el almacén de la empresa; no se puede contrastar la copia local contra la fuente.",
+                _motivo_sin_xml(origen),
                 [{"fuente": "copia_local", "valor": str(factura.get("xml_hash") or "sin huella"), "referencia": "facturas.xml_hash"}],
             )
         )

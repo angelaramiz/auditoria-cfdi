@@ -100,7 +100,24 @@ auditoría, lo cual permite comparar corridas.
 | Variable | Uso | Omisión |
 |---|---|---|
 | `AUDITORIA_ARCHIVOS` | Carpeta raíz del almacén local | `datos/archivos` en la raíz del repo |
+| `AUDITORIA_ALMACEN` | Dónde se guardan los originales. Hoy solo existe `local` (disco de `AUDITORIA_ARCHIVOS`); otro valor da error | `local` |
 | `AUDITORIA_MAX_ARCHIVO_MB` | Tamaño máximo por archivo | `200` |
+
+### Cuando falta un archivo original
+
+- La base guarda la ruta y la huella de cada original, no su contenido. Si el
+  disco es efímero, los originales se pierden al reiniciar o publicar.
+- Si un original se recibió y ya no está, o cambió, se dice con su nombre en la
+  Fuente de verdad, en el reproceso, en los bloqueos de pólizas y en el trabajo
+  fallido. Nunca se confunde con un archivo que no se recibió.
+- **Para recuperarlo**, se vuelve a subir el mismo archivo. Desde la pantalla se
+  procesa como una carga nueva y los lectores usan la copia que sí está. Por
+  API, correo o SAT se reconoce por su huella, se repone el original sin
+  importar dos veces y queda `archivo_original_repuesto` en la bitácora.
+- Un XML que llegó dentro de un ZIP se recupera subiendo el mismo ZIP, o el XML
+  suelto desde la pantalla. Por los demás canales el XML suelto se toma como
+  duplicado y no se guarda.
+- Un archivo con otra huella no repone nada, aunque sea de la misma factura.
 
 ## App de escritorio
 

@@ -99,7 +99,10 @@ Detalles de correo:
 - **Deduplicación entre canales**: si el mismo SHA-256 ya está en un trabajo
   activo/terminado o en `importacion_archivos`, responde `200` con
   `duplicado: true` y no crea otro trabajo. Si el XML ya entró por el
-  escritorio, el canal también lo detecta.
+  escritorio, el canal también lo detecta. Si el original guardado falta o
+  cambió, ese mismo archivo lo repone sin importar dos veces y la respuesta
+  lleva además `original_repuesto: true`. Si no se pudo reponer, el duplicado se
+  acepta igual y lleva `original_repuesto: false`.
 - **Cuarentena** (`GET /api/v1/canales/cuarentena`): firma inválida, carga
   inválida o clave desconocida no entran a la cola; quedan registrados el
   motivo, prefijo, tamaño y hash. La empresa ve lo suyo; lo de claves
@@ -108,8 +111,8 @@ Detalles de correo:
   guarda la configuración de correo (IMAP/OAuth), webhooks o mapeo de Excel en
   un sobre híbrido post-cuántico; la API nunca devuelve los secretos al listar.
 - La bitácora registra `clave_canal_creada`, `clave_canal_revocada`,
-  `archivo_canal`, `archivo_canal_duplicado`, `cuarentena_canal` y
-  `canal_config_guardada`.
+  `archivo_canal`, `archivo_canal_duplicado`, `archivo_original_repuesto`,
+  `archivo_original_no_repuesto`, `cuarentena_canal` y `canal_config_guardada`.
 
 ### Segunda rebanada de M4: plantillas de mapeo para Excel y CSV (implementada)
 
